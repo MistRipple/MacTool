@@ -1,0 +1,313 @@
+use std::cell::RefCell;
+
+use objc2::rc::Retained;
+use objc2::{define_class, msg_send, DeclaredClass, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSBackingStoreType, NSColor, NSEvent, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_graphics::CGImage;
+use objc2_foundation::NSObjectProtocol;
+use objc2_quartz_core::{CALayer, CATransaction};
+
+use crate::ui::tile_layer;
+
+/// Shared adaptive contrast veil formula so main Launchpad backdrop and top menu bar cover
+/// match down to the exact pixel with zero visible seam.
+pub fn wallpaper_scrim_alpha(luminance: f64) -> f64 {
+    if luminance > 0.56 {
+        ((luminance - 0.50) * 0.45).clamp(0.06, 0.24)
+    } else {
+        0.04
+    }
+}
+
+define_class!(
+    /// Borderless fullscreen overlay window that still accepts full keyboard focus and IME input.
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    pub struct PanoWindow;
+
+    unsafe impl NSObjectProtocol for PanoWindow {}
+
+    impl PanoWindow {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl PanoWindow {
+    pub fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(());
+        let window: Retained<Self> = unsafe {
+            msg_send![
+                super(this),
+                initWithContentRect: frame,
+                styleMask: NSWindowStyleMask::Borderless,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        };
+
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(false);
+        // Level 19 sits cleanly above all normal/floating app windows while staying
+        // BELOW the macOS Dock (level 20), so the Dock stays naturally accessible just like classic Launchpad.
+        window.setLevel(19);
+        window.setAcceptsMouseMovedEvents(true);
+        unsafe {
+            window.setReleasedWhenClosed(false);
+        }
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        window
+    }
+}
+
+pub struct MenuBarCoverViewIvars {
+    wallpaper_layer: RefCell<Option<Retained<CALayer>>>,
+    scrim_layer: RefCell<Option<Retained<CALayer>>>,
+    folder_dim_layer: RefCell<Option<Retained<CALayer>>>,
+    on_click: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+define_class!(
+    /// Flipped zero-backing-store view (`wantsUpdateLayer -> true`) that clips the top menu-bar
+    /// slice of the exact same full-screen blurred wallpaper `CGImage` (zero extra texture memory,
+    /// zero seam) and dismisses Pano when clicked.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = MenuBarCoverViewIvars]
+    pub struct MenuBarCoverView;
+
+    unsafe impl NSObjectProtocol for MenuBarCoverView {}
+
+    impl MenuBarCoverView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            if let Some(ref cb) = *self.ivars().on_click.borrow() {
+                cb();
+            }
+        }
+    }
+);
+
+impl MenuBarCoverView {
+    fn new<F: Fn() + 'static>(frame: CGRect, on_click: F, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(MenuBarCoverViewIvars {
+            wallpaper_layer: RefCell::new(None),
+            scrim_layer: RefCell::new(None),
+            folder_dim_layer: RefCell::new(None),
+            on_click: RefCell::new(Some(Box::new(on_click))),
+        });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.setWantsLayer(true);
+
+        if let Some(root) = view.layer() {
+            root.setMasksToBounds(true);
+
+            let wp = CALayer::layer();
+            wp.setMasksToBounds(true);
+            wp.setOpacity(0.0);
+
+            let scrim = CALayer::layer();
+            scrim.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), frame.size));
+            scrim.setOpacity(0.0);
+
+            let dim = CALayer::layer();
+            dim.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), frame.size));
+            dim.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, 0.34)));
+            dim.setOpacity(0.0);
+            dim.setHidden(true);
+
+            root.addSublayer(&wp);
+            root.addSublayer(&scrim);
+            root.addSublayer(&dim);
+
+            *view.ivars().wallpaper_layer.borrow_mut() = Some(wp);
+            *view.ivars().scrim_layer.borrow_mut() = Some(scrim);
+            *view.ivars().folder_dim_layer.borrow_mut() = Some(dim);
+        }
+        view
+    }
+
+    fn update_backdrop(
+        &self,
+        wallpaper: Option<&Retained<CGImage>>,
+        screen_size: CGSize,
+        strip_height: f64,
+        luminance: f64,
+    ) {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        let strip_rect = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(screen_size.width, strip_height),
+        );
+        if let Some(ref wp) = *self.ivars().wallpaper_layer.borrow() {
+            // Identical full-screen frame & aspect-fill gravity as PanoLaunchpadView.backdrop_layer,
+            // clipped cleanly by root `masksToBounds = true` to `y = 0..strip_height` (zero seam!).
+            wp.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), screen_size));
+            if let Some(cg) = wallpaper {
+                tile_layer::set_layer_cgimage(wp, cg, true);
+                wp.setHidden(false);
+            } else {
+                wp.setHidden(true);
+            }
+        }
+        if let Some(ref scrim) = *self.ivars().scrim_layer.borrow() {
+            scrim.setFrame(strip_rect);
+            let alpha = if wallpaper.is_some() {
+                wallpaper_scrim_alpha(luminance)
+            } else {
+                0.14
+            };
+            scrim.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, alpha)));
+        }
+        if let Some(ref dim) = *self.ivars().folder_dim_layer.borrow() {
+            dim.setFrame(strip_rect);
+        }
+        CATransaction::commit();
+    }
+
+    fn set_visual_opacity(&self, present_ease: f32, folder_anim: f32) {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        if let Some(ref wp) = *self.ivars().wallpaper_layer.borrow() {
+            wp.setOpacity(present_ease);
+        }
+        if let Some(ref scrim) = *self.ivars().scrim_layer.borrow() {
+            scrim.setOpacity(present_ease);
+        }
+        if let Some(ref dim) = *self.ivars().folder_dim_layer.borrow() {
+            let visible = folder_anim > 0.004;
+            dim.setHidden(!visible);
+            dim.setOpacity(folder_anim * present_ease);
+        }
+        CATransaction::commit();
+    }
+}
+
+pub struct MenuBarCoverWindowIvars {
+    cover_view: RefCell<Option<Retained<MenuBarCoverView>>>,
+}
+
+define_class!(
+    /// Lightweight `level = 26` borderless strip over macOS's top menu bar (`level = 24`/`25`)
+    /// so Pano hides the top status bar cleanly in `Accessory` mode while keeping the bottom Dock
+    /// (`level = 20`) 100% visible and interactive. Never steals key focus from `PanoWindow`.
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = MenuBarCoverWindowIvars]
+    pub struct MenuBarCoverWindow;
+
+    unsafe impl NSObjectProtocol for MenuBarCoverWindow {}
+
+    impl MenuBarCoverWindow {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
+        }
+    }
+);
+
+impl MenuBarCoverWindow {
+    pub fn new<F: Fn() + 'static>(
+        frame: CGRect,
+        on_click: F,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(MenuBarCoverWindowIvars {
+            cover_view: RefCell::new(None),
+        });
+        let window: Retained<Self> = unsafe {
+            msg_send![
+                super(this),
+                initWithContentRect: frame,
+                styleMask: NSWindowStyleMask::Borderless,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        };
+
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(false);
+        // Level 26 sits cleanly above macOS Menu Bar (24) & Status Items (25), while leaving
+        // Pano's Settings modal (28) above everything.
+        window.setLevel(26);
+        window.setIgnoresMouseEvents(false);
+        unsafe {
+            window.setReleasedWhenClosed(false);
+        }
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+
+        let content_bounds = CGRect::new(CGPoint::new(0.0, 0.0), frame.size);
+        let view = MenuBarCoverView::new(content_bounds, on_click, mtm);
+        window.setContentView(Some(&view));
+        *window.ivars().cover_view.borrow_mut() = Some(view);
+        window
+    }
+
+    pub fn update_for_screen(
+        &self,
+        screen_frame: CGRect,
+        visible_frame: CGRect,
+        wallpaper: Option<&Retained<CGImage>>,
+        luminance: f64,
+    ) {
+        let top = screen_frame.origin.y + screen_frame.size.height;
+        let vis_top = visible_frame.origin.y + visible_frame.size.height;
+        // Covers both standard 30pt displays and notched MacBooks (~38pt) with zero gap.
+        let strip_h = (top - vis_top).max(32.0).ceil();
+        let strip_frame = CGRect::new(
+            CGPoint::new(screen_frame.origin.x, top - strip_h),
+            CGSize::new(screen_frame.size.width, strip_h),
+        );
+        self.setFrame_display(strip_frame, true);
+        if let Some(ref view) = *self.ivars().cover_view.borrow() {
+            view.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), strip_frame.size));
+            view.update_backdrop(wallpaper, screen_frame.size, strip_h, luminance);
+        }
+    }
+
+    pub fn set_visual_opacity(&self, present_ease: f32, folder_anim: f32) {
+        if let Some(ref view) = *self.ivars().cover_view.borrow() {
+            view.set_visual_opacity(present_ease, folder_anim);
+        }
+    }
+}

@@ -1,0 +1,1242 @@
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+/// Metadata for a discovered macOS `.app` bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppEntry {
+    /// Canonical filesystem path to the `.app` bundle (primary key).
+    pub path: String,
+    /// `CFBundleIdentifier` (or fallback derived from path).
+    pub bundle_id: String,
+    /// Localized macOS display name (e.g. "备忘录", "Safari浏览器").
+    pub display_name: String,
+    /// English / bundle filename stem (e.g. "Notes", "Safari") for bilingual search.
+    pub english_name: String,
+    /// Whether this app lives in a macOS Utilities folder.
+    pub is_utility: bool,
+    /// Apple `LSApplicationCategoryType` from `Info.plist` (e.g. `public.app-category.developer-tools`).
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptimizeMode {
+    /// Keep all existing user folders, eliminate empty gaps/pages, and sort cleanly.
+    CompactExisting,
+    /// Auto-classify all visible apps into neat category folders using macOS metadata + offline rules.
+    SmartCategorize,
+}
+
+#[derive(Debug, Clone)]
+pub struct OptimizeSummary {
+    pub folder_count: usize,
+    pub total_apps: usize,
+    pub total_pages: usize,
+}
+
+impl AppEntry {
+    pub fn effective_name<'a>(&'a self, custom_names: &'a HashMap<String, String>) -> &'a str {
+        custom_names
+            .get(&self.path)
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.display_name)
+    }
+
+    /// Case-insensitive substring & acronym search across localized name, English name, custom name, and bundle id.
+    pub fn matches_query(&self, query_lower: &str, custom_names: &HashMap<String, String>) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        let eff = self.effective_name(custom_names).to_lowercase();
+        if eff.contains(query_lower) {
+            return true;
+        }
+        let disp = self.display_name.to_lowercase();
+        if disp.contains(query_lower) {
+            return true;
+        }
+        let eng = self.english_name.to_lowercase();
+        if eng.contains(query_lower) {
+            return true;
+        }
+        // Acronym / camel-case initials matching on English name (e.g. "vsc" -> "Visual Studio Code")
+        let initials = extract_initials(&self.english_name);
+        if !initials.is_empty() && initials.contains(query_lower) {
+            return true;
+        }
+        // Fuzzy subsequence match for short ASCII queries (e.g. "sfri" -> "safari")
+        if query_lower.is_ascii() && query_lower.len() >= 2 && is_subsequence(query_lower, &eng) {
+            return true;
+        }
+        false
+    }
+}
+
+fn extract_initials(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = true;
+    for ch in name.chars() {
+        if ch.is_alphanumeric() {
+            if prev_sep || ch.is_uppercase() {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+            prev_sep = false;
+        } else {
+            prev_sep = true;
+        }
+    }
+    out
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut hay_chars = haystack.chars();
+    for nc in needle.chars() {
+        if !hay_chars.any(|hc| hc == nc) {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FolderItem {
+    pub id: String,
+    pub name: String,
+    pub apps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GridItem {
+    App { path: String },
+    Folder(FolderItem),
+}
+
+impl GridItem {
+    pub fn app(path: impl Into<String>) -> Self {
+        Self::App { path: path.into() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LayoutData {
+    pub pages: Vec<Vec<GridItem>>,
+    #[serde(default)]
+    pub hidden_apps: Vec<String>,
+    #[serde(default)]
+    pub custom_names: HashMap<String, String>,
+    #[serde(default)]
+    pub next_folder_seq: u64,
+}
+
+impl LayoutData {
+    /// Builds a clean classic macOS Launchpad first-run layout:
+    /// - Core Apple apps & regular apps on pages
+    /// - Utilities neatly grouped into an "其他" folder (just like stock macOS Launchpad)
+    pub fn build_default(installed: &[AppEntry], per_page: usize) -> Self {
+        let per_page = per_page.max(1);
+        let mut regular: Vec<&AppEntry> = Vec::new();
+        let mut utilities: Vec<&AppEntry> = Vec::new();
+
+        for app in installed {
+            if app.is_utility {
+                utilities.push(app);
+            } else {
+                regular.push(app);
+            }
+        }
+
+        // Put classic Apple first-party apps first (matching muscle memory), then user apps sorted naturally.
+        let priority = |app: &AppEntry| -> (u8, String) {
+            let order: &[&str] = &[
+                "com.apple.Safari",
+                "com.apple.MobileSMS",
+                "com.apple.mail",
+                "com.apple.Maps",
+                "com.apple.Photos",
+                "com.apple.FaceTime",
+                "com.apple.iCal",
+                "com.apple.AddressBook",
+                "com.apple.reminders",
+                "com.apple.Notes",
+                "com.apple.Music",
+                "com.apple.TV",
+                "com.apple.AppStore",
+                "com.apple.systempreferences",
+                "com.apple.calculator",
+                "com.apple.Preview",
+                "com.apple.TextEdit",
+                "com.apple.weather",
+                "com.apple.clock",
+            ];
+            if let Some(pos) = order.iter().position(|id| *id == app.bundle_id) {
+                (0, format!("{pos:03}"))
+            } else if app.path.starts_with("/System/Applications") {
+                (1, app.display_name.to_lowercase())
+            } else {
+                (2, app.display_name.to_lowercase())
+            }
+        };
+
+        regular.sort_by(|a, b| {
+            let (pa, ka) = priority(a);
+            let (pb, kb) = priority(b);
+            pa.cmp(&pb).then_with(|| natord::compare(&ka, &kb))
+        });
+
+        utilities.sort_by(|a, b| {
+            natord::compare(
+                &a.display_name.to_lowercase(),
+                &b.display_name.to_lowercase(),
+            )
+        });
+
+        let mut items: Vec<GridItem> = regular.into_iter().map(|a| GridItem::app(&a.path)).collect();
+        let mut next_folder_seq = 1;
+        if !utilities.is_empty() {
+            let folder = FolderItem {
+                id: format!("folder-{next_folder_seq}"),
+                name: "其他".to_string(),
+                apps: utilities.into_iter().map(|a| a.path.clone()).collect(),
+            };
+            next_folder_seq += 1;
+            // Place "其他" folder at the end of page 1 if page 1 has room, else at the end.
+            if items.len() >= per_page {
+                items.insert(per_page - 1, GridItem::Folder(folder));
+            } else {
+                items.push(GridItem::Folder(folder));
+            }
+        }
+
+        let mut pages = Vec::new();
+        for chunk in items.chunks(per_page) {
+            pages.push(chunk.to_vec());
+        }
+        if pages.is_empty() {
+            pages.push(Vec::new());
+        }
+
+        Self {
+            pages,
+            hidden_apps: Vec::new(),
+            custom_names: HashMap::new(),
+            next_folder_seq,
+        }
+    }
+
+    /// Reconciles persisted layout against the currently installed applications.
+    /// Removes uninstalled apps, drops empty folders, and appends newly installed apps.
+    pub fn reconcile_with_installed(&mut self, installed: &[AppEntry], per_page: usize) {
+        let per_page = per_page.max(1);
+        let installed_set: HashSet<&str> = installed.iter().map(|a| a.path.as_str()).collect();
+        let hidden_set: HashSet<String> = self
+            .hidden_apps
+            .iter()
+            .filter(|p| installed_set.contains(p.as_str()))
+            .cloned()
+            .collect();
+        self.hidden_apps = hidden_set.iter().cloned().collect();
+        self.hidden_apps.sort();
+
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for page in &mut self.pages {
+            let mut next_page = Vec::with_capacity(page.len());
+            for item in page.drain(..) {
+                match item {
+                    GridItem::App { path } => {
+                        if installed_set.contains(path.as_str())
+                            && !hidden_set.contains(&path)
+                            && seen.insert(path.clone())
+                        {
+                            next_page.push(GridItem::App { path });
+                        }
+                    }
+                    GridItem::Folder(mut folder) => {
+                        folder.apps.retain(|p| {
+                            installed_set.contains(p.as_str())
+                                && !hidden_set.contains(p)
+                                && seen.insert(p.clone())
+                        });
+                        if !folder.apps.is_empty() {
+                            next_page.push(GridItem::Folder(folder));
+                        }
+                    }
+                }
+            }
+            *page = next_page;
+        }
+
+        // Remove empty trailing/middle pages (keep at least 1 page).
+        self.compact_pages();
+
+        // Append newly discovered apps that are neither placed nor hidden.
+        let mut newly_added: Vec<&AppEntry> = installed
+            .iter()
+            .filter(|a| !seen.contains(&a.path) && !hidden_set.contains(&a.path))
+            .collect();
+        newly_added.sort_by(|a, b| {
+            natord::compare(
+                &a.display_name.to_lowercase(),
+                &b.display_name.to_lowercase(),
+            )
+        });
+
+        for app in newly_added {
+            self.append_item(GridItem::app(&app.path), per_page);
+        }
+
+        // Ensure no page exceeds current grid capacity after settings changes.
+        self.enforce_page_capacity(per_page);
+    }
+
+    pub fn append_item(&mut self, item: GridItem, per_page: usize) {
+        let per_page = per_page.max(1);
+        if self.pages.is_empty() {
+            self.pages.push(vec![item]);
+            return;
+        }
+        if let Some(last) = self.pages.last_mut() {
+            if last.len() < per_page {
+                last.push(item);
+                return;
+            }
+        }
+        self.pages.push(vec![item]);
+    }
+
+    /// Removes empty pages while keeping at least one page.
+    pub fn compact_pages(&mut self) {
+        self.pages.retain(|p| !p.is_empty());
+        if self.pages.is_empty() {
+            self.pages.push(Vec::new());
+        }
+    }
+
+    /// Spills overflow items onto subsequent pages when grid capacity shrinks.
+    pub fn enforce_page_capacity(&mut self, per_page: usize) {
+        let per_page = per_page.max(1);
+        let mut i = 0;
+        while i < self.pages.len() {
+            if self.pages[i].len() > per_page {
+                let overflow: Vec<GridItem> = self.pages[i].drain(per_page..).collect();
+                if i + 1 == self.pages.len() {
+                    self.pages.push(overflow);
+                } else {
+                    for (offset, item) in overflow.into_iter().enumerate() {
+                        self.pages[i + 1].insert(offset, item);
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.compact_pages();
+    }
+
+    pub fn allocate_folder_id(&mut self) -> String {
+        self.next_folder_seq = self.next_folder_seq.saturating_add(1);
+        format!("folder-{}", self.next_folder_seq)
+    }
+
+    /// Moves an item from `(src_page, src_idx)` to `(dst_page, dst_idx)`.
+    pub fn move_item(
+        &mut self,
+        src_page: usize,
+        src_idx: usize,
+        dst_page: usize,
+        dst_idx: usize,
+        per_page: usize,
+    ) -> bool {
+        if src_page >= self.pages.len() || src_idx >= self.pages[src_page].len() {
+            return false;
+        }
+        while self.pages.len() <= dst_page {
+            self.pages.push(Vec::new());
+        }
+        if src_page == dst_page && src_idx == dst_idx {
+            return false;
+        }
+        let item = self.pages[src_page].remove(src_idx);
+        let adjusted_dst = if src_page == dst_page && dst_idx > src_idx {
+            (dst_idx - 1).min(self.pages[dst_page].len())
+        } else {
+            dst_idx.min(self.pages[dst_page].len())
+        };
+        self.pages[dst_page].insert(adjusted_dst, item);
+        self.enforce_page_capacity(per_page);
+        true
+    }
+
+    /// Drops an app item `(src_page, src_idx)` onto target `(dst_page, dst_idx)`:
+    /// - If target is an App, creates a new Folder containing `[target_app, dragged_app]`.
+    /// - If target is a Folder, appends `dragged_app` into that Folder.
+    /// Returns the folder ID if a folder was created or updated.
+    pub fn drop_app_onto_target(
+        &mut self,
+        src_page: usize,
+        src_idx: usize,
+        dst_page: usize,
+        dst_idx: usize,
+    ) -> Option<String> {
+        if src_page >= self.pages.len()
+            || src_idx >= self.pages[src_page].len()
+            || dst_page >= self.pages.len()
+            || dst_idx >= self.pages[dst_page].len()
+        {
+            return None;
+        }
+        if src_page == dst_page && src_idx == dst_idx {
+            return None;
+        }
+
+        // Only single Apps can be dropped into folders.
+        let dragged_path = match &self.pages[src_page][src_idx] {
+            GridItem::App { path } => path.clone(),
+            GridItem::Folder(_) => return None,
+        };
+
+        // Remove source first and adjust destination index if on same page.
+        self.pages[src_page].remove(src_idx);
+        let adj_dst = if src_page == dst_page && dst_idx > src_idx {
+            dst_idx - 1
+        } else {
+            dst_idx
+        };
+
+        let folder_id = match &mut self.pages[dst_page][adj_dst] {
+            GridItem::Folder(folder) => {
+                if !folder.apps.contains(&dragged_path) {
+                    folder.apps.push(dragged_path);
+                }
+                folder.id.clone()
+            }
+            GridItem::App { path: target_path } => {
+                let target = target_path.clone();
+                let id = self.allocate_folder_id();
+                self.pages[dst_page][adj_dst] = GridItem::Folder(FolderItem {
+                    id: id.clone(),
+                    name: "新文件夹".to_string(),
+                    apps: vec![target, dragged_path],
+                });
+                id
+            }
+        };
+
+        self.compact_pages();
+        Some(folder_id)
+    }
+
+    /// Moves an app from main grid `(src_page, src_idx)` directly into `folder_id` at `insert_idx`
+    /// (used when spring-loading an app into an automatically opened folder).
+    pub fn insert_app_into_folder_at(
+        &mut self,
+        src_page: usize,
+        src_idx: usize,
+        folder_id: &str,
+        insert_idx: usize,
+    ) -> bool {
+        if src_page >= self.pages.len() || src_idx >= self.pages[src_page].len() {
+            return false;
+        }
+        let app_path = match &self.pages[src_page][src_idx] {
+            GridItem::App { path } => path.clone(),
+            GridItem::Folder(_) => return false,
+        };
+        if self.find_folder(folder_id).is_none() {
+            return false;
+        }
+        self.pages[src_page].remove(src_idx);
+        if let Some(folder) = self.find_folder_mut(folder_id) {
+            folder.apps.retain(|p| p != &app_path);
+            let pos = insert_idx.min(folder.apps.len());
+            folder.apps.insert(pos, app_path);
+        }
+        self.compact_pages();
+        true
+    }
+
+    /// Removes an app from a folder and places it back onto the folder's page.
+    /// If the folder becomes empty, removes it; if only 1 app remains, unwraps it cleanly.
+    pub fn remove_app_from_folder(
+        &mut self,
+        folder_id: &str,
+        app_path: &str,
+        per_page: usize,
+    ) -> bool {
+        for page_idx in 0..self.pages.len() {
+            if let Some(pos) = self.pages[page_idx]
+                .iter()
+                .position(|it| matches!(it, GridItem::Folder(f) if f.id == folder_id))
+            {
+                let mut extracted = false;
+                let mut remaining_single: Option<String> = None;
+                let mut remove_folder = false;
+
+                if let GridItem::Folder(folder) = &mut self.pages[page_idx][pos] {
+                    if let Some(app_pos) = folder.apps.iter().position(|p| p == app_path) {
+                        folder.apps.remove(app_pos);
+                        extracted = true;
+                        if folder.apps.is_empty() {
+                            remove_folder = true;
+                        } else if folder.apps.len() == 1 {
+                            remaining_single = Some(folder.apps[0].clone());
+                        }
+                    }
+                }
+
+                if !extracted {
+                    return false;
+                }
+
+                if remove_folder {
+                    self.pages[page_idx].remove(pos);
+                    self.pages[page_idx].insert(pos, GridItem::app(app_path));
+                } else if let Some(last_app) = remaining_single {
+                    self.pages[page_idx][pos] = GridItem::app(last_app);
+                    self.pages[page_idx].insert(pos + 1, GridItem::app(app_path));
+                } else {
+                    self.pages[page_idx].insert(pos + 1, GridItem::app(app_path));
+                }
+
+                self.enforce_page_capacity(per_page);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Moves an app inside a folder to another index within that same folder.
+    pub fn reorder_in_folder(&mut self, folder_id: &str, src_idx: usize, dst_idx: usize) -> bool {
+        if let Some(folder) = self.find_folder_mut(folder_id) {
+            if src_idx >= folder.apps.len() || src_idx == dst_idx {
+                return false;
+            }
+            let app = folder.apps.remove(src_idx);
+            let adj = if dst_idx > src_idx {
+                (dst_idx - 1).min(folder.apps.len())
+            } else {
+                dst_idx.min(folder.apps.len())
+            };
+            folder.apps.insert(adj, app);
+            return true;
+        }
+        false
+    }
+
+    /// Unpacks all apps from a folder back onto its page and removes the folder.
+    pub fn dissolve_folder(&mut self, folder_id: &str, per_page: usize) -> bool {
+        for page_idx in 0..self.pages.len() {
+            if let Some(pos) = self.pages[page_idx]
+                .iter()
+                .position(|it| matches!(it, GridItem::Folder(f) if f.id == folder_id))
+            {
+                if let GridItem::Folder(folder) = self.pages[page_idx].remove(pos) {
+                    for (offset, app_path) in folder.apps.into_iter().enumerate() {
+                        self.pages[page_idx].insert(pos + offset, GridItem::app(app_path));
+                    }
+                    self.enforce_page_capacity(per_page);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn rename_folder(&mut self, folder_id: &str, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(folder) = self.find_folder_mut(folder_id) {
+            folder.name = trimmed.to_string();
+            return true;
+        }
+        false
+    }
+
+    pub fn find_folder(&self, folder_id: &str) -> Option<&FolderItem> {
+        for page in &self.pages {
+            for item in page {
+                if let GridItem::Folder(f) = item {
+                    if f.id == folder_id {
+                        return Some(f);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_folder_mut(&mut self, folder_id: &str) -> Option<&mut FolderItem> {
+        for page in &mut self.pages {
+            for item in page {
+                if let GridItem::Folder(f) = item {
+                    if f.id == folder_id {
+                        return Some(f);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn hide_app(&mut self, app_path: &str) {
+        if !self.hidden_apps.iter().any(|p| p == app_path) {
+            self.hidden_apps.push(app_path.to_string());
+        }
+        for page in &mut self.pages {
+            page.retain_mut(|item| match item {
+                GridItem::App { path } => path != app_path,
+                GridItem::Folder(folder) => {
+                    folder.apps.retain(|p| p != app_path);
+                    !folder.apps.is_empty()
+                }
+            });
+        }
+        self.compact_pages();
+    }
+
+    pub fn unhide_app(&mut self, app_path: &str, per_page: usize) {
+        self.hidden_apps.retain(|p| p != app_path);
+        self.append_item(GridItem::app(app_path), per_page);
+    }
+
+    /// Searches across all visible apps (both top-level and inside folders).
+    pub fn search_apps(&self, query: &str, app_map: &HashMap<String, AppEntry>) -> Vec<String> {
+        let q = query.trim().to_lowercase();
+        let mut results = Vec::new();
+        for page in &self.pages {
+            for item in page {
+                match item {
+                    GridItem::App { path } => {
+                        if let Some(entry) = app_map.get(path) {
+                            if entry.matches_query(&q, &self.custom_names) {
+                                results.push(path.clone());
+                            }
+                        }
+                    }
+                    GridItem::Folder(folder) => {
+                        for path in &folder.apps {
+                            if let Some(entry) = app_map.get(path) {
+                                if entry.matches_query(&q, &self.custom_names) {
+                                    results.push(path.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Rank prefix matches above substring matches for instant Launchpad accuracy.
+        let custom = &self.custom_names;
+        results.sort_by(|a, b| {
+            let rank = |p: &String| -> (u8, String) {
+                if let Some(entry) = app_map.get(p) {
+                    let eff = entry.effective_name(custom).to_lowercase();
+                    let eng = entry.english_name.to_lowercase();
+                    if eff.starts_with(&q) || eng.starts_with(&q) {
+                        (0, eff)
+                    } else if eff.contains(&q) || eng.contains(&q) {
+                        (1, eff)
+                    } else {
+                        (2, eff)
+                    }
+                } else {
+                    (3, p.clone())
+                }
+            };
+            let (ra, na) = rank(a);
+            let (rb, nb) = rank(b);
+            ra.cmp(&rb).then_with(|| natord::compare(&na, &nb))
+        });
+        results
+    }
+
+    /// Mode 1: Preserves all existing user folders (sorting apps inside each folder),
+    /// removes empty folders & scattered gaps, and packs folders + standalone apps tightly into pages.
+    pub fn compact_and_sort(
+        &mut self,
+        apps: &HashMap<String, AppEntry>,
+        page_capacity: usize,
+    ) -> OptimizeSummary {
+        let cap = page_capacity.max(1);
+        let custom_names = self.custom_names.clone();
+        let name_of = |path: &str| -> String {
+            apps.get(path)
+                .map(|a| a.effective_name(&custom_names).to_string())
+                .unwrap_or_else(|| path.to_string())
+        };
+
+        let mut folders: Vec<FolderItem> = Vec::new();
+        let mut standalone: Vec<String> = Vec::new();
+        let mut total_apps = 0usize;
+
+        for page in self.pages.drain(..) {
+            for item in page {
+                match item {
+                    GridItem::Folder(mut f) => {
+                        f.apps.retain(|p| apps.contains_key(p));
+                        if !f.apps.is_empty() {
+                            f.apps.sort_by(|a, b| {
+                                natord::compare_ignore_case(&name_of(a), &name_of(b))
+                            });
+                            total_apps += f.apps.len();
+                            folders.push(f);
+                        }
+                    }
+                    GridItem::App { path } => {
+                        if apps.contains_key(&path) {
+                            total_apps += 1;
+                            standalone.push(path);
+                        }
+                    }
+                }
+            }
+        }
+
+        folders.sort_by(|a, b| natord::compare_ignore_case(&a.name, &b.name));
+        standalone.sort_by(|a, b| natord::compare_ignore_case(&name_of(a), &name_of(b)));
+
+        let folder_count = folders.len();
+        let mut all_items: Vec<GridItem> = Vec::with_capacity(folder_count + standalone.len());
+        all_items.extend(folders.into_iter().map(GridItem::Folder));
+        all_items.extend(standalone.into_iter().map(GridItem::app));
+
+        let mut pages = Vec::new();
+        for chunk in all_items.chunks(cap) {
+            pages.push(chunk.to_vec());
+        }
+        if pages.is_empty() {
+            pages.push(Vec::new());
+        }
+        self.pages = pages;
+
+        OptimizeSummary {
+            folder_count,
+            total_apps,
+            total_pages: self.pages.len(),
+        }
+    }
+
+    /// Mode 2: Offline smart auto-organization using Apple `LSApplicationCategoryType` + curated rules.
+    /// Buckets with >= 2 apps become clean named folders; single-app buckets stay on top-level grid.
+    pub fn smart_auto_organize(
+        &mut self,
+        apps: &HashMap<String, AppEntry>,
+        page_capacity: usize,
+    ) -> OptimizeSummary {
+        let cap = page_capacity.max(1);
+        let hidden: HashSet<&str> = self.hidden_apps.iter().map(|s| s.as_str()).collect();
+        let custom_names = self.custom_names.clone();
+
+        const BUCKETS: [&str; 9] = [
+            "系统应用",
+            "浏览器",
+            "开发工具",
+            "效率办公",
+            "社交沟通",
+            "创意设计",
+            "影音娱乐",
+            "实用工具",
+            "其他",
+        ];
+
+        let mut grouped: Vec<Vec<&AppEntry>> = vec![Vec::new(); BUCKETS.len()];
+        let mut total_apps = 0usize;
+        for app in apps.values() {
+            if hidden.contains(app.path.as_str()) {
+                continue;
+            }
+            let idx = classify_app_bucket(app);
+            grouped[idx].push(app);
+            total_apps += 1;
+        }
+
+        let mut folder_items: Vec<GridItem> = Vec::new();
+        let mut single_apps: Vec<&AppEntry> = Vec::new();
+
+        for (b_idx, mut list) in grouped.into_iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            list.sort_by(|a, b| {
+                natord::compare_ignore_case(
+                    a.effective_name(&custom_names),
+                    b.effective_name(&custom_names),
+                )
+            });
+            if list.len() == 1 {
+                single_apps.push(list[0]);
+            } else {
+                let paths: Vec<String> = list.into_iter().map(|a| a.path.clone()).collect();
+                folder_items.push(GridItem::Folder(FolderItem {
+                    id: format!("smart-folder-{b_idx}"),
+                    name: BUCKETS[b_idx].to_string(),
+                    apps: paths,
+                }));
+            }
+        }
+
+        single_apps.sort_by(|a, b| {
+            natord::compare_ignore_case(
+                a.effective_name(&custom_names),
+                b.effective_name(&custom_names),
+            )
+        });
+
+        let folder_count = folder_items.len();
+        let mut all_items = folder_items;
+        all_items.extend(single_apps.into_iter().map(|a| GridItem::app(a.path.clone())));
+
+        let mut pages = Vec::new();
+        for chunk in all_items.chunks(cap) {
+            pages.push(chunk.to_vec());
+        }
+        if pages.is_empty() {
+            pages.push(Vec::new());
+        }
+        self.pages = pages;
+
+        OptimizeSummary {
+            folder_count,
+            total_apps,
+            total_pages: self.pages.len(),
+        }
+    }
+}
+
+/// Maps an `AppEntry` to a bucket index in:
+/// `0: 系统应用`, `1: 浏览器`, `2: 开发工具`, `3: 效率办公`, `4: 社交沟通`,
+/// `5: 创意设计`, `6: 影音娱乐`, `7: 实用工具`, `8: 其他`.
+fn classify_app_bucket(app: &AppEntry) -> usize {
+    let name = format!(
+        "{} {} {}",
+        app.display_name.to_ascii_lowercase(),
+        app.english_name.to_ascii_lowercase(),
+        app.bundle_id.to_ascii_lowercase()
+    );
+    let disp = app.display_name.as_str();
+    let cat = app.category.to_ascii_lowercase();
+
+    // 1. Browsers (high-precision override — Chrome/Edge/Arc often omit category)
+    if name.contains("safari")
+        || name.contains("chrome")
+        || name.contains("msedge")
+        || name.contains("microsoft edge")
+        || name.contains("firefox")
+        || name.contains("browser.arc")
+        || name.contains("company.thebrowser")
+        || name.contains("brave")
+        || name.contains("vivaldi")
+        || name.contains("opera")
+        || name.contains("orion")
+        || disp.contains("浏览器")
+    {
+        return 1;
+    }
+
+    // 2. Developer Tools (IDEs, terminals, API/DB/SSH/remote clients)
+    if cat == "public.app-category.developer-tools"
+        || name.contains("xcode")
+        || name.contains("vscode")
+        || name.contains("visual studio code")
+        || name.contains("cursor")
+        || name.contains("antigravity")
+        || name.contains("windsurf")
+        || name.contains("jetbrains")
+        || name.contains("intellij")
+        || name.contains("pycharm")
+        || name.contains("webstorm")
+        || name.contains("goland")
+        || name.contains("clion")
+        || name.contains("datagrip")
+        || name.contains("rustrover")
+        || name.contains("android studio")
+        || name.contains("zed")
+        || name.contains("sublime")
+        || name.contains("notepadnext")
+        || name.contains("iterm")
+        || name.contains("warp")
+        || name.contains("termius")
+        || name.contains("docker")
+        || name.contains("orbstack")
+        || name.contains("postman")
+        || name.contains("apifox")
+        || name.contains("reqable")
+        || name.contains("proxyman")
+        || name.contains("charles")
+        || name.contains("github desktop")
+        || name.contains("tableplus")
+        || name.contains("navicat")
+        || name.contains("remote desktop")
+        || name.contains("windows app")
+        || name.contains("fork")
+    {
+        return 2;
+    }
+
+    // 4. Social & Communication
+    if cat == "public.app-category.social-networking"
+        || name.contains("wechat")
+        || name.contains("xinwechat")
+        || name.contains("wework")
+        || name.contains("tencent.qq")
+        || name.contains("dingtalk")
+        || name.contains("lark")
+        || name.contains("feishu")
+        || name.contains("telegram")
+        || name.contains("discord")
+        || name.contains("slack")
+        || name.contains("zoom")
+        || name.contains("teams")
+        || name.contains("whatsapp")
+        || disp.contains("微信") && !disp.contains("证书")
+        || disp.contains("钉钉")
+        || disp.contains("飞书")
+        || disp.contains("腾讯会议")
+    {
+        return 4;
+    }
+
+    // 5. Creative & Design
+    if matches!(
+        cat.as_str(),
+        "public.app-category.graphics-design" | "public.app-category.photography"
+    ) || name.contains("blender")
+        || name.contains("figma")
+        || name.contains("sketch")
+        || name.contains("photoshop")
+        || name.contains("illustrator")
+        || name.contains("premiere")
+        || name.contains("after effects")
+        || name.contains("lightroom")
+        || name.contains("davinci")
+        || name.contains("final cut")
+        || name.contains("pixelmator")
+        || name.contains("affinity")
+        || name.contains("capcut")
+        || disp.contains("剪映")
+    {
+        return 5;
+    }
+
+    // 6. Media & Entertainment
+    if matches!(
+        cat.as_str(),
+        "public.app-category.music"
+            | "public.app-category.video"
+            | "public.app-category.entertainment"
+            | "public.app-category.games"
+    ) || cat.ends_with("-games")
+        || name.contains("spotify")
+        || name.contains("neteasemusic")
+        || name.contains("qqmusic")
+        || name.contains("iina")
+        || name.contains("vlc")
+        || name.contains("infuse")
+        || name.contains("bilibili")
+        || name.contains("iqiyi")
+        || name.contains("steam")
+        || disp.contains("音乐")
+        || disp.contains("视频")
+        || disp.contains("哔哩哔哩")
+    {
+        return 6;
+    }
+
+    // 7. System Utilities & Security/Driver/Helper Tools
+    if app.is_utility
+        || name.contains("adguard")
+        || name.contains("securekeyboard")
+        || name.contains("1password")
+        || name.contains("bitwarden")
+        || name.contains("clash")
+        || name.contains("surge")
+        || name.contains("tailscale")
+        || name.contains("keka")
+        || name.contains("unarchiver")
+        || name.contains("bartender")
+        || name.contains("betterdisplay")
+        || name.contains("cleanmymac")
+        || name.contains("appcleaner")
+        || name.contains("launchos")
+        || disp.contains("证书")
+        || disp.contains("安全控件")
+    {
+        return 7;
+    }
+
+    // 0. Built-in macOS System Apps (non-Utility `/System/Applications/*`)
+    if app.path.starts_with("/System/Applications/")
+        || app.path.starts_with("/System/Cryptexes/")
+    {
+        return 0;
+    }
+
+    // 3. Productivity, Office, Cloud Drives & AI Assistants
+    if matches!(
+        cat.as_str(),
+        "public.app-category.productivity"
+            | "public.app-category.business"
+            | "public.app-category.finance"
+            | "public.app-category.education"
+            | "public.app-category.books"
+            | "public.app-category.reference"
+            | "public.app-category.news"
+    ) || name.contains("clouddrive")
+        || name.contains("netdisk")
+        || name.contains("onedrive")
+        || name.contains("dropbox")
+        || name.contains("notion")
+        || name.contains("obsidian")
+        || name.contains("typora")
+        || name.contains("wps")
+        || name.contains("gemini")
+        || name.contains("chatgpt")
+        || name.contains("claude")
+        || name.contains("raycast")
+        || name.contains("alfred")
+        || disp.contains("网盘")
+        || disp.contains("云盘")
+    {
+        return 3;
+    }
+
+    // 7. Remaining declared utilities
+    if cat == "public.app-category.utilities" {
+        return 7;
+    }
+
+    // 8. Fallback
+    8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default = "default_cols")]
+    pub cols: usize,
+    #[serde(default = "default_rows")]
+    pub rows: usize,
+    #[serde(default = "default_true")]
+    pub launch_at_login: bool,
+}
+
+fn default_cols() -> usize {
+    7
+}
+fn default_rows() -> usize {
+    5
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            cols: default_cols(),
+            rows: default_rows(),
+            launch_at_login: true,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn per_page(&self) -> usize {
+        self.cols.clamp(5, 9) * self.rows.clamp(4, 7)
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.cols = self.cols.clamp(5, 9);
+        self.rows = self.rows.clamp(4, 7);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_apps() -> Vec<AppEntry> {
+        vec![
+            AppEntry {
+                path: "/Applications/Safari.app".into(),
+                bundle_id: "com.apple.Safari".into(),
+                display_name: "Safari浏览器".into(),
+                english_name: "Safari".into(),
+                is_utility: false,
+                category: "public.app-category.productivity".into(),
+            },
+            AppEntry {
+                path: "/Applications/Visual Studio Code.app".into(),
+                bundle_id: "com.microsoft.VSCode".into(),
+                display_name: "Visual Studio Code".into(),
+                english_name: "Visual Studio Code".into(),
+                is_utility: false,
+                category: "public.app-category.developer-tools".into(),
+            },
+            AppEntry {
+                path: "/System/Applications/Utilities/Terminal.app".into(),
+                bundle_id: "com.apple.Terminal".into(),
+                display_name: "终端".into(),
+                english_name: "Terminal".into(),
+                is_utility: true,
+                category: "public.app-category.utilities".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn default_layout_groups_utilities_into_other_folder() {
+        let apps = sample_apps();
+        let layout = LayoutData::build_default(&apps, 35);
+        assert_eq!(layout.pages.len(), 1);
+        assert_eq!(layout.pages[0].len(), 3);
+        assert!(matches!(
+            &layout.pages[0][2],
+            GridItem::Folder(f) if f.name == "其他" && f.apps.len() == 1
+        ));
+    }
+
+    #[test]
+    fn drop_app_onto_app_creates_folder_and_remove_unwraps() {
+        let apps = sample_apps();
+        let mut layout = LayoutData::build_default(&apps, 35);
+        let fid = layout
+            .drop_app_onto_target(0, 1, 0, 0)
+            .expect("folder should be created");
+        assert_eq!(layout.pages[0].len(), 2);
+        assert!(matches!(&layout.pages[0][0], GridItem::Folder(f) if f.apps.len() == 2));
+
+        assert!(layout.remove_app_from_folder(&fid, "/Applications/Visual Studio Code.app", 35));
+        assert_eq!(layout.pages[0].len(), 3);
+        assert!(matches!(&layout.pages[0][0], GridItem::App { .. }));
+    }
+
+    #[test]
+    fn bilingual_and_acronym_search_works() {
+        let apps = sample_apps();
+        let map: HashMap<String, AppEntry> =
+            apps.iter().map(|a| (a.path.clone(), a.clone())).collect();
+        let layout = LayoutData::build_default(&apps, 35);
+
+        assert_eq!(layout.search_apps("vsc", &map), vec!["/Applications/Visual Studio Code.app"]);
+        assert_eq!(layout.search_apps("终端", &map), vec!["/System/Applications/Utilities/Terminal.app"]);
+        assert_eq!(layout.search_apps("term", &map), vec!["/System/Applications/Utilities/Terminal.app"]);
+    }
+
+    #[test]
+    fn insert_app_into_folder_at_exact_index() {
+        let apps = sample_apps();
+        let mut layout = LayoutData::build_default(&apps, 35);
+        let folder_id = match &layout.pages[0][2] {
+            GridItem::Folder(f) => f.id.clone(),
+            _ => panic!("expected folder"),
+        };
+        assert!(layout.insert_app_into_folder_at(0, 0, &folder_id, 0));
+        let folder = layout.find_folder(&folder_id).unwrap();
+        assert_eq!(folder.apps.len(), 2);
+        assert_eq!(folder.apps[0], "/Applications/Safari.app");
+    }
+
+    #[test]
+    fn grid_density_roundtrip_preserves_all_items_without_overflow() {
+        let apps: Vec<AppEntry> = (0..60)
+            .map(|i| AppEntry {
+                path: format!("/Applications/App{i:02}.app"),
+                bundle_id: format!("dev.test.app{i:02}"),
+                display_name: format!("App {i:02}"),
+                english_name: format!("App {i:02}"),
+                is_utility: i >= 54,
+                category: String::new(),
+            })
+            .collect();
+
+        let mut layout = LayoutData::build_default(&apps, 35); // 7x5
+        let count_all = |l: &LayoutData| -> usize {
+            l.pages
+                .iter()
+                .flat_map(|p| p.iter())
+                .map(|it| match it {
+                    GridItem::App { .. } => 1,
+                    GridItem::Folder(f) => f.apps.len(),
+                })
+                .sum()
+        };
+        assert_eq!(count_all(&layout), 60);
+
+        for cap in [24usize, 48, 35, 40, 24] {
+            layout.enforce_page_capacity(cap);
+            assert_eq!(count_all(&layout), 60);
+            for page in &layout.pages {
+                assert!(page.len() <= cap, "page overflowed capacity {cap}");
+            }
+        }
+    }
+
+    #[test]
+    fn smart_auto_organize_and_compact_preserve_all_apps() {
+        let apps = vec![
+            AppEntry {
+                path: "/Applications/Google Chrome.app".into(),
+                bundle_id: "com.google.Chrome".into(),
+                display_name: "Google Chrome".into(),
+                english_name: "Google Chrome".into(),
+                is_utility: false,
+                category: String::new(),
+            },
+            AppEntry {
+                path: "/Applications/Microsoft Edge.app".into(),
+                bundle_id: "com.microsoft.edgemac".into(),
+                display_name: "Microsoft Edge".into(),
+                english_name: "Microsoft Edge".into(),
+                is_utility: false,
+                category: String::new(),
+            },
+            AppEntry {
+                path: "/Applications/Visual Studio Code.app".into(),
+                bundle_id: "com.microsoft.VSCode".into(),
+                display_name: "Visual Studio Code".into(),
+                english_name: "Visual Studio Code".into(),
+                is_utility: false,
+                category: "public.app-category.developer-tools".into(),
+            },
+            AppEntry {
+                path: "/Applications/Cursor.app".into(),
+                bundle_id: "com.todesktop.cursor".into(),
+                display_name: "Cursor".into(),
+                english_name: "Cursor".into(),
+                is_utility: false,
+                category: String::new(),
+            },
+            AppEntry {
+                path: "/Applications/Blender.app".into(),
+                bundle_id: "org.blenderfoundation.blender".into(),
+                display_name: "Blender".into(),
+                english_name: "Blender".into(),
+                is_utility: false,
+                category: String::new(),
+            },
+        ];
+        let map: HashMap<String, AppEntry> =
+            apps.iter().map(|a| (a.path.clone(), a.clone())).collect();
+
+        let mut layout = LayoutData::build_default(&apps, 35);
+        let summary = layout.smart_auto_organize(&map, 35);
+        assert_eq!(summary.total_apps, 5);
+        assert_eq!(summary.folder_count, 2); // 浏览器 (2), 开发工具 (2); Blender (1) stays standalone!
+        assert_eq!(layout.pages.len(), 1);
+        assert_eq!(layout.pages[0].len(), 3);
+
+        // Now scatter across 2 pages and verify compact_and_sort preserves the 2 folders & packs to 1 page
+        let moved = layout.pages[0].pop().unwrap();
+        layout.pages.push(vec![moved]);
+        let compact = layout.compact_and_sort(&map, 35);
+        assert_eq!(compact.total_apps, 5);
+        assert_eq!(compact.folder_count, 2);
+        assert_eq!(compact.total_pages, 1);
+    }
+}

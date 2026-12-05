@@ -1,0 +1,952 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{msg_send, AnyThread, MainThreadMarker};
+use objc2_app_kit::{
+    NSBezierPath, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColor, NSFont,
+    NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSLineBreakMode, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSShadow, NSShadowAttributeName, NSTextAlignment, NSView,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGColor, CGImage};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSValue};
+use objc2_quartz_core::{
+    kCACornerCurveContinuous, kCAGravityResizeAspect, kCAGravityResizeAspectFill,
+    kCAMediaTimingFunctionEaseOut, CAAnimation, CABasicAnimation, CAGradientLayer,
+    CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransform3D,
+    NSValueCATransform3DAdditions,
+};
+
+use crate::ui::glass::{self, GlassStyle, PassThroughView};
+
+thread_local! {
+    /// Main-thread cache of rendered SF Pro label `CGImage`s keyed by `(text, font_x10, weight, max_w)`.
+    /// Eliminates CoreText + NSBitmapImageRep rasterization whenever opening or switching folders!
+    static LABEL_CACHE: RefCell<HashMap<(String, u16, u8, u16), (Retained<CGImage>, f64)>> =
+        RefCell::new(HashMap::new());
+    /// Shared single 24×24pt Retina `×` badge glyph reused across all uninstallable app tiles (~2 KB total).
+    static DELETE_BADGE_GLYPH: RefCell<Option<Retained<CGImage>>> = const { RefCell::new(None) };
+}
+
+/// Returns `true` for user-installed apps that can safely be moved to Trash (excludes SIP-protected `/System`).
+pub fn is_uninstallable_app(path: &str) -> bool {
+    if path.starts_with("/System/") {
+        return false;
+    }
+    if path.ends_with("/Pano.app") {
+        return false;
+    }
+    path.starts_with("/Applications/") || path.contains("/Applications/")
+}
+
+/// Scales a layer around its geometric center even when its `anchorPoint` is `(0, 0)` (AppKit NSView backing layers).
+fn centered_layer_scale(layer: &CALayer, s: f64) -> CATransform3D {
+    let b = layer.bounds();
+    let cx = b.size.width * 0.5;
+    let cy = b.size.height * 0.5;
+    let to_origin = CATransform3D::new_translation(-cx, -cy, 0.0);
+    let scaled = CATransform3D::new_scale(s, s, 1.0);
+    let back = CATransform3D::new_translation(cx, cy, 0.0);
+    to_origin.concat(scaled).concat(back)
+}
+
+/// Rotates a layer around its geometric center even when its `anchorPoint` is `(0, 0)`.
+fn centered_layer_rotate(layer: &CALayer, radians: f64) -> CATransform3D {
+    let b = layer.bounds();
+    let cx = b.size.width * 0.5;
+    let cy = b.size.height * 0.5;
+    let to_origin = CATransform3D::new_translation(-cx, -cy, 0.0);
+    let rot = CATransform3D::new_rotation(radians, 0.0, 0.0, 1.0);
+    let back = CATransform3D::new_translation(cx, cy, 0.0);
+    to_origin.concat(rot).concat(back)
+}
+
+/// Smoothly translates a `CALayer` via `position` (decoupled from `transform` so jiggle rotation
+/// never multiplies a cross-row translation vector into vertical thrashing!).
+fn set_layer_position_animated(layer: &CALayer, target: CGPoint, animated: bool) {
+    let key = NSString::from_str("pano.shift");
+    let cur = layer.position();
+    if (cur.x - target.x).abs() <= 0.1 && (cur.y - target.y).abs() <= 0.1 {
+        if !animated {
+            layer.removeAnimationForKey(&key);
+        }
+        return;
+    }
+    if !animated {
+        layer.removeAnimationForKey(&key);
+        layer.setPosition(target);
+        return;
+    }
+    let from_pos = unsafe {
+        let pres: Option<Retained<CALayer>> = msg_send![layer, presentationLayer];
+        pres.map(|pl| pl.position()).unwrap_or(cur)
+    };
+    layer.setPosition(target);
+    let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
+    unsafe {
+        let v_from = NSValue::valueWithPoint(from_pos);
+        let v_to = NSValue::valueWithPoint(target);
+        anim.setFromValue(Some(v_from.as_ref()));
+        anim.setToValue(Some(v_to.as_ref()));
+    }
+    anim.setDuration(0.20);
+    let timing = CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
+    anim.setTimingFunction(Some(&timing));
+    let base: &CAAnimation = anim.as_ref();
+    layer.addAnimation_forKey(base, Some(&key));
+}
+
+/// Holds GPU layer + optional native `NSGlassEffectView` references for a single App or Folder tile.
+pub struct TileNode {
+    pub root: Retained<CALayer>,
+    pub icon_holder: Retained<CALayer>,
+    pub label_layer: Retained<CALayer>,
+    pub glass_view: Option<Retained<NSView>>,
+    pub root_base_pos: CGPoint,
+    pub glass_base_pos: Option<CGPoint>,
+    pub halo_layer: Retained<CALayer>,
+    pub merge_ring: Retained<CALayer>,
+    pub delete_badge: Option<Retained<CALayer>>,
+    pub delete_badge_rect: Option<CGRect>,
+}
+
+impl TileNode {
+    pub fn set_pressed(&self, pressed: bool) {
+        // Folder bubbles (`glass_view.is_some()`) should NEVER shrink before expanding —
+        // they launch directly into the smooth Hero morph expansion!
+        if self.glass_view.is_some() {
+            return;
+        }
+        let s = if pressed { 0.94 } else { 1.0 };
+        let t = CATransform3D::new_scale(s, s, 1.0);
+        self.icon_holder.setTransform(t);
+    }
+
+    pub fn set_selected(&self, selected: bool) {
+        self.halo_layer.setOpacity(if selected { 1.0 } else { 0.0 });
+        let s = if selected { 1.035 } else { 1.0 };
+        let t = CATransform3D::new_scale(s, s, 1.0);
+        self.icon_holder.setTransform(t);
+        if let Some(ref gv) = self.glass_view {
+            if let Some(layer) = gv.layer() {
+                layer.setTransform(centered_layer_scale(&layer, s));
+            }
+        }
+    }
+
+    pub fn set_merge_target(&self, active: bool) {
+        self.merge_ring.setOpacity(if active { 1.0 } else { 0.0 });
+        let s = if active { 1.07 } else { 1.0 };
+        let t = CATransform3D::new_scale(s, s, 1.0);
+        self.icon_holder.setTransform(t);
+        if let Some(ref gv) = self.glass_view {
+            if let Some(layer) = gv.layer() {
+                layer.setTransform(centered_layer_scale(&layer, s));
+            }
+        }
+    }
+
+    pub fn set_hidden_for_drag(&self, hidden: bool) {
+        self.root.setOpacity(if hidden { 0.0 } else { 1.0 });
+        if let Some(ref gv) = self.glass_view {
+            gv.setHidden(hidden);
+        }
+    }
+
+    /// Smoothly translates this tile (both its CALayer and any native NSGlassEffectView)
+    /// via `position` — completely decoupled from `transform` so jiggle rotation stays centered
+    /// even when a tile wraps across row boundaries (`dx ≈ ±1800pt`).
+    pub fn set_drag_shift(&self, dx: f64, dy: f64, animated: bool) {
+        let root_target = CGPoint::new(self.root_base_pos.x + dx, self.root_base_pos.y + dy);
+        set_layer_position_animated(&self.root, root_target, animated);
+        if let (Some(gv), Some(gb)) = (&self.glass_view, self.glass_base_pos) {
+            if let Some(layer) = gv.layer() {
+                let glass_target = CGPoint::new(gb.x + dx, gb.y + dy);
+                set_layer_position_animated(&layer, glass_target, animated);
+            }
+        }
+    }
+
+    /// Toggles pure-GPU iOS/macOS Launchpad jiggle animation (`0.0%` CPU in WindowServer!)
+    /// across the ENTIRE tile (icon, `×` badge, and label together) and reveals uninstall `×` badges.
+    pub fn set_jiggle(&self, active: bool, phase_idx: usize) {
+        let key = NSString::from_str("pano.jiggle");
+        if let Some(ref badge) = self.delete_badge {
+            badge.setHidden(!active);
+        }
+        if !active {
+            self.root.removeAnimationForKey(&key);
+            if let Some(ref gv) = self.glass_view {
+                if let Some(layer) = gv.layer() {
+                    layer.removeAnimationForKey(&key);
+                }
+            }
+            return;
+        }
+
+        let phase = ((phase_idx * 7 + 3) % 13) as f64 * 0.019;
+        let is_folder = self.glass_view.is_some();
+        let angle = if is_folder { 0.048 * 0.82 } else { 0.048 };
+        let duration = if is_folder { 0.25 } else { 0.23 };
+
+        // Animate `self.root` rotation purely on `transform.rotation.z` (translation lives on `position`!)
+        let root_anim = CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str(
+            "transform.rotation.z",
+        )));
+        let root_vals = NSArray::from_retained_slice(&[
+            NSNumber::new_f64(-angle),
+            NSNumber::new_f64(angle),
+            NSNumber::new_f64(-angle),
+        ]);
+        unsafe {
+            let raw: &NSArray<AnyObject> =
+                &*(&*root_vals as *const NSArray<NSNumber> as *const NSArray<AnyObject>);
+            root_anim.setValues(Some(raw));
+        }
+        root_anim.setDuration(duration);
+        root_anim.setRepeatCount(f32::INFINITY);
+        root_anim.setTimeOffset(phase);
+        let root_base: &CAAnimation = root_anim.as_ref();
+        self.root.addAnimation_forKey(root_base, Some(&key));
+
+        // Folder tiles also own a live sibling `NSGlassEffectView` rotating around its own center
+        if let Some(ref gv) = self.glass_view {
+            if let Some(layer) = gv.layer() {
+                let anim = CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str(
+                    "transform",
+                )));
+                let t_neg = centered_layer_rotate(&layer, -angle);
+                let t_pos = centered_layer_rotate(&layer, angle);
+                let vals = unsafe {
+                    let v0 = NSValue::valueWithCATransform3D(t_neg);
+                    let v1 = NSValue::valueWithCATransform3D(t_pos);
+                    let v2 = NSValue::valueWithCATransform3D(t_neg);
+                    NSArray::from_retained_slice(&[v0, v1, v2])
+                };
+                unsafe {
+                    let raw: &NSArray<AnyObject> =
+                        &*(&*vals as *const NSArray<NSValue> as *const NSArray<AnyObject>);
+                    anim.setValues(Some(raw));
+                }
+                anim.setDuration(duration);
+                anim.setRepeatCount(f32::INFINITY);
+                anim.setTimeOffset(phase);
+                let base: &CAAnimation = anim.as_ref();
+                layer.addAnimation_forKey(base, Some(&key));
+            }
+        }
+    }
+}
+
+pub fn set_layer_cgimage(
+    layer: &CALayer,
+    cg: &Retained<objc2_core_graphics::CGImage>,
+    fill: bool,
+) {
+    unsafe {
+        let raw_ptr = &**cg as *const objc2_core_graphics::CGImage as *const AnyObject;
+        let _: () = msg_send![layer, setContents: raw_ptr];
+        layer.setContentsGravity(if fill {
+            kCAGravityResizeAspectFill
+        } else {
+            kCAGravityResizeAspect
+        });
+    }
+}
+
+pub fn rgba_cgcolor(r: f64, g: f64, b: f64, a: f64) -> Retained<CGColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).CGColor()
+}
+
+/// Shared vertical layout math for both App tiles and Folder tiles so icons, folders, and
+/// labels align on the exact same horizontal baselines with zero clipping at any grid density.
+pub fn tile_vertical_layout(cell_h: f64, icon_size: f64) -> (f64, f64, f64, f64) {
+    let font_size = (icon_size * 0.125).clamp(11.5, 14.5);
+    let label_h = (font_size + 7.5).ceil();
+    let label_gap = (icon_size * 0.085).clamp(5.0, 11.0);
+    let total_h = icon_size + label_gap + label_h;
+    let icon_y = ((cell_h - total_h) * 0.48).max(2.0);
+    let label_y = icon_y + icon_size + label_gap;
+    (icon_y, label_y, label_h, font_size)
+}
+
+/// Builds a GPU-backed App tile layer using a pre-cached `CGImage` icon + subtle drop shadow
+/// + cached Retina label + optional hidden iOS-style uninstall `×` badge for jiggle mode.
+pub fn build_app_tile_cg(
+    cell: CGRect,
+    icon_size: f64,
+    icon_cg: Option<&Retained<CGImage>>,
+    label: &str,
+    uninstallable: bool,
+    scale: f64,
+) -> TileNode {
+    let root = CALayer::layer();
+    root.setFrame(cell);
+
+    let local_w = cell.size.width;
+    let local_h = cell.size.height;
+    let (icon_y, label_y, label_h, font_size) = tile_vertical_layout(local_h, icon_size);
+    let icon_x = (local_w - icon_size) * 0.5;
+    let icon_rect = CGRect::new(CGPoint::new(icon_x, icon_y), CGSize::new(icon_size, icon_size));
+    let plate_size = icon_size * 0.88;
+    let plate_rect = CGRect::new(
+        CGPoint::new((local_w - plate_size) * 0.5, icon_y + (icon_size - plate_size) * 0.5),
+        CGSize::new(plate_size, plate_size),
+    );
+
+    let halo_layer = make_selection_halo(plate_rect);
+    root.addSublayer(&halo_layer);
+
+    let merge_ring = make_merge_ring(icon_rect);
+    root.addSublayer(&merge_ring);
+
+    let icon_holder = CALayer::layer();
+    icon_holder.setFrame(icon_rect);
+    icon_holder.setShadowColor(Some(&rgba_cgcolor(0.0, 0.0, 0.0, 0.34)));
+    icon_holder.setShadowOpacity(1.0);
+    icon_holder.setShadowOffset(CGSize::new(0.0, 4.0));
+    icon_holder.setShadowRadius(7.0);
+
+    let icon_img = CALayer::layer();
+    icon_img.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(icon_size, icon_size)));
+    icon_img.setContentsScale(scale);
+    if let Some(cg) = icon_cg {
+        set_layer_cgimage(&icon_img, cg, false);
+    }
+    icon_holder.addSublayer(&icon_img);
+
+    let (delete_badge, delete_badge_rect) = if uninstallable {
+        let badge_s = 24.0;
+        let local_bx = (icon_size - plate_size) * 0.5 - 6.0;
+        let local_by = (icon_size - plate_size) * 0.5 - 6.0;
+        let badge = make_delete_badge_layer(
+            CGRect::new(CGPoint::new(local_bx, local_by), CGSize::new(badge_s, badge_s)),
+            scale,
+        );
+        badge.setHidden(true);
+        icon_holder.addSublayer(&badge);
+        let cell_badge_rect = CGRect::new(
+            CGPoint::new(icon_x + local_bx, icon_y + local_by),
+            CGSize::new(badge_s, badge_s),
+        );
+        (Some(badge), Some(cell_badge_rect))
+    } else {
+        (None, None)
+    };
+
+    root.addSublayer(&icon_holder);
+
+    let label_w = (local_w - 12.0).max(36.0);
+    let label_rect = CGRect::new(
+        CGPoint::new((local_w - label_w) * 0.5, label_y),
+        CGSize::new(label_w, label_h),
+    );
+    let label_layer = make_label_layer(label, label_rect, font_size, LabelWeight::Regular, scale);
+    root.addSublayer(&label_layer);
+
+    let root_base_pos = root.position();
+    TileNode {
+        root,
+        icon_holder,
+        label_layer,
+        glass_view: None,
+        root_base_pos,
+        glass_base_pos: None,
+        halo_layer,
+        merge_ring,
+        delete_badge,
+        delete_badge_rect,
+    }
+}
+
+/// Builds an authentic macOS 26/27 Liquid Glass 3×3 Folder tile:
+/// uses Apple's genuine hardware `NSGlassEffectView` (Clear style) when available,
+/// falling back gracefully to our `CALayer` Liquid Glass squircle on older macOS.
+pub fn build_folder_tile(
+    cell: CGRect,
+    page_offset_x: f64,
+    icon_size: f64,
+    mini_icons: &[Retained<CGImage>],
+    name: &str,
+    scale: f64,
+    host_view: Option<&NSView>,
+    mtm: MainThreadMarker,
+) -> TileNode {
+    let root = CALayer::layer();
+    root.setFrame(cell);
+
+    let local_w = cell.size.width;
+    let local_h = cell.size.height;
+    let (icon_y, label_y, label_h, font_size) = tile_vertical_layout(local_h, icon_size);
+    let plate_size = icon_size * 0.88;
+    let plate_x = (local_w - plate_size) * 0.5;
+    let plate_y = icon_y + (icon_size - plate_size) * 0.5;
+    let plate_rect = CGRect::new(CGPoint::new(plate_x, plate_y), CGSize::new(plate_size, plate_size));
+
+    let halo_layer = make_selection_halo(plate_rect);
+    root.addSublayer(&halo_layer);
+
+    let merge_ring = make_merge_ring(plate_rect);
+    root.addSublayer(&merge_ring);
+
+    let icon_holder = CALayer::layer();
+    icon_holder.setFrame(plate_rect);
+
+    let mut glass_view_out: Option<Retained<NSView>> = None;
+
+    // Try native macOS 26/27 NSGlassEffectView (genuine Apple Liquid Glass!)
+    if let Some(host) = host_view {
+        let view_frame = CGRect::new(
+            CGPoint::new(page_offset_x + cell.origin.x + plate_x, cell.origin.y + plate_y),
+            CGSize::new(plate_size, plate_size),
+        );
+        if let Some(gv) = glass::create_glass_effect_view(
+            view_frame,
+            plate_size * 0.225,
+            GlassStyle::Clear,
+            mtm,
+        ) {
+            let content = PassThroughView::new(
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(plate_size, plate_size)),
+                mtm,
+            );
+            if let Some(content_layer) = content.layer() {
+                add_mini_icons_to_layer(&content_layer, plate_size, mini_icons, scale);
+            }
+            glass::set_glass_content_view(&gv, &content);
+            host.addSubview(&gv);
+            glass_view_out = Some(gv);
+        }
+    }
+
+    // Fallback for macOS < 26
+    if glass_view_out.is_none() {
+        icon_holder.setShadowColor(Some(&rgba_cgcolor(0.0, 0.0, 0.0, 0.20)));
+        icon_holder.setShadowOpacity(1.0);
+        icon_holder.setShadowOffset(CGSize::new(0.0, 4.0));
+        icon_holder.setShadowRadius(10.0);
+
+        let plate = build_liquid_glass_plate(
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(plate_size, plate_size)),
+            plate_size * 0.225,
+            0.08,
+            0.08,
+            scale,
+        );
+        add_mini_icons_to_layer(&plate, plate_size, mini_icons, scale);
+        icon_holder.addSublayer(&plate);
+    }
+
+    root.addSublayer(&icon_holder);
+
+    let label_w = (local_w - 12.0).max(36.0);
+    let label_rect = CGRect::new(
+        CGPoint::new((local_w - label_w) * 0.5, label_y),
+        CGSize::new(label_w, label_h),
+    );
+    let label_layer = make_label_layer(name, label_rect, font_size, LabelWeight::Regular, scale);
+    root.addSublayer(&label_layer);
+
+    let root_base_pos = root.position();
+    let glass_base_pos = glass_view_out
+        .as_ref()
+        .and_then(|gv| gv.layer())
+        .map(|l| l.position());
+    TileNode {
+        root,
+        icon_holder,
+        label_layer,
+        glass_view: glass_view_out,
+        root_base_pos,
+        glass_base_pos,
+        halo_layer,
+        merge_ring,
+        delete_badge: None,
+        delete_badge_rect: None,
+    }
+}
+
+fn add_mini_icons_to_layer(
+    parent: &CALayer,
+    plate_size: f64,
+    mini_icons: &[Retained<CGImage>],
+    scale: f64,
+) {
+    let pad = plate_size * 0.12;
+    let gap = plate_size * 0.062;
+    let inner = plate_size - pad * 2.0;
+    let mini_s = (inner - gap * 2.0) / 3.0;
+    for (idx, cg) in mini_icons.iter().take(9).enumerate() {
+        let col = idx % 3;
+        let row = idx / 3;
+        let ml = CALayer::layer();
+        ml.setFrame(CGRect::new(
+            CGPoint::new(
+                pad + col as f64 * (mini_s + gap),
+                pad + row as f64 * (mini_s + gap),
+            ),
+            CGSize::new(mini_s, mini_s),
+        ));
+        ml.setContentsScale(scale);
+        set_layer_cgimage(&ml, cg, false);
+        parent.addSublayer(&ml);
+    }
+}
+
+/// Creates a macOS Liquid Glass continuous-squircle layer with translucent glass body
+/// and signature luminous top & bottom specular rim highlights.
+pub fn build_liquid_glass_plate(
+    bounds: CGRect,
+    corner_radius: f64,
+    light_alpha: f64,
+    dark_alpha: f64,
+    scale: f64,
+) -> Retained<CALayer> {
+    let plate = CALayer::layer();
+    plate.setFrame(bounds);
+    plate.setCornerRadius(corner_radius);
+    plate.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    plate.setMasksToBounds(true);
+    plate.setContentsScale(scale);
+
+    // Sheer translucent glass body (lets blurred wallpaper color glow naturally through)
+    let grad = CAGradientLayer::layer();
+    grad.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), bounds.size));
+    let c_top = rgba_cgcolor(1.0, 1.0, 1.0, light_alpha);
+    let c_mid = rgba_cgcolor(0.05, 0.07, 0.12, dark_alpha);
+    let c_bot = rgba_cgcolor(1.0, 1.0, 1.0, light_alpha * 0.7);
+    unsafe {
+        let arr = NSArray::from_slice(&[
+            &*(&*c_top as *const CGColor as *const AnyObject),
+            &*(&*c_mid as *const CGColor as *const AnyObject),
+            &*(&*c_bot as *const CGColor as *const AnyObject),
+        ]);
+        grad.setColors(Some(&arr));
+    }
+    grad.setStartPoint(CGPoint::new(0.5, 0.0));
+    grad.setEndPoint(CGPoint::new(0.5, 1.0));
+    plate.addSublayer(&grad);
+
+    // Subtle full perimeter glass rim
+    plate.setBorderWidth(0.75);
+    plate.setBorderColor(Some(&rgba_cgcolor(1.0, 1.0, 1.0, 0.24)));
+
+    // Signature Liquid Glass top & bottom luminous specular shimmer bars
+    let shimmer_h = (bounds.size.height * 0.022).clamp(1.2, 2.0);
+    let inset_x = corner_radius * 0.72;
+    let shimmer_w = (bounds.size.width - inset_x * 2.0).max(8.0);
+
+    for (y, peak) in [
+        (0.5, 0.72),
+        (bounds.size.height - shimmer_h - 0.5, 0.58),
+    ] {
+        let rim = CAGradientLayer::layer();
+        rim.setFrame(CGRect::new(CGPoint::new(inset_x, y), CGSize::new(shimmer_w, shimmer_h)));
+        let c0 = rgba_cgcolor(1.0, 1.0, 1.0, 0.0);
+        let c1 = rgba_cgcolor(1.0, 1.0, 1.0, peak);
+        let c2 = rgba_cgcolor(1.0, 1.0, 1.0, 0.0);
+        unsafe {
+            let arr = NSArray::from_slice(&[
+                &*(&*c0 as *const CGColor as *const AnyObject),
+                &*(&*c1 as *const CGColor as *const AnyObject),
+                &*(&*c2 as *const CGColor as *const AnyObject),
+            ]);
+            rim.setColors(Some(&arr));
+        }
+        rim.setStartPoint(CGPoint::new(0.0, 0.5));
+        rim.setEndPoint(CGPoint::new(1.0, 0.5));
+        let locs = NSArray::from_retained_slice(&[
+            NSNumber::new_f64(0.0),
+            NSNumber::new_f64(0.5),
+            NSNumber::new_f64(1.0),
+        ]);
+        rim.setLocations(Some(&locs));
+        plate.addSublayer(&rim);
+    }
+
+    plate
+}
+
+/// Builds a floating dragged tile `CALayer` (either App or Folder) for 120Hz cursor tracking.
+pub fn build_drag_preview_layer(
+    size: f64,
+    app_icon: Option<&Retained<CGImage>>,
+    folder_icons: Option<&[Retained<CGImage>]>,
+    scale: f64,
+) -> Retained<CALayer> {
+    let holder = CALayer::layer();
+    holder.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(size, size)));
+    holder.setShadowColor(Some(&rgba_cgcolor(0.0, 0.0, 0.0, 0.42)));
+    holder.setShadowOpacity(1.0);
+    holder.setShadowOffset(CGSize::new(0.0, 10.0));
+    holder.setShadowRadius(18.0);
+
+    if let Some(cg) = app_icon {
+        let img = CALayer::layer();
+        img.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(size, size)));
+        img.setContentsScale(scale);
+        set_layer_cgimage(&img, cg, false);
+        holder.addSublayer(&img);
+    } else if let Some(minis) = folder_icons {
+        let plate = build_liquid_glass_plate(
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(size, size)),
+            size * 0.225,
+            0.12,
+            0.08,
+            scale,
+        );
+        let pad = size * 0.125;
+        let gap = size * 0.055;
+        let mini_s = (size - pad * 2.0 - gap * 2.0) / 3.0;
+        for (idx, cg) in minis.iter().take(9).enumerate() {
+            let ml = CALayer::layer();
+            ml.setFrame(CGRect::new(
+                CGPoint::new(
+                    pad + (idx % 3) as f64 * (mini_s + gap),
+                    pad + (idx / 3) as f64 * (mini_s + gap),
+                ),
+                CGSize::new(mini_s, mini_s),
+            ));
+            ml.setContentsScale(scale);
+            set_layer_cgimage(&ml, cg, false);
+            plate.addSublayer(&ml);
+        }
+        holder.addSublayer(&plate);
+    }
+
+    holder
+}
+
+/// Measures exact single-line width and glyph line height for adaptive inline rename pills.
+pub fn measure_text_size(text: &str, font: &NSFont) -> CGSize {
+    let keys: [&NSString; 1] = unsafe { [NSFontAttributeName] };
+    let values: [&AnyObject; 1] = [font.as_ref()];
+    let attrs = NSDictionary::from_slices(&keys, &values);
+    let sample = if text.is_empty() { "测" } else { text };
+    let ns_text = NSString::from_str(sample);
+    let measured = unsafe { objc2_app_kit::NSStringDrawing::sizeWithAttributes(&*ns_text, Some(&attrs)) };
+    let ref_ns = NSString::from_str("测Ag");
+    let line_h = unsafe {
+        objc2_app_kit::NSStringDrawing::sizeWithAttributes(&*ref_ns, Some(&attrs)).height
+    };
+    CGSize::new(
+        if text.is_empty() { 0.0 } else { measured.width },
+        line_h.max(measured.height),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum LabelWeight {
+    Regular,
+    Medium,
+    Semibold,
+}
+
+/// Renders a crisp, Retina-sharp, shadow-backed SF Pro label into a tight 8-bit sRGB `CALayer`
+/// texture, reusing `LABEL_CACHE` so opening/switching folders does zero CoreText rasterization.
+pub fn make_label_layer(
+    text: &str,
+    frame: CGRect,
+    font_size: f64,
+    weight: LabelWeight,
+    scale: f64,
+) -> Retained<CALayer> {
+    let max_w = frame.size.width.ceil().max(4.0);
+    let h = frame.size.height.ceil().max(4.0);
+    let weight_id: u8 = match weight {
+        LabelWeight::Regular => 0,
+        LabelWeight::Medium => 1,
+        LabelWeight::Semibold => 2,
+    };
+    let cache_key = (
+        text.to_string(),
+        (font_size * 10.0).round() as u16,
+        weight_id,
+        max_w as u16,
+    );
+
+    if let Some((cg, cached_w)) = LABEL_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
+        let tight_frame = CGRect::new(
+            CGPoint::new(frame.origin.x + (frame.size.width - cached_w) * 0.5, frame.origin.y),
+            CGSize::new(cached_w, h),
+        );
+        let layer = CALayer::layer();
+        layer.setFrame(tight_frame);
+        layer.setContentsScale(scale);
+        set_layer_cgimage(&layer, &cg, false);
+        return layer;
+    }
+
+    let font = match weight {
+        LabelWeight::Regular => {
+            NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightRegular })
+        }
+        LabelWeight::Medium => {
+            NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightMedium })
+        }
+        LabelWeight::Semibold => {
+            NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightSemibold })
+        }
+    };
+    let color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.98);
+    let para = NSMutableParagraphStyle::new();
+    para.setAlignment(NSTextAlignment::Center);
+    para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+
+    // High-legibility macOS Launchpad text shadow (crisp on both bright skies and dark cliffs)
+    let shadow = NSShadow::new();
+    shadow.setShadowOffset(CGSize::new(0.0, -1.0));
+    shadow.setShadowBlurRadius(3.8);
+    shadow.setShadowColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.0, 0.0, 0.0, 0.68,
+    )));
+
+    let keys: [&NSString; 4] = unsafe {
+        [
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+            NSShadowAttributeName,
+        ]
+    };
+    let values: [&AnyObject; 4] = [
+        font.as_ref(),
+        color.as_ref(),
+        para.as_ref(),
+        shadow.as_ref(),
+    ];
+    let attrs = NSDictionary::from_slices(&keys, &values);
+    let ns_text = NSString::from_str(text);
+
+    // Crop texture width tightly to measured text width (+ shadow margin) so short labels
+    // like "系统" don't waste a 248pt-wide backing bitmap.
+    let measured = unsafe { objc2_app_kit::NSStringDrawing::sizeWithAttributes(&*ns_text, Some(&attrs)) };
+    let w = (measured.width.ceil() + 14.0).clamp(24.0, max_w);
+    let tight_frame = CGRect::new(
+        CGPoint::new(frame.origin.x + (frame.size.width - w) * 0.5, frame.origin.y),
+        CGSize::new(w, h),
+    );
+
+    let layer = CALayer::layer();
+    layer.setFrame(tight_frame);
+    layer.setContentsScale(scale);
+
+    if let Some(cg) = render_srgb_bitmap(CGSize::new(w, h), scale, || {
+        let draw_rect = CGRect::new(CGPoint::new(0.0, 1.0), CGSize::new(w, h - 1.0));
+        unsafe {
+            objc2_app_kit::NSStringDrawing::drawInRect_withAttributes(
+                &*ns_text,
+                draw_rect,
+                Some(&attrs),
+            );
+        }
+    }) {
+        set_layer_cgimage(&layer, &cg, false);
+        LABEL_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            if map.len() > 512 {
+                map.clear();
+            }
+            map.insert(cache_key, (cg, w));
+        });
+    }
+    layer
+}
+
+/// Renders drawing commands into a compact 8-bit sRGB `CGImage` at Retina `scale`, avoiding
+/// deprecated `NSImage::lockFocus()` and 16-bit Display P3 floating-point buffers.
+fn render_srgb_bitmap(
+    pt_size: CGSize,
+    scale: f64,
+    draw: impl FnOnce(),
+) -> Option<Retained<objc2_core_graphics::CGImage>> {
+    let s = scale.max(1.0);
+    let px_w = (pt_size.width * s).ceil().max(1.0) as isize;
+    let px_h = (pt_size.height * s).ceil().max(1.0) as isize;
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            px_w,
+            px_h,
+            8,
+            4,
+            true,
+            false,
+            NSCalibratedRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    rep.setSize(pt_size);
+    let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    let prev = NSGraphicsContext::currentContext();
+    NSGraphicsContext::setCurrentContext(Some(&ctx));
+    draw();
+    ctx.flushGraphics();
+    NSGraphicsContext::setCurrentContext(prev.as_deref());
+    rep.CGImage()
+}
+
+/// Renders a crisp Retina glyph (magnifying glass, settings gear, or clear ×) into a `CALayer`.
+pub fn make_search_glyph_layer(kind: SearchGlyph, size: CGSize, scale: f64) -> Retained<CALayer> {
+    let layer = CALayer::layer();
+    layer.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), size));
+    layer.setContentsScale(scale);
+
+    if let Some(cg) = render_srgb_bitmap(size, scale, || {
+        let cx = size.width * 0.5;
+        let cy = size.height * 0.5;
+        match kind {
+            SearchGlyph::Magnifier => {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.90).setStroke();
+                let r = 4.4;
+                let lens = NSBezierPath::bezierPathWithOvalInRect(CGRect::new(
+                    CGPoint::new(cx - r - 1.0, cy - r + 1.0),
+                    CGSize::new(r * 2.0, r * 2.0),
+                ));
+                lens.setLineWidth(1.4);
+                lens.stroke();
+                let handle = NSBezierPath::bezierPath();
+                handle.moveToPoint(CGPoint::new(cx + 2.2, cy - 2.2));
+                handle.lineToPoint(CGPoint::new(cx + 5.6, cy - 5.6));
+                handle.setLineWidth(1.5);
+                handle.stroke();
+            }
+            SearchGlyph::Settings => {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.86).setStroke();
+                let outer = NSBezierPath::bezierPathWithOvalInRect(CGRect::new(
+                    CGPoint::new(cx - 6.0, cy - 6.0),
+                    CGSize::new(12.0, 12.0),
+                ));
+                outer.setLineWidth(1.25);
+                outer.stroke();
+
+                let inner = NSBezierPath::bezierPathWithOvalInRect(CGRect::new(
+                    CGPoint::new(cx - 2.3, cy - 2.3),
+                    CGSize::new(4.6, 4.6),
+                ));
+                inner.setLineWidth(1.25);
+                inner.stroke();
+
+                for i in 0..6 {
+                    let ang = (i as f64) * std::f64::consts::PI / 3.0;
+                    let p = NSBezierPath::bezierPath();
+                    p.moveToPoint(CGPoint::new(cx + ang.cos() * 4.0, cy + ang.sin() * 4.0));
+                    p.lineToPoint(CGPoint::new(cx + ang.cos() * 6.0, cy + ang.sin() * 6.0));
+                    p.setLineWidth(1.15);
+                    p.stroke();
+                }
+            }
+            SearchGlyph::Clear => {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.24).setFill();
+                let bg = NSBezierPath::bezierPathWithOvalInRect(CGRect::new(
+                    CGPoint::new(cx - 7.0, cy - 7.0),
+                    CGSize::new(14.0, 14.0),
+                ));
+                bg.fill();
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.90).setStroke();
+                let cross = NSBezierPath::bezierPath();
+                cross.moveToPoint(CGPoint::new(cx - 3.0, cy - 3.0));
+                cross.lineToPoint(CGPoint::new(cx + 3.0, cy + 3.0));
+                cross.moveToPoint(CGPoint::new(cx + 3.0, cy - 3.0));
+                cross.lineToPoint(CGPoint::new(cx - 3.0, cy + 3.0));
+                cross.setLineWidth(1.3);
+                cross.stroke();
+            }
+        }
+    }) {
+        set_layer_cgimage(&layer, &cg, false);
+    }
+    layer
+}
+
+#[derive(Clone, Copy)]
+pub enum SearchGlyph {
+    Magnifier,
+    Settings,
+    Clear,
+}
+
+/// Tight, concentric macOS squircle selection cushion hugging only the icon plate
+/// (matching native Launchpad / LaunchOS focus style instead of a bulky full-cell box).
+fn make_selection_halo(plate_rect: CGRect) -> Retained<CALayer> {
+    let pad = (plate_rect.size.width * 0.11).clamp(8.0, 12.0);
+    let r = CGRect::new(
+        CGPoint::new(plate_rect.origin.x - pad, plate_rect.origin.y - pad),
+        CGSize::new(
+            plate_rect.size.width + pad * 2.0,
+            plate_rect.size.height + pad * 2.0,
+        ),
+    );
+    let halo = CALayer::layer();
+    halo.setFrame(r);
+    halo.setCornerRadius(r.size.width * 0.24);
+    halo.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    halo.setBackgroundColor(Some(&rgba_cgcolor(0.0, 0.0, 0.0, 0.26)));
+    halo.setBorderWidth(1.0);
+    halo.setBorderColor(Some(&rgba_cgcolor(1.0, 1.0, 1.0, 0.16)));
+    halo.setOpacity(0.0);
+    halo
+}
+
+fn make_delete_badge_layer(frame: CGRect, scale: f64) -> Retained<CALayer> {
+    let badge = CALayer::layer();
+    badge.setFrame(frame);
+    badge.setCornerRadius(frame.size.width * 0.5);
+    badge.setBackgroundColor(Some(&rgba_cgcolor(0.16, 0.17, 0.22, 0.88)));
+    badge.setBorderWidth(1.0);
+    badge.setBorderColor(Some(&rgba_cgcolor(1.0, 1.0, 1.0, 0.42)));
+    badge.setShadowColor(Some(&rgba_cgcolor(0.0, 0.0, 0.0, 0.42)));
+    badge.setShadowOpacity(1.0);
+    badge.setShadowOffset(CGSize::new(0.0, 1.5));
+    badge.setShadowRadius(3.5);
+    badge.setContentsScale(scale);
+
+    let glyph = DELETE_BADGE_GLYPH.with(|slot| {
+        if let Some(ref cg) = *slot.borrow() {
+            return Some(cg.clone());
+        }
+        let s = CGSize::new(24.0, 24.0);
+        let created = render_srgb_bitmap(s, scale, || {
+            let cx = 12.0;
+            let cy = 12.0;
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.96).setStroke();
+            let cross = NSBezierPath::bezierPath();
+            cross.moveToPoint(CGPoint::new(cx - 4.2, cy - 4.2));
+            cross.lineToPoint(CGPoint::new(cx + 4.2, cy + 4.2));
+            cross.moveToPoint(CGPoint::new(cx + 4.2, cy - 4.2));
+            cross.lineToPoint(CGPoint::new(cx - 4.2, cy + 4.2));
+            cross.setLineWidth(1.9);
+            cross.stroke();
+        });
+        if let Some(ref cg) = created {
+            *slot.borrow_mut() = Some(cg.clone());
+        }
+        created
+    });
+    if let Some(cg) = glyph {
+        set_layer_cgimage(&badge, &cg, false);
+    }
+    badge
+}
+
+fn make_merge_ring(icon_rect: CGRect) -> Retained<CALayer> {
+    let pad = 8.0;
+    let r = CGRect::new(
+        CGPoint::new(icon_rect.origin.x - pad, icon_rect.origin.y - pad),
+        CGSize::new(icon_rect.size.width + pad * 2.0, icon_rect.size.height + pad * 2.0),
+    );
+    let ring = CALayer::layer();
+    ring.setFrame(r);
+    ring.setCornerRadius(r.size.width * 0.24);
+    ring.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    ring.setBackgroundColor(Some(&rgba_cgcolor(1.0, 1.0, 1.0, 0.18)));
+    ring.setBorderWidth(1.8);
+    ring.setBorderColor(Some(&rgba_cgcolor(1.0, 1.0, 1.0, 0.68)));
+    ring.setOpacity(0.0);
+    ring
+}

@@ -1,0 +1,146 @@
+name: Release Pano
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version number without leading v (defaults to Cargo.toml version)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: meta
+        run: |
+          if [[ -n "${{ github.event.inputs.version }}" ]]; then
+            VER="${{ github.event.inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          fi
+          echo "version=${VER#v}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Run tests & package macOS artifacts
+        run: |
+          chmod +x scripts/bundle_app.sh scripts/package_release.sh
+          ./scripts/package_release.sh "${{ steps.meta.outputs.version }}"
+
+      - name: Compute ZIP SHA256
+        id: sha
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          ZIP_SHA="$(shasum -a 256 "dist/Pano-v${VER}-arm64.zip" | awk '{print $1}')"
+          echo "zip_sha=${ZIP_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Pano ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/Pano-v${{ steps.meta.outputs.version }}-arm64.zip
+            dist/Pano-v${{ steps.meta.outputs.version }}-arm64.dmg
+            dist/SHA256SUMS.txt
+
+      - name: Sync public release repo & Homebrew Tap (if HOMEBREW_TAP_TOKEN secret is set)
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping automatic public release & tap sync."
+            exit 0
+          fi
+
+          VER="${{ steps.meta.outputs.version }}"
+          TAG="v${VER}"
+          ZIP_SHA="${{ steps.sha.outputs.zip_sha }}"
+          DIST_REPO="MistRipple/pano-releases"
+          TAP_REPO="MistRipple/homebrew-tap"
+
+          if gh release view "$TAG" --repo "$DIST_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "dist/Pano-v${VER}-arm64.zip" \
+              "dist/Pano-v${VER}-arm64.dmg" \
+              "dist/SHA256SUMS.txt" \
+              --repo "$DIST_REPO" --clobber
+          else
+            gh release create "$TAG" \
+              "dist/Pano-v${VER}-arm64.zip" \
+              "dist/Pano-v${VER}-arm64.dmg" \
+              "dist/SHA256SUMS.txt" \
+              --repo "$DIST_REPO" \
+              --title "Pano ${TAG}" \
+              --notes "Pano ${TAG} for macOS (arm64). Install via Homebrew: \`brew install --cask MistRipple/tap/pano\`."
+          fi
+
+          ENCODED="$(python3 - "$VER" "$ZIP_SHA" "$DIST_REPO" <<'PY'
+          import base64, sys, textwrap
+          ver, sha, dist_repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          cask = textwrap.dedent(f'''\
+            cask "pano" do
+              version "{ver}"
+              sha256 "{sha}"
+
+              url "https://github.com/{dist_repo}/releases/download/v#{{version}}/Pano-v#{{version}}-arm64.zip"
+              name "Pano"
+              desc "Ultra-lightweight classic native macOS Launchpad in pure Rust"
+              homepage "https://github.com/{dist_repo}"
+
+              depends_on macos: :ventura
+              depends_on arch: :arm64
+
+              app "Pano.app"
+
+              uninstall launchctl: "dev.pano.launcher",
+                        quit:      "dev.pano.launcher"
+
+              zap trash: [
+                "~/Library/Application Support/Pano",
+                "~/Library/LaunchAgents/dev.pano.launcher.plist",
+                "~/Library/Preferences/dev.pano.launcher.plist",
+              ]
+
+              caveats <<~EOS
+                Pano is currently ad-hoc signed (not Apple-notarized).
+                After installing or upgrading, clear macOS quarantine before first launch:
+                  xattr -dr com.apple.quarantine /Applications/Pano.app
+
+                Drag Pano from /Applications into your Dock to toggle Launchpad with one click.
+              EOS
+            end
+          ''')
+          print(base64.b64encode(cask.encode()).decode(), end="")
+          PY
+          )"
+          EXISTING_SHA="$(gh api "repos/${TAP_REPO}/contents/Casks/pano.rb" --jq '.sha' 2>/dev/null || true)"
+          if [[ -n "$EXISTING_SHA" ]]; then
+            gh api --method PUT "repos/${TAP_REPO}/contents/Casks/pano.rb" \
+              -f message="chore(pano): bump cask to ${VER}" \
+              -f content="$ENCODED" \
+              -f sha="$EXISTING_SHA" >/dev/null
+          else
+            gh api --method PUT "repos/${TAP_REPO}/contents/Casks/pano.rb" \
+              -f message="feat(pano): add Pano ${VER} cask" \
+              -f content="$ENCODED" >/dev/null
+          fi
