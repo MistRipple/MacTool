@@ -33,7 +33,17 @@
 | 打开图片或文件夹 | `⌘O`（或直接拖入窗口） |
 | 全屏 / 退出 | `F`（或 `⌃⌘F`） / `Esc` |
 
-## 构建与安装
+## 安装与发版
+
+### 方式一：通过 Homebrew 安装（推荐）
+
+```bash
+brew install --cask --no-quarantine MistRipple/tap/velo
+```
+
+> 说明：当前版本使用免费本地签名（未购买 Apple 开发者公证证书），加上 `--no-quarantine` 可避免首次打开被 Gatekeeper 拦截。
+
+### 方式二：从源码构建安装
 
 ```bash
 # 运行单元测试
@@ -46,8 +56,20 @@ cargo test
 cp -R dist/Velo.app /Applications/
 ```
 
-### 设为默认照片查看器
+### 一键发布新版本并同步 Homebrew Tap
 
-1. 在访达中右键任意图片（如 `.jpg` / `.png` / `.heic`）→ **显示简介**（`⌘I`）。
-2. 在 **打开方式** 下拉框中选择 **Velo**。
-3. 点击 **全部更改…**，之后双击该格式图片即可直接由 Velo 秒开并左右翻看同目录照片。
+```bash
+# 本地编译打包 .zip/.dmg、推送 tag、发布 Release 并自动更新 MistRipple/homebrew-tap
+./scripts/release.sh 0.1.0
+```
+
+### 设为默认照片与视频查看器
+
+```bash
+# 一键将常见图片和视频格式设为默认由 Velo 打开
+./scripts/set_default_app.sh all
+
+# 仅图片设为 Velo / 恢复系统默认（预览 + QuickTime）
+./scripts/set_default_app.sh images
+./scripts/set_default_app.sh restore
+```

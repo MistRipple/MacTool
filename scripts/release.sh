@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+VERSION="${1:-$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)}"
+VERSION="${VERSION#v}"
+TAG="v${VERSION}"
+TAP_REPO="${TAP_REPO:-MistRipple/homebrew-tap}"
+MAIN_REPO="${MAIN_REPO:-MistRipple/Velo}"
+TAP_TAG="velo-v${VERSION}"
+ARCH="$(uname -m)"
+ZIP_NAME="Velo-v${VERSION}-${ARCH}.zip"
+DMG_NAME="Velo-v${VERSION}-${ARCH}.dmg"
+DIST_DIR="$ROOT_DIR/dist"
+
+"$ROOT_DIR/scripts/package_release.sh" "$VERSION"
+
+ZIP_SHA="$(shasum -a 256 "$DIST_DIR/$ZIP_NAME" | awk '{print $1}')"
+
+echo "==> Ensuring git tag $TAG exists on origin..."
+if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+    git tag -a "$TAG" -m "Release $TAG"
+fi
+git push origin "$TAG"
+
+echo "==> Publishing GitHub Release $TAG on $MAIN_REPO..."
+if gh release view "$TAG" --repo "$MAIN_REPO" >/dev/null 2>&1; then
+    gh release upload "$TAG" \
+        "$DIST_DIR/$ZIP_NAME" \
+        "$DIST_DIR/$DMG_NAME" \
+        "$DIST_DIR/SHA256SUMS.txt" \
+        --repo "$MAIN_REPO" --clobber
+else
+    gh release create "$TAG" \
+        "$DIST_DIR/$ZIP_NAME" \
+        "$DIST_DIR/$DMG_NAME" \
+        "$DIST_DIR/SHA256SUMS.txt" \
+        --repo "$MAIN_REPO" \
+        --title "Velo $TAG" \
+        --generate-notes
+fi
+
+echo "==> Publishing public Homebrew artifact $TAP_TAG on $TAP_REPO..."
+if gh release view "$TAP_TAG" --repo "$TAP_REPO" >/dev/null 2>&1; then
+    gh release upload "$TAP_TAG" \
+        "$DIST_DIR/$ZIP_NAME" \
+        "$DIST_DIR/$DMG_NAME" \
+        "$DIST_DIR/SHA256SUMS.txt" \
+        --repo "$TAP_REPO" --clobber
+else
+    gh release create "$TAP_TAG" \
+        "$DIST_DIR/$ZIP_NAME" \
+        "$DIST_DIR/$DMG_NAME" \
+        "$DIST_DIR/SHA256SUMS.txt" \
+        --repo "$TAP_REPO" \
+        --title "Velo $TAG" \
+        --notes "Prebuilt macOS (${ARCH}) binary archive for Homebrew Cask \`MistRipple/tap/velo\`."
+fi
+
+echo "==> Updating Casks/velo.rb in $TAP_REPO..."
+CASK_CONTENT=$(cat <<EOF
+cask "velo" do
+  version "${VERSION}"
+  sha256 "${ZIP_SHA}"
+
+  url "https://github.com/${TAP_REPO}/releases/download/velo-v#{version}/Velo-v#{version}-arm64.zip"
+  name "Velo"
+  desc "Ultra-fast native macOS photo & video viewer in pure Rust"
+  homepage "https://github.com/${TAP_REPO}"
+
+  depends_on macos: ">= :ventura"
+  depends_on arch: :arm64
+
+  app "Velo.app"
+
+  zap trash: [
+    "~/Library/Preferences/dev.velo.viewer.plist",
+  ]
+end
+EOF
+)
+
+ENCODED_CASK="$(printf '%s\n' "$CASK_CONTENT" | base64 | tr -d '\n')"
+EXISTING_SHA="$(gh api "repos/${TAP_REPO}/contents/Casks/velo.rb" --jq '.sha' 2>/dev/null || true)"
+
+if [[ -n "$EXISTING_SHA" ]]; then
+    gh api --method PUT "repos/${TAP_REPO}/contents/Casks/velo.rb" \
+        -f message="chore(velo): bump cask to ${VERSION}" \
+        -f content="$ENCODED_CASK" \
+        -f sha="$EXISTING_SHA" >/dev/null
+else
+    gh api --method PUT "repos/${TAP_REPO}/contents/Casks/velo.rb" \
+        -f message="feat(velo): add Velo ${VERSION} cask" \
+        -f content="$ENCODED_CASK" >/dev/null
+fi
+
+echo ""
+echo "Published Velo ${TAG} and updated ${TAP_REPO} (sha256: ${ZIP_SHA})."
+echo "Install via Homebrew:"
+echo "  brew install --cask --no-quarantine MistRipple/tap/velo"
