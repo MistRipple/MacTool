@@ -75,6 +75,10 @@ When asked to package & release a new version (e.g. `0.1.1`):
 
 - **Layer-Hosting Separation**: `VeloCanvasView` hosts `image_layer` and `AVPlayerLayer` inside dedicated child `NSView`s (`image_host_view`, `video_host_view`) configured with `setLayer(...)` **before** `setWantsLayer(true)`. Never mix `addSublayer` and `addSubview` on the same `NSView`, and always create a fresh `AVPlayerLayer` per video to avoid `.mov` HEVC/HDR black screens.
 - **Zero-Flash Layer Updates**: Wrap `CALayer` content/geometry/transform swaps in `CATransaction::begin(); CATransaction::setDisableActions(true); ... CATransaction::commit();`.
+- **Multi-Window & Shared Resource Pool**:
+  - Default preference (`openInNewWindow = true` in `NSUserDefaults` / `dev.velo.viewer.plist`, toggleable in `Velo` menu bar) opens each new file in a new cascaded window unless an existing window is already displaying that exact canonical file (in which case focus it) or an empty welcome window is open (reuse it).
+  - Multi-selected files open all selected files without arbitrary count truncation; only the frontmost window prefetches `±2` neighbors to avoid prefetch storms.
+  - All windows share a single process-wide `Arc<ImageLoader>` (fixed 2 worker threads + 256 MB / 7-entry LRU cache), keyed by per-window `requester_id`. `windowWillClose:` calls `cleanup_for_close()` immediately.
 - **Photo Controls**:
   - Initial open auto-fits window size to 100% native pixels (up to 86% of screen visible frame) to avoid awkward `98%` scaling; subsequent arrow-key flipping keeps window size stable.
   - Default Fit mode dynamically scales both down and up when resizing the window.

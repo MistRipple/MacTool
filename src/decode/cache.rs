@@ -9,7 +9,7 @@ use dispatch2::DispatchQueue;
 use crate::decode::image_io::{decode_image_file, DecodedImage};
 
 const MAX_CACHE_ENTRIES: usize = 7;
-const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024; // ~256 MB memory cap (holds current +/-2 4K photos easily)
+const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024; // ~256 MB global memory cap shared across all windows
 const WORKER_COUNT: usize = 2;
 
 type ReadyCallback = Box<dyn FnOnce(PathBuf, Result<Arc<DecodedImage>, String>) + Send + 'static>;
@@ -44,7 +44,12 @@ impl CacheState {
         None
     }
 
-    fn insert(&mut self, path: PathBuf, image: Arc<DecodedImage>, pinned: Option<&Path>) {
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        image: Arc<DecodedImage>,
+        pinned_paths: &HashSet<PathBuf>,
+    ) {
         self.access_clock += 1;
         let tick = self.access_clock;
         let bytes = image.estimated_bytes;
@@ -58,7 +63,7 @@ impl CacheState {
             self.total_bytes = self.total_bytes.saturating_sub(prev.image.estimated_bytes);
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.evict_if_needed(pinned, &path);
+        self.evict_if_needed(pinned_paths, &path);
     }
 
     fn remove(&mut self, path: &Path) {
@@ -67,18 +72,29 @@ impl CacheState {
         }
     }
 
-    fn evict_if_needed(&mut self, pinned: Option<&Path>, just_inserted: &Path) {
+    fn evict_if_needed(&mut self, pinned_paths: &HashSet<PathBuf>, just_inserted: &Path) {
         while self.entries.len() > MAX_CACHE_ENTRIES
             || (self.total_bytes > MAX_CACHE_BYTES && self.entries.len() > 2)
         {
+            // Prefer evicting unpinned entries first; if all remaining are pinned and over byte cap,
+            // evict the oldest entry other than the one just inserted.
             let victim = self
                 .entries
                 .iter()
-                .filter(|(k, _)| {
-                    k.as_path() != just_inserted && pinned.map_or(true, |p| k.as_path() != p)
-                })
+                .filter(|(k, _)| k.as_path() != just_inserted && !pinned_paths.contains(*k))
                 .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| k.clone());
+                .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    if self.total_bytes > MAX_CACHE_BYTES {
+                        self.entries
+                            .iter()
+                            .filter(|(k, _)| k.as_path() != just_inserted)
+                            .min_by_key(|(_, v)| v.last_used)
+                            .map(|(k, _)| k.clone())
+                    } else {
+                        None
+                    }
+                });
 
             let Some(victim_path) = victim else {
                 break;
@@ -89,6 +105,7 @@ impl CacheState {
 }
 
 struct DecodeJob {
+    requester_id: u64,
     path: PathBuf,
     generation: u64,
     callback: Option<ReadyCallback>,
@@ -97,20 +114,35 @@ struct DecodeJob {
 struct QueueState {
     jobs: VecDeque<DecodeJob>,
     in_flight: HashSet<PathBuf>,
-    current_path: Option<PathBuf>,
+    pinned_by_requester: HashMap<u64, PathBuf>,
+    latest_gen_by_requester: HashMap<u64, u64>,
     shutdown: bool,
 }
 
-/// Multi-threaded asynchronous image decoder & LRU preloader.
+impl QueueState {
+    fn is_stale(&self, requester_id: u64, job_gen: u64) -> bool {
+        self.latest_gen_by_requester
+            .get(&requester_id)
+            .map_or(true, |&latest| job_gen < latest)
+    }
+
+    fn pinned_set(&self) -> HashSet<PathBuf> {
+        self.pinned_by_requester.values().cloned().collect()
+    }
+}
+
+/// Process-wide shared multi-threaded image decoder & bounded LRU preloader.
 ///
-/// Design for zero-stutter rapid flipping:
-/// - Cache hit returns synchronously in O(1) on the main thread (0ms swap).
-/// - Cache miss jumps to the front of the queue and delivers via `DispatchQueue::main()`.
-/// - Stale rapid-fire requests are cancelled immediately via atomic `generation` checks.
+/// Resource guarantees across any number of open windows:
+/// - Always runs a fixed pool of 2 background decode threads.
+/// - Enforces a single global 256 MB / 7-entry LRU cache shared by all windows.
+/// - Per-window `requester_id` generation tracking ensures rapid flipping in one window
+///   cancels only its own stale jobs without disrupting concurrent loads in other windows.
 pub struct ImageLoader {
     cache: Arc<Mutex<CacheState>>,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
-    generation: Arc<AtomicU64>,
+    next_requester_id: AtomicU64,
+    next_generation: AtomicU64,
 }
 
 impl Default for ImageLoader {
@@ -126,37 +158,52 @@ impl ImageLoader {
             Mutex::new(QueueState {
                 jobs: VecDeque::new(),
                 in_flight: HashSet::new(),
-                current_path: None,
+                pinned_by_requester: HashMap::new(),
+                latest_gen_by_requester: HashMap::new(),
                 shutdown: false,
             }),
             Condvar::new(),
         ));
-        let generation = Arc::new(AtomicU64::new(1));
 
         for worker_idx in 0..WORKER_COUNT {
             let cache_clone = Arc::clone(&cache);
             let queue_clone = Arc::clone(&queue);
-            let gen_clone = Arc::clone(&generation);
             let _ = thread::Builder::new()
                 .name(format!("velo-decode-{worker_idx}"))
-                .spawn(move || worker_loop(cache_clone, queue_clone, gen_clone));
+                .spawn(move || worker_loop(cache_clone, queue_clone));
         }
 
         Self {
             cache,
             queue,
-            generation,
+            next_requester_id: AtomicU64::new(1),
+            next_generation: AtomicU64::new(1),
         }
     }
 
-    /// Requests the current image plus background prefetch neighbors (`+1, -1, +2, -2`).
+    /// Allocates a unique requester ID for a canvas window.
+    pub fn allocate_requester_id(&self) -> u64 {
+        self.next_requester_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Releases a closed window's pinned path and cancels any queued jobs owned by it.
+    pub fn unregister_requester(&self, requester_id: u64) {
+        if let Ok(mut q) = self.queue.0.lock() {
+            q.pinned_by_requester.remove(&requester_id);
+            q.latest_gen_by_requester.remove(&requester_id);
+            q.jobs.retain(|job| job.requester_id != requester_id);
+        }
+    }
+
+    /// Requests the current image for `requester_id` plus optional background prefetch neighbors.
     ///
-    /// - If `path` is already decoded in the LRU cache, returns `Some(Arc<DecodedImage>)`
+    /// - If `path` is already decoded in the shared LRU cache, returns `Some(Arc<DecodedImage>)`
     ///   immediately on the calling thread and still schedules background prefetching.
     /// - Otherwise returns `None` and invokes `on_ready` on `DispatchQueue::main()` once
-    ///   decoded (unless superseded by a newer `request_current` call).
+    ///   decoded (unless superseded by a newer request from the same `requester_id`).
     pub fn request_current<F>(
         &self,
+        requester_id: u64,
         path: PathBuf,
         prefetch: Vec<PathBuf>,
         on_ready: F,
@@ -164,24 +211,24 @@ impl ImageLoader {
     where
         F: FnOnce(PathBuf, Result<Arc<DecodedImage>, String>) + Send + 'static,
     {
-        let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-
+        let gen_id = self.next_generation.fetch_add(1, Ordering::SeqCst);
         let cached = self.cache.lock().ok().and_then(|mut c| c.get(&path));
 
         if let Ok(mut q) = self.queue.0.lock() {
-            q.current_path = Some(path.clone());
-            // Drop stale queued jobs so rapid arrow-key flipping stays laser-focused
-            q.jobs.clear();
+            q.pinned_by_requester.insert(requester_id, path.clone());
+            q.latest_gen_by_requester.insert(requester_id, gen_id);
+            // Drop stale queued jobs only for THIS window so other windows keep loading cleanly
+            q.jobs.retain(|job| job.requester_id != requester_id);
 
             if cached.is_none() {
                 q.jobs.push_front(DecodeJob {
+                    requester_id,
                     path: path.clone(),
                     generation: gen_id,
                     callback: Some(Box::new(on_ready)),
                 });
             }
 
-            // Enqueue background prefetch neighbors if not cached and not already decoding
             let cached_paths: HashSet<PathBuf> = self
                 .cache
                 .lock()
@@ -196,6 +243,7 @@ impl ImageLoader {
                     continue;
                 }
                 q.jobs.push_back(DecodeJob {
+                    requester_id,
                     path: neighbor,
                     generation: gen_id,
                     callback: None,
@@ -228,7 +276,6 @@ impl Drop for ImageLoader {
 fn worker_loop(
     cache: Arc<Mutex<CacheState>>,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
-    generation: Arc<AtomicU64>,
 ) {
     let (lock, cvar) = &*queue;
     loop {
@@ -249,41 +296,47 @@ fn worker_loop(
             let Some(job) = q.jobs.pop_front() else {
                 continue;
             };
-            // Skip stale background prefetch jobs immediately
-            let latest_gen = generation.load(Ordering::SeqCst);
-            if job.generation < latest_gen {
+            if q.is_stale(job.requester_id, job.generation) {
                 continue;
             }
             q.in_flight.insert(job.path.clone());
             job
         };
 
-        // Fast check: maybe another worker just cached it
         let existing = cache.lock().ok().and_then(|mut c| c.get(&job.path));
         let result = match existing {
             Some(img) => Ok(img),
             None => decode_image_file(&job.path).map(Arc::new),
         };
 
-        let pinned = lock.lock().ok().and_then(|mut q| {
-            q.in_flight.remove(&job.path);
-            q.current_path.clone()
-        });
+        let (pinned_set, still_current) = lock
+            .lock()
+            .map(|mut q| {
+                q.in_flight.remove(&job.path);
+                let current = !q.is_stale(job.requester_id, job.generation);
+                (q.pinned_set(), current)
+            })
+            .unwrap_or_else(|_| (HashSet::new(), false));
 
         if let Ok(ref img) = result {
             if let Ok(mut c) = cache.lock() {
-                c.insert(job.path.clone(), Arc::clone(img), pinned.as_deref());
+                c.insert(job.path.clone(), Arc::clone(img), &pinned_set);
             }
         }
 
         if let Some(callback) = job.callback {
-            let latest_gen = generation.load(Ordering::SeqCst);
-            if job.generation == latest_gen {
+            if still_current {
                 let path = job.path;
-                let gen_check = Arc::clone(&generation);
+                let queue_check = Arc::clone(&queue);
+                let req_id = job.requester_id;
                 let job_gen = job.generation;
                 DispatchQueue::main().exec_async(move || {
-                    if gen_check.load(Ordering::SeqCst) == job_gen {
+                    let valid = queue_check
+                        .0
+                        .lock()
+                        .map(|q| !q.is_stale(req_id, job_gen))
+                        .unwrap_or(false);
+                    if valid {
                         callback(path, result);
                     }
                 });

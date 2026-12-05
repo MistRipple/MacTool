@@ -45,7 +45,9 @@ pub struct CanvasState {
     gallery: Option<Gallery>,
     viewport: Viewport,
     current_image: Option<Arc<DecodedImage>>,
-    loader: ImageLoader,
+    loader: Arc<ImageLoader>,
+    requester_id: u64,
+    cascade_index: usize,
 
     animation_frame: usize,
     animation_timer: Option<Retained<NSTimer>>,
@@ -599,7 +601,13 @@ define_class!(
 );
 
 impl VeloCanvasView {
-    pub fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+    pub fn new(
+        frame: CGRect,
+        loader: Arc<ImageLoader>,
+        cascade_index: usize,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let requester_id = loader.allocate_requester_id();
         let dark_bg = CGColor::new_generic_rgb(0.075, 0.075, 0.088, 1.0); // #131316 deep neutral obsidian
 
         // Dedicated pure layer-hosting NSView for GPU photo compositing
@@ -646,7 +654,9 @@ impl VeloCanvasView {
                 gallery: None,
                 viewport: Viewport::default(),
                 current_image: None,
-                loader: ImageLoader::new(),
+                loader,
+                requester_id,
+                cascade_index,
                 animation_frame: 0,
                 animation_timer: None,
                 is_video_mode: false,
@@ -708,7 +718,56 @@ impl VeloCanvasView {
         view
     }
 
+    pub fn current_file_path(&self) -> Option<PathBuf> {
+        let st = self.ivars().state.borrow();
+        if !st.has_media() {
+            return None;
+        }
+        st.gallery
+            .as_ref()
+            .and_then(|g| g.current_path().cloned())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.ivars().state.borrow().has_media()
+    }
+
+    /// Immediately stops timers, video playback, and releases GPU/cache references when closing a window.
+    pub fn cleanup_for_close(&self) {
+        self.stop_animation_timer();
+        self.stop_video_player();
+        let (hud_timer, toast_timer, loader, req_id) = {
+            let mut st = self.ivars().state.borrow_mut();
+            st.current_image = None;
+            st.gallery = None;
+            st.viewport = Viewport::default();
+            (
+                st.hud_hide_timer.take(),
+                st.toast_hide_timer.take(),
+                Arc::clone(&st.loader),
+                st.requester_id,
+            )
+        };
+        if let Some(t) = hud_timer {
+            t.invalidate();
+        }
+        if let Some(t) = toast_timer {
+            t.invalidate();
+        }
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        unsafe {
+            self.ivars().image_layer.setContents(None);
+        }
+        CATransaction::commit();
+        loader.unregister_requester(req_id);
+    }
+
     pub fn open_path(&self, path: &Path) {
+        self.open_path_with_prefetch(path, true);
+    }
+
+    pub fn open_path_with_prefetch(&self, path: &Path, should_prefetch: bool) {
         match Gallery::open_path(path) {
             Ok(Some(gallery)) => {
                 let first_path = gallery.current_path().cloned();
@@ -723,7 +782,7 @@ impl VeloCanvasView {
                     }
                 }
                 if let Some(p) = first_path {
-                    self.load_path(&p);
+                    self.load_path_with_prefetch(&p, should_prefetch);
                 }
             }
             Ok(None) => {
@@ -1136,6 +1195,10 @@ impl VeloCanvasView {
     }
 
     fn load_path(&self, path: &Path) {
+        self.load_path_with_prefetch(path, true);
+    }
+
+    fn load_path_with_prefetch(&self, path: &Path, should_prefetch: bool) {
         if media_kind(path) == Some(MediaKind::Video) {
             self.load_video(path);
             return;
@@ -1147,18 +1210,21 @@ impl VeloCanvasView {
         }
 
         let mtm = MainThreadMarker::from(self);
-        let prefetch = {
+        let prefetch = if should_prefetch {
             let st = self.ivars().state.borrow();
             st.gallery
                 .as_ref()
                 .map(|g| g.prefetch_paths(PREFETCH_RADIUS))
                 .unwrap_or_default()
+        } else {
+            Vec::new()
         };
 
         let bound_view = MainThreadBound::new(self.retain(), mtm);
         let cached = {
             let st = self.ivars().state.borrow();
             st.loader.request_current(
+                st.requester_id,
                 path.to_path_buf(),
                 prefetch,
                 move |loaded_path, result| {
@@ -1808,8 +1874,15 @@ impl VeloCanvasView {
         let bs = self.backing_scale();
         let (target_w, target_h) =
             compute_initial_window_size(img_px_w, img_px_h, bs, vf.size.width, vf.size.height);
-        let new_x = (vf.origin.x + (vf.size.width - target_w) * 0.5).round();
-        let new_y = (vf.origin.y + (vf.size.height - target_h) * 0.5).round();
+        let cascade_step = (self.ivars().state.borrow().cascade_index % 6) as f64;
+        let offset = cascade_step * 28.0;
+        let base_x = vf.origin.x + (vf.size.width - target_w) * 0.5;
+        let base_y = vf.origin.y + (vf.size.height - target_h) * 0.5;
+        let max_x = (vf.origin.x + vf.size.width - target_w).max(vf.origin.x);
+        let new_x = (base_x + offset).clamp(vf.origin.x, max_x).round();
+        let new_y = (base_y - offset)
+            .clamp(vf.origin.y, (vf.origin.y + vf.size.height - target_h).max(vf.origin.y))
+            .round();
         let frame = CGRect::new(
             CGPoint::new(new_x, new_y),
             CGSize::new(target_w, target_h),

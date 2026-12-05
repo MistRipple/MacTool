@@ -15,13 +15,14 @@ fn main() {
     let mtm = MainThreadMarker::new().expect("Velo must run on the macOS main thread");
 
     // Ignore macOS LaunchServices `-psn_...` argument when launched from Finder.
-    let initial_path = env::args_os()
+    let initial_paths: Vec<PathBuf> = env::args_os()
         .skip(1)
-        .find(|arg| !arg.to_string_lossy().starts_with("-psn_"))
-        .map(PathBuf::from);
+        .filter(|arg| !arg.to_string_lossy().starts_with("-psn_"))
+        .map(PathBuf::from)
+        .collect();
 
     let app = NSApplication::sharedApplication(mtm);
-    let delegate = VeloAppDelegate::new(initial_path, mtm);
+    let delegate = VeloAppDelegate::new(initial_paths, mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     app.run();
 }
