@@ -202,22 +202,20 @@ fn has_animation_dictionary(props: &CFDictionary) -> bool {
 fn extract_frame_delay(props: &CFDictionary) -> Option<f64> {
     unsafe {
         // GIF
-        if let Some(sub) = dict_get_subdict(props, kCGImagePropertyGIFDictionary) {
-            if let Some(d) = dict_get_f64(sub, kCGImagePropertyGIFUnclampedDelayTime)
+        if let Some(sub) = dict_get_subdict(props, kCGImagePropertyGIFDictionary)
+            && let Some(d) = dict_get_f64(sub, kCGImagePropertyGIFUnclampedDelayTime)
                 .filter(|&v| v > 0.0)
                 .or_else(|| dict_get_f64(sub, kCGImagePropertyGIFDelayTime))
-            {
-                return Some(d);
-            }
+        {
+            return Some(d);
         }
         // WebP
-        if let Some(sub) = dict_get_subdict(props, kCGImagePropertyWebPDictionary) {
-            if let Some(d) = dict_get_f64(sub, kCGImagePropertyWebPUnclampedDelayTime)
+        if let Some(sub) = dict_get_subdict(props, kCGImagePropertyWebPDictionary)
+            && let Some(d) = dict_get_f64(sub, kCGImagePropertyWebPUnclampedDelayTime)
                 .filter(|&v| v > 0.0)
                 .or_else(|| dict_get_f64(sub, kCGImagePropertyWebPDelayTime))
-            {
-                return Some(d);
-            }
+        {
+            return Some(d);
         }
         // APNG
         if let Some(sub) = dict_get_subdict(props, kCGImagePropertyPNGDictionary) {

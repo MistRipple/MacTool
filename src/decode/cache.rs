@@ -123,7 +123,7 @@ impl QueueState {
     fn is_stale(&self, requester_id: u64, job_gen: u64) -> bool {
         self.latest_gen_by_requester
             .get(&requester_id)
-            .map_or(true, |&latest| job_gen < latest)
+            .is_none_or(|&latest| job_gen < latest)
     }
 
     fn pinned_set(&self) -> HashSet<PathBuf> {
@@ -318,29 +318,86 @@ fn worker_loop(
             })
             .unwrap_or_else(|_| (HashSet::new(), false));
 
-        if let Ok(ref img) = result {
-            if let Ok(mut c) = cache.lock() {
-                c.insert(job.path.clone(), Arc::clone(img), &pinned_set);
-            }
+        if let Ok(ref img) = result
+            && let Ok(mut c) = cache.lock()
+        {
+            c.insert(job.path.clone(), Arc::clone(img), &pinned_set);
         }
 
-        if let Some(callback) = job.callback {
-            if still_current {
-                let path = job.path;
-                let queue_check = Arc::clone(&queue);
-                let req_id = job.requester_id;
-                let job_gen = job.generation;
-                DispatchQueue::main().exec_async(move || {
-                    let valid = queue_check
-                        .0
-                        .lock()
-                        .map(|q| !q.is_stale(req_id, job_gen))
-                        .unwrap_or(false);
-                    if valid {
-                        callback(path, result);
-                    }
-                });
-            }
+        if let Some(callback) = job.callback
+            && still_current
+        {
+            let path = job.path;
+            let queue_check = Arc::clone(&queue);
+            let req_id = job.requester_id;
+            let job_gen = job.generation;
+            DispatchQueue::main().exec_async(move || {
+                let valid = queue_check
+                    .0
+                    .lock()
+                    .map(|q| !q.is_stale(req_id, job_gen))
+                    .unwrap_or(false);
+                if valid {
+                    callback(path, result);
+                }
+            });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn shared_loader_serves_multiple_windows_without_cross_canceling() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("velo_cache_multi_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("win1.png");
+        let p2 = dir.join("win2.png");
+        fs::write(&p1, TINY_PNG).unwrap();
+        fs::write(&p2, TINY_PNG).unwrap();
+
+        let loader = ImageLoader::new();
+        let r1 = loader.allocate_requester_id();
+        let r2 = loader.allocate_requester_id();
+
+        // Both windows enqueue concurrently (as happens on multi-select open)
+        assert!(loader.request_current(r1, p1.clone(), vec![], |_, _| {}).is_none());
+        assert!(loader.request_current(r2, p2.clone(), vec![], |_, _| {}).is_none());
+
+        // Wait up to 2s for worker threads to populate both into the shared cache
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let hit1 = loader.cache.lock().unwrap().get(&p1).is_some();
+            let hit2 = loader.cache.lock().unwrap().get(&p2).is_some();
+            if hit1 && hit2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(loader.cache.lock().unwrap().get(&p1).is_some());
+        assert!(loader.cache.lock().unwrap().get(&p2).is_some());
+
+        loader.unregister_requester(r1);
+        loader.unregister_requester(r2);
+        assert!(loader.queue.0.lock().unwrap().pinned_by_requester.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

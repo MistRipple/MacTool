@@ -719,17 +719,17 @@ impl VeloCanvasView {
     }
 
     pub fn current_file_path(&self) -> Option<PathBuf> {
-        let st = self.ivars().state.borrow();
-        if !st.has_media() {
-            return None;
-        }
-        st.gallery
+        self.ivars()
+            .state
+            .borrow()
+            .gallery
             .as_ref()
             .and_then(|g| g.current_path().cloned())
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.ivars().state.borrow().has_media()
+        let st = self.ivars().state.borrow();
+        st.gallery.is_none() && !st.has_media()
     }
 
     /// Immediately stops timers, video playback, and releases GPU/cache references when closing a window.
@@ -1117,10 +1117,10 @@ impl VeloCanvasView {
             .as_ref()
             .and_then(|g| g.current_path().cloned());
         if let Some(path) = current {
-            if self.ivars().state.borrow().is_video_mode {
-                if let Some(player) = self.ivars().state.borrow().video_player.as_ref() {
-                    unsafe { player.pause() };
-                }
+            if self.ivars().state.borrow().is_video_mode
+                && let Some(player) = self.ivars().state.borrow().video_player.as_ref()
+            {
+                unsafe { player.pause() };
             }
             open_with_default_app(&path);
         }
@@ -1151,10 +1151,10 @@ impl VeloCanvasView {
             .gallery
             .as_ref()
             .and_then(|g| g.current_path().cloned());
-        if let Some(path) = current {
-            if copy_path_to_pasteboard(&path) {
-                self.show_toast("已复制文件路径");
-            }
+        if let Some(path) = current
+            && copy_path_to_pasteboard(&path)
+        {
+            self.show_toast("已复制文件路径");
         }
     }
 
@@ -1473,32 +1473,31 @@ impl VeloCanvasView {
             hud.set_center_play_visible(!is_playing);
         }
 
-        if let Some(ref gallery) = st.gallery {
-            if let Some(path) = gallery.current_path() {
-                let filename = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Velo".to_string());
-                let idx = gallery.current_index() + 1;
-                let total = gallery.len();
-                let size_str = format_file_size(file_size);
-                let info = if video_size.width > 1.0 && video_size.height > 1.0 {
-                    format!(
-                        "{filename}   |   {idx} / {total}   |   {}×{}   |   {size_str}   |   {time_text}",
-                        video_size.width.round() as u32,
-                        video_size.height.round() as u32
-                    )
-                } else {
-                    format!("{filename}   |   {idx} / {total}   |   {size_str}   |   {time_text}")
-                };
-                if let Some(ref hud) = st.hud {
-                    hud.set_info_text(&info, "", bounds);
-                }
-                let desired_title = format!("{filename} ({idx}/{total}) - Velo");
-                drop(st);
-                self.set_window_title_if_changed(&desired_title);
-                return;
+        if let Some(ref gallery) = st.gallery
+            && let Some(path) = gallery.current_path()
+        {
+            let filename = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Velo".to_string());
+            let idx = gallery.current_index() + 1;
+            let total = gallery.len();
+            let size_str = format_file_size(file_size);
+            let info = if video_size.width > 1.0 && video_size.height > 1.0 {
+                format!(
+                    "{filename}   |   {idx} / {total}   |   {}×{}   |   {size_str}   |   {time_text}",
+                    video_size.width.round() as u32,
+                    video_size.height.round() as u32
+                )
+            } else {
+                format!("{filename}   |   {idx} / {total}   |   {size_str}   |   {time_text}")
+            };
+            if let Some(ref hud) = st.hud {
+                hud.set_info_text(&info, "", bounds);
             }
+            let desired_title = format!("{filename} ({idx}/{total}) - Velo");
+            drop(st);
+            self.set_window_title_if_changed(&desired_title);
         }
     }
 
@@ -1557,6 +1556,7 @@ impl VeloCanvasView {
         CATransaction::commit();
 
         let mut st = self.ivars().state.borrow_mut();
+        st.gallery = None;
         st.current_image = None;
         st.viewport = Viewport::default();
         st.needs_window_fit = true;
@@ -1700,9 +1700,9 @@ impl VeloCanvasView {
                 || st
                     .hud
                     .as_ref()
-                    .map_or(false, |h| h.point_in_bottom_bar(loc, is_video));
+                    .is_some_and(|h| h.point_in_bottom_bar(loc, is_video));
             let near_top = loc.y >= bounds.size.height - 80.0;
-            let has_multiple = st.gallery.as_ref().map_or(false, |g| g.len() > 1);
+            let has_multiple = st.gallery.as_ref().is_some_and(|g| g.len() > 1);
             let near_left = has_multiple
                 && loc.x <= 88.0
                 && loc.y > 90.0
@@ -1754,7 +1754,7 @@ impl VeloCanvasView {
                     || st
                         .hud
                         .as_ref()
-                        .map_or(false, |h| h.point_in_bottom_bar(st.last_mouse_loc, is_video)));
+                        .is_some_and(|h| h.point_in_bottom_bar(st.last_mouse_loc, is_video)));
             if let Some(ref hud) = st.hud {
                 hud.set_chrome_visibility(true, near_bottom, false, false, is_video);
             }

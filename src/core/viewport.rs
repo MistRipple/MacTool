@@ -249,7 +249,7 @@ impl Viewport {
             return;
         }
         let fit = self.fit_scale(view_w, view_h, backing_scale);
-        let min_scale = (fit * 0.25).min(Self::MIN_ABSOLUTE_SCALE).max(0.02);
+        let min_scale = (fit * 0.25).clamp(0.02, Self::MIN_ABSOLUTE_SCALE);
         let old_scale = self.current_scale(view_w, view_h, backing_scale);
         let new_scale = target_scale.clamp(min_scale, Self::MAX_SCALE);
 

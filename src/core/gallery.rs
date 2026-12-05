@@ -96,6 +96,7 @@ impl Gallery {
     }
 
     /// Moves to the next image with wrap-around. Returns `Some(path)` if changed.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<&PathBuf> {
         if self.items.len() <= 1 {
             return None;
@@ -220,10 +221,10 @@ fn scan_directory(dir: &Path, allow_hidden_name: Option<&OsStr>) -> io::Result<V
             continue;
         }
         // Follow symlinks via metadata check so symlinked images work too.
-        if let Ok(meta) = fs::metadata(&path) {
-            if meta.is_file() {
-                items.push(path);
-            }
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+        {
+            items.push(path);
         }
     }
     sort_paths_naturally(&mut items);

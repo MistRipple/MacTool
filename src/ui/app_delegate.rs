@@ -69,6 +69,8 @@ define_class!(
             }
             for entry in removed {
                 entry.canvas.cleanup_for_close();
+                entry.window.setDelegate(None);
+                entry.window.setContentView(None);
             }
         }
     }
