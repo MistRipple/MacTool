@@ -7,9 +7,10 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
-    NSAppearanceNameVibrantDark, NSBezelStyle, NSButton, NSColor, NSControlSize, NSFont, NSImage,
-    NSImageSymbolConfiguration, NSSlider, NSTextAlignment, NSTextField, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSAppearanceNameVibrantDark, NSApplication, NSBezelStyle, NSButton, NSColor, NSControlSize,
+    NSFont, NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSSlider,
+    NSTextAlignment, NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
@@ -393,45 +394,106 @@ impl HudOverlay {
         parent.addSubview(&toast_pill);
 
         // 5. Empty welcome card (visible only when no media is loaded)
+        let card_w = 388.0;
+        let card_h = 292.0;
         let empty_card = make_frosted_capsule(
-            CGRect::new(CGPoint::ZERO, CGSize::new(340.0, 178.0)),
-            20.0,
+            CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h)),
+            24.0,
             dark_appearance.as_deref(),
             mtm,
         );
-        let title_label = make_label("Velo", 24.0, true, mtm);
-        title_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.96, 0.98)));
+
+        // Hero Velo app icon (loads crisp Retina AppIcon.icns from the .app bundle)
+        let app_icon = NSApplication::sharedApplication(mtm)
+            .applicationIconImage()
+            .or_else(|| {
+                let sym = NSString::from_str("photo.on.rectangle.angled");
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)
+            });
+        if let Some(icon_img) = app_icon {
+            let icon_view = NSImageView::imageViewWithImage(&icon_img, mtm);
+            icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            icon_view.setFrame(CGRect::new(
+                CGPoint::new((card_w - 96.0) * 0.5, 176.0),
+                CGSize::new(96.0, 96.0),
+            ));
+            empty_card.addSubview(&icon_view);
+        }
+
+        let title_label = make_semibold_label("Velo", 24.0, mtm);
+        title_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.97, 0.99)));
         title_label.setFrame(CGRect::new(
-            CGPoint::new(20.0, 118.0),
-            CGSize::new(300.0, 32.0),
+            CGPoint::new(24.0, 140.0),
+            CGSize::new(card_w - 48.0, 30.0),
         ));
         empty_card.addSubview(&title_label);
 
         let empty_subtitle = make_label("拖入图片、视频或文件夹，或按 ⌘O 打开", 13.0, false, mtm);
-        empty_subtitle.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.72, 0.95)));
+        empty_subtitle.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.68, 0.96)));
         empty_subtitle.setFrame(CGRect::new(
-            CGPoint::new(20.0, 84.0),
-            CGSize::new(300.0, 22.0),
+            CGPoint::new(24.0, 114.0),
+            CGSize::new(card_w - 48.0, 20.0),
         ));
         empty_card.addSubview(&empty_subtitle);
 
         let open_btn = unsafe {
             let title = NSString::from_str("打开文件…");
-            let btn = NSButton::buttonWithTitle_target_action(
-                &title,
-                Some(target),
-                Some(objc2::sel!(veloOpenDialog:)),
-                mtm,
-            );
+            let sym_name = NSString::from_str("folder.badge.plus");
+            let sym_img = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &sym_name,
+                None,
+            )
+            .and_then(|img| {
+                let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+                    13.5,
+                    objc2_app_kit::NSFontWeightMedium,
+                );
+                img.imageWithSymbolConfiguration(&cfg)
+            });
+            let btn = if let Some(img) = sym_img {
+                NSButton::buttonWithTitle_image_target_action(
+                    &title,
+                    &img,
+                    Some(target),
+                    Some(objc2::sel!(veloOpenDialog:)),
+                    mtm,
+                )
+            } else {
+                NSButton::buttonWithTitle_target_action(
+                    &title,
+                    Some(target),
+                    Some(objc2::sel!(veloOpenDialog:)),
+                    mtm,
+                )
+            };
             btn.setBezelStyle(NSBezelStyle::Push);
             btn.setControlSize(NSControlSize::Large);
+            btn.setBezelColor(Some(&NSColor::controlAccentColor()));
+            btn.setImageHugsTitle(true);
             btn.setFrame(CGRect::new(
-                CGPoint::new(105.0, 28.0),
-                CGSize::new(130.0, 34.0),
+                CGPoint::new((card_w - 156.0) * 0.5, 62.0),
+                CGSize::new(156.0, 36.0),
             ));
             btn
         };
         empty_card.addSubview(&open_btn);
+
+        let card_divider = make_horizontal_divider(44.0, 44.0, card_w - 88.0, mtm);
+        empty_card.addSubview(&card_divider);
+
+        let hint_label = make_label(
+            "HEIC / RAW / PNG / JPG / GIF / MP4 / MOV   |   ← → 翻阅",
+            11.0,
+            false,
+            mtm,
+        );
+        hint_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.46, 0.95)));
+        hint_label.setFrame(CGRect::new(
+            CGPoint::new(20.0, 18.0),
+            CGSize::new(card_w - 40.0, 16.0),
+        ));
+        empty_card.addSubview(&hint_label);
+
         empty_card.setHidden(false);
         parent.addSubview(&empty_card);
 
@@ -769,6 +831,16 @@ fn make_label(text: &str, size: f64, medium: bool, mtm: MainThreadMarker) -> Ret
     label
 }
 
+fn make_semibold_label(text: &str, size: f64, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let ns = NSString::from_str(text);
+    let label = NSTextField::labelWithString(&ns, mtm);
+    let font =
+        NSFont::systemFontOfSize_weight(size, unsafe { objc2_app_kit::NSFontWeightSemibold });
+    label.setFont(Some(&font));
+    label.setAlignment(NSTextAlignment::Center);
+    label
+}
+
 fn make_mono_label(text: &str, size: f64, mtm: MainThreadMarker) -> Retained<NSTextField> {
     let ns = NSString::from_str(text);
     let label = NSTextField::labelWithString(&ns, mtm);
@@ -875,6 +947,19 @@ fn make_divider(x: f64, y: f64, height: f64, mtm: MainThreadMarker) -> Retained<
     v.setWantsLayer(true);
     let layer = CALayer::layer();
     let color = CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.16);
+    layer.setBackgroundColor(Some(&color));
+    v.setLayer(Some(&layer));
+    v
+}
+
+fn make_horizontal_divider(x: f64, y: f64, width: f64, mtm: MainThreadMarker) -> Retained<NSView> {
+    let v = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        CGRect::new(CGPoint::new(x, y), CGSize::new(width, 1.0)),
+    );
+    v.setWantsLayer(true);
+    let layer = CALayer::layer();
+    let color = CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.09);
     layer.setBackgroundColor(Some(&color));
     v.setLayer(Some(&layer));
     v
