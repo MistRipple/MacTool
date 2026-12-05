@@ -70,6 +70,7 @@ pub struct CanvasState {
     drag_start_point: CGPoint,
     drag_start_pan: (f64, f64),
     needs_window_fit: bool,
+    last_window_title: String,
 }
 
 impl CanvasState {
@@ -665,6 +666,7 @@ impl VeloCanvasView {
                 drag_start_point: CGPoint::ZERO,
                 drag_start_pan: (0.0, 0.0),
                 needs_window_fit: true,
+                last_window_title: String::new(),
             }),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
@@ -883,9 +885,10 @@ impl VeloCanvasView {
             return;
         };
 
-        unsafe {
+        let started_playing = unsafe {
             if player.rate() > 0.001 {
                 player.pause();
+                false
             } else {
                 // If playback stopped at the end, seamlessly restart from 00:00
                 let cur = player.currentTime().seconds();
@@ -897,7 +900,13 @@ impl VeloCanvasView {
                     player.seekToTime(CMTime::with_seconds(0.0, 600));
                 }
                 player.play();
+                true
             }
+        };
+        if started_playing {
+            self.start_video_progress_timer();
+        } else {
+            self.stop_video_progress_timer();
         }
         self.tick_video_progress();
     }
@@ -1300,9 +1309,15 @@ impl VeloCanvasView {
         CATransaction::commit();
     }
 
+    fn stop_video_progress_timer(&self) {
+        if let Some(t) = self.ivars().state.borrow_mut().video_progress_timer.take() {
+            t.invalidate();
+        }
+    }
+
     fn start_video_progress_timer(&self) {
-        if let Some(old) = self.ivars().state.borrow_mut().video_progress_timer.take() {
-            old.invalidate();
+        if self.ivars().state.borrow().video_progress_timer.is_some() {
+            return;
         }
         let view_ref = self.retain();
         let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
@@ -1362,6 +1377,13 @@ impl VeloCanvasView {
             self.fit_window_to_image(video_size.width, video_size.height);
         }
 
+        // Once frame 0 & metadata are ready and playback is paused/ended, stop polling timer
+        // completely so idle video viewing consumes 0 wakeups / 0% CPU.
+        let primed_now = self.ivars().state.borrow().video_first_frame_primed;
+        if primed_now && !is_playing {
+            self.stop_video_progress_timer();
+        }
+
         let cur_clean = if cur_secs.is_finite() && cur_secs > 0.0 {
             cur_secs
         } else {
@@ -1406,9 +1428,10 @@ impl VeloCanvasView {
                 if let Some(ref hud) = st.hud {
                     hud.set_info_text(&info, "", bounds);
                 }
-                if let Some(win) = self.window() {
-                    win.setTitle(&NSString::from_str(&format!("{filename} ({idx}/{total}) - Velo")));
-                }
+                let desired_title = format!("{filename} ({idx}/{total}) - Velo");
+                drop(st);
+                self.set_window_title_if_changed(&desired_title);
+                return;
             }
         }
     }
@@ -1474,9 +1497,8 @@ impl VeloCanvasView {
         if let Some(ref hud) = st.hud {
             hud.set_empty_state(true, subtitle);
         }
-        if let Some(win) = self.window() {
-            win.setTitle(&NSString::from_str("Velo"));
-        }
+        drop(st);
+        self.set_window_title_if_changed("Velo");
     }
 
     fn sync_layer_geometry(&self) {
@@ -1578,8 +1600,21 @@ impl VeloCanvasView {
         if let Some(ref hud) = st.hud {
             hud.set_info_text(&info_text, &zoom_label, bounds);
         }
+        let desired_title = format!("{filename} ({idx}/{total}) - Velo");
+        drop(st);
+        self.set_window_title_if_changed(&desired_title);
+    }
+
+    fn set_window_title_if_changed(&self, title: &str) {
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.last_window_title == title {
+                return;
+            }
+            st.last_window_title = title.to_string();
+        }
         if let Some(win) = self.window() {
-            win.setTitle(&NSString::from_str(&format!("{filename} ({idx}/{total}) - Velo")));
+            win.setTitle(&NSString::from_str(title));
         }
     }
 

@@ -1,6 +1,10 @@
+use std::cell::{Cell, RefCell};
+use std::ptr::NonNull;
+
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::{MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
     NSAppearanceNameVibrantDark, NSBezelStyle, NSButton, NSColor, NSControlSize, NSFont, NSImage,
@@ -41,6 +45,14 @@ pub struct HudOverlay {
 
     pub empty_card: Retained<NSVisualEffectView>,
     pub empty_subtitle: Retained<NSTextField>,
+
+    // Diff caches to avoid redundant AppKit layout, sizeToFit, and SF Symbol allocations
+    last_info_text: RefCell<String>,
+    last_zoom_label: RefCell<String>,
+    last_play_state: Cell<Option<bool>>,
+    last_mute_state: Cell<Option<bool>>,
+    last_time_text: RefCell<String>,
+    last_slider_max: Cell<f64>,
 }
 
 impl HudOverlay {
@@ -62,6 +74,7 @@ impl HudOverlay {
         ));
         top_pill.addSubview(&top_label);
         top_pill.setAlphaValue(0.0);
+        top_pill.setHidden(true);
         parent.addSubview(&top_pill);
 
         // 2. Bottom floating photo toolbar pill
@@ -186,6 +199,7 @@ impl HudOverlay {
         bottom_bar.addSubview(&trash_btn);
 
         bottom_bar.setAlphaValue(0.0);
+        bottom_bar.setHidden(true);
         parent.addSubview(&bottom_bar);
 
         // 2b. Bottom floating video playback toolbar pill (swaps in seamlessly for videos)
@@ -338,6 +352,7 @@ impl HudOverlay {
         );
         left_arrow_bg.addSubview(&left_arrow_btn);
         left_arrow_bg.setAlphaValue(0.0);
+        left_arrow_bg.setHidden(true);
         parent.addSubview(&left_arrow_bg);
 
         let right_arrow_bg = make_frosted_capsule(
@@ -356,6 +371,7 @@ impl HudOverlay {
         );
         right_arrow_bg.addSubview(&right_arrow_btn);
         right_arrow_bg.setAlphaValue(0.0);
+        right_arrow_bg.setHidden(true);
         parent.addSubview(&right_arrow_bg);
 
         // 4. Transient toast pill
@@ -373,6 +389,7 @@ impl HudOverlay {
         ));
         toast_pill.addSubview(&toast_label);
         toast_pill.setAlphaValue(0.0);
+        toast_pill.setHidden(true);
         parent.addSubview(&toast_pill);
 
         // 5. Empty welcome card (visible only when no media is loaded)
@@ -435,6 +452,12 @@ impl HudOverlay {
             toast_label,
             empty_card,
             empty_subtitle,
+            last_info_text: RefCell::new(String::new()),
+            last_zoom_label: RefCell::new(String::new()),
+            last_play_state: Cell::new(None),
+            last_mute_state: Cell::new(None),
+            last_time_text: RefCell::new(String::new()),
+            last_slider_max: Cell::new(-1.0),
         }
     }
 
@@ -442,17 +465,7 @@ impl HudOverlay {
         let w = bounds.size.width;
         let h = bounds.size.height;
 
-        // Top pill centered horizontally, tucked cleanly below top edge (safe from traffic lights)
-        let top_w = self.top_pill.frame().size.width.min((w - 180.0).max(200.0));
-        let top_h = 30.0;
-        self.top_pill.setFrame(CGRect::new(
-            CGPoint::new(((w - top_w) * 0.5).round(), (h - top_h - 12.0).max(8.0).round()),
-            CGSize::new(top_w, top_h),
-        ));
-        self.top_label.setFrame(CGRect::new(
-            CGPoint::new(14.0, 6.0),
-            CGSize::new((top_w - 28.0).max(40.0), 18.0),
-        ));
+        self.layout_top_pill(bounds);
 
         // Bottom floating photo bar centered 20pt above bottom
         let bot_size = self.bottom_bar.frame().size;
@@ -503,28 +516,61 @@ impl HudOverlay {
         ));
     }
 
+    fn layout_top_pill(&self, bounds: CGRect) {
+        let w = bounds.size.width;
+        let h = bounds.size.height;
+        let top_w = self.top_pill.frame().size.width.min((w - 180.0).max(200.0));
+        let top_h = 30.0;
+        self.top_pill.setFrame(CGRect::new(
+            CGPoint::new(
+                ((w - top_w) * 0.5).round(),
+                (h - top_h - 12.0).max(8.0).round(),
+            ),
+            CGSize::new(top_w, top_h),
+        ));
+        self.top_label.setFrame(CGRect::new(
+            CGPoint::new(14.0, 6.0),
+            CGSize::new((top_w - 28.0).max(40.0), 18.0),
+        ));
+    }
+
     pub fn set_media_mode(&self, is_video: bool) {
-        self.bottom_bar.setHidden(is_video);
-        self.video_bar.setHidden(!is_video);
-        if !is_video {
+        if is_video {
+            self.bottom_bar.setAlphaValue(0.0);
+            self.bottom_bar.setHidden(true);
+        } else {
+            self.video_bar.setAlphaValue(0.0);
+            self.video_bar.setHidden(true);
             self.center_play_bg.setHidden(true);
         }
     }
 
     pub fn set_center_play_visible(&self, visible: bool) {
-        self.center_play_bg.setHidden(!visible);
+        if self.center_play_bg.isHidden() == visible {
+            self.center_play_bg.setHidden(!visible);
+        }
     }
 
     pub fn set_info_text(&self, text: &str, zoom_label: &str, parent_bounds: CGRect) {
-        let ns = NSString::from_str(text);
-        self.top_label.setStringValue(&ns);
-        self.top_label.sizeToFit();
-        let needed_w = (self.top_label.frame().size.width + 32.0).clamp(160.0, 760.0);
-        self.top_pill.setFrameSize(CGSize::new(needed_w, 30.0));
+        let mut last_info = self.last_info_text.borrow_mut();
+        if last_info.as_str() != text {
+            *last_info = text.to_string();
+            let ns = NSString::from_str(text);
+            self.top_label.setStringValue(&ns);
+            self.top_label.sizeToFit();
+            let needed_w = (self.top_label.frame().size.width + 32.0).clamp(160.0, 760.0);
+            self.top_pill.setFrameSize(CGSize::new(needed_w, 30.0));
+            self.layout_top_pill(parent_bounds);
+        }
 
-        let zoom_ns = NSString::from_str(zoom_label);
-        self.fit_button.setTitle(&zoom_ns);
-        self.layout(parent_bounds);
+        if !zoom_label.is_empty() {
+            let mut last_zoom = self.last_zoom_label.borrow_mut();
+            if last_zoom.as_str() != zoom_label {
+                *last_zoom = zoom_label.to_string();
+                let zoom_ns = NSString::from_str(zoom_label);
+                self.fit_button.setTitle(&zoom_ns);
+            }
+        }
     }
 
     pub fn update_video_controls(
@@ -535,28 +581,46 @@ impl HudOverlay {
         duration_secs: f64,
         time_text: &str,
     ) {
-        set_button_symbol(
-            &self.play_pause_btn,
-            if is_playing { "pause.fill" } else { "play.fill" },
-        );
-        set_button_symbol(
-            &self.mute_btn,
-            if is_muted {
-                "speaker.slash.fill"
-            } else {
-                "speaker.wave.2.fill"
-            },
-        );
-        if duration_secs.is_finite() && duration_secs > 0.0 {
-            self.video_slider.setMaxValue(duration_secs);
-            self.video_slider
-                .setDoubleValue(current_secs.clamp(0.0, duration_secs));
-        } else {
-            self.video_slider.setMaxValue(1.0);
-            self.video_slider.setDoubleValue(0.0);
+        if self.last_play_state.get() != Some(is_playing) {
+            self.last_play_state.set(Some(is_playing));
+            set_button_symbol(
+                &self.play_pause_btn,
+                if is_playing { "pause.fill" } else { "play.fill" },
+            );
         }
-        let ns = NSString::from_str(time_text);
-        self.video_time_label.setStringValue(&ns);
+        if self.last_mute_state.get() != Some(is_muted) {
+            self.last_mute_state.set(Some(is_muted));
+            set_button_symbol(
+                &self.mute_btn,
+                if is_muted {
+                    "speaker.slash.fill"
+                } else {
+                    "speaker.wave.2.fill"
+                },
+            );
+        }
+        let target_max = if duration_secs.is_finite() && duration_secs > 0.0 {
+            duration_secs
+        } else {
+            1.0
+        };
+        if (self.last_slider_max.get() - target_max).abs() > 0.01 {
+            self.last_slider_max.set(target_max);
+            self.video_slider.setMaxValue(target_max);
+        }
+        let slider_val = if duration_secs.is_finite() && duration_secs > 0.0 {
+            current_secs.clamp(0.0, duration_secs)
+        } else {
+            0.0
+        };
+        self.video_slider.setDoubleValue(slider_val);
+
+        let mut last_time = self.last_time_text.borrow_mut();
+        if last_time.as_str() != time_text {
+            *last_time = time_text.to_string();
+            let ns = NSString::from_str(time_text);
+            self.video_time_label.setStringValue(&ns);
+        }
     }
 
     pub fn set_empty_state(&self, is_empty: bool, subtitle: Option<&str>) {
@@ -591,6 +655,7 @@ impl HudOverlay {
             &self.video_bar
         };
         inactive_bar.setAlphaValue(0.0);
+        inactive_bar.setHidden(true);
         animate_alpha(active_bar, if bottom_visible { 1.0 } else { 0.0 }, 0.16);
         animate_alpha(
             &self.left_arrow_bg,
@@ -636,14 +701,34 @@ impl HudOverlay {
 }
 
 fn animate_alpha(view: &NSView, target_alpha: f64, duration: f64) {
-    if (view.alphaValue() - target_alpha).abs() < 0.01 {
+    let hiding = target_alpha <= 0.01;
+    if hiding && view.isHidden() && view.alphaValue() <= 0.01 {
         return;
     }
-    NSAnimationContext::beginGrouping();
-    let ctx = NSAnimationContext::currentContext();
-    ctx.setDuration(duration);
-    view.animator().setAlphaValue(target_alpha);
-    NSAnimationContext::endGrouping();
+    if !hiding {
+        view.setHidden(false);
+        if (view.alphaValue() - target_alpha).abs() < 0.01 {
+            return;
+        }
+    }
+    let view_ref = view.retain();
+    let changes = RcBlock::new(move |ctx: NonNull<NSAnimationContext>| {
+        unsafe { ctx.as_ref() }.setDuration(duration);
+        view_ref.animator().setAlphaValue(target_alpha);
+    });
+    if hiding {
+        let view_done = view.retain();
+        let completion = RcBlock::new(move || {
+            // Hide completely after fade-out so macOS WindowServer stops sampling backdrop blur
+            // and invisible buttons never intercept clicks.
+            if view_done.alphaValue() <= 0.01 {
+                view_done.setHidden(true);
+            }
+        });
+        NSAnimationContext::runAnimationGroup_completionHandler(&changes, Some(&completion));
+    } else {
+        NSAnimationContext::runAnimationGroup(&changes);
+    }
 }
 
 fn make_frosted_capsule(

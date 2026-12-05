@@ -8,8 +8,8 @@ use dispatch2::DispatchQueue;
 
 use crate::decode::image_io::{decode_image_file, DecodedImage};
 
-const MAX_CACHE_ENTRIES: usize = 11;
-const MAX_CACHE_BYTES: usize = 450 * 1024 * 1024; // ~450 MB memory cap
+const MAX_CACHE_ENTRIES: usize = 7;
+const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024; // ~256 MB memory cap (holds current +/-2 4K photos easily)
 const WORKER_COUNT: usize = 2;
 
 type ReadyCallback = Box<dyn FnOnce(PathBuf, Result<Arc<DecodedImage>, String>) + Send + 'static>;

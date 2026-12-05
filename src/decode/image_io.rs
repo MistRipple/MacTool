@@ -18,6 +18,7 @@ use objc2_image_io::{
 use crate::core::viewport::ExifOrientation;
 
 const MAX_ANIMATION_FRAMES: usize = 300;
+const MAX_ANIMATION_BYTES: usize = 128 * 1024 * 1024; // Cap per animated image at ~128 MB decoded RGBA
 
 #[derive(Debug)]
 pub struct DecodedFrame {
@@ -101,7 +102,13 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
                     .unwrap_or(0.1);
                 let w = CGImage::width(Some(&cg_img));
                 let h = CGImage::height(Some(&cg_img));
-                estimated_bytes = estimated_bytes.saturating_add(w * h * 4);
+                let frame_bytes = w.saturating_mul(h).saturating_mul(4);
+                if !frames.is_empty()
+                    && estimated_bytes.saturating_add(frame_bytes) > MAX_ANIMATION_BYTES
+                {
+                    break;
+                }
+                estimated_bytes = estimated_bytes.saturating_add(frame_bytes);
                 frames.push(DecodedFrame {
                     image: cg_img,
                     delay_secs: normalize_frame_delay(delay),
