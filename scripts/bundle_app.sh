@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_NAME="Velo.app"
+DIST_DIR="$ROOT_DIR/dist"
+APP_DIR="$DIST_DIR/$APP_NAME"
+ICON_PATH="$ROOT_DIR/assets/AppIcon.icns"
+
+cd "$ROOT_DIR"
+
+echo "==> Building Velo (release)..."
+cargo build --release
+
+if [[ ! -f "$ICON_PATH" ]]; then
+    echo "==> Generating AppIcon.icns..."
+    python3 "$ROOT_DIR/scripts/generate_icon.py" "$ICON_PATH"
+fi
+
+echo "==> Assembling $APP_DIR..."
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+
+cp "$ROOT_DIR/target/release/velo" "$APP_DIR/Contents/MacOS/velo"
+chmod +x "$APP_DIR/Contents/MacOS/velo"
+cp "$ROOT_DIR/assets/Info.plist" "$APP_DIR/Contents/Info.plist"
+cp "$ICON_PATH" "$APP_DIR/Contents/Resources/AppIcon.icns"
+
+echo "==> Ad-hoc code signing $APP_DIR..."
+codesign --force --deep --sign - "$APP_DIR"
+
+BIN_SIZE=$(du -sh "$APP_DIR/Contents/MacOS/velo" | awk '{print $1}')
+APP_SIZE=$(du -sh "$APP_DIR" | awk '{print $1}')
+echo ""
+echo "Built: $APP_DIR (binary: $BIN_SIZE, app bundle: $APP_SIZE)"
+echo ""
+echo "Install to Applications:"
+echo "  cp -R \"$APP_DIR\" /Applications/"
+echo ""
+echo "Set as default viewer for an image format:"
+echo "  1. Right-click any image in Finder -> 显示简介 (Get Info)"
+echo "  2. 打开方式 (Open with) -> 选择 Velo -> 全部更改… (Change All…)"
