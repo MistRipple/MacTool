@@ -1,6 +1,6 @@
 [package]
 name = "velo"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Velo — Ultra-fast native macOS photo viewer in pure Rust"
 
