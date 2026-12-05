@@ -70,7 +70,7 @@ cask "velo" do
   desc "Ultra-fast native macOS photo & video viewer in pure Rust"
   homepage "https://github.com/${TAP_REPO}"
 
-  depends_on macos: ">= :ventura"
+  depends_on macos: :ventura
   depends_on arch: :arm64
 
   app "Velo.app"
