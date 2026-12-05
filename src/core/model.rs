@@ -1239,4 +1239,30 @@ mod tests {
         assert_eq!(compact.folder_count, 2);
         assert_eq!(compact.total_pages, 1);
     }
+
+    #[test]
+    fn drop_app_directly_onto_existing_folder_before_and_after_source() {
+        let apps = sample_apps();
+        // Default layout: [0: Safari, 1: VSCode, 2: Folder("其他", [Terminal])]
+        let mut layout = LayoutData::build_default(&apps, 35);
+        // Case 1: src_idx (0) < dst_idx (2)
+        let fid = layout
+            .drop_app_onto_target(0, 0, 0, 2)
+            .expect("drop before folder should append");
+        assert_eq!(layout.pages[0].len(), 2);
+        let folder = layout.find_folder(&fid).unwrap();
+        assert_eq!(folder.apps.len(), 2);
+        assert_eq!(folder.apps[1], "/Applications/Safari.app");
+
+        // Move folder to index 0, leaving VSCode at index 1, then test src_idx (1) > dst_idx (0)
+        assert!(layout.move_item(0, 1, 0, 0, 35));
+        let fid2 = layout
+            .drop_app_onto_target(0, 1, 0, 0)
+            .expect("drop after folder should append");
+        assert_eq!(fid2, fid);
+        assert_eq!(layout.pages[0].len(), 1);
+        let folder2 = layout.find_folder(&fid).unwrap();
+        assert_eq!(folder2.apps.len(), 3);
+        assert_eq!(folder2.apps[2], "/Applications/Visual Studio Code.app");
+    }
 }

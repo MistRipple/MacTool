@@ -102,6 +102,11 @@ struct DragState {
     edge_hover_since: Option<Instant>,
     spring_folder_hover: Option<(String, Instant)>,
     outside_folder_since: Option<Instant>,
+    /// True once the dragged cursor has actually entered the opened folder's `panel_rect`.
+    /// Prevents small/1-row spring-opened folders (which center below upper-row tiles) from
+    /// immediately triggering `PullOutOfFolder` or slamming shut while the user glides into them.
+    entered_open_folder: bool,
+    spring_opened_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -552,16 +557,21 @@ define_class!(
                 } else {
                     None
                 };
-                st.drag = drag_source.map(|source| DragState {
-                    source,
-                    start_point: pt,
-                    current_point: pt,
-                    active: false,
-                    intent: None,
-                    edge_hover_dir: 0,
-                    edge_hover_since: None,
-                    spring_folder_hover: None,
-                    outside_folder_since: None,
+                st.drag = drag_source.map(|source| {
+                    let entered_open_folder = matches!(source, DragSource::FolderApp { .. });
+                    DragState {
+                        source,
+                        start_point: pt,
+                        current_point: pt,
+                        active: false,
+                        intent: None,
+                        edge_hover_dir: 0,
+                        edge_hover_since: None,
+                        spring_folder_hover: None,
+                        outside_folder_since: None,
+                        entered_open_folder,
+                        spring_opened_at: None,
+                    }
                 });
             }
             if track_long_press && !self.ivars().state.borrow().jiggle_mode {
@@ -597,7 +607,19 @@ define_class!(
                 }
 
                 if drag.active {
-                    let intent = self.compute_drop_intent(&st, &drag.source, pt);
+                    // Update `entered_open_folder` BEFORE computing drop intent so gliding into a
+                    // newly spring-opened folder immediately activates inner slot selection!
+                    if let (
+                        DragSource::MainIntoOpenFolder { .. } | DragSource::FolderApp { .. },
+                        Some(fm),
+                    ) = (&drag.source, fm_opt)
+                    {
+                        if rect_contains(fm.panel_rect, pt) {
+                            drag.entered_open_folder = true;
+                        }
+                    }
+
+                    let intent = self.compute_drop_intent(&st, &drag, pt);
                     drag.intent = intent.clone();
                     active_intent = intent.clone();
 
@@ -683,8 +705,30 @@ define_class!(
                                 } else {
                                     drag.edge_hover_dir = 0;
                                     drag.edge_hover_since = None;
-                                    // Track dwell outside open folder for iOS spring-close back to main grid
-                                    if !rect_contains(expanded_bounds, pt) {
+                                    let approaching_spring_folder = matches!(
+                                        drag.source,
+                                        DragSource::MainIntoOpenFolder { .. }
+                                    ) && !drag.entered_open_folder;
+                                    if approaching_spring_folder {
+                                        // Generous approach corridor covering the opened panel, its title,
+                                        // and the original folder bubble where the user hovered!
+                                        let mut corridor = union_rect(fm.panel_rect, fm.title_rect);
+                                        if let Some(orig_r) = st.folder_origin_rect {
+                                            corridor = union_rect(corridor, orig_r);
+                                        }
+                                        corridor = inset_rect(corridor, -84.0, -84.0);
+                                        let in_grace = drag
+                                            .spring_opened_at
+                                            .is_some_and(|t| t.elapsed().as_millis() < 1200);
+                                        if in_grace || rect_contains(corridor, pt) {
+                                            drag.outside_folder_since = None;
+                                        } else {
+                                            if drag.outside_folder_since.is_none() {
+                                                drag.outside_folder_since = Some(Instant::now());
+                                            }
+                                            needs_anim_timer = true;
+                                        }
+                                    } else if !rect_contains(expanded_bounds, pt) {
                                         if drag.outside_folder_since.is_none() {
                                             drag.outside_folder_since = Some(Instant::now());
                                         }
@@ -4015,17 +4059,28 @@ impl PanoLaunchpadView {
     fn compute_drop_intent(
         &self,
         st: &ViewState,
-        source: &DragSource,
+        drag: &DragState,
         pt: CGPoint,
     ) -> Option<DropIntent> {
-        match source {
+        match &drag.source {
             DragSource::FolderApp { folder_id, .. }
             | DragSource::MainIntoOpenFolder { folder_id, .. } => {
                 let fm = self.folder_overlay_metrics_for_state(st)?;
+                let folder = st.layout.find_folder(folder_id)?;
                 if !rect_contains(fm.panel_rect, pt) {
+                    // If this folder just spring-opened (e.g. a 1-row folder centered below an
+                    // upper-row tile) and the user hasn't entered `panel_rect` yet, keep targeting
+                    // append-to-folder so there is no premature "return to grid" badge and releasing
+                    // immediately drops the app cleanly into the folder!
+                    if matches!(drag.source, DragSource::MainIntoOpenFolder { .. })
+                        && !drag.entered_open_folder
+                    {
+                        return Some(DropIntent::ReorderFolder {
+                            insert_index: folder.apps.len(),
+                        });
+                    }
                     return Some(DropIntent::PullOutOfFolder);
                 }
-                let folder = st.layout.find_folder(folder_id)?;
                 let col = (((pt.x - fm.grid_rect.origin.x) / fm.cell_w).floor() as isize)
                     .clamp(0, fm.cols as isize - 1) as usize;
                 let row = (((pt.y + st.folder_scroll_y - fm.grid_rect.origin.y) / fm.cell_h)
@@ -4056,18 +4111,98 @@ impl PanoLaunchpadView {
                 let row = (((pt.y - gm.grid_rect.origin.y) / gm.cell_h).floor() as isize)
                     .clamp(0, gm.rows as isize - 1) as usize;
                 let slot = row * gm.cols + col;
-                let page_len = st.layout.pages.get(dst_page).map(|p| p.len()).unwrap_or(0);
+                let page_items = st.layout.pages.get(dst_page);
+                let page_len = page_items.map(|p| p.len()).unwrap_or(0);
 
-                if matches!(src_item, GridItem::App { .. }) && slot < page_len {
-                    if !(dst_page == *src_page && slot == *src_idx) {
-                        let cell = Self::cell_rect(&gm, slot);
-                        let icon_r = Self::icon_rect_in_cell(cell, gm.icon_size);
-                        let merge_zone = inset_rect(icon_r, gm.icon_size * 0.12, gm.icon_size * 0.12);
-                        if rect_contains(merge_zone, pt) {
-                            return Some(DropIntent::MergeIntoFolder {
-                                page: dst_page,
-                                target_index: slot,
-                            });
+                if matches!(src_item, GridItem::App { .. }) {
+                    if let Some(items) = page_items {
+                        let folder_merge_rect = |s: usize| -> CGRect {
+                            let c = Self::cell_rect(&gm, s);
+                            let ir = Self::icon_rect_in_cell(c, gm.icon_size);
+                            // Generous drop target covering the entire folder bubble + label + halo
+                            // so dragging an App directly onto a collapsed Folder feels effortless
+                            // and never makes the folder dodge away before locking merge!
+                            let half_pad_x = ((c.size.width - ir.size.width) * 0.30).clamp(16.0, 44.0);
+                            let top_y = (ir.origin.y - 16.0).max(c.origin.y + 2.0);
+                            let bot_y = (c.origin.y + c.size.height - 8.0).max(ir.origin.y + ir.size.height + 16.0);
+                            CGRect::new(
+                                CGPoint::new(ir.origin.x - half_pad_x, top_y),
+                                CGSize::new(ir.size.width + half_pad_x * 2.0, bot_y - top_y),
+                            )
+                        };
+                        let app_merge_rect = |s: usize| -> CGRect {
+                            let c = Self::cell_rect(&gm, s);
+                            let ir = Self::icon_rect_in_cell(c, gm.icon_size);
+                            inset_rect(ir, gm.icon_size * 0.10, gm.icon_size * 0.10)
+                        };
+
+                        // 1. Sticky hysteresis for an already-locked merge target (prevents flicker!)
+                        if let Some((pm_p, pm_i)) = st.prev_merge_target {
+                            if pm_p == dst_page
+                                && pm_i < items.len()
+                                && !(dst_page == *src_page && pm_i == *src_idx)
+                            {
+                                let sticky = match items[pm_i] {
+                                    GridItem::Folder(_) => inset_rect(folder_merge_rect(pm_i), -8.0, -8.0),
+                                    GridItem::App { .. } => inset_rect(app_merge_rect(pm_i), -6.0, -6.0),
+                                };
+                                if rect_contains(sticky, pt) {
+                                    return Some(DropIntent::MergeIntoFolder {
+                                        page: dst_page,
+                                        target_index: pm_i,
+                                    });
+                                }
+                            }
+                        }
+
+                        // 2. Direct hit on the natural slot under cursor
+                        if slot < items.len() && !(dst_page == *src_page && slot == *src_idx) {
+                            let mz = match items[slot] {
+                                GridItem::Folder(_) => folder_merge_rect(slot),
+                                GridItem::App { .. } => app_merge_rect(slot),
+                            };
+                            if rect_contains(mz, pt) {
+                                return Some(DropIntent::MergeIntoFolder {
+                                    page: dst_page,
+                                    target_index: slot,
+                                });
+                            }
+                        }
+
+                        // 3. If reflow had temporarily shifted a Folder tile into the slot under cursor,
+                        //    allow dropping directly onto that visually-displayed Folder bubble too!
+                        if let Some((rp, land_slot)) = st.prev_reflow_slot {
+                            if rp == dst_page {
+                                let per_page = st.settings.per_page();
+                                let same_src = if *src_page == dst_page { Some(*src_idx) } else { None };
+                                for (i, item) in items.iter().enumerate() {
+                                    if !matches!(item, GridItem::Folder(_)) || same_src == Some(i) {
+                                        continue;
+                                    }
+                                    let vis_slot = if let Some(si) = same_src {
+                                        let compacted = if i > si { i - 1 } else { i };
+                                        if compacted >= land_slot {
+                                            (compacted + 1).min(per_page.saturating_sub(1))
+                                        } else {
+                                            compacted
+                                        }
+                                    } else if i >= land_slot {
+                                        (i + 1).min(per_page.saturating_sub(1))
+                                    } else {
+                                        i
+                                    };
+                                    if vis_slot == slot {
+                                        let vis_cell = Self::cell_rect(&gm, vis_slot);
+                                        let vis_ir = Self::icon_rect_in_cell(vis_cell, gm.icon_size);
+                                        if rect_contains(inset_rect(vis_ir, -8.0, -8.0), pt) {
+                                            return Some(DropIntent::MergeIntoFolder {
+                                                page: dst_page,
+                                                target_index: i,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -4351,10 +4486,10 @@ impl PanoLaunchpadView {
                         }
                     }
 
-                    // iOS Spring-load open folder after ~480ms hover
+                    // iOS Spring-load open folder after ~560ms hover (quick drop merges immediately!)
                     if let Some((ref fid, since)) = drag.spring_folder_hover {
                         still_running = true;
-                        if since.elapsed().as_millis() >= 480 {
+                        if since.elapsed().as_millis() >= 560 {
                             trigger_spring_open = Some(fid.clone());
                         }
                     }
@@ -4363,7 +4498,7 @@ impl PanoLaunchpadView {
                     if let Some(since) = drag.outside_folder_since {
                         if matches!(drag.source, DragSource::MainIntoOpenFolder { .. }) {
                             still_running = true;
-                            if since.elapsed().as_millis() >= 400 {
+                            if since.elapsed().as_millis() >= 480 {
                                 trigger_spring_close = true;
                             }
                         }
@@ -4386,6 +4521,9 @@ impl PanoLaunchpadView {
                             folder_id: fid.clone(),
                         };
                         drag.spring_folder_hover = None;
+                        drag.outside_folder_since = None;
+                        drag.entered_open_folder = false;
+                        drag.spring_opened_at = Some(now);
                         drag.edge_hover_dir = 0;
                         drag.edge_hover_since = None;
                         spring_open_folder = Some(fid);
@@ -4409,6 +4547,8 @@ impl PanoLaunchpadView {
                             item: GridItem::app(app_path),
                         };
                         drag.outside_folder_since = None;
+                        drag.entered_open_folder = false;
+                        drag.spring_opened_at = None;
                         drag.edge_hover_dir = 0;
                         drag.edge_hover_since = None;
                         spring_close_folder_back_to_main = true;
@@ -4465,10 +4605,16 @@ impl PanoLaunchpadView {
             if let Some(pt) = post_drag_pt {
                 let next_intent = {
                     let mut st = self.ivars().state.borrow_mut();
+                    let already_inside = self
+                        .folder_overlay_metrics_for_state(&st)
+                        .is_some_and(|fm| rect_contains(fm.panel_rect, pt));
+                    if let Some(ref mut d) = st.drag {
+                        d.entered_open_folder = already_inside;
+                    }
                     let computed = st
                         .drag
                         .as_ref()
-                        .and_then(|d| self.compute_drop_intent(&st, &d.source, pt));
+                        .and_then(|d| self.compute_drop_intent(&st, d, pt));
                     if let Some(ref mut d) = st.drag {
                         d.intent = computed.clone();
                     }
@@ -4486,7 +4632,7 @@ impl PanoLaunchpadView {
                     let computed = st
                         .drag
                         .as_ref()
-                        .and_then(|d| self.compute_drop_intent(&st, &d.source, pt));
+                        .and_then(|d| self.compute_drop_intent(&st, d, pt));
                     if let Some(ref mut d) = st.drag {
                         d.intent = computed.clone();
                     }
@@ -4511,7 +4657,7 @@ impl PanoLaunchpadView {
                     let computed = st
                         .drag
                         .as_ref()
-                        .and_then(|d| self.compute_drop_intent(&st, &d.source, pt));
+                        .and_then(|d| self.compute_drop_intent(&st, d, pt));
                     if let Some(ref mut d) = st.drag {
                         d.intent = computed.clone();
                     }
@@ -4609,5 +4755,16 @@ fn inset_rect(r: CGRect, dx: f64, dy: f64) -> CGRect {
             (r.size.width - dx * 2.0).max(0.0),
             (r.size.height - dy * 2.0).max(0.0),
         ),
+    )
+}
+
+fn union_rect(a: CGRect, b: CGRect) -> CGRect {
+    let min_x = a.origin.x.min(b.origin.x);
+    let min_y = a.origin.y.min(b.origin.y);
+    let max_x = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let max_y = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    CGRect::new(
+        CGPoint::new(min_x, min_y),
+        CGSize::new((max_x - min_x).max(0.0), (max_y - min_y).max(0.0)),
     )
 }
