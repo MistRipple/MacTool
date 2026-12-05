@@ -21,9 +21,15 @@ cargo test
 echo "==> Bundling Velo.app (v${VERSION}, ${ARCH})..."
 "$ROOT_DIR/scripts/bundle_app.sh"
 
-# Sync Info.plist version in the built bundle
+# Sync Info.plist version in the built bundle and re-sign inside-out
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP_DIR/Contents/Info.plist"
-codesign --force --deep --sign - "$APP_DIR"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    SIGN_ARGS+=(--options runtime --timestamp)
+fi
+codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/velo"
+codesign "${SIGN_ARGS[@]}" "$APP_DIR"
 
 echo "==> Creating ZIP archive ($ZIP_NAME)..."
 rm -f "$ZIP_PATH"

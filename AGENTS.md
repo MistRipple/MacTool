@@ -15,8 +15,8 @@
 
 - **Source Repo (Private)**: `MistRipple/Velo` (`https://github.com/MistRipple/Velo`) — keep private unless the user explicitly asks to make it public.
 - **Homebrew Tap Repo (Public)**: `MistRipple/homebrew-tap` (`https://github.com/MistRipple/homebrew-tap`) — hosts `Casks/velo.rb` AND public binary archives (`velo-v<version>` releases) so `brew install --cask` works without exposing private source code.
-- **Bundle Identifier**: `dev.velo.viewer`
-- **Signing**: Currently ad-hoc signed (`codesign --force --deep --sign -`), not Apple-notarized.
+- **Bundle Identifier**: `dev.velo.viewer` (keep stable once notarized/released so user preferences and file associations never break).
+- **Signing**: Currently ad-hoc signed inside-out (`codesign --force --sign -` on binary then `.app`, avoiding deprecated `--deep`). Set `CODESIGN_IDENTITY="Developer ID Application: ..."` when moving to official signing (automatically enables `--options runtime --timestamp`).
 
 ## Daily Dev & Local Install Commands
 
@@ -83,4 +83,10 @@ When asked to package & release a new version (e.g. `0.1.1`):
   - Switching to a video does **not** autoplay; stays paused on frame 0 with a centered frosted-glass Play button.
   - Audio is enabled by default; playback stops cleanly at the end (pressing `Space` or Play restarts from `00:00`).
   - `←` / `→` seek `-5s` / `+5s` while actively playing, and switch files when paused/stopped; `⌘←` / `⌘→` and `PageUp` / `PageDown` always switch files.
-- **Homebrew 7 Cask Syntax**: Always use `depends_on macos: :ventura` (not `">= :ventura"`). First-time Homebrew 7 users need `brew tap MistRipple/tap && brew trust mistripple/tap && brew install --cask --no-quarantine MistRipple/tap/velo`.
+- **Homebrew 7 Cask Syntax & Install Flow**:
+  - Always use `depends_on macos: :ventura` (not `">= :ventura"`).
+  - Homebrew 7 removed `--no-quarantine`; never document `--no-quarantine` and never strip `xattr` silently inside Cask `postflight`. Use minimal trust (`brew trust --cask mistripple/tap/velo`) + transparent `caveats` reminding users to run `xattr -dr com.apple.quarantine /Applications/Velo.app` after install/upgrade.
+- **Official Apple Signing & Notarization Migration Checklist**:
+  - Keep `NSDesktopFolderUsageDescription` / `NSDownloadsFolderUsageDescription` / `NSDocumentsFolderUsageDescription` / `NSRemovableVolumesUsageDescription` in `assets/Info.plist` for Hardened Runtime TCC prompts.
+  - Keep `default-features = false` on `objc2-*` crates in `Cargo.toml` so unused frameworks (`CloudKit`, `CoreData`) stay out of `otool -L`.
+  - When Apple Developer ID notarization is enabled: sign inside-out (`--options runtime --timestamp`, no `--deep`) -> submit to `xcrun notarytool submit --wait` -> `xcrun stapler staple dist/Velo.app` **before** creating `.zip`/`.dmg` (also sign/notarize/staple `.dmg`) -> remove the `xattr` quarantine `caveats` from `Casks/velo.rb`.

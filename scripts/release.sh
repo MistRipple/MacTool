@@ -78,6 +78,15 @@ cask "velo" do
   zap trash: [
     "~/Library/Preferences/dev.velo.viewer.plist",
   ]
+
+  caveats <<~EOS
+    Velo is currently ad-hoc signed (not Apple-notarized).
+    After installing or upgrading, clear macOS quarantine before first launch:
+      xattr -dr com.apple.quarantine /Applications/Velo.app
+
+    If you set Velo as your default image/video viewer, restore macOS defaults
+    before uninstalling so Finder file associations do not point to a removed app.
+  EOS
 end
 EOF
 )
@@ -98,5 +107,8 @@ fi
 
 echo ""
 echo "Published Velo ${TAG} and updated ${TAP_REPO} (sha256: ${ZIP_SHA})."
-echo "Install via Homebrew:"
-echo "  brew install --cask --no-quarantine MistRipple/tap/velo"
+echo "Install via Homebrew (Homebrew 7+):"
+echo "  brew tap MistRipple/tap"
+echo "  brew trust --cask mistripple/tap/velo"
+echo "  brew install --cask MistRipple/tap/velo"
+echo "  xattr -dr com.apple.quarantine /Applications/Velo.app"

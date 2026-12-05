@@ -26,8 +26,14 @@ chmod +x "$APP_DIR/Contents/MacOS/velo"
 cp "$ROOT_DIR/assets/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp "$ICON_PATH" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
-echo "==> Ad-hoc code signing $APP_DIR..."
-codesign --force --deep --sign - "$APP_DIR"
+echo "==> Code signing $APP_DIR (inside-out, no deprecated --deep)..."
+SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    SIGN_ARGS+=(--options runtime --timestamp)
+fi
+codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/velo"
+codesign "${SIGN_ARGS[@]}" "$APP_DIR"
 
 BIN_SIZE=$(du -sh "$APP_DIR/Contents/MacOS/velo" | awk '{print $1}')
 APP_SIZE=$(du -sh "$APP_DIR" | awk '{print $1}')

@@ -30,6 +30,14 @@
     <true/>
     <key>NSRequiresAquaSystemAppearance</key>
     <false/>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Velo 需要读取桌面文件夹中相邻的照片和视频，以支持左右方向键连贯翻阅。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Velo 需要读取下载文件夹中相邻的照片和视频，以支持左右方向键连贯翻阅。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Velo 需要读取文稿文件夹中相邻的照片和视频，以支持左右方向键连贯翻阅。</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>Velo 需要读取外接存储设备中相邻的照片和视频，以支持左右方向键连贯翻阅。</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

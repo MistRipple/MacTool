@@ -35,15 +35,29 @@
 
 ## 安装与发版
 
-### 方式一：通过 Homebrew 安装（推荐）
+### 方式一：通过 Homebrew 安装（推荐，适用于 Homebrew 7+）
 
 ```bash
+# 1. 添加 Tap 并按最小权限仅信任 velo 这一个 Cask
 brew tap MistRipple/tap
-brew trust mistripple/tap   # Homebrew 7 首次信任第三方 Tap 需要执行一次
-brew install --cask --no-quarantine MistRipple/tap/velo
+brew trust --cask mistripple/tap/velo
+
+# 2. 安装（Homebrew 7 已移除 --no-quarantine 参数）
+brew install --cask MistRipple/tap/velo
+
+# 3. 必做：移除隔离标记（当前版本为本地签名，未购买 Apple 公证证书）
+xattr -dr com.apple.quarantine /Applications/Velo.app
 ```
 
-> 说明：当前版本使用免费本地签名（未购买 Apple 开发者公证证书），加上 `--no-quarantine` 可避免首次打开被 Gatekeeper 拦截。
+**升级与卸载：**
+```bash
+# 升级（升级后若重新出现隔离标记，顺手执行一次 xattr 即可）
+brew upgrade --cask velo && xattr -dr com.apple.quarantine /Applications/Velo.app
+
+# 卸载（如曾设为默认打开方式，建议先恢复系统默认再卸载）
+./scripts/set_default_app.sh restore
+brew uninstall --cask velo
+```
 
 ### 方式二：从源码构建安装
 

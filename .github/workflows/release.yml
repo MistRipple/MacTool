@@ -114,6 +114,15 @@ jobs:
               zap trash: [
                 "~/Library/Preferences/dev.velo.viewer.plist",
               ]
+
+              caveats <<~EOS
+                Velo is currently ad-hoc signed (not Apple-notarized).
+                After installing or upgrading, clear macOS quarantine before first launch:
+                  xattr -dr com.apple.quarantine /Applications/Velo.app
+
+                If you set Velo as your default image/video viewer, restore macOS defaults
+                before uninstalling so Finder file associations do not point to a removed app.
+              EOS
             end
           ''')
           print(base64.b64encode(cask.encode()).decode(), end="")
