@@ -11,10 +11,11 @@
   - `assets/` — `Info.plist`, `AppIcon.icns`, `icon_source.jpg`.
   - `scripts/` — `bundle_app.sh`, `package_release.sh`, `release.sh`, `set_default_app.sh`, `generate_icon.py`.
 
-## Repositories & Distribution Model
+## Repositories & Distribution Model (Scheme A: 3-Repo Separation)
 
-- **Source Repo (Private)**: `MistRipple/Velo` (`https://github.com/MistRipple/Velo`) — keep private unless the user explicitly asks to make it public.
-- **Homebrew Tap Repo (Public)**: `MistRipple/homebrew-tap` (`https://github.com/MistRipple/homebrew-tap`) — hosts `Casks/velo.rb` AND public binary archives (`velo-v<version>` releases) so `brew install --cask` works without exposing private source code.
+- **Source Repo (Private)**: `MistRipple/Velo` (`https://github.com/MistRipple/Velo`) — private Rust source code, scripts, and CI; keep private unless the user explicitly asks to make it public.
+- **Public Release & Feedback Repo (Public)**: `MistRipple/velo-releases` (`https://github.com/MistRipple/velo-releases`) — public product homepage (`README.md`), public Issue tracker, and clean `v<version>` binary releases (`.zip`, `.dmg`, `SHA256SUMS.txt`).
+- **Homebrew Tap Repo (Public, Pure Index)**: `MistRipple/homebrew-tap` (`https://github.com/MistRipple/homebrew-tap`) — shared pure Cask/Formula index for all MistRipple macOS apps (`Casks/velo.rb`, `Casks/pano.rb`, etc.). Never upload release binaries into `homebrew-tap`; each app hosts releases in its own `<app>-releases` repo (or its own public repo if open-source).
 - **Bundle Identifier**: `dev.velo.viewer` (keep stable once notarized/released so user preferences and file associations never break).
 - **Signing**: Currently ad-hoc signed inside-out (`codesign --force --sign -` on binary then `.app`, avoiding deprecated `--deep`). Set `CODESIGN_IDENTITY="Developer ID Application: ..."` when moving to official signing (automatically enables `--options runtime --timestamp`).
 
@@ -55,9 +56,9 @@ When asked to package & release a new version (e.g. `0.1.1`):
    - runs `cargo test` and `./scripts/bundle_app.sh`
    - builds `dist/Velo-v0.1.1-arm64.zip` (`ditto`), `dist/Velo-v0.1.1-arm64.dmg` (`hdiutil`), and `dist/SHA256SUMS.txt`
    - creates & pushes annotated git tag `v0.1.1`
-   - publishes GitHub Release `v0.1.1` on `MistRipple/Velo`
-   - publishes public artifact Release `velo-v0.1.1` on `MistRipple/homebrew-tap`
-   - updates `Casks/velo.rb` in `MistRipple/homebrew-tap` with the new `version` and `sha256`
+   - publishes GitHub Release `v0.1.1` on private `MistRipple/Velo`
+   - publishes public GitHub Release `v0.1.1` on `MistRipple/velo-releases`
+   - updates `Casks/velo.rb` in `MistRipple/homebrew-tap` with the new `version` and `sha256` pointing to `MistRipple/velo-releases`
 4. **Verify Homebrew Cask locally**:
    ```bash
    git -C /opt/homebrew/Library/Taps/mistripple/homebrew-tap pull --ff-only

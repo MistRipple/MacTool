@@ -62,49 +62,50 @@ jobs:
             dist/Velo-v${{ steps.meta.outputs.version }}-arm64.dmg
             dist/SHA256SUMS.txt
 
-      - name: Sync public Homebrew Tap (if HOMEBREW_TAP_TOKEN secret is set)
+      - name: Sync public release repo & Homebrew Tap (if HOMEBREW_TAP_TOKEN secret is set)
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           set -euo pipefail
           if [[ -z "${GH_TOKEN:-}" ]]; then
-            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping automatic tap sync."
+            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping automatic public release & tap sync."
             exit 0
           fi
 
           VER="${{ steps.meta.outputs.version }}"
+          TAG="v${VER}"
           ZIP_SHA="${{ steps.sha.outputs.zip_sha }}"
+          DIST_REPO="MistRipple/velo-releases"
           TAP_REPO="MistRipple/homebrew-tap"
-          TAP_TAG="velo-v${VER}"
 
-          if gh release view "$TAP_TAG" --repo "$TAP_REPO" >/dev/null 2>&1; then
-            gh release upload "$TAP_TAG" \
+          if gh release view "$TAG" --repo "$DIST_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
               "dist/Velo-v${VER}-arm64.zip" \
               "dist/Velo-v${VER}-arm64.dmg" \
               "dist/SHA256SUMS.txt" \
-              --repo "$TAP_REPO" --clobber
+              --repo "$DIST_REPO" --clobber
           else
-            gh release create "$TAP_TAG" \
+            gh release create "$TAG" \
               "dist/Velo-v${VER}-arm64.zip" \
               "dist/Velo-v${VER}-arm64.dmg" \
               "dist/SHA256SUMS.txt" \
-              --repo "$TAP_REPO" \
-              --title "Velo v${VER}" \
-              --notes "Prebuilt macOS (arm64) binary archive for Homebrew Cask \`MistRipple/tap/velo\`."
+              --repo "$DIST_REPO" \
+              --title "Velo ${TAG}" \
+              --notes "Velo ${TAG} for macOS (arm64). Install via Homebrew: \`brew install --cask MistRipple/tap/velo\`."
           fi
 
-          ENCODED="$(python3 - "$VER" "$ZIP_SHA" "$TAP_REPO" <<'PY'
+          ENCODED="$(python3 - "$VER" "$ZIP_SHA" "$DIST_REPO" <<'PY'
           import base64, sys, textwrap
-          ver, sha, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          ver, sha, dist_repo = sys.argv[1], sys.argv[2], sys.argv[3]
           cask = textwrap.dedent(f'''\
             cask "velo" do
               version "{ver}"
               sha256 "{sha}"
 
-              url "https://github.com/{repo}/releases/download/velo-v#{{version}}/Velo-v#{{version}}-arm64.zip"
+              url "https://github.com/{dist_repo}/releases/download/v#{{version}}/Velo-v#{{version}}-arm64.zip"
               name "Velo"
               desc "Ultra-fast native macOS photo & video viewer in pure Rust"
-              homepage "https://github.com/{repo}"
+              homepage "https://github.com/{dist_repo}"
 
               depends_on macos: :ventura
               depends_on arch: :arm64

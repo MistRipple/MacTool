@@ -7,9 +7,9 @@ cd "$ROOT_DIR"
 VERSION="${1:-$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)}"
 VERSION="${VERSION#v}"
 TAG="v${VERSION}"
-TAP_REPO="${TAP_REPO:-MistRipple/homebrew-tap}"
 MAIN_REPO="${MAIN_REPO:-MistRipple/Velo}"
-TAP_TAG="velo-v${VERSION}"
+DIST_REPO="${DIST_REPO:-MistRipple/velo-releases}"
+TAP_REPO="${TAP_REPO:-MistRipple/homebrew-tap}"
 ARCH="$(uname -m)"
 ZIP_NAME="Velo-v${VERSION}-${ARCH}.zip"
 DMG_NAME="Velo-v${VERSION}-${ARCH}.dmg"
@@ -25,7 +25,7 @@ if ! git rev-parse "$TAG" >/dev/null 2>&1; then
 fi
 git push origin "$TAG"
 
-echo "==> Publishing GitHub Release $TAG on $MAIN_REPO..."
+echo "==> Publishing GitHub Release $TAG on private source repo $MAIN_REPO..."
 if gh release view "$TAG" --repo "$MAIN_REPO" >/dev/null 2>&1; then
     gh release upload "$TAG" \
         "$DIST_DIR/$ZIP_NAME" \
@@ -42,33 +42,33 @@ else
         --generate-notes
 fi
 
-echo "==> Publishing public Homebrew artifact $TAP_TAG on $TAP_REPO..."
-if gh release view "$TAP_TAG" --repo "$TAP_REPO" >/dev/null 2>&1; then
-    gh release upload "$TAP_TAG" \
+echo "==> Publishing public Release $TAG on $DIST_REPO..."
+if gh release view "$TAG" --repo "$DIST_REPO" >/dev/null 2>&1; then
+    gh release upload "$TAG" \
         "$DIST_DIR/$ZIP_NAME" \
         "$DIST_DIR/$DMG_NAME" \
         "$DIST_DIR/SHA256SUMS.txt" \
-        --repo "$TAP_REPO" --clobber
+        --repo "$DIST_REPO" --clobber
 else
-    gh release create "$TAP_TAG" \
+    gh release create "$TAG" \
         "$DIST_DIR/$ZIP_NAME" \
         "$DIST_DIR/$DMG_NAME" \
         "$DIST_DIR/SHA256SUMS.txt" \
-        --repo "$TAP_REPO" \
+        --repo "$DIST_REPO" \
         --title "Velo $TAG" \
-        --notes "Prebuilt macOS (${ARCH}) binary archive for Homebrew Cask \`MistRipple/tap/velo\`."
+        --notes "Velo ${TAG} for macOS (${ARCH}). Install via Homebrew: \`brew install --cask MistRipple/tap/velo\`."
 fi
 
-echo "==> Updating Casks/velo.rb in $TAP_REPO..."
+echo "==> Updating Casks/velo.rb in pure index repo $TAP_REPO..."
 CASK_CONTENT=$(cat <<EOF
 cask "velo" do
   version "${VERSION}"
   sha256 "${ZIP_SHA}"
 
-  url "https://github.com/${TAP_REPO}/releases/download/velo-v#{version}/Velo-v#{version}-arm64.zip"
+  url "https://github.com/${DIST_REPO}/releases/download/v#{version}/Velo-v#{version}-arm64.zip"
   name "Velo"
   desc "Ultra-fast native macOS photo & video viewer in pure Rust"
-  homepage "https://github.com/${TAP_REPO}"
+  homepage "https://github.com/${DIST_REPO}"
 
   depends_on macos: :ventura
   depends_on arch: :arm64
@@ -106,7 +106,7 @@ else
 fi
 
 echo ""
-echo "Published Velo ${TAG} and updated ${TAP_REPO} (sha256: ${ZIP_SHA})."
+echo "Published Velo ${TAG} to ${DIST_REPO} and updated ${TAP_REPO} (sha256: ${ZIP_SHA})."
 echo "Install via Homebrew (Homebrew 7+):"
 echo "  brew tap MistRipple/tap"
 echo "  brew trust --cask mistripple/tap/velo"
