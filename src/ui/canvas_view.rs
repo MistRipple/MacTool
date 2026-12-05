@@ -1495,9 +1495,10 @@ impl VeloCanvasView {
             if let Some(ref hud) = st.hud {
                 hud.set_info_text(&info, "", bounds);
             }
-            let desired_title = format!("{filename} ({idx}/{total}) - Velo");
+            let desired_title = format!("{filename} ({idx}/{total})");
+            let file_path = path.clone();
             drop(st);
-            self.set_window_title_if_changed(&desired_title);
+            self.set_window_title_if_changed(&desired_title, Some(&file_path));
         }
     }
 
@@ -1564,7 +1565,7 @@ impl VeloCanvasView {
             hud.set_empty_state(true, subtitle);
         }
         drop(st);
-        self.set_window_title_if_changed("Velo");
+        self.set_window_title_if_changed("Velo", None);
     }
 
     fn sync_layer_geometry(&self) {
@@ -1666,12 +1667,13 @@ impl VeloCanvasView {
         if let Some(ref hud) = st.hud {
             hud.set_info_text(&info_text, &zoom_label, bounds);
         }
-        let desired_title = format!("{filename} ({idx}/{total}) - Velo");
+        let desired_title = format!("{filename} ({idx}/{total})");
+        let file_path = path.clone();
         drop(st);
-        self.set_window_title_if_changed(&desired_title);
+        self.set_window_title_if_changed(&desired_title, Some(&file_path));
     }
 
-    fn set_window_title_if_changed(&self, title: &str) {
+    fn set_window_title_if_changed(&self, title: &str, represented_path: Option<&Path>) {
         {
             let mut st = self.ivars().state.borrow_mut();
             if st.last_window_title == title {
@@ -1681,6 +1683,11 @@ impl VeloCanvasView {
         }
         if let Some(win) = self.window() {
             win.setTitle(&NSString::from_str(title));
+            if let Some(p) = represented_path {
+                win.setRepresentedFilename(&NSString::from_str(&p.to_string_lossy()));
+            } else {
+                win.setRepresentedFilename(&NSString::from_str(""));
+            }
         }
     }
 

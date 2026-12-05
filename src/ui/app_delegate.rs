@@ -131,6 +131,23 @@ define_class!(
         fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
             true
         }
+
+        #[unsafe(method_id(applicationDockMenu:))]
+        fn application_dock_menu(&self, _sender: &NSApplication) -> Option<Retained<NSMenu>> {
+            let mtm = MainThreadMarker::from(self);
+            let menu = NSMenu::new(mtm);
+            let delegate_target: Option<&AnyObject> = Some(self as &AnyObject);
+            add_menu_item(
+                &menu,
+                "新建窗口",
+                delegate_target,
+                Some(objc2::sel!(veloNewWindow:)),
+                "",
+                NSEventModifierFlags::empty(),
+                mtm,
+            );
+            Some(menu)
+        }
     }
 
     impl VeloAppDelegate {
@@ -315,6 +332,7 @@ impl VeloAppDelegate {
             0.075, 0.075, 0.088, 1.0,
         )));
         window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
+        window.setExcludedFromWindowsMenu(false);
         window.setTitle(&NSString::from_str("Velo"));
         if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
             window.setAppearance(Some(&dark));
@@ -501,7 +519,43 @@ impl VeloAppDelegate {
         view_menu_item.setSubmenu(Some(&view_menu));
         main_menu.addItem(&view_menu_item);
 
+        // Window menu: registering via setWindowsMenu lets macOS automatically list every
+        // open file window in BOTH the Window menu AND the Dock icon right-click menu.
+        let window_menu_item = NSMenuItem::new(mtm);
+        let window_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("窗口"));
+        add_menu_item(
+            &window_menu,
+            "最小化",
+            None,
+            Some(objc2::sel!(performMiniaturize:)),
+            "m",
+            NSEventModifierFlags::Command,
+            mtm,
+        );
+        add_menu_item(
+            &window_menu,
+            "缩放",
+            None,
+            Some(objc2::sel!(performZoom:)),
+            "",
+            NSEventModifierFlags::empty(),
+            mtm,
+        );
+        window_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add_menu_item(
+            &window_menu,
+            "前置全部窗口",
+            None,
+            Some(objc2::sel!(arrangeInFront:)),
+            "",
+            NSEventModifierFlags::empty(),
+            mtm,
+        );
+        window_menu_item.setSubmenu(Some(&window_menu));
+        main_menu.addItem(&window_menu_item);
+
         app.setMainMenu(Some(&main_menu));
+        app.setWindowsMenu(Some(&window_menu));
     }
 }
 
