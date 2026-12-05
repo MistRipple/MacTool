@@ -1,0 +1,86 @@
+# Velo — Agent Guide & Release Playbook
+
+## Project Scope & Architecture
+
+- **What Velo is**: A 100% pure Rust native macOS photo & common video viewer (no Swift/Xcode runtime, no WebView). Dedicated solely to media viewing—file manager and Finder context-menu tools are separate projects.
+- **Tech Stack**: `objc2` / `objc2-app-kit` + CoreAnimation (`CALayer` GPU compositing) + `ImageIO` (HEIC/RAW/P3/GIF/WebP/PNG/JPG) + `AVFoundation` (`AVPlayer` / `AVPlayerLayer` hardware decoding for `.mp4`/`.mov`/`.m4v`).
+- **Source Layout**:
+  - `src/core/` — Pure Rust logic (unit-testable): `formats.rs` (extensions, sizes, durations), `gallery.rs` (natural-sorted directory scanning, prefetch filtering), `viewport.rs` (fit/zoom/pan/rotate math & initial window sizing).
+  - `src/decode/` — `image_io.rs` (native `ImageIO` eager decoding, EXIF orientation, animated frames), `cache.rs` (2-thread background preloader + bounded LRU cache with generation cancellation).
+  - `src/ui/` — `app_delegate.rs` (window, menu bar, `application:openURLs:`), `canvas_view.rs` (GPU photo/video canvas, input handling), `hud.rs` (immersive frosted-glass overlays), `mod.rs` (Trash, Finder reveal, pasteboard, external open).
+  - `assets/` — `Info.plist`, `AppIcon.icns`, `icon_source.jpg`.
+  - `scripts/` — `bundle_app.sh`, `package_release.sh`, `release.sh`, `set_default_app.sh`, `generate_icon.py`.
+
+## Repositories & Distribution Model
+
+- **Source Repo (Private)**: `MistRipple/Velo` (`https://github.com/MistRipple/Velo`) — keep private unless the user explicitly asks to make it public.
+- **Homebrew Tap Repo (Public)**: `MistRipple/homebrew-tap` (`https://github.com/MistRipple/homebrew-tap`) — hosts `Casks/velo.rb` AND public binary archives (`velo-v<version>` releases) so `brew install --cask` works without exposing private source code.
+- **Bundle Identifier**: `dev.velo.viewer`
+- **Signing**: Currently ad-hoc signed (`codesign --force --deep --sign -`), not Apple-notarized.
+
+## Daily Dev & Local Install Commands
+
+```bash
+# Run unit tests (includes real macOS ImageIO PNG decode test)
+cargo test
+
+# Build release binary + assemble & ad-hoc sign dist/Velo.app
+./scripts/bundle_app.sh
+
+# Install freshly built app to /Applications
+rm -rf /Applications/Velo.app && cp -R dist/Velo.app /Applications/
+
+# Set / restore macOS default file handlers
+./scripts/set_default_app.sh all      # Images + MP4/MOV/M4V -> Velo
+./scripts/set_default_app.sh images   # Images only -> Velo
+./scripts/set_default_app.sh restore  # Preview + QuickTime
+```
+
+## Release & Homebrew Publish SOP (Fast Path)
+
+When asked to package & release a new version (e.g. `0.1.1`):
+
+1. **Bump version** in `Cargo.toml` (`version = "0.1.1"`) and `assets/Info.plist` (`CFBundleShortVersionString` and increment `CFBundleVersion`).
+2. **Commit & push to `main`**:
+   ```bash
+   git add Cargo.toml Cargo.lock assets/Info.plist
+   git commit -m "chore(release): bump version to 0.1.1"
+   git push origin main
+   ```
+3. **Run the one-command release script** (requires authenticated `gh` CLI):
+   ```bash
+   ./scripts/release.sh 0.1.1
+   ```
+   This automatically:
+   - runs `cargo test` and `./scripts/bundle_app.sh`
+   - builds `dist/Velo-v0.1.1-arm64.zip` (`ditto`), `dist/Velo-v0.1.1-arm64.dmg` (`hdiutil`), and `dist/SHA256SUMS.txt`
+   - creates & pushes annotated git tag `v0.1.1`
+   - publishes GitHub Release `v0.1.1` on `MistRipple/Velo`
+   - publishes public artifact Release `velo-v0.1.1` on `MistRipple/homebrew-tap`
+   - updates `Casks/velo.rb` in `MistRipple/homebrew-tap` with the new `version` and `sha256`
+4. **Verify Homebrew Cask locally**:
+   ```bash
+   git -C /opt/homebrew/Library/Taps/mistripple/homebrew-tap pull --ff-only
+   HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask mistripple/tap/velo
+   HOMEBREW_NO_AUTO_UPDATE=1 brew fetch --cask mistripple/tap/velo
+   ```
+5. **Update local `/Applications/Velo.app`** if requested:
+   ```bash
+   rm -rf /Applications/Velo.app && cp -R dist/Velo.app /Applications/
+   ```
+
+> **CI Note**: `.github/workflows/release.yml` also builds & publishes releases on `macos-14` when a `v*` tag is pushed. If `HOMEBREW_TAP_TOKEN` is configured in repo secrets, CI syncs `MistRipple/homebrew-tap` automatically as well.
+
+## Critical Engineering & UX Invariants (Do Not Regress)
+
+- **Layer-Hosting Separation**: `VeloCanvasView` hosts `image_layer` and `AVPlayerLayer` inside dedicated child `NSView`s (`image_host_view`, `video_host_view`) configured with `setLayer(...)` **before** `setWantsLayer(true)`. Never mix `addSublayer` and `addSubview` on the same `NSView`, and always create a fresh `AVPlayerLayer` per video to avoid `.mov` HEVC/HDR black screens.
+- **Zero-Flash Layer Updates**: Wrap `CALayer` content/geometry/transform swaps in `CATransaction::begin(); CATransaction::setDisableActions(true); ... CATransaction::commit();`.
+- **Photo Controls**:
+  - Initial open auto-fits window size to 100% native pixels (up to 86% of screen visible frame) to avoid awkward `98%` scaling; subsequent arrow-key flipping keeps window size stable.
+  - Default Fit mode dynamically scales both down and up when resizing the window.
+  - Scroll zooming requires holding `Control + scroll` (prevents accidental zoom); plain scroll pans only when already zoomed in. Trackpad pinch (`magnifyWithEvent:`) also zooms.
+- **Video Controls**:
+  - Switching to a video does **not** autoplay; stays paused on frame 0 with a centered frosted-glass Play button.
+  - Audio is enabled by default; playback stops cleanly at the end (pressing `Space` or Play restarts from `00:00`).
+  - `←` / `→` seek `-5s` / `+5s` while actively playing, and switch files when paused/stopped; `⌘←` / `⌘→` and `PageUp` / `PageDown` always switch files.
+- **Homebrew 7 Cask Syntax**: Always use `depends_on macos: :ventura` (not `">= :ventura"`). First-time Homebrew 7 users need `brew tap MistRipple/tap && brew trust mistripple/tap && brew install --cask --no-quarantine MistRipple/tap/velo`.

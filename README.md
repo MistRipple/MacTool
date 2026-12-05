@@ -38,6 +38,8 @@
 ### 方式一：通过 Homebrew 安装（推荐）
 
 ```bash
+brew tap MistRipple/tap
+brew trust mistripple/tap   # Homebrew 7 首次信任第三方 Tap 需要执行一次
 brew install --cask --no-quarantine MistRipple/tap/velo
 ```
 
