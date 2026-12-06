@@ -178,6 +178,12 @@ define_class!(
             }
         }
 
+        #[unsafe(method(veloAbout:))]
+        fn act_about(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            updater_ui::show_about_dialog(mtm);
+        }
+
         #[unsafe(method(veloCheckForUpdates:))]
         fn act_check_for_updates(&self, _sender: Option<&AnyObject>) {
             let open_files = self.collect_open_file_paths();
@@ -403,9 +409,30 @@ impl VeloAppDelegate {
         let main_menu = NSMenu::new(mtm);
         let delegate_target: Option<&AnyObject> = Some(self as &AnyObject);
 
-        // App menu (update actions + persistent preference toggles)
+        // App menu (about, visible version info, update actions, and persistent toggles)
         let app_menu_item = NSMenuItem::new(mtm);
         let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Velo"));
+        let (ver, build, _) = updater_ui::current_bundle_info();
+        add_menu_item(
+            &app_menu,
+            "关于 Velo",
+            delegate_target,
+            Some(objc2::sel!(veloAbout:)),
+            "",
+            NSEventModifierFlags::empty(),
+            mtm,
+        );
+        let version_item = add_menu_item(
+            &app_menu,
+            &format!("版本 v{ver} ({build})"),
+            None,
+            None,
+            "",
+            NSEventModifierFlags::empty(),
+            mtm,
+        );
+        version_item.setEnabled(false);
+        app_menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_menu_item(
             &app_menu,
             "检查更新…",

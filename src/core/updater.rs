@@ -12,6 +12,9 @@ pub const LATEST_MANIFEST_URL: &str =
 /// Public Releases page opened as fallback or for manual download.
 pub const RELEASES_PAGE_URL: &str = "https://github.com/MistRipple/velo-releases/releases/latest";
 
+/// Public Issue tracker chooser URL for quick bug reports.
+pub const ISSUES_PAGE_URL: &str = "https://github.com/MistRipple/velo-releases/issues/new/choose";
+
 /// Strict URL prefix allowlist for verified update downloads.
 pub const ALLOWED_DOWNLOAD_PREFIX: &str =
     "https://github.com/MistRipple/velo-releases/releases/download/";

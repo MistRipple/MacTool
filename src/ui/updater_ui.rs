@@ -12,7 +12,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
+    NSAlertThirdButtonReturn, NSAppearance,
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType,
     NSBezelStyle, NSButton, NSColor, NSControlSize, NSFont, NSImageScaling, NSImageView,
     NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTextAlignment, NSTextField,
@@ -29,7 +30,7 @@ use objc2_foundation::{
 
 use crate::core::formats::format_file_size;
 use crate::core::updater::{
-    EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, InstallOrigin, LATEST_MANIFEST_URL,
+    EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, ISSUES_PAGE_URL, InstallOrigin, LATEST_MANIFEST_URL,
     MAX_UPDATE_ARCHIVE_BYTES, RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome,
     UpdateManifest, current_release_arch, detect_install_origin, evaluate_manifest_json,
     verify_archive_bytes, verify_manifest_with_pubkey,
@@ -108,6 +109,36 @@ pub fn current_bundle_info() -> (String, u32, PathBuf) {
         .unwrap_or(1);
 
     (short_ver, build_num, bundle_path)
+}
+
+/// Shows a clean native About Velo dialog with one-click version copy and issue reporting.
+pub fn show_about_dialog(mtm: MainThreadMarker) {
+    let (ver, build, bundle_path) = current_bundle_info();
+    let arch = current_release_arch();
+    let origin_label = match detect_install_origin(&bundle_path) {
+        InstallOrigin::Homebrew => "Homebrew Cask",
+        InstallOrigin::StandaloneWritable => "独立安装包",
+        InstallOrigin::ReadOnly => "只读目录",
+        InstallOrigin::Development => "开发构建",
+    };
+
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Informational);
+    alert.setMessageText(&NSString::from_str(&format!("Velo v{ver}")));
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "版本：v{ver} (Build {build})\n架构：{arch}  ·  安装来源：{origin_label}\n\n纯 Rust 编写的 macOS 原生照片与常规视频查看器。"
+    )));
+    alert.addButtonWithTitle(&NSString::from_str("好"));
+    alert.addButtonWithTitle(&NSString::from_str("复制版本信息"));
+    alert.addButtonWithTitle(&NSString::from_str("反馈问题…"));
+
+    let resp = alert.runModal();
+    if resp == NSAlertSecondButtonReturn {
+        let summary = format!("Velo v{ver} (Build {build}, {arch}, {origin_label})");
+        let _ = copy_text_to_pasteboard(&summary);
+    } else if resp == NSAlertThirdButtonReturn {
+        open_external_url(ISSUES_PAGE_URL);
+    }
 }
 
 fn read_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
