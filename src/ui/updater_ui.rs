@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -10,14 +11,17 @@ use block2::{DynBlock, RcBlock};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{
+    AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
-    NSAlertThirdButtonReturn, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType,
-    NSBezelStyle, NSButton, NSColor, NSControlSize, NSFont, NSImageScaling, NSImageView,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTextAlignment, NSTextField,
-    NSWindow, NSWindowStyleMask,
+    NSAlertThirdButtonReturn, NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance,
+    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
+    NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSControlSize, NSFont,
+    NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSScreen, NSTextAlignment, NSTextField, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -162,7 +166,8 @@ pub fn maybe_schedule_daily_auto_check(get_open_files: impl Fn() -> Vec<PathBuf>
 }
 
 /// Starts an asynchronous update check via native `NSURLSession`.
-/// When `interactive` is `true` (manual menu action), shows up-to-date and error dialogs.
+/// When `interactive` is `true` (manual menu action), opens the animated checking window
+/// immediately with a native spinner + flowing bar, and transitions smoothly to the result.
 /// When `interactive` is `false` (opt-in daily auto-check), only prompts when a verified update exists.
 pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
     if UPDATE_IN_PROGRESS
@@ -170,7 +175,6 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
         .is_err()
     {
         if interactive && let Some(mtm) = MainThreadMarker::new() {
-            // If a download progress window is already visible, bring it to front cleanly.
             let brought_progress = ACTIVE_PROGRESS.with(|cell| {
                 if let Some(ref ctrl) = *cell.borrow() {
                     ctrl.bring_to_front();
@@ -194,8 +198,28 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
     let cleanup_target = bundle_path.clone();
     std::thread::spawn(move || cleanup_stale_staged_updates(&cleanup_target));
 
-    fetch_manifest_bytes(LATEST_MANIFEST_URL, 12.0, move |result| {
+    let check_cancelled = if interactive && let Some(mtm) = MainThreadMarker::new() {
+        let ctrl = VeloUpdateProgressController::new_checking(&current_version, mtm);
+        let flag = ctrl.cancelled_flag();
+        ACTIVE_PROGRESS.with(|cell| {
+            if let Some(old) = cell.borrow_mut().replace(ctrl) {
+                old.close_immediate();
+            }
+        });
+        flag
+    } else {
+        Arc::new(AtomicBool::new(false))
+    };
+
+    let cancel_for_cb = Arc::clone(&check_cancelled);
+    let task_opt = fetch_manifest_bytes(LATEST_MANIFEST_URL, 12.0, move |result| {
         DispatchQueue::main().exec_async(move || {
+            if cancel_for_cb.load(Ordering::SeqCst) {
+                close_progress_window(true);
+                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                return;
+            }
+
             let Some(mtm) = MainThreadMarker::new() else {
                 UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                 return;
@@ -205,6 +229,7 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
 
             match result {
                 Err(err) => {
+                    close_progress_window(false);
                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                     if interactive {
                         show_error_with_releases_button(
@@ -223,25 +248,41 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
                         current_release_arch(),
                     ) {
                         Err(err) => {
+                            close_progress_window(false);
                             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                             if interactive {
                                 show_error_with_releases_button("更新校验失败", &err, mtm);
                             }
                         }
                         Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
-                            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                             if interactive {
-                                show_info_alert(
-                                    "当前已是最新版本",
-                                    &format!("Velo v{current_version} 已经是最新版本。"),
-                                    mtm,
-                                );
+                                // Smoothly morph the checking window in-place into an animated
+                                // green checkmark "Up to Date" confirmation card!
+                                let morphed = ACTIVE_PROGRESS.with(|cell| {
+                                    if let Some(ref ctrl) = *cell.borrow() {
+                                        ctrl.show_up_to_date(&current_version, current_build);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if !morphed {
+                                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                                    show_info_alert(
+                                        "当前已是最新版本",
+                                        &format!("Velo v{current_version} 已经是最新版本。"),
+                                        mtm,
+                                    );
+                                }
+                            } else {
+                                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                             }
                         }
                         Ok(UpdateCheckOutcome::UpdateAvailable {
                             current_version,
                             manifest,
                         }) => {
+                            close_progress_window(false);
                             prompt_for_update(
                                 &current_version,
                                 manifest,
@@ -255,6 +296,14 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
             }
         });
     });
+
+    if let Some(task) = task_opt {
+        ACTIVE_PROGRESS.with(|cell| {
+            if let Some(ref ctrl) = *cell.borrow() {
+                ctrl.set_manifest_task(task);
+            }
+        });
+    }
 }
 
 fn prompt_for_update(
@@ -354,16 +403,20 @@ fn prompt_for_update(
 }
 
 // ---------------------------------------------------------------------------
-// Native macOS Progress Window (`VeloUpdateProgressController`)
+// Native Frosted Animated Update Window (`VeloUpdateProgressController`)
 // ---------------------------------------------------------------------------
 
 struct ProgressControllerIvars {
     window: Retained<NSWindow>,
+    spinner: Retained<NSProgressIndicator>,
+    status_badge: Retained<NSImageView>,
     title_label: Retained<NSTextField>,
+    stage_label: Retained<NSTextField>,
     detail_label: Retained<NSTextField>,
     progress_bar: Retained<NSProgressIndicator>,
-    cancel_button: Retained<NSButton>,
+    action_button: Retained<NSButton>,
     active_session: RefCell<Option<Retained<NSURLSession>>>,
+    manifest_task: RefCell<Option<Retained<NSURLSessionDataTask>>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -376,13 +429,16 @@ define_class!(
     unsafe impl NSObjectProtocol for VeloUpdateProgressController {}
 
     impl VeloUpdateProgressController {
-        #[unsafe(method(veloCancelUpdate:))]
-        fn act_cancel_update(&self, _sender: Option<&AnyObject>) {
+        #[unsafe(method(veloActionButton:))]
+        fn act_action_button(&self, _sender: Option<&AnyObject>) {
             self.ivars().cancelled.store(true, Ordering::SeqCst);
+            if let Some(task) = self.ivars().manifest_task.borrow_mut().take() {
+                task.cancel();
+            }
             if let Some(session) = self.ivars().active_session.borrow_mut().take() {
                 session.invalidateAndCancel();
             }
-            close_progress_window();
+            close_progress_window(true);
             UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
             if let Some(mtm) = MainThreadMarker::new() {
@@ -393,15 +449,52 @@ define_class!(
 );
 
 impl VeloUpdateProgressController {
-    fn new(version: &str, total_bytes: u64, mtm: MainThreadMarker) -> Retained<Self> {
-        let win_w = 420.0;
-        let win_h = 152.0;
+    fn new_checking(current_version: &str, mtm: MainThreadMarker) -> Retained<Self> {
+        Self::build(
+            "检查更新",
+            "正在检查更新…",
+            "",
+            &format!("当前版本 v{current_version}  ·  正在连接 GitHub Releases…"),
+            false,
+            mtm,
+        )
+    }
+
+    fn new_downloading(version: &str, total_bytes: u64, mtm: MainThreadMarker) -> Retained<Self> {
+        let detail = if total_bytes > 0 {
+            format!(
+                "正在连接下载服务器…（共 {}）",
+                format_file_size(total_bytes)
+            )
+        } else {
+            "正在连接下载服务器…".to_string()
+        };
+        Self::build(
+            "正在更新 Velo",
+            &format!("正在下载 Velo v{version}…"),
+            "● 下载更新   ›   校验签名   ›   重启安装",
+            &detail,
+            true,
+            mtm,
+        )
+    }
+
+    fn build(
+        window_title: &str,
+        heading: &str,
+        stage_text: &str,
+        detail_text: &str,
+        show_stage: bool,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let win_w = 448.0;
+        let win_h = 172.0;
         let rect = if let Some(screen) = NSScreen::mainScreen(mtm) {
             let vf = screen.visibleFrame();
             CGRect::new(
                 CGPoint::new(
                     vf.origin.x + (vf.size.width - win_w) * 0.5,
-                    vf.origin.y + (vf.size.height - win_h) * 0.55,
+                    vf.origin.y + (vf.size.height - win_h) * 0.56,
                 ),
                 CGSize::new(win_w, win_h),
             )
@@ -418,9 +511,9 @@ impl VeloUpdateProgressController {
                 false,
             )
         };
-        window.setTitle(&NSString::from_str("正在更新 Velo"));
+        window.setTitle(&NSString::from_str(window_title));
         window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-            0.11, 0.115, 0.13, 1.0,
+            0.10, 0.105, 0.12, 0.96,
         )));
         if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
             window.setAppearance(Some(&dark));
@@ -431,99 +524,157 @@ impl VeloUpdateProgressController {
             .contentView()
             .expect("progress window must have contentView");
 
-        // Left app icon
+        // Native dark HUD frosted-glass backdrop matching Velo's aesthetic
+        let vfx = NSVisualEffectView::initWithFrame(
+            NSVisualEffectView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(win_w, win_h)),
+        );
+        vfx.setMaterial(NSVisualEffectMaterial::HUDWindow);
+        vfx.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        vfx.setState(NSVisualEffectState::Active);
+        if let Some(vibrant_dark) =
+            unsafe { NSAppearance::appearanceNamed(NSAppearanceNameVibrantDark) }
+        {
+            vfx.setAppearance(Some(&vibrant_dark));
+        }
+        content.addSubview(&vfx);
+
+        // Left Retina app icon
         if let Some(icon_img) = NSApplication::sharedApplication(mtm).applicationIconImage() {
             let icon_view = NSImageView::imageViewWithImage(&icon_img, mtm);
             icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
             icon_view.setFrame(CGRect::new(
-                CGPoint::new(22.0, 68.0),
+                CGPoint::new(22.0, 84.0),
                 CGSize::new(56.0, 56.0),
             ));
-            content.addSubview(&icon_view);
+            vfx.addSubview(&icon_view);
         }
 
-        // Heading
-        let title_label = NSTextField::labelWithString(
-            &NSString::from_str(&format!("正在下载 Velo v{version}…")),
-            mtm,
+        // Inline native macOS spinner next to title
+        let spinner = NSProgressIndicator::initWithFrame(
+            NSProgressIndicator::alloc(mtm),
+            CGRect::new(CGPoint::new(94.0, 124.0), CGSize::new(16.0, 16.0)),
         );
+        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        spinner.setControlSize(NSControlSize::Small);
+        spinner.setDisplayedWhenStopped(false);
+        unsafe {
+            spinner.setUsesThreadedAnimation(true);
+            spinner.startAnimation(None);
+        }
+        vfx.addSubview(&spinner);
+
+        // Status SF Symbol badge (replaces spinner on completion, e.g. green checkmark)
+        let status_badge = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            CGRect::new(CGPoint::new(93.0, 123.0), CGSize::new(18.0, 18.0)),
+        );
+        status_badge.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        status_badge.setHidden(true);
+        vfx.addSubview(&status_badge);
+
+        // Heading label
+        let title_label = NSTextField::labelWithString(&NSString::from_str(heading), mtm);
         let title_font = NSFont::systemFontOfSize_weight(14.0, unsafe {
             objc2_app_kit::NSFontWeightSemibold
         });
         title_label.setFont(Some(&title_font));
-        title_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.96, 0.99)));
+        title_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.97, 0.99)));
         title_label.setAlignment(NSTextAlignment::Left);
         title_label.setFrame(CGRect::new(
-            CGPoint::new(94.0, 106.0),
-            CGSize::new(304.0, 22.0),
+            CGPoint::new(117.0, 121.0),
+            CGSize::new(307.0, 22.0),
         ));
-        content.addSubview(&title_label);
+        vfx.addSubview(&title_label);
 
-        // Progress bar
+        // 3-step stage indicator
+        let stage_label = NSTextField::labelWithString(&NSString::from_str(stage_text), mtm);
+        let stage_font = NSFont::systemFontOfSize_weight(11.0, unsafe {
+            objc2_app_kit::NSFontWeightMedium
+        });
+        stage_label.setFont(Some(&stage_font));
+        stage_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.46, 0.74, 1.0, 0.96,
+        )));
+        stage_label.setAlignment(NSTextAlignment::Left);
+        stage_label.setFrame(CGRect::new(
+            CGPoint::new(94.0, 99.0),
+            CGSize::new(330.0, 16.0),
+        ));
+        stage_label.setHidden(!show_stage);
+        vfx.addSubview(&stage_label);
+
+        // Animated progress bar (flowing pulse when indeterminate, smooth interpolation when determinate)
         let progress_bar = NSProgressIndicator::initWithFrame(
             NSProgressIndicator::alloc(mtm),
-            CGRect::new(CGPoint::new(94.0, 78.0), CGSize::new(304.0, 18.0)),
+            CGRect::new(CGPoint::new(94.0, 74.0), CGSize::new(330.0, 18.0)),
         );
         progress_bar.setStyle(NSProgressIndicatorStyle::Bar);
         progress_bar.setMinValue(0.0);
         progress_bar.setMaxValue(100.0);
         progress_bar.setIndeterminate(true);
-        unsafe { progress_bar.startAnimation(None) };
-        content.addSubview(&progress_bar);
+        unsafe {
+            progress_bar.setUsesThreadedAnimation(true);
+            progress_bar.startAnimation(None);
+        }
+        vfx.addSubview(&progress_bar);
 
         // Live monospaced detail line
-        let detail_init = if total_bytes > 0 {
-            format!("正在连接 GitHub Releases…（共 {}）", format_file_size(total_bytes))
-        } else {
-            "正在连接 GitHub Releases…".to_string()
-        };
-        let detail_label = NSTextField::labelWithString(&NSString::from_str(&detail_init), mtm);
+        let detail_label = NSTextField::labelWithString(&NSString::from_str(detail_text), mtm);
         let detail_font = NSFont::monospacedDigitSystemFontOfSize_weight(11.5, unsafe {
             objc2_app_kit::NSFontWeightRegular
         });
         detail_label.setFont(Some(&detail_font));
-        detail_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.70, 0.96)));
+        detail_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.72, 0.96)));
         detail_label.setAlignment(NSTextAlignment::Left);
         detail_label.setFrame(CGRect::new(
-            CGPoint::new(94.0, 52.0),
-            CGSize::new(304.0, 18.0),
+            CGPoint::new(94.0, 48.0),
+            CGSize::new(330.0, 18.0),
         ));
-        content.addSubview(&detail_label);
+        vfx.addSubview(&detail_label);
 
-        // Cancel button (target wired right after init)
-        let cancel_button = unsafe {
+        // Cancel / OK action button
+        let action_button = unsafe {
             let title = NSString::from_str("取消");
             let btn = NSButton::buttonWithTitle_target_action(&title, None, None, mtm);
             btn.setBezelStyle(NSBezelStyle::Push);
             btn.setControlSize(NSControlSize::Regular);
             btn.setFrame(CGRect::new(
-                CGPoint::new(318.0, 14.0),
-                CGSize::new(80.0, 28.0),
+                CGPoint::new(342.0, 14.0),
+                CGSize::new(82.0, 28.0),
             ));
             btn
         };
-        content.addSubview(&cancel_button);
+        vfx.addSubview(&action_button);
+
+        // Smooth fade-in entrance animation
+        window.setAlphaValue(0.0);
 
         let this = mtm.alloc::<Self>().set_ivars(ProgressControllerIvars {
             window,
+            spinner,
+            status_badge,
             title_label,
+            stage_label,
             detail_label,
             progress_bar,
-            cancel_button,
+            action_button,
             active_session: RefCell::new(None),
+            manifest_task: RefCell::new(None),
             cancelled: Arc::new(AtomicBool::new(false)),
         });
         let ctrl: Retained<Self> = unsafe { msg_send![super(this), init] };
 
         let target: &AnyObject = &ctrl;
         unsafe {
-            ctrl.ivars().cancel_button.setTarget(Some(target));
+            ctrl.ivars().action_button.setTarget(Some(target));
             ctrl.ivars()
-                .cancel_button
-                .setAction(Some(objc2::sel!(veloCancelUpdate:)));
+                .action_button
+                .setAction(Some(objc2::sel!(veloActionButton:)));
         }
 
         ctrl.ivars().window.makeKeyAndOrderFront(None);
+        animate_window_alpha(&ctrl.ivars().window, 1.0, 0.18, None);
         ctrl
     }
 
@@ -535,6 +686,10 @@ impl VeloUpdateProgressController {
         let _ = self.ivars().active_session.borrow_mut().take();
     }
 
+    fn set_manifest_task(&self, task: Retained<NSURLSessionDataTask>) {
+        *self.ivars().manifest_task.borrow_mut() = Some(task);
+    }
+
     fn cancelled_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.ivars().cancelled)
     }
@@ -543,7 +698,7 @@ impl VeloUpdateProgressController {
         self.ivars().window.makeKeyAndOrderFront(None);
     }
 
-    fn update_download_progress(&self, received: u64, total: u64) {
+    fn update_download_progress(&self, received: u64, total: u64, bytes_per_sec: f64) {
         let bar = &self.ivars().progress_bar;
         if total > 0 {
             if bar.isIndeterminate() {
@@ -551,9 +706,20 @@ impl VeloUpdateProgressController {
                 bar.setIndeterminate(false);
             }
             let pct = ((received as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
-            bar.setDoubleValue(pct);
+            let bar_ref = bar.retain();
+            let anim = RcBlock::new(move |ctx: NonNull<NSAnimationContext>| {
+                unsafe { ctx.as_ref() }.setDuration(0.14);
+                bar_ref.animator().setDoubleValue(pct);
+            });
+            NSAnimationContext::runAnimationGroup(&anim);
+
+            let speed_str = if bytes_per_sec >= 1024.0 {
+                format!("  ·  {}/s", format_file_size(bytes_per_sec.round() as u64))
+            } else {
+                String::new()
+            };
             let detail = format!(
-                "{} / {}  ({:.0}%)",
+                "{} / {}  ·  {:.0}%{speed_str}",
                 format_file_size(received),
                 format_file_size(total),
                 pct
@@ -569,30 +735,162 @@ impl VeloUpdateProgressController {
         }
     }
 
-    fn set_phase_indeterminate(&self, title: &str, detail: &str, cancel_enabled: bool) {
+    fn set_phase_verifying(&self) {
+        self.clear_session();
         self.ivars()
             .title_label
-            .setStringValue(&NSString::from_str(title));
+            .setStringValue(&NSString::from_str("正在校验签名并准备安装…"));
+        self.ivars().stage_label.setHidden(false);
+        self.ivars()
+            .stage_label
+            .setStringValue(&NSString::from_str("✓ 下载更新   ›   ● 校验签名   ›   重启安装"));
         self.ivars()
             .detail_label
-            .setStringValue(&NSString::from_str(detail));
+            .setStringValue(&NSString::from_str(
+                "正在校验 Ed25519 数字签名、SHA-256 与应用完整性…",
+            ));
         let bar = &self.ivars().progress_bar;
         bar.setIndeterminate(true);
         unsafe { bar.startAnimation(None) };
-        self.ivars().cancel_button.setEnabled(cancel_enabled);
+        self.ivars().action_button.setEnabled(false);
     }
 
-    fn close(&self) {
+    fn set_phase_ready_to_restart(&self) {
+        unsafe { self.ivars().spinner.stopAnimation(None) };
+        self.show_green_checkmark();
+        self.ivars()
+            .title_label
+            .setStringValue(&NSString::from_str("更新准备就绪，即将重启 Velo…"));
+        self.ivars().stage_label.setHidden(false);
+        self.ivars()
+            .stage_label
+            .setStringValue(&NSString::from_str("✓ 下载更新   ›   ✓ 校验签名   ›   ● 重启安装"));
+        self.ivars()
+            .detail_label
+            .setStringValue(&NSString::from_str("正在原子替换应用并恢复浏览窗口…"));
+        let bar = &self.ivars().progress_bar;
+        unsafe { bar.stopAnimation(None) };
+        bar.setIndeterminate(false);
+        bar.setDoubleValue(100.0);
+        self.ivars().action_button.setEnabled(false);
+    }
+
+    fn show_up_to_date(&self, version: &str, build: u32) {
+        let _ = self.ivars().manifest_task.borrow_mut().take();
+        unsafe {
+            self.ivars().spinner.stopAnimation(None);
+            self.ivars().progress_bar.stopAnimation(None);
+        }
+        self.show_green_checkmark();
+        self.ivars()
+            .progress_bar
+            .setIndeterminate(false);
+        self.ivars().progress_bar.setDoubleValue(100.0);
+        self.ivars()
+            .title_label
+            .setStringValue(&NSString::from_str("当前已是最新版本"));
+        self.ivars().stage_label.setHidden(false);
+        self.ivars()
+            .stage_label
+            .setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.35, 0.86, 0.52, 0.96,
+            )));
+        self.ivars()
+            .stage_label
+            .setStringValue(&NSString::from_str("✓ 已完成 Ed25519 签名清单校验"));
+        self.ivars()
+            .detail_label
+            .setStringValue(&NSString::from_str(&format!(
+                "Velo v{version} (Build {build}) 已经是最新版本。"
+            )));
+        self.ivars()
+            .action_button
+            .setTitle(&NSString::from_str("好"));
+        self.ivars().action_button.setEnabled(true);
+        self.ivars()
+            .action_button
+            .setKeyEquivalent(&NSString::from_str("\r"));
+    }
+
+    fn show_green_checkmark(&self) {
+        let sym = NSString::from_str("checkmark.circle.fill");
+        if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)
+            .and_then(|img| {
+                let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+                    16.0,
+                    unsafe { objc2_app_kit::NSFontWeightSemibold },
+                );
+                img.imageWithSymbolConfiguration(&cfg)
+            })
+        {
+            self.ivars().status_badge.setImage(Some(&img));
+            self.ivars()
+                .status_badge
+                .setContentTintColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.26, 0.84, 0.46, 1.0,
+                )));
+            self.ivars().status_badge.setAlphaValue(0.0);
+            self.ivars().status_badge.setHidden(false);
+            let badge_ref = self.ivars().status_badge.retain();
+            let anim = RcBlock::new(move |ctx: NonNull<NSAnimationContext>| {
+                unsafe { ctx.as_ref() }.setDuration(0.22);
+                badge_ref.animator().setAlphaValue(1.0);
+            });
+            NSAnimationContext::runAnimationGroup(&anim);
+        }
+    }
+
+    fn close_immediate(&self) {
         self.clear_session();
-        unsafe { self.ivars().progress_bar.stopAnimation(None) };
+        let _ = self.ivars().manifest_task.borrow_mut().take();
+        unsafe {
+            self.ivars().spinner.stopAnimation(None);
+            self.ivars().progress_bar.stopAnimation(None);
+        }
         self.ivars().window.orderOut(None);
+    }
+
+    fn close_animated(&self) {
+        self.clear_session();
+        let _ = self.ivars().manifest_task.borrow_mut().take();
+        unsafe {
+            self.ivars().spinner.stopAnimation(None);
+            self.ivars().progress_bar.stopAnimation(None);
+        }
+        let win = self.ivars().window.retain();
+        let on_done = RcBlock::new(move || {
+            win.orderOut(None);
+        });
+        animate_window_alpha(&self.ivars().window, 0.0, 0.16, Some(on_done));
     }
 }
 
-fn close_progress_window() {
+fn animate_window_alpha(
+    window: &NSWindow,
+    target_alpha: f64,
+    duration: f64,
+    completion: Option<RcBlock<dyn Fn()>>,
+) {
+    let win_ref = window.retain();
+    let changes = RcBlock::new(move |ctx: NonNull<NSAnimationContext>| {
+        unsafe { ctx.as_ref() }.setDuration(duration);
+        win_ref.animator().setAlphaValue(target_alpha);
+    });
+    if let Some(done) = completion {
+        NSAnimationContext::runAnimationGroup_completionHandler(&changes, Some(&done));
+    } else {
+        NSAnimationContext::runAnimationGroup(&changes);
+    }
+}
+
+fn close_progress_window(animated: bool) {
     ACTIVE_PROGRESS.with(|cell| {
         if let Some(ctrl) = cell.borrow_mut().take() {
-            ctrl.close();
+            if animated {
+                ctrl.close_animated();
+            } else {
+                ctrl.close_immediate();
+            }
         }
     });
 }
@@ -605,6 +903,7 @@ struct DownloadSharedState {
     expected_total: u64,
     buffer: Vec<u8>,
     http_error: Option<String>,
+    started_at: Instant,
     last_ui_update: Instant,
     cancelled: Arc<AtomicBool>,
     manifest: Option<UpdateManifest>,
@@ -653,7 +952,7 @@ define_class!(
 
             if cancelled || error.is_some_and(|e| e.code() == NSURL_ERROR_CANCELLED) {
                 DispatchQueue::main().exec_async(|| {
-                    close_progress_window();
+                    close_progress_window(true);
                     UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                     if let Some(mtm) = MainThreadMarker::new() {
@@ -680,16 +979,11 @@ define_class!(
                 return;
             };
 
-            // Transition progress UI to verification & staging phase
+            // Transition progress UI smoothly to verification & staging phase
             DispatchQueue::main().exec_async(|| {
                 ACTIVE_PROGRESS.with(|cell| {
                     if let Some(ref ctrl) = *cell.borrow() {
-                        ctrl.clear_session();
-                        ctrl.set_phase_indeterminate(
-                            "正在校验签名并准备安装…",
-                            "正在校验 Ed25519 数字签名、SHA-256 与应用完整性…",
-                            false,
-                        );
+                        ctrl.set_phase_verifying();
                     }
                 });
             });
@@ -706,7 +1000,7 @@ define_class!(
 
                     match staged {
                         Err(err) => {
-                            close_progress_window();
+                            close_progress_window(false);
                             UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                             show_error_with_releases_button("自动更新失败", &err, mtm);
@@ -715,28 +1009,40 @@ define_class!(
                         Ok(plan) => {
                             ACTIVE_PROGRESS.with(|cell| {
                                 if let Some(ref ctrl) = *cell.borrow() {
-                                    ctrl.set_phase_indeterminate(
-                                        "更新准备就绪，即将重启 Velo…",
-                                        "正在替换应用并恢复浏览窗口…",
-                                        false,
-                                    );
+                                    ctrl.set_phase_ready_to_restart();
                                 }
                             });
-                            match spawn_atomic_swap_helper(&plan, &open_files) {
-                                Ok(()) => {
-                                    close_progress_window();
-                                    UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
-                                    NSApplication::sharedApplication(mtm).terminate(None);
-                                }
-                                Err(err) => {
-                                    cleanup_staged_plan(&plan);
-                                    close_progress_window();
-                                    UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
-                                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                                    show_error_with_releases_button("启动更新器失败", &err, mtm);
-                                    terminate_if_no_visible_windows(mtm);
-                                }
-                            }
+                            // Brief 350ms visual confirmation of green checkmark before atomic relaunch
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(350));
+                                DispatchQueue::main().exec_async(move || {
+                                    let Some(mtm) = MainThreadMarker::new() else {
+                                        cleanup_staged_plan(&plan);
+                                        UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+                                        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                                        return;
+                                    };
+                                    match spawn_atomic_swap_helper(&plan, &open_files) {
+                                        Ok(()) => {
+                                            close_progress_window(false);
+                                            UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+                                            NSApplication::sharedApplication(mtm).terminate(None);
+                                        }
+                                        Err(err) => {
+                                            cleanup_staged_plan(&plan);
+                                            close_progress_window(false);
+                                            UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+                                            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                                            show_error_with_releases_button(
+                                                "启动更新器失败",
+                                                &err,
+                                                mtm,
+                                            );
+                                            terminate_if_no_visible_windows(mtm);
+                                        }
+                                    }
+                                });
+                            });
                         }
                     }
                 });
@@ -807,21 +1113,21 @@ define_class!(
                 let received = st.buffer.len() as u64;
                 let total = st.expected_total;
                 let now = Instant::now();
-                if received >= total
-                    || now.duration_since(st.last_ui_update).as_millis() >= 40
-                {
+                let elapsed = now.duration_since(st.started_at).as_secs_f64().max(0.05);
+                let speed = received as f64 / elapsed;
+                if received >= total || now.duration_since(st.last_ui_update).as_millis() >= 50 {
                     st.last_ui_update = now;
-                    Some((received, total))
+                    Some((received, total, speed))
                 } else {
                     None
                 }
             };
 
-            if let Some((received, total)) = progress_update {
+            if let Some((received, total, speed)) = progress_update {
                 DispatchQueue::main().exec_async(move || {
                     ACTIVE_PROGRESS.with(|cell| {
                         if let Some(ref ctrl) = *cell.borrow() {
-                            ctrl.update_download_progress(received, total);
+                            ctrl.update_download_progress(received, total, speed);
                         }
                     });
                 });
@@ -839,7 +1145,7 @@ impl VeloDownloadDelegate {
 
 fn finish_download_with_error(err: String) {
     DispatchQueue::main().exec_async(move || {
-        close_progress_window();
+        close_progress_window(false);
         UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
         if let Some(mtm) = MainThreadMarker::new() {
@@ -863,16 +1169,18 @@ fn download_and_apply_update(
     };
 
     UPDATE_DOWNLOADING.store(true, Ordering::SeqCst);
-    let ctrl = VeloUpdateProgressController::new(&manifest.version, manifest.size, mtm);
+    let ctrl = VeloUpdateProgressController::new_downloading(&manifest.version, manifest.size, mtm);
     let cancelled = ctrl.cancelled_flag();
 
     let expected_total = manifest.size;
     let initial_cap = (expected_total as usize).min(MAX_UPDATE_ARCHIVE_BYTES);
+    let now = Instant::now();
     let shared = Arc::new(Mutex::new(DownloadSharedState {
         expected_total,
         buffer: Vec::with_capacity(initial_cap),
         http_error: None,
-        last_ui_update: Instant::now() - std::time::Duration::from_secs(1),
+        started_at: now,
+        last_ui_update: now - std::time::Duration::from_secs(1),
         cancelled,
         manifest: Some(manifest),
         target_app,
@@ -901,7 +1209,7 @@ fn download_and_apply_update(
 
     ACTIVE_PROGRESS.with(|cell| {
         if let Some(old) = cell.borrow_mut().replace(ctrl) {
-            old.close();
+            old.close_immediate();
         }
     });
 
@@ -962,7 +1270,6 @@ fn stage_verified_update(
     manifest: &UpdateManifest,
     target_app: &Path,
 ) -> Result<StagedUpdatePlan, String> {
-    // Defense-in-depth: re-verify manifest signature & downloaded zip digest before touching disk
     verify_manifest_with_pubkey(manifest, UPDATE_PUBLIC_KEY_HEX, current_release_arch())?;
     verify_archive_bytes(zip_bytes, manifest)?;
 
@@ -981,7 +1288,6 @@ fn stage_verified_update(
         return Err(format!("写入临时更新包失败：{e}"));
     }
 
-    // Extract with macOS `ditto` (preserves symlinks/signatures and never adds com.apple.quarantine)
     let ditto_out = Command::new("/usr/bin/ditto")
         .arg("-x")
         .arg("-k")
@@ -1004,7 +1310,6 @@ fn stage_verified_update(
         return Err("更新包内未找到有效的 Velo.app 可执行文件".to_string());
     }
 
-    // Validate bundle identifier & version via native NSBundle
     let ns_path = NSString::from_str(&unpacked_app.to_string_lossy());
     let Some(new_bundle) = NSBundle::bundleWithPath(&ns_path) else {
         let _ = fs::remove_dir_all(&temp_dir);
@@ -1028,7 +1333,6 @@ fn stage_verified_update(
         ));
     }
 
-    // Verify macOS code signature integrity of the unpacked app
     let cs_out = Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict"])
         .arg(&unpacked_app)
@@ -1043,8 +1347,6 @@ fn stage_verified_update(
         return Err(format!("新版应用签名完整性校验失败：{}", stderr.trim()));
     }
 
-    // Stage into a hidden sibling inside target_app.parent() BEFORE terminating Velo,
-    // ensuring we have real write permission & disk space and making the post-exit swap atomic.
     let staged_sibling_app = parent_dir.join(format!(".Velo.app.update-{pid}-{ts}"));
     let _ = fs::remove_dir_all(&staged_sibling_app);
     let stage_out = Command::new("/usr/bin/ditto")
@@ -1132,16 +1434,17 @@ fi
         .map_err(|e| format!("无法拉起原子替换进程：{e}"))
 }
 
-/// Performs an async HTTP GET via native macOS `NSURLSession` for the tiny `latest.json` manifest.
+/// Performs an async HTTP GET via native macOS `NSURLSession` for the tiny `latest.json` manifest
+/// and returns the active task so the user can cancel mid-check.
 fn fetch_manifest_bytes(
     url_str: &str,
     timeout_secs: f64,
     on_complete: impl FnOnce(Result<Vec<u8>, String>) + 'static,
-) {
+) -> Option<Retained<NSURLSessionDataTask>> {
     let ns_url_str = NSString::from_str(url_str);
     let Some(url) = NSURL::URLWithString(&ns_url_str) else {
         on_complete(Err("无效的更新地址".to_string()));
-        return;
+        return None;
     };
 
     let request = NSURLRequest::requestWithURL_cachePolicy_timeoutInterval(
@@ -1187,6 +1490,7 @@ fn fetch_manifest_bytes(
     let session = NSURLSession::sharedSession();
     let task = unsafe { session.dataTaskWithRequest_completionHandler(&request, &block) };
     task.resume();
+    Some(task)
 }
 
 fn show_info_alert(title: &str, body: &str, mtm: MainThreadMarker) {
