@@ -1,20 +1,33 @@
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use block2::RcBlock;
+use block2::{DynBlock, RcBlock};
 use dispatch2::DispatchQueue;
-use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
+    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType,
+    NSBezelStyle, NSButton, NSColor, NSControlSize, NSFont, NSImageScaling, NSImageView,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTextAlignment, NSTextField,
+    NSWindow, NSWindowStyleMask,
 };
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSBundle, NSData, NSError, NSHTTPURLResponse, NSString, NSURL, NSURLRequest,
-    NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSUserDefaults,
+    NSBundle, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL,
+    NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
+    NSURLSessionConfiguration, NSURLSessionDataDelegate, NSURLSessionDataTask,
+    NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
+    NSURLSessionTaskDelegate, NSUserDefaults,
 };
 
+use crate::core::formats::format_file_size;
 use crate::core::updater::{
     EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, InstallOrigin, LATEST_MANIFEST_URL,
     MAX_UPDATE_ARCHIVE_BYTES, RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome,
@@ -27,9 +40,15 @@ const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
 const PREF_LAST_UPDATE_CHECK_TS: &str = "lastUpdateCheckTimestamp";
 const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
 const STALE_STAGE_MAX_AGE_SECS: u64 = 3600;
+const NSURL_ERROR_CANCELLED: isize = -999;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static UPDATE_DOWNLOADING: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static ACTIVE_PROGRESS: RefCell<Option<Retained<VeloUpdateProgressController>>> =
+        const { RefCell::new(None) };
+}
 
 /// Returns `true` while an update archive is actively downloading or staging so closing
 /// the last viewer window will not abort an in-flight user-approved update.
@@ -113,18 +132,29 @@ pub fn maybe_schedule_daily_auto_check(get_open_files: impl Fn() -> Vec<PathBuf>
 
 /// Starts an asynchronous update check via native `NSURLSession`.
 /// When `interactive` is `true` (manual menu action), shows up-to-date and error dialogs.
-/// When `interactive` is `false` (opt-in weekly auto-check), only prompts when a verified update exists.
+/// When `interactive` is `false` (opt-in daily auto-check), only prompts when a verified update exists.
 pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
     if UPDATE_IN_PROGRESS
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         if interactive && let Some(mtm) = MainThreadMarker::new() {
-            show_info_alert(
-                "正在检查或下载更新",
-                "已有更新任务正在进行中，请稍候片刻。",
-                mtm,
-            );
+            // If a download progress window is already visible, bring it to front cleanly.
+            let brought_progress = ACTIVE_PROGRESS.with(|cell| {
+                if let Some(ref ctrl) = *cell.borrow() {
+                    ctrl.bring_to_front();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !brought_progress {
+                show_info_alert(
+                    "正在检查或下载更新",
+                    "已有更新任务正在进行中，请稍候片刻。",
+                    mtm,
+                );
+            }
         }
         return;
     }
@@ -132,7 +162,8 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
     let (current_version, current_build, bundle_path) = current_bundle_info();
     let cleanup_target = bundle_path.clone();
     std::thread::spawn(move || cleanup_stale_staged_updates(&cleanup_target));
-    fetch_url_bytes(LATEST_MANIFEST_URL, 12.0, move |result| {
+
+    fetch_manifest_bytes(LATEST_MANIFEST_URL, 12.0, move |result| {
         DispatchQueue::main().exec_async(move || {
             let Some(mtm) = MainThreadMarker::new() else {
                 UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -229,7 +260,7 @@ fn prompt_for_update(
 
             let resp = alert.runModal();
             if resp == NSAlertFirstButtonReturn {
-                download_and_apply_update(manifest, bundle_path, open_files);
+                download_and_apply_update(manifest, bundle_path, open_files, mtm);
             } else {
                 UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                 if resp == NSAlertSecondButtonReturn {
@@ -256,7 +287,7 @@ fn prompt_for_update(
                     mtm,
                 );
             } else if resp == NSAlertSecondButtonReturn {
-                download_and_apply_update(manifest, bundle_path, open_files);
+                download_and_apply_update(manifest, bundle_path, open_files, mtm);
             } else {
                 UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
             }
@@ -291,50 +322,559 @@ fn prompt_for_update(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Native macOS Progress Window (`VeloUpdateProgressController`)
+// ---------------------------------------------------------------------------
+
+struct ProgressControllerIvars {
+    window: Retained<NSWindow>,
+    title_label: Retained<NSTextField>,
+    detail_label: Retained<NSTextField>,
+    progress_bar: Retained<NSProgressIndicator>,
+    cancel_button: Retained<NSButton>,
+    active_session: RefCell<Option<Retained<NSURLSession>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ProgressControllerIvars]
+    struct VeloUpdateProgressController;
+
+    unsafe impl NSObjectProtocol for VeloUpdateProgressController {}
+
+    impl VeloUpdateProgressController {
+        #[unsafe(method(veloCancelUpdate:))]
+        fn act_cancel_update(&self, _sender: Option<&AnyObject>) {
+            self.ivars().cancelled.store(true, Ordering::SeqCst);
+            if let Some(session) = self.ivars().active_session.borrow_mut().take() {
+                session.invalidateAndCancel();
+            }
+            close_progress_window();
+            UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+            if let Some(mtm) = MainThreadMarker::new() {
+                terminate_if_no_visible_windows(mtm);
+            }
+        }
+    }
+);
+
+impl VeloUpdateProgressController {
+    fn new(version: &str, total_bytes: u64, mtm: MainThreadMarker) -> Retained<Self> {
+        let win_w = 420.0;
+        let win_h = 152.0;
+        let rect = if let Some(screen) = NSScreen::mainScreen(mtm) {
+            let vf = screen.visibleFrame();
+            CGRect::new(
+                CGPoint::new(
+                    vf.origin.x + (vf.size.width - win_w) * 0.5,
+                    vf.origin.y + (vf.size.height - win_h) * 0.55,
+                ),
+                CGSize::new(win_w, win_h),
+            )
+        } else {
+            CGRect::new(CGPoint::new(300.0, 300.0), CGSize::new(win_w, win_h))
+        };
+
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect,
+                NSWindowStyleMask::Titled,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        window.setTitle(&NSString::from_str("正在更新 Velo"));
+        window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.11, 0.115, 0.13, 1.0,
+        )));
+        if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
+            window.setAppearance(Some(&dark));
+        }
+        unsafe { window.setReleasedWhenClosed(false) };
+
+        let content = window
+            .contentView()
+            .expect("progress window must have contentView");
+
+        // Left app icon
+        if let Some(icon_img) = NSApplication::sharedApplication(mtm).applicationIconImage() {
+            let icon_view = NSImageView::imageViewWithImage(&icon_img, mtm);
+            icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            icon_view.setFrame(CGRect::new(
+                CGPoint::new(22.0, 68.0),
+                CGSize::new(56.0, 56.0),
+            ));
+            content.addSubview(&icon_view);
+        }
+
+        // Heading
+        let title_label = NSTextField::labelWithString(
+            &NSString::from_str(&format!("正在下载 Velo v{version}…")),
+            mtm,
+        );
+        let title_font = NSFont::systemFontOfSize_weight(14.0, unsafe {
+            objc2_app_kit::NSFontWeightSemibold
+        });
+        title_label.setFont(Some(&title_font));
+        title_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.96, 0.99)));
+        title_label.setAlignment(NSTextAlignment::Left);
+        title_label.setFrame(CGRect::new(
+            CGPoint::new(94.0, 106.0),
+            CGSize::new(304.0, 22.0),
+        ));
+        content.addSubview(&title_label);
+
+        // Progress bar
+        let progress_bar = NSProgressIndicator::initWithFrame(
+            NSProgressIndicator::alloc(mtm),
+            CGRect::new(CGPoint::new(94.0, 78.0), CGSize::new(304.0, 18.0)),
+        );
+        progress_bar.setStyle(NSProgressIndicatorStyle::Bar);
+        progress_bar.setMinValue(0.0);
+        progress_bar.setMaxValue(100.0);
+        progress_bar.setIndeterminate(true);
+        unsafe { progress_bar.startAnimation(None) };
+        content.addSubview(&progress_bar);
+
+        // Live monospaced detail line
+        let detail_init = if total_bytes > 0 {
+            format!("正在连接 GitHub Releases…（共 {}）", format_file_size(total_bytes))
+        } else {
+            "正在连接 GitHub Releases…".to_string()
+        };
+        let detail_label = NSTextField::labelWithString(&NSString::from_str(&detail_init), mtm);
+        let detail_font = NSFont::monospacedDigitSystemFontOfSize_weight(11.5, unsafe {
+            objc2_app_kit::NSFontWeightRegular
+        });
+        detail_label.setFont(Some(&detail_font));
+        detail_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.70, 0.96)));
+        detail_label.setAlignment(NSTextAlignment::Left);
+        detail_label.setFrame(CGRect::new(
+            CGPoint::new(94.0, 52.0),
+            CGSize::new(304.0, 18.0),
+        ));
+        content.addSubview(&detail_label);
+
+        // Cancel button (target wired right after init)
+        let cancel_button = unsafe {
+            let title = NSString::from_str("取消");
+            let btn = NSButton::buttonWithTitle_target_action(&title, None, None, mtm);
+            btn.setBezelStyle(NSBezelStyle::Push);
+            btn.setControlSize(NSControlSize::Regular);
+            btn.setFrame(CGRect::new(
+                CGPoint::new(318.0, 14.0),
+                CGSize::new(80.0, 28.0),
+            ));
+            btn
+        };
+        content.addSubview(&cancel_button);
+
+        let this = mtm.alloc::<Self>().set_ivars(ProgressControllerIvars {
+            window,
+            title_label,
+            detail_label,
+            progress_bar,
+            cancel_button,
+            active_session: RefCell::new(None),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let ctrl: Retained<Self> = unsafe { msg_send![super(this), init] };
+
+        let target: &AnyObject = &ctrl;
+        unsafe {
+            ctrl.ivars().cancel_button.setTarget(Some(target));
+            ctrl.ivars()
+                .cancel_button
+                .setAction(Some(objc2::sel!(veloCancelUpdate:)));
+        }
+
+        ctrl.ivars().window.makeKeyAndOrderFront(None);
+        ctrl
+    }
+
+    fn set_session(&self, session: Retained<NSURLSession>) {
+        *self.ivars().active_session.borrow_mut() = Some(session);
+    }
+
+    fn clear_session(&self) {
+        let _ = self.ivars().active_session.borrow_mut().take();
+    }
+
+    fn cancelled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ivars().cancelled)
+    }
+
+    fn bring_to_front(&self) {
+        self.ivars().window.makeKeyAndOrderFront(None);
+    }
+
+    fn update_download_progress(&self, received: u64, total: u64) {
+        let bar = &self.ivars().progress_bar;
+        if total > 0 {
+            if bar.isIndeterminate() {
+                unsafe { bar.stopAnimation(None) };
+                bar.setIndeterminate(false);
+            }
+            let pct = ((received as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+            bar.setDoubleValue(pct);
+            let detail = format!(
+                "{} / {}  ({:.0}%)",
+                format_file_size(received),
+                format_file_size(total),
+                pct
+            );
+            self.ivars()
+                .detail_label
+                .setStringValue(&NSString::from_str(&detail));
+        } else {
+            let detail = format!("已下载 {}…", format_file_size(received));
+            self.ivars()
+                .detail_label
+                .setStringValue(&NSString::from_str(&detail));
+        }
+    }
+
+    fn set_phase_indeterminate(&self, title: &str, detail: &str, cancel_enabled: bool) {
+        self.ivars()
+            .title_label
+            .setStringValue(&NSString::from_str(title));
+        self.ivars()
+            .detail_label
+            .setStringValue(&NSString::from_str(detail));
+        let bar = &self.ivars().progress_bar;
+        bar.setIndeterminate(true);
+        unsafe { bar.startAnimation(None) };
+        self.ivars().cancel_button.setEnabled(cancel_enabled);
+    }
+
+    fn close(&self) {
+        self.clear_session();
+        unsafe { self.ivars().progress_bar.stopAnimation(None) };
+        self.ivars().window.orderOut(None);
+    }
+}
+
+fn close_progress_window() {
+    ACTIVE_PROGRESS.with(|cell| {
+        if let Some(ctrl) = cell.borrow_mut().take() {
+            ctrl.close();
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Download Delegate (`NSURLSessionDataDelegate`)
+// ---------------------------------------------------------------------------
+
+struct DownloadSharedState {
+    expected_total: u64,
+    buffer: Vec<u8>,
+    http_error: Option<String>,
+    last_ui_update: Instant,
+    cancelled: Arc<AtomicBool>,
+    manifest: Option<UpdateManifest>,
+    target_app: PathBuf,
+    open_files: Vec<PathBuf>,
+}
+
+struct DownloadDelegateIvars {
+    state: Arc<Mutex<DownloadSharedState>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[ivars = DownloadDelegateIvars]
+    struct VeloDownloadDelegate;
+
+    unsafe impl NSObjectProtocol for VeloDownloadDelegate {}
+    unsafe impl NSURLSessionDelegate for VeloDownloadDelegate {}
+
+    unsafe impl NSURLSessionTaskDelegate for VeloDownloadDelegate {
+        #[unsafe(method(URLSession:task:didCompleteWithError:))]
+        fn session_task_did_complete(
+            &self,
+            session: &NSURLSession,
+            _task: &NSURLSessionTask,
+            error: Option<&NSError>,
+        ) {
+            // Always invalidate the ephemeral session so Foundation releases its delegate cleanly.
+            session.finishTasksAndInvalidate();
+
+            let (cancelled, http_err, bytes, manifest_opt, target_app, open_files) = {
+                let mut st = self.ivars().state.lock().unwrap();
+                let cancelled = st.cancelled.load(Ordering::SeqCst);
+                let http_err = st.http_error.take();
+                let bytes = std::mem::take(&mut st.buffer);
+                let manifest = st.manifest.take();
+                (
+                    cancelled,
+                    http_err,
+                    bytes,
+                    manifest,
+                    st.target_app.clone(),
+                    st.open_files.clone(),
+                )
+            };
+
+            if cancelled || error.is_some_and(|e| e.code() == NSURL_ERROR_CANCELLED) {
+                DispatchQueue::main().exec_async(|| {
+                    close_progress_window();
+                    UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        terminate_if_no_visible_windows(mtm);
+                    }
+                });
+                return;
+            }
+
+            if let Some(err_msg) = http_err {
+                finish_download_with_error(format!("下载更新包失败：{err_msg}"));
+                return;
+            }
+            if let Some(err) = error {
+                finish_download_with_error(format!(
+                    "下载更新包失败：{}",
+                    err.localizedDescription()
+                ));
+                return;
+            }
+
+            let Some(manifest) = manifest_opt else {
+                finish_download_with_error("内部状态异常：缺少更新清单".to_string());
+                return;
+            };
+
+            // Transition progress UI to verification & staging phase
+            DispatchQueue::main().exec_async(|| {
+                ACTIVE_PROGRESS.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        ctrl.clear_session();
+                        ctrl.set_phase_indeterminate(
+                            "正在校验签名并准备安装…",
+                            "正在校验 Ed25519 数字签名、SHA-256 与应用完整性…",
+                            false,
+                        );
+                    }
+                });
+            });
+
+            // Verify & stage off the main thread
+            std::thread::spawn(move || {
+                let staged = stage_verified_update(&bytes, &manifest, &target_app);
+                DispatchQueue::main().exec_async(move || {
+                    let Some(mtm) = MainThreadMarker::new() else {
+                        UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+                        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                        return;
+                    };
+
+                    match staged {
+                        Err(err) => {
+                            close_progress_window();
+                            UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+                            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                            show_error_with_releases_button("自动更新失败", &err, mtm);
+                            terminate_if_no_visible_windows(mtm);
+                        }
+                        Ok(plan) => {
+                            ACTIVE_PROGRESS.with(|cell| {
+                                if let Some(ref ctrl) = *cell.borrow() {
+                                    ctrl.set_phase_indeterminate(
+                                        "更新准备就绪，即将重启 Velo…",
+                                        "正在替换应用并恢复浏览窗口…",
+                                        false,
+                                    );
+                                }
+                            });
+                            match spawn_atomic_swap_helper(&plan, &open_files) {
+                                Ok(()) => {
+                                    close_progress_window();
+                                    UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+                                    NSApplication::sharedApplication(mtm).terminate(None);
+                                }
+                                Err(err) => {
+                                    cleanup_staged_plan(&plan);
+                                    close_progress_window();
+                                    UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+                                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                                    show_error_with_releases_button("启动更新器失败", &err, mtm);
+                                    terminate_if_no_visible_windows(mtm);
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    unsafe impl NSURLSessionDataDelegate for VeloDownloadDelegate {
+        #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
+        fn session_data_task_did_receive_response(
+            &self,
+            _session: &NSURLSession,
+            _data_task: &NSURLSessionDataTask,
+            response: &NSURLResponse,
+            completion_handler: &DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
+        ) {
+            let mut allow = true;
+            {
+                let mut st = self.ivars().state.lock().unwrap();
+                if let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() {
+                    let status = http.statusCode();
+                    if status != 200 {
+                        st.http_error = Some(format!("HTTP 状态码 {status}"));
+                        allow = false;
+                    } else {
+                        let expected = response.expectedContentLength();
+                        if expected > MAX_UPDATE_ARCHIVE_BYTES as i64 {
+                            st.http_error = Some("更新包响应体积超过安全上限".to_string());
+                            allow = false;
+                        } else if expected > 0 && st.expected_total == 0 {
+                            st.expected_total = expected as u64;
+                        }
+                    }
+                } else {
+                    st.http_error = Some("未收到有效的 HTTP 响应".to_string());
+                    allow = false;
+                }
+            }
+
+            let disposition = if allow {
+                NSURLSessionResponseDisposition::Allow
+            } else {
+                NSURLSessionResponseDisposition::Cancel
+            };
+            completion_handler.call((disposition,));
+        }
+
+        #[unsafe(method(URLSession:dataTask:didReceiveData:))]
+        fn session_data_task_did_receive_data(
+            &self,
+            _session: &NSURLSession,
+            data_task: &NSURLSessionDataTask,
+            data: &NSData,
+        ) {
+            let progress_update = {
+                let mut st = self.ivars().state.lock().unwrap();
+                if st.cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
+                let incoming = data.len();
+                if st.buffer.len().saturating_add(incoming) > MAX_UPDATE_ARCHIVE_BYTES {
+                    st.http_error = Some("下载体积超过安全上限".to_string());
+                    data_task.cancel();
+                    return;
+                }
+                st.buffer.extend_from_slice(&data.to_vec());
+
+                let received = st.buffer.len() as u64;
+                let total = st.expected_total;
+                let now = Instant::now();
+                if received >= total
+                    || now.duration_since(st.last_ui_update).as_millis() >= 40
+                {
+                    st.last_ui_update = now;
+                    Some((received, total))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((received, total)) = progress_update {
+                DispatchQueue::main().exec_async(move || {
+                    ACTIVE_PROGRESS.with(|cell| {
+                        if let Some(ref ctrl) = *cell.borrow() {
+                            ctrl.update_download_progress(received, total);
+                        }
+                    });
+                });
+            }
+        }
+    }
+);
+
+impl VeloDownloadDelegate {
+    fn new(state: Arc<Mutex<DownloadSharedState>>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(DownloadDelegateIvars { state });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn finish_download_with_error(err: String) {
+    DispatchQueue::main().exec_async(move || {
+        close_progress_window();
+        UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+        if let Some(mtm) = MainThreadMarker::new() {
+            show_error_with_releases_button("自动更新失败", &err, mtm);
+            terminate_if_no_visible_windows(mtm);
+        }
+    });
+}
+
 fn download_and_apply_update(
     manifest: UpdateManifest,
     target_app: PathBuf,
     open_files: Vec<PathBuf>,
+    mtm: MainThreadMarker,
 ) {
+    let ns_url_str = NSString::from_str(&manifest.url);
+    let Some(url) = NSURL::URLWithString(&ns_url_str) else {
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+        show_error_with_releases_button("自动更新失败", "无效的更新包下载地址。", mtm);
+        return;
+    };
+
     UPDATE_DOWNLOADING.store(true, Ordering::SeqCst);
-    let url = manifest.url.clone();
-    fetch_url_bytes(&url, 60.0, move |result| {
-        let staged = match result {
-            Err(err) => Err(format!("下载更新包失败：{err}")),
-            Ok(zip_bytes) => stage_verified_update(&zip_bytes, &manifest, &target_app),
-        };
+    let ctrl = VeloUpdateProgressController::new(&manifest.version, manifest.size, mtm);
+    let cancelled = ctrl.cancelled_flag();
 
-        DispatchQueue::main().exec_async(move || {
-            let Some(mtm) = MainThreadMarker::new() else {
-                UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
-                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                return;
-            };
+    let expected_total = manifest.size;
+    let initial_cap = (expected_total as usize).min(MAX_UPDATE_ARCHIVE_BYTES);
+    let shared = Arc::new(Mutex::new(DownloadSharedState {
+        expected_total,
+        buffer: Vec::with_capacity(initial_cap),
+        http_error: None,
+        last_ui_update: Instant::now() - std::time::Duration::from_secs(1),
+        cancelled,
+        manifest: Some(manifest),
+        target_app,
+        open_files,
+    }));
 
-            match staged {
-                Err(err) => {
-                    UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
-                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                    show_error_with_releases_button("自动更新失败", &err, mtm);
-                    terminate_if_no_visible_windows(mtm);
-                }
-                Ok(plan) => match spawn_atomic_swap_helper(&plan, &open_files) {
-                    Ok(()) => {
-                        // Terminate cleanly so the detached helper performs the atomic APFS swap & relaunch.
-                        UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
-                        NSApplication::sharedApplication(mtm).terminate(None);
-                    }
-                    Err(err) => {
-                        cleanup_staged_plan(&plan);
-                        UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
-                        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                        show_error_with_releases_button("启动更新器失败", &err, mtm);
-                        terminate_if_no_visible_windows(mtm);
-                    }
-                },
-            }
-        });
+    let delegate = VeloDownloadDelegate::new(shared);
+    let cfg = NSURLSessionConfiguration::ephemeralSessionConfiguration();
+    let delegate_proto: &ProtocolObject<dyn NSURLSessionDelegate> =
+        ProtocolObject::from_ref(&*delegate);
+    let session = unsafe {
+        NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
+            &cfg,
+            Some(delegate_proto),
+            None,
+        )
+    };
+
+    let request = NSURLRequest::requestWithURL_cachePolicy_timeoutInterval(
+        &url,
+        NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData,
+        60.0,
+    );
+    let task = session.dataTaskWithRequest(&request);
+    ctrl.set_session(session);
+
+    ACTIVE_PROGRESS.with(|cell| {
+        if let Some(old) = cell.borrow_mut().replace(ctrl) {
+            old.close();
+        }
     });
+
+    task.resume();
 }
 
 fn terminate_if_no_visible_windows(mtm: MainThreadMarker) {
@@ -447,8 +987,8 @@ fn stage_verified_update(
         let _ = fs::remove_dir_all(&temp_dir);
         return Err(format!("新版 Bundle ID 不匹配：{bundle_id}"));
     }
-    let unpacked_ver = read_bundle_string(&new_bundle, "CFBundleShortVersionString")
-        .unwrap_or_default();
+    let unpacked_ver =
+        read_bundle_string(&new_bundle, "CFBundleShortVersionString").unwrap_or_default();
     if unpacked_ver.trim() != manifest.version.trim() {
         let _ = fs::remove_dir_all(&temp_dir);
         return Err(format!(
@@ -561,8 +1101,8 @@ fi
         .map_err(|e| format!("无法拉起原子替换进程：{e}"))
 }
 
-/// Performs an async HTTP GET via native macOS `NSURLSession` (respects system proxies & TLS).
-fn fetch_url_bytes(
+/// Performs an async HTTP GET via native macOS `NSURLSession` for the tiny `latest.json` manifest.
+fn fetch_manifest_bytes(
     url_str: &str,
     timeout_secs: f64,
     on_complete: impl FnOnce(Result<Vec<u8>, String>) + 'static,
@@ -579,7 +1119,7 @@ fn fetch_url_bytes(
         timeout_secs,
     );
 
-    let callback_cell = std::cell::RefCell::new(Some(on_complete));
+    let callback_cell = RefCell::new(Some(on_complete));
     let block = RcBlock::new(
         move |data_ptr: *mut NSData, resp_ptr: *mut NSURLResponse, err_ptr: *mut NSError| {
             let outcome = unsafe {
