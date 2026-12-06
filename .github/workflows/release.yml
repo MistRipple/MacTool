@@ -1,9 +1,8 @@
 name: Release Velo
 
+# Manual cloud fallback only: primary releases run locally via ./scripts/release.sh
+# to avoid consuming 10x private-repo macOS runner minutes on every pushed tag.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       version:

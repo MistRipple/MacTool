@@ -32,7 +32,7 @@ codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/velo"
 codesign "${SIGN_ARGS[@]}" "$APP_DIR"
 
 echo "==> Creating ZIP archive ($ZIP_NAME)..."
-rm -f "$ZIP_PATH"
+rm -f "$DIST_DIR"/Velo-v*.zip "$DIST_DIR"/Velo-v*.dmg "$SUMS_PATH"
 ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
 
 echo "==> Creating DMG installer ($DMG_NAME)..."

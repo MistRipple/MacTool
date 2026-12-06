@@ -70,7 +70,7 @@ When asked to package & release a new version (e.g. `0.1.1`):
    rm -rf /Applications/Velo.app && cp -R dist/Velo.app /Applications/
    ```
 
-> **CI Note**: `.github/workflows/release.yml` also builds & publishes releases on `macos-14` when a `v*` tag is pushed. If `HOMEBREW_TAP_TOKEN` is configured in repo secrets, CI syncs `MistRipple/homebrew-tap` automatically as well.
+> **CI Note**: `.github/workflows/release.yml` is intentionally `workflow_dispatch`-only (manual cloud fallback) so local `./scripts/release.sh` tag pushes do not consume 10x private-repo macOS Actions minutes or race with local uploads. If `HOMEBREW_TAP_TOKEN` is configured in repo secrets, manual CI runs can sync `MistRipple/velo-releases` and `MistRipple/homebrew-tap` as well.
 
 ## Critical Engineering & UX Invariants (Do Not Regress)
 

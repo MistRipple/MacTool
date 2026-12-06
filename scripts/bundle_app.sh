@@ -9,7 +9,10 @@ ICON_PATH="$ROOT_DIR/assets/AppIcon.icns"
 
 cd "$ROOT_DIR"
 
-echo "==> Building Velo (release)..."
+# Guarantee macOS 13 (Ventura)+ compatibility even when building on newer macOS SDKs
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+
+echo "==> Building Velo (release, MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET})..."
 cargo build --release
 
 if [[ ! -f "$ICON_PATH" ]]; then
