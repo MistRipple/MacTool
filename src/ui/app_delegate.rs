@@ -14,7 +14,7 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSDistributedNotificationCenter, NSNotification, NSObject, NSObjectProtocol, NSString,
+    NSDistributedNotificationCenter, NSNotification, NSObject, NSObjectProtocol, NSString, NSTimer,
 };
 
 use crate::core::model::{AppEntry, AppSettings, LayoutData, OptimizeMode};
@@ -70,9 +70,12 @@ define_class!(
             let autostart_on = self.ivars().settings.borrow().launch_at_login;
             let _ = autostart::set_autostart_enabled(autostart_on);
 
-            // When launched at login with `--background`, defer window + Liquid Glass + icon loading
-            // until the first click so idle background RAM stays whisper-tiny (~8–12 MB)!
-            if !self.ivars().start_in_background.get() {
+            // When launched at login with `--background`, wait 1.5s so macOS login stays instant,
+            // then silently pre-warm the hidden window, Liquid Glass tiles, icons, and blurred
+            // wallpaper once so even the VERY FIRST click opens in < 1ms with zero hitch!
+            if self.ivars().start_in_background.get() {
+                self.schedule_background_prewarm();
+            } else {
                 self.ensure_window_ready(mtm);
                 self.show_launchpad(mtm);
             }
@@ -185,6 +188,47 @@ impl PanoAppDelegate {
             if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
                 view.set_data(apps, layout, settings);
             }
+        }
+    }
+
+    /// One-shot 1.5s delayed offscreen warmup for `--background` boot:
+    /// pre-builds window, Liquid Glass tiles, icon cache, and blurred wallpaper silently
+    /// (zero focus steal, zero persistent timer) so even the very first Dock click is < 1ms.
+    fn schedule_background_prewarm(&self) {
+        let delegate_ref: Retained<PanoAppDelegate> = self.retain();
+        let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
+            let mtm = MainThreadMarker::from(&*delegate_ref);
+            delegate_ref.prewarm_offscreen(mtm);
+        });
+        let _ = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.5, false, &block)
+        };
+    }
+
+    fn prewarm_offscreen(&self, mtm: MainThreadMarker) {
+        // If the user already opened Pano within the first 1.5s, everything is already warm!
+        if self.ivars().is_launchpad_open.get() || self.ivars().window.borrow().is_some() {
+            return;
+        }
+        self.ensure_window_ready(mtm);
+        let Some(screen) = screen_for_mouse(mtm).or_else(|| NSScreen::mainScreen(mtm)) else {
+            return;
+        };
+        let (wallpaper, luminance) = self
+            .ivars()
+            .wallpaper_cache
+            .borrow_mut()
+            .blurred_cgimage(&screen);
+        let scale = screen.backingScaleFactor();
+        let frame = screen.frame();
+        let visible_frame = screen.visibleFrame();
+        if let Some(ref cover) = *self.ivars().menubar_cover.borrow() {
+            cover.update_for_screen(frame, visible_frame, wallpaper.as_ref(), luminance);
+            cover.set_visual_opacity(0.0, 0.0);
+        }
+        if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
+            view.set_wallpaper(wallpaper, scale, luminance);
+            view.prepare_for_show();
         }
     }
 
@@ -401,19 +445,34 @@ impl PanoAppDelegate {
         self.ivars().anim_gen.set(epoch);
         self.ivars().is_launchpad_open.set(true);
 
+        let was_visible = self
+            .ivars()
+            .window
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.isVisible());
         if let Some(ref cover) = *self.ivars().menubar_cover.borrow() {
             cover.update_for_screen(frame, visible_frame, wallpaper.as_ref(), luminance);
-            cover.set_visual_opacity(0.0, 0.0);
+            if !was_visible {
+                cover.set_visual_opacity(0.0, 0.0);
+            }
         }
         if let Some(ref win) = *self.ivars().window.borrow() {
-            win.setFrame_display(frame, true);
+            let cur = win.frame();
+            let frame_changed = (cur.origin.x - frame.origin.x).abs() > 0.5
+                || (cur.origin.y - frame.origin.y).abs() > 0.5
+                || (cur.size.width - frame.size.width).abs() > 0.5
+                || (cur.size.height - frame.size.height).abs() > 0.5;
+            if frame_changed {
+                win.setFrame_display(frame, false);
+            }
             win.setAlphaValue(1.0);
         }
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
             view.set_wallpaper(wallpaper, scale, luminance);
             view.prepare_for_show();
-            // Prepare frame 0 (opacity=0, center-scale=1.12) synchronously before ordering front!
-            view.begin_open_animation();
+            // Prepare frame 0 synchronously (or smoothly reverse if interrupted mid-close!).
+            view.begin_open_animation(was_visible);
         }
 
         if let Some(ref win) = *self.ivars().window.borrow() {

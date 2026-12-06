@@ -107,6 +107,11 @@ define_class!(
             true
         }
 
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
             if let Some(ref cb) = *self.ivars().on_click.borrow() {
@@ -298,9 +303,18 @@ impl MenuBarCoverWindow {
             CGPoint::new(screen_frame.origin.x, top - strip_h),
             CGSize::new(screen_frame.size.width, strip_h),
         );
-        self.setFrame_display(strip_frame, true);
+        let cur = self.frame();
+        let frame_changed = (cur.origin.x - strip_frame.origin.x).abs() > 0.5
+            || (cur.origin.y - strip_frame.origin.y).abs() > 0.5
+            || (cur.size.width - strip_frame.size.width).abs() > 0.5
+            || (cur.size.height - strip_frame.size.height).abs() > 0.5;
+        if frame_changed {
+            self.setFrame_display(strip_frame, false);
+        }
         if let Some(ref view) = *self.ivars().cover_view.borrow() {
-            view.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), strip_frame.size));
+            if frame_changed {
+                view.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), strip_frame.size));
+            }
             view.update_backdrop(wallpaper, screen_frame.size, strip_h, luminance);
         }
     }

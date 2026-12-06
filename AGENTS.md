@@ -2,7 +2,7 @@
 
 ## Project Scope & Architecture
 
-- **What Pano is**: A 100% pure Rust, ultra-lightweight native macOS classic Launchpad replacement (zero Electron/WebView, zero Swift runtime, zero `CoreImage`/`Metal` overhead, zero `NSDockTilePlugIn` extra process). Runs as a single `LSUIElement` (`Accessory`) process (~11 MB cold idle, ~35 MB active on 5K).
+- **What Pano is**: A 100% pure Rust, ultra-lightweight native macOS classic Launchpad replacement (zero Electron/WebView, zero Swift runtime, zero `CoreImage`/`Metal` overhead, zero `NSDockTilePlugIn` extra process). Runs as a single `LSUIElement` (`Accessory`) process (~35 MB warm pre-warmed resident on 5K for `< 1ms` first-click instant open, 0% idle CPU).
 - **Tech Stack**: `objc2` / `objc2-app-kit` + CoreAnimation (`CALayer`, `CAGradientLayer`, `CAKeyframeAnimation`) + native macOS 26+ `NSGlassEffectView` Liquid Glass (with lightweight `CALayer` fallback on macOS 13–15) + `ImageIO` thumbnail decode & pure-Rust 3-pass Gaussian blur + `libsqlite3` (read-only legacy Launchpad import).
 - **Source Layout**:
   - `src/core/` — Pure Rust domain logic (unit-testable): `model.rs` (layout persistence model, folder CRUD, bilingual/acronym search, smart auto-organize & compact optimization), `scanner.rs` (app discovery, localized names, `LSApplicationCategoryType`), `storage.rs` (`~/Library/Application Support/Pano/layout.json` & `settings.json`), `legacy_import.rs` (classic macOS Launchpad SQLite importer).

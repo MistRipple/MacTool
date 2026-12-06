@@ -19,7 +19,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotification, NSNumber, NSObjectProtocol, NSRange,
-    NSString, NSTimer,
+    NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
 };
 use objc2_quartz_core::{
     kCACornerCurveContinuous, kCAMediaTimingFunctionEaseOut, CAGradientLayer, CALayer,
@@ -250,6 +250,7 @@ struct ViewState {
 
     // Interaction state
     pressed: Option<HitTarget>,
+    pressed_pt: CGPoint,
     selected_index: Option<usize>,
     prev_merge_target: Option<(usize, usize)>,
     prev_reflow_slot: Option<(usize, usize)>,
@@ -408,6 +409,11 @@ define_class!(
             true
         }
 
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
         #[unsafe(method(resizeSubviewsWithOldSize:))]
         fn resize_subviews_with_old_size(&self, _old_size: CGSize) {
             let b = self.bounds().size;
@@ -465,6 +471,10 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            // Ignore clicks while Launchpad is already fading out to close (prevents redundant churn).
+            if self.ivars().state.borrow().present_target < 0.5 {
+                return;
+            }
             let pt = self.convertPoint_fromView(event.locationInWindow(), None);
 
             if self.ivars().state.borrow().editing_folder_title {
@@ -502,6 +512,15 @@ define_class!(
                 }
                 HitTarget::UninstallBadge { path } => {
                     self.confirm_uninstall_app(path);
+                    return;
+                }
+                HitTarget::EmptyBackground
+                | HitTarget::FolderPanelBackground
+                | HitTarget::PageDot(_) => {
+                    if self.ivars().state.borrow().search_focused {
+                        self.focus_grid();
+                    }
+                    self.handle_click(hit);
                     return;
                 }
                 _ => {}
@@ -552,6 +571,7 @@ define_class!(
             {
                 let mut st = self.ivars().state.borrow_mut();
                 st.pressed = Some(hit);
+                st.pressed_pt = pt;
                 st.long_press_since = if track_long_press && !st.jiggle_mode {
                     Some(Instant::now())
                 } else {
@@ -596,10 +616,11 @@ define_class!(
                 drag.current_point = pt;
                 if !drag.active {
                     let dist = (pt.x - drag.start_point.x).hypot(pt.y - drag.start_point.y);
-                    if dist >= 6.0 {
+                    let drag_threshold = if st.jiggle_mode { 8.0 } else { 11.0 };
+                    if dist >= 10.0 {
                         st.long_press_since = None;
                     }
-                    if dist >= 7.0 {
+                    if dist >= drag_threshold {
                         drag.active = true;
                         just_activated = Some(drag.source.clone());
                         st.pressed = None;
@@ -767,10 +788,10 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             let pt = self.convertPoint_fromView(event.locationInWindow(), None);
-            let (drag, pressed) = {
+            let (drag, pressed, pressed_pt) = {
                 let mut st = self.ivars().state.borrow_mut();
                 st.long_press_since = None;
-                (st.drag.take(), st.pressed.take())
+                (st.drag.take(), st.pressed.take(), st.pressed_pt)
             };
 
             if let Some(ref p) = pressed {
@@ -785,11 +806,13 @@ define_class!(
                 }
             }
 
+            let Some(orig_pressed) = pressed else {
+                return;
+            };
             let hit = self.hit_test(pt);
-            if pressed.as_ref() == Some(&hit)
-                || matches!(hit, HitTarget::EmptyBackground | HitTarget::FolderPanelBackground)
-            {
-                self.handle_click(hit);
+            let drift = (pt.x - pressed_pt.x).hypot(pt.y - pressed_pt.y);
+            if hit == orig_pressed || drift <= 14.0 {
+                self.handle_click(orig_pressed);
             }
         }
 
@@ -1399,6 +1422,7 @@ impl PanoLaunchpadView {
                 long_press_since: None,
                 can_undo_optimize: false,
                 pressed: None,
+                pressed_pt: CGPoint::new(0.0, 0.0),
                 selected_index: None,
                 prev_merge_target: None,
                 prev_reflow_slot: None,
@@ -1767,17 +1791,26 @@ impl PanoLaunchpadView {
         backing_scale: f64,
         luminance: f64,
     ) {
-        {
+        let changed = {
             let mut st = self.ivars().state.borrow_mut();
             let next_scale = backing_scale.max(1.0);
             if (st.backing_scale - next_scale).abs() > 0.01 {
                 st.grid_dirty = true;
             }
+            let same_cg = match (&st.wallpaper_cg, &wallpaper_cg) {
+                (Some(a), Some(b)) => std::ptr::eq(&**a as *const _, &**b as *const _),
+                (None, None) => true,
+                _ => false,
+            };
+            let same_lum = (st.wallpaper_luminance - luminance).abs() < 0.001;
             st.wallpaper_cg = wallpaper_cg;
             st.wallpaper_luminance = luminance;
             st.backing_scale = next_scale;
+            !(same_cg && same_lum)
+        };
+        if changed {
+            self.sync_backdrop_visuals();
         }
-        self.sync_backdrop_visuals();
     }
 
     pub fn snapshot_layout(&self) -> LayoutData {
@@ -1840,11 +1873,14 @@ impl PanoLaunchpadView {
     }
 
     /// Starts silky 120Hz center-anchored Launchpad entrance (blurred backdrop fade + grid zoom 1.12 -> 1.0).
-    pub fn begin_open_animation(&self) {
+    /// When `reverse_if_visible` is true (rapid Dock double-toggle mid-close), smoothly reverses from current progress!
+    pub fn begin_open_animation(&self, reverse_if_visible: bool) {
         {
             let mut st = self.ivars().state.borrow_mut();
             st.present_done_cb = None;
-            st.present_progress = 0.0;
+            if !reverse_if_visible {
+                st.present_progress = 0.0;
+            }
             st.present_target = 1.0;
         }
         self.apply_present_frame();
@@ -1903,6 +1939,14 @@ impl PanoLaunchpadView {
             if let Some(pl) = layers.search_pill_host.layer() {
                 pl.setTransform(CATransform3D::new_translation(0.0, pill_dy, 0.0));
                 pl.setOpacity(pill_opacity);
+            }
+            // Keep any mid-close folder overlay fading smoothly in lockstep with Launchpad exit!
+            if folder_anim > 0.002 {
+                let folder_op = ((folder_anim * 2.6).clamp(0.0, 1.0) * ease) as f32;
+                layers.folder_dim_layer.setOpacity((folder_anim * ease) as f32);
+                if let Some(fl) = layers.folder_host_view.layer() {
+                    fl.setOpacity(folder_op);
+                }
             }
             CATransaction::commit();
         }
@@ -2507,10 +2551,20 @@ impl PanoLaunchpadView {
     }
 
     fn sync_folder_overlay_anim(&self) {
-        let (anim, origin_rect) = {
+        self.sync_folder_overlay_layers_only();
+        self.apply_present_frame();
+    }
+
+    fn sync_folder_overlay_layers_only(&self) {
+        let (anim, raw_t, origin_rect) = {
             let st = self.ivars().state.borrow();
-            (st.folder_anim.clamp(0.0, 1.0), st.folder_origin_rect)
+            (
+                st.folder_anim.clamp(0.0, 1.0),
+                st.present_progress.clamp(0.0, 1.0),
+                st.folder_origin_rect,
+            )
         };
+        let ease = 1.0 - (1.0 - raw_t).powi(3);
         let visible = anim > 0.002;
         let fm_opt = self.folder_overlay_metrics();
         let bounds = self.bounds();
@@ -2540,7 +2594,7 @@ impl PanoLaunchpadView {
         let ty = (oy - py) * (1.0 - anim);
         let morph_transform =
             scale_about_point(scale, px, py).concat(CATransform3D::new_translation(tx, ty, 0.0));
-        let panel_opacity = (anim * 2.6).clamp(0.0, 1.0) as f32;
+        let panel_opacity = ((anim * 2.6).clamp(0.0, 1.0) * ease) as f32;
 
         if let Some(ref layers) = *self.ivars().layers.borrow() {
             CATransaction::begin();
@@ -2548,7 +2602,7 @@ impl PanoLaunchpadView {
 
             layers.folder_dim_layer.setHidden(!visible);
             layers.folder_host_view.setHidden(!visible);
-            layers.folder_dim_layer.setOpacity(anim as f32);
+            layers.folder_dim_layer.setOpacity((anim * ease) as f32);
 
             if let Some(fl) = layers.folder_host_view.layer() {
                 fl.setOpacity(panel_opacity);
@@ -2556,7 +2610,6 @@ impl PanoLaunchpadView {
             }
             CATransaction::commit();
         }
-        self.apply_present_frame();
     }
 
     fn sync_selection_visuals(&self) {
@@ -2589,7 +2642,7 @@ impl PanoLaunchpadView {
             return;
         };
         CATransaction::begin();
-        CATransaction::setAnimationDuration(0.09);
+        CATransaction::setAnimationDuration(0.06);
         match hit {
             HitTarget::GridCell { page, index } => {
                 if let Some(node) = layers.main_tiles.get(*page).and_then(|p| p.get(*index)) {
@@ -3333,16 +3386,18 @@ impl PanoLaunchpadView {
                 cell.origin.x += shift;
                 // Clicking directly on a collapsed folder's title label on the main grid
                 // triggers inline rename right there without opening the folder!
-                if matches!(item, GridItem::Folder(_)) {
+                if let GridItem::Folder(folder) = item {
                     let (_, label_y, label_h, _) =
                         tile_layer::tile_vertical_layout(cell.size.height, gm.icon_size);
-                    let label_w = (cell.size.width - 12.0).min(gm.icon_size + 46.0).max(56.0);
+                    let max_lbl_w = (cell.size.width - 16.0).min(gm.icon_size + 36.0).max(56.0);
+                    let est_lbl_w = (folder.name.chars().count() as f64 * 15.0 + 24.0)
+                        .clamp(52.0, max_lbl_w);
                     let label_rect = CGRect::new(
                         CGPoint::new(
-                            cell.origin.x + (cell.size.width - label_w) * 0.5,
-                            cell.origin.y + label_y - 3.0,
+                            cell.origin.x + (cell.size.width - est_lbl_w) * 0.5,
+                            cell.origin.y + label_y - 2.0,
                         ),
-                        CGSize::new(label_w, label_h + 7.0),
+                        CGSize::new(est_lbl_w, label_h + 6.0),
                     );
                     if rect_contains(label_rect, pt) {
                         return HitTarget::GridFolderLabel { page, index: idx };
@@ -3780,6 +3835,16 @@ impl PanoLaunchpadView {
     }
 
     fn clear_search(&self) {
+        let already_empty = self.ivars().state.borrow().search_query.is_empty()
+            && self
+                .ivars()
+                .search_field
+                .borrow()
+                .as_ref()
+                .is_none_or(|sf| sf.stringValue().is_empty());
+        if already_empty {
+            return;
+        }
         if let Some(ref sf) = *self.ivars().search_field.borrow() {
             sf.setStringValue(&NSString::from_str(""));
         }
@@ -4322,6 +4387,11 @@ impl PanoLaunchpadView {
         let timer = unsafe {
             NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0 / 120.0, true, &block)
         };
+        // Register in NSRunLoopCommonModes so rapid clicks, mouse tracking, and gestures
+        // NEVER pause or stutter the 120Hz animation loop!
+        unsafe {
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        }
         *self.ivars().anim_timer.borrow_mut() = Some(timer);
     }
 
@@ -4349,10 +4419,10 @@ impl PanoLaunchpadView {
                 .unwrap_or(1.0 / 120.0);
             st.last_anim_tick = Some(now);
 
-            // 0. Smooth 120Hz entrance / exit presentation progress (0.28s open, 0.18s close)
+            // 0. Crisp 120Hz entrance / exit presentation progress (0.20s open, 0.14s close)
             let pdiff = st.present_target - st.present_progress;
             if pdiff.abs() > 0.002 {
-                let duration = if st.present_target > 0.5 { 0.28 } else { 0.18 };
+                let duration = if st.present_target > 0.5 { 0.20 } else { 0.14 };
                 let step = dt / duration;
                 if pdiff > 0.0 {
                     st.present_progress = (st.present_progress + step).min(st.present_target);
@@ -4392,9 +4462,9 @@ impl PanoLaunchpadView {
             let fdisp = st.folder_target_anim - st.folder_anim;
             if fdisp.abs() > 0.0018 || st.folder_vel.abs() > 0.018 {
                 let (stiffness, damping) = if st.folder_target_anim > 0.5 {
-                    (390.0, 39.5) // ~200ms silky zero-overshoot inflation
+                    (480.0, 43.8) // ~165ms snappy zero-overshoot inflation
                 } else {
-                    (470.0, 43.4) // ~170ms crisp tuck back into bubble
+                    (560.0, 47.3) // ~140ms crisp tuck back into bubble
                 };
                 let accel = fdisp * stiffness - st.folder_vel * damping;
                 st.folder_vel += accel * dt;
@@ -4670,15 +4740,15 @@ impl PanoLaunchpadView {
         if added_trailing_page {
             self.rebuild_all_grid_layers();
         }
-        if present_moved {
-            self.apply_present_frame();
-        }
         if page_moved {
             self.apply_page_strip_transform();
             self.sync_page_dots();
         }
         if folder_moved {
-            self.sync_folder_overlay_anim();
+            self.sync_folder_overlay_layers_only();
+        }
+        if present_moved || folder_moved {
+            self.apply_present_frame();
         }
         if folder_closed_cleanup {
             // Only clears lightweight CALayer tiles; keeps the pooled NSGlassEffectView warm!
