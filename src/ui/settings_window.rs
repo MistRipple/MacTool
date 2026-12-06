@@ -2,17 +2,20 @@ use std::cell::RefCell;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSFont, NSPopUpButton, NSScreen, NSTextAlignment, NSTextField, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
+    NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSEvent, NSFont, NSFontWeightSemibold, NSPopUpButton, NSScreen, NSTextAlignment, NSTextField,
+    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+use objc2_quartz_core::{kCACornerCurveContinuous, CATransaction, CATransform3D};
 
 use crate::core::model::{AppSettings, HotCorner};
+use crate::ui::tile_layer;
 
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
@@ -24,10 +27,89 @@ pub enum SettingsEvent {
     ExportLayout,
     ImportLayout,
     ResetLayout,
+    RequestClose,
+}
+
+pub struct SettingsPanelWindowIvars {
+    on_escape: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+define_class!(
+    /// Borderless dark frosted-glass floating card window (no titlebar or traffic lights, matching
+    /// Pano's expanded folder aesthetic) that accepts full key focus and closes cleanly on `Esc`.
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SettingsPanelWindowIvars]
+    pub struct SettingsPanelWindow;
+
+    unsafe impl NSObjectProtocol for SettingsPanelWindow {}
+
+    impl SettingsPanelWindow {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if event.keyCode() == 53 {
+                if let Some(ref cb) = *self.ivars().on_escape.borrow() {
+                    cb();
+                }
+                return;
+            }
+            let _: () = unsafe { msg_send![super(self), keyDown: event] };
+        }
+
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, _sender: Option<&AnyObject>) {
+            if let Some(ref cb) = *self.ivars().on_escape.borrow() {
+                cb();
+            }
+        }
+    }
+);
+
+impl SettingsPanelWindow {
+    fn new<F: Fn() + 'static>(frame: CGRect, on_escape: F, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(SettingsPanelWindowIvars {
+            on_escape: RefCell::new(Some(Box::new(on_escape))),
+        });
+        let window: Retained<Self> = unsafe {
+            msg_send![
+                super(this),
+                initWithContentRect: frame,
+                styleMask: NSWindowStyleMask::Borderless,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        };
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(true);
+        if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
+            window.setAppearance(Some(&dark));
+        }
+        unsafe {
+            window.setReleasedWhenClosed(false);
+        }
+        // Level 28 floats cleanly ABOVE Pano's Launchpad (19) and top MenuBar cover (26).
+        window.setLevel(28);
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        window
+    }
 }
 
 pub struct SettingsControllerIvars {
-    window: RefCell<Option<Retained<NSWindow>>>,
+    window: RefCell<Option<Retained<SettingsPanelWindow>>>,
     grid_popup: RefCell<Option<Retained<NSPopUpButton>>>,
     corner_popup: RefCell<Option<Retained<NSPopUpButton>>>,
     autostart_check: RefCell<Option<Retained<NSButton>>>,
@@ -124,14 +206,64 @@ impl SettingsWindowController {
         self.sync_controls(current, hidden_count);
         self.update_undo_optimize(can_undo_optimize);
         if let Some(ref win) = *self.ivars().window.borrow() {
+            let already_visible = win.isVisible();
             if let Some(screen) = crate::ui::screen_for_mouse(mtm).or_else(|| NSScreen::mainScreen(mtm)) {
                 let sf = screen.frame();
                 let wf = win.frame();
-                let x = sf.origin.x + (sf.size.width - wf.size.width) * 0.5;
-                let y = sf.origin.y + (sf.size.height - wf.size.height) * 0.54;
+                let x = (sf.origin.x + (sf.size.width - wf.size.width) * 0.5).round();
+                let y = (sf.origin.y + (sf.size.height - wf.size.height) * 0.53).round();
                 win.setFrameOrigin(CGPoint::new(x, y));
             }
+            if !already_visible {
+                self.apply_present_frame_inner(win, 0.0);
+                CATransaction::flush();
+            }
             win.makeKeyAndOrderFront(None);
+        }
+    }
+
+    /// Synchronizes the borderless glass card's scale & alpha at 120Hz with Pano's spring loop
+    /// (`0.0` hidden .. `1.0` settled), ordering out cleanly ONLY when closing (`!opening`) and settled at `0.0`.
+    pub fn set_present_progress(&self, progress: f64, opening: bool) {
+        let Some(ref win) = *self.ivars().window.borrow() else {
+            return;
+        };
+        let t = progress.clamp(0.0, 1.0);
+        if !opening && t <= 0.002 {
+            if win.isVisible() {
+                win.orderOut(None);
+            }
+            self.apply_present_frame_inner(win, 0.0);
+            return;
+        }
+        self.apply_present_frame_inner(win, t);
+        if opening && !win.isVisible() {
+            win.makeKeyAndOrderFront(None);
+        }
+    }
+
+    fn apply_present_frame_inner(&self, win: &SettingsPanelWindow, t: f64) {
+        // Gentle smoothstep alpha + subtle Apple card bloom (0.94 -> 1.0, exact identity at rest)
+        let alpha = (t * t * (3.0 - 2.0 * t)).clamp(0.0, 1.0);
+        win.setAlphaValue(if alpha > 0.998 { 1.0 } else { alpha });
+        if let Some(content) = win.contentView() {
+            if let Some(layer) = content.layer() {
+                let b = layer.bounds();
+                let cx = b.size.width * 0.5;
+                let cy = b.size.height * 0.5;
+                let s = 0.94 + 0.06 * t;
+                let xform = if (s - 1.0).abs() < 0.0005 {
+                    CATransform3D::new_scale(1.0, 1.0, 1.0)
+                } else {
+                    CATransform3D::new_translation(-cx, -cy, 0.0)
+                        .concat(CATransform3D::new_scale(s, s, 1.0))
+                        .concat(CATransform3D::new_translation(cx, cy, 0.0))
+                };
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                layer.setTransform(xform);
+                CATransaction::commit();
+            }
         }
     }
 
@@ -156,7 +288,11 @@ impl SettingsWindowController {
     }
 
     pub fn window(&self) -> Option<Retained<NSWindow>> {
-        self.ivars().window.borrow().clone()
+        self.ivars()
+            .window
+            .borrow()
+            .as_ref()
+            .map(|w| Retained::into_super(w.clone()))
     }
 
     pub fn update_hidden_count(&self, hidden_count: usize) {
@@ -186,52 +322,58 @@ impl SettingsWindowController {
     }
 
     fn build_window(&self, mtm: MainThreadMarker) {
-        let w = 444.0;
-        let h = 358.0;
+        let w = 452.0;
+        let h = 374.0;
         let rect = CGRect::new(CGPoint::new(300.0, 300.0), CGSize::new(w, h));
-        let style = NSWindowStyleMask::Titled
-            | NSWindowStyleMask::Closable
-            | NSWindowStyleMask::FullSizeContentView;
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                rect,
-                style,
-                NSBackingStoreType::Buffered,
-                false,
-            )
-        };
-        window.setTitle(&NSString::from_str("Pano 偏好设置"));
-        window.setTitlebarAppearsTransparent(true);
-        unsafe {
-            window.setReleasedWhenClosed(false);
-        }
-        // Level 28 floats cleanly ABOVE Pano's Launchpad (19) and top MenuBar cover (26).
-        window.setLevel(28);
-        window.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        let ctrl_for_esc: Retained<SettingsWindowController> = self.retain();
+        let window = SettingsPanelWindow::new(
+            rect,
+            move || {
+                ctrl_for_esc.emit(SettingsEvent::RequestClose);
+            },
+            mtm,
         );
 
         let content = NSVisualEffectView::initWithFrame(
             NSVisualEffectView::alloc(mtm),
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h)),
         );
-        // Native translucent popover material automatically adapts to macOS Light & Dark Mode.
-        content.setMaterial(NSVisualEffectMaterial::Popover);
+        // Dark frosted glass card matching Pano's expanded Liquid Glass folder aesthetic (zero traffic lights).
+        content.setMaterial(NSVisualEffectMaterial::HUDWindow);
         content.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         content.setState(NSVisualEffectState::Active);
+        content.setWantsLayer(true);
+        if let Some(layer) = content.layer() {
+            layer.setCornerRadius(24.0);
+            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            layer.setMasksToBounds(true);
+            layer.setBorderWidth(1.0);
+            layer.setBorderColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.22)));
+        }
 
-        // Symmetric macOS HIG two-column grid (24pt outer margins on BOTH left and right)
+        // Clean centered modal title at top (like expanded folder panel header, zero window chrome)
+        let title = NSTextField::labelWithString(&NSString::from_str("偏好设置"), mtm);
+        title.setFrame(CGRect::new(
+            CGPoint::new(24.0, h - 42.0),
+            CGSize::new(w - 48.0, 22.0),
+        ));
+        title.setFont(Some(&NSFont::systemFontOfSize_weight(15.5, unsafe {
+            NSFontWeightSemibold
+        })));
+        title.setTextColor(Some(&NSColor::labelColor()));
+        title.setAlignment(NSTextAlignment::Center);
+        content.addSubview(&title);
+
+        // Symmetric macOS HIG two-column grid (26pt outer margins on BOTH left and right)
         // with every row aligned to its exact horizontal centerline `cy`.
-        let margin_x = 24.0;
+        let margin_x = 26.0;
         let label_x = margin_x;
         let label_w = 88.0;
-        let ctrl_x = label_x + label_w + 10.0; // 122.0
-        let ctrl_w = w - ctrl_x - margin_x;    // 298.0 (flush right at 420.0 = w - 24.0)
+        let ctrl_x = label_x + label_w + 10.0; // 124.0
+        let ctrl_w = w - ctrl_x - margin_x;    // 302.0 (flush right at 426.0 = w - 26.0)
 
         // Row 1: Grid density
-        let cy1 = 296.0;
+        let cy1 = 300.0;
         add_label(&content, "网格布局：", CGRect::new(CGPoint::new(label_x, cy1 - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let grid_popup = make_popup(
             CGRect::new(CGPoint::new(ctrl_x, cy1 - 13.0), CGSize::new(ctrl_w, 26.0)),
@@ -244,7 +386,7 @@ impl SettingsWindowController {
         *self.ivars().grid_popup.borrow_mut() = Some(grid_popup);
 
         // Row 2: Multi-monitor Hot Corner activation
-        let cy_corner = 260.0;
+        let cy_corner = 264.0;
         add_label(&content, "屏幕触发角：", CGRect::new(CGPoint::new(label_x, cy_corner - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let corner_popup = make_popup(
             CGRect::new(CGPoint::new(ctrl_x, cy_corner - 13.0), CGSize::new(ctrl_w, 26.0)),
@@ -257,7 +399,7 @@ impl SettingsWindowController {
         *self.ivars().corner_popup.borrow_mut() = Some(corner_popup);
 
         // Row 3: Login auto-start resident daemon
-        let cy2 = 224.0;
+        let cy2 = 228.0;
         add_label(&content, "启动方式：", CGRect::new(CGPoint::new(label_x, cy2 - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let auto_chk = NSButton::initWithFrame(
             NSButton::alloc(mtm),
@@ -272,19 +414,19 @@ impl SettingsWindowController {
         content.addSubview(&auto_chk);
         *self.ivars().autostart_check.borrow_mut() = Some(auto_chk);
 
-        // Balanced divider line (exact midpoint between Row 2 and Row 3)
+        // Balanced divider line (exact midpoint between Row 3 and Row 4)
         let sep = NSView::initWithFrame(
             NSView::alloc(mtm),
-            CGRect::new(CGPoint::new(margin_x, 198.0), CGSize::new(w - margin_x * 2.0, 1.0)),
+            CGRect::new(CGPoint::new(margin_x, 202.0), CGSize::new(w - margin_x * 2.0, 1.0)),
         );
         sep.setWantsLayer(true);
         if let Some(layer) = sep.layer() {
-            layer.setBackgroundColor(Some(&NSColor::separatorColor().CGColor()));
+            layer.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.14)));
         }
         content.addSubview(&sep);
 
-        // Row 3: Hidden apps
-        let cy3 = 172.0;
+        // Row 4: Hidden apps
+        let cy3 = 176.0;
         add_label(&content, "隐藏应用：", CGRect::new(CGPoint::new(label_x, cy3 - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let restore_w = 96.0;
         let hidden_lbl = NSTextField::labelWithString(&NSString::from_str("当前无隐藏应用"), mtm);
@@ -309,8 +451,8 @@ impl SettingsWindowController {
         content.addSubview(&restore_btn);
         *self.ivars().restore_btn.borrow_mut() = Some(restore_btn);
 
-        // Row 4: One-click smart layout optimization + reversible 1-step Undo
-        let cy4 = 132.0;
+        // Row 5: One-click smart layout optimization + reversible 1-step Undo
+        let cy4 = 136.0;
         add_label(&content, "布局管理：", CGRect::new(CGPoint::new(label_x, cy4 - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let undo_w = 92.0;
         let opt_gap = 8.0;
@@ -337,8 +479,8 @@ impl SettingsWindowController {
         content.addSubview(&undo_btn);
         *self.ivars().undo_optimize_btn.borrow_mut() = Some(undo_btn);
 
-        // Row 5: Import legacy macOS Launchpad layout (with ellipsis indicating confirmation prompt)
-        let cy5 = 96.0;
+        // Row 6: Import legacy macOS Launchpad layout
+        let cy5 = 100.0;
         let legacy_btn = make_push_button(
             "导入 macOS 原版启动台布局…",
             CGRect::new(CGPoint::new(ctrl_x, cy5 - 14.0), CGSize::new(ctrl_w, 28.0)),
@@ -348,12 +490,12 @@ impl SettingsWindowController {
         );
         content.addSubview(&legacy_btn);
 
-        // Row 6: Three equal buttons flush-aligned with `ctrl_x .. ctrl_x + ctrl_w`
-        let cy6 = 60.0;
+        // Row 7: Three equal buttons flush-aligned with `ctrl_x .. ctrl_x + ctrl_w`
+        let cy6 = 64.0;
         let gap = 8.0;
-        let b1_w = 93.0;
-        let b2_w = 94.0;
-        let b3_w = ctrl_w - b1_w - b2_w - gap * 2.0; // 93.0
+        let b1_w = 95.0;
+        let b2_w = 96.0;
+        let b3_w = ctrl_w - b1_w - b2_w - gap * 2.0; // 95.0
         let export_btn = make_push_button(
             "导出备份…",
             CGRect::new(CGPoint::new(ctrl_x, cy6 - 14.0), CGSize::new(b1_w, 28.0)),
@@ -382,12 +524,12 @@ impl SettingsWindowController {
         content.addSubview(&import_btn);
         content.addSubview(&reset_btn);
 
-        // Crisp, legible footer tip
+        // Subtle footer tip matching the borderless folder-card dismissal model
         let tip = NSTextField::labelWithString(
-            &NSString::from_str("网格修改实时预览；触发角支持多显示器，任意屏幕角落均可呼出。"),
+            &NSString::from_str("网格修改实时预览 · 点击卡片外部或按 Esc 关闭"),
             mtm,
         );
-        tip.setFrame(CGRect::new(CGPoint::new(margin_x, 16.0), CGSize::new(w - margin_x * 2.0, 16.0)));
+        tip.setFrame(CGRect::new(CGPoint::new(margin_x, 20.0), CGSize::new(w - margin_x * 2.0, 16.0)));
         tip.setFont(Some(&NSFont::systemFontOfSize(11.5)));
         tip.setTextColor(Some(&NSColor::secondaryLabelColor()));
         tip.setAlignment(NSTextAlignment::Center);

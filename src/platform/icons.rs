@@ -1,16 +1,20 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
-use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::NSWorkspace;
+use objc2::{msg_send, AnyThread};
+use objc2_app_kit::{
+    NSBitmapImageRep, NSCalibratedRGBColorSpace, NSCompositingOperation, NSGraphicsContext,
+    NSImageInterpolation, NSWorkspace,
+};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSArray, NSFileManager, NSString, NSURL};
 
-/// Ultra-lean main-thread icon cache storing ONLY bucketed `CGImage` textures (`64 / 192 / 256px`).
-/// Temporary `NSWorkspace::iconForFile` `NSImage` wrappers (and their ~20 `NSISIconImageRep`s per app)
-/// are dropped immediately after extracting the exact needed `CGImage`, keeping heap minimal.
+/// Ultra-lean main-thread icon cache storing exact pixel-matched Retina `CGImage` textures
+/// rasterized via Apple's native `NSImageInterpolation::High` resampler (1:1 physical pixels on
+/// screen — zero `CALayer` bilinear downsampling softness, zero retained `NSImage` wrapper bloat).
 pub struct IconCache {
     cg_cache: HashMap<(String, u32), Retained<CGImage>>,
 }
@@ -28,40 +32,48 @@ impl IconCache {
         }
     }
 
-    /// Returns a cached Retina `CGImage` bucketed to standard icon sizes (`64`, `192`, `256` px),
-    /// with O(1) `CFRetain` cache hits and zero retained `NSImage` wrapper bloat.
+    /// Returns a cached Retina `CGImage` rendered at the exact target physical pixel dimension
+    /// (snapped to even integers `32..=512`), eliminating both `512->220` bilinear softness and
+    /// oversized uncompressed texture waste.
     pub fn cgimage_for_app(&mut self, path: &str, target_px: f64) -> Option<Retained<CGImage>> {
-        let bucket: u32 = if target_px <= 72.0 {
-            64
-        } else if target_px <= 210.0 {
-            192
-        } else {
-            256
-        };
-        let key = (path.to_string(), bucket);
+        let px: u32 = (((target_px.ceil() as u32).clamp(32, 512) + 1) & !1).min(512);
+        let key = (path.to_string(), px);
         if let Some(cg) = self.cg_cache.get(&key) {
             return Some(cg.clone());
         }
 
+        // Resolve symlinks (e.g. `/Applications/Safari.app` -> Cryptex real bundle) so macOS
+        // never overlays a black alias arrow onto system apps.
+        let resolved_path = std::fs::canonicalize(Path::new(path))
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| path.to_string());
+
         let ws = NSWorkspace::sharedWorkspace();
-        let ns_path = NSString::from_str(path);
+        let ns_path = NSString::from_str(&resolved_path);
         let img = ws.iconForFile(&ns_path);
-        let mut proposed = CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(bucket as f64, bucket as f64),
-        );
-        let cg_ptr: *mut CGImage = unsafe {
-            msg_send![
-                &*img,
-                CGImageForProposedRect: &mut proposed as *mut CGRect,
-                context: std::ptr::null::<AnyObject>(),
-                hints: std::ptr::null::<AnyObject>()
-            ]
-        };
-        if cg_ptr.is_null() {
-            return None;
-        }
-        let retained = unsafe { Retained::retain(cg_ptr) }?;
+
+        let cg_opt = render_icon_exact_px(&img, px).or_else(|| {
+            let mut proposed = CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(px as f64, px as f64),
+            );
+            let cg_ptr: *mut CGImage = unsafe {
+                msg_send![
+                    &*img,
+                    CGImageForProposedRect: &mut proposed as *mut CGRect,
+                    context: std::ptr::null::<AnyObject>(),
+                    hints: std::ptr::null::<AnyObject>()
+                ]
+            };
+            if cg_ptr.is_null() {
+                None
+            } else {
+                unsafe { Retained::retain(cg_ptr) }
+            }
+        });
+
+        let retained = cg_opt?;
         self.cg_cache.insert(key, retained.clone());
         Some(retained)
     }
@@ -74,6 +86,46 @@ impl IconCache {
     pub fn clear(&mut self) {
         self.cg_cache.clear();
     }
+}
+
+/// Renders an `NSImage` app icon into an exact `px × px` 8-bit sRGB `CGImage` using macOS's
+/// native high-quality `NSImageInterpolation::High` resampler for razor-sharp 1:1 Retina output.
+fn render_icon_exact_px(
+    img: &objc2_app_kit::NSImage,
+    px: u32,
+) -> Option<Retained<CGImage>> {
+    let dim = px as isize;
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            dim,
+            dim,
+            8,
+            4,
+            true,
+            false,
+            NSCalibratedRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    let sz = CGSize::new(px as f64, px as f64);
+    rep.setSize(sz);
+    let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    let prev = NSGraphicsContext::currentContext();
+    NSGraphicsContext::setCurrentContext(Some(&ctx));
+    ctx.setShouldAntialias(true);
+    ctx.setImageInterpolation(NSImageInterpolation::High);
+    img.drawInRect_fromRect_operation_fraction(
+        CGRect::new(CGPoint::new(0.0, 0.0), sz),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0)),
+        NSCompositingOperation::SourceOver,
+        1.0,
+    );
+    ctx.flushGraphics();
+    NSGraphicsContext::setCurrentContext(prev.as_deref());
+    rep.CGImage()
 }
 
 /// Launches a macOS `.app` bundle natively via `NSWorkspace`.

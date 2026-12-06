@@ -7,25 +7,42 @@ use objc2::{msg_send, AnyThread, MainThreadMarker};
 use objc2_app_kit::{
     NSBezierPath, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColor, NSFont,
     NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
-    NSForegroundColorAttributeName, NSGraphicsContext, NSLineBreakMode, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSShadow, NSShadowAttributeName, NSTextAlignment, NSView,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSImageInterpolation, NSLineBreakMode,
+    NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSShadow, NSShadowAttributeName,
+    NSTextAlignment, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGImage};
+use objc2_core_graphics::{CGColor, CGContext, CGImage};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSValue};
 use objc2_quartz_core::{
-    kCACornerCurveContinuous, kCAGravityResizeAspect, kCAGravityResizeAspectFill,
-    kCAMediaTimingFunctionEaseOut, CAAnimation, CABasicAnimation, CAGradientLayer,
-    CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransform3D,
-    NSValueCATransform3DAdditions,
+    kCACornerCurveContinuous, kCAFilterTrilinear, kCAGravityResize, kCAGravityResizeAspect,
+    kCAGravityResizeAspectFill, kCAMediaTimingFunctionEaseOut, CAAnimation, CABasicAnimation,
+    CAGradientLayer, CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CATransform3D, NSValueCATransform3DAdditions,
 };
 
 use crate::ui::glass::{self, GlassStyle, PassThroughView};
 
+/// Snaps a coordinate/length to an exact physical display pixel boundary (`1.0 / scale`) so
+/// icons and Chinese glyph strokes NEVER straddle two Retina pixels.
+#[inline]
+pub fn snap_px(v: f64, scale: f64) -> f64 {
+    let s = scale.max(1.0);
+    (v * s).round() / s
+}
+
+#[inline]
+pub fn snap_rect_px(r: CGRect, scale: f64) -> CGRect {
+    CGRect::new(
+        CGPoint::new(snap_px(r.origin.x, scale), snap_px(r.origin.y, scale)),
+        CGSize::new(snap_px(r.size.width, scale), snap_px(r.size.height, scale)),
+    )
+}
+
 thread_local! {
-    /// Main-thread cache of rendered SF Pro label `CGImage`s keyed by `(text, font_x10, weight, max_w)`.
-    /// Eliminates CoreText + NSBitmapImageRep rasterization whenever opening or switching folders!
-    static LABEL_CACHE: RefCell<HashMap<(String, u16, u8, u16), (Retained<CGImage>, f64)>> =
+    /// Main-thread cache of rendered SF Pro label `CGImage`s keyed by
+    /// `(text, font_x10, weight, max_w, scale_x10)` so 1x & 2x monitors never cross-contaminate.
+    static LABEL_CACHE: RefCell<HashMap<(String, u16, u8, u16, u16), (Retained<CGImage>, f64)>> =
         RefCell::new(HashMap::new());
     /// Shared single 24×24pt Retina `×` badge glyph reused across all uninstallable app tiles (~2 KB total).
     static DELETE_BADGE_GLYPH: RefCell<Option<Retained<CGImage>>> = const { RefCell::new(None) };
@@ -258,11 +275,26 @@ pub fn set_layer_cgimage(
     unsafe {
         let raw_ptr = &**cg as *const objc2_core_graphics::CGImage as *const AnyObject;
         let _: () = msg_send![layer, setContents: raw_ptr];
+        layer.setMinificationFilter(kCAFilterTrilinear);
         layer.setContentsGravity(if fill {
             kCAGravityResizeAspectFill
         } else {
             kCAGravityResizeAspect
         });
+    }
+}
+
+/// Assigns an exact 1:1 pixel-matched `CGImage` to a `CALayer` with `kCAGravityResize` and
+/// hardware trilinear mipmapping so text and icons render at crisp native Retina acuity.
+pub fn set_layer_cgimage_exact(
+    layer: &CALayer,
+    cg: &Retained<objc2_core_graphics::CGImage>,
+) {
+    unsafe {
+        let raw_ptr = &**cg as *const objc2_core_graphics::CGImage as *const AnyObject;
+        let _: () = msg_send![layer, setContents: raw_ptr];
+        layer.setMinificationFilter(kCAFilterTrilinear);
+        layer.setContentsGravity(kCAGravityResize);
     }
 }
 
@@ -292,17 +324,24 @@ pub fn build_app_tile_cg(
     uninstallable: bool,
     scale: f64,
 ) -> TileNode {
+    let cell = snap_rect_px(cell, scale);
     let root = CALayer::layer();
     root.setFrame(cell);
 
     let local_w = cell.size.width;
     let local_h = cell.size.height;
+    let icon_size = icon_size.round();
     let (icon_y, label_y, label_h, font_size) = tile_vertical_layout(local_h, icon_size);
-    let icon_x = (local_w - icon_size) * 0.5;
+    let icon_x = snap_px((local_w - icon_size) * 0.5, scale);
+    let icon_y = snap_px(icon_y, scale);
+    let label_y = snap_px(label_y, scale);
     let icon_rect = CGRect::new(CGPoint::new(icon_x, icon_y), CGSize::new(icon_size, icon_size));
-    let plate_size = icon_size * 0.88;
+    let plate_size = snap_px(icon_size * 0.88, scale);
     let plate_rect = CGRect::new(
-        CGPoint::new((local_w - plate_size) * 0.5, icon_y + (icon_size - plate_size) * 0.5),
+        CGPoint::new(
+            snap_px((local_w - plate_size) * 0.5, scale),
+            snap_px(icon_y + (icon_size - plate_size) * 0.5, scale),
+        ),
         CGSize::new(plate_size, plate_size),
     );
 
@@ -323,7 +362,7 @@ pub fn build_app_tile_cg(
     icon_img.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(icon_size, icon_size)));
     icon_img.setContentsScale(scale);
     if let Some(cg) = icon_cg {
-        set_layer_cgimage(&icon_img, cg, false);
+        set_layer_cgimage_exact(&icon_img, cg);
     }
     icon_holder.addSublayer(&icon_img);
 
@@ -348,12 +387,12 @@ pub fn build_app_tile_cg(
 
     root.addSublayer(&icon_holder);
 
-    let label_w = (local_w - 12.0).max(36.0);
+    let label_w = (local_w - 12.0).floor().max(36.0);
     let label_rect = CGRect::new(
-        CGPoint::new((local_w - label_w) * 0.5, label_y),
+        CGPoint::new(snap_px((local_w - label_w) * 0.5, scale), label_y),
         CGSize::new(label_w, label_h),
     );
-    let label_layer = make_label_layer(label, label_rect, font_size, LabelWeight::Regular, scale);
+    let label_layer = make_label_layer(label, label_rect, font_size, LabelWeight::Medium, scale);
     root.addSublayer(&label_layer);
 
     let root_base_pos = root.position();
@@ -385,15 +424,18 @@ pub fn build_folder_tile(
     host_view: Option<&NSView>,
     mtm: MainThreadMarker,
 ) -> TileNode {
+    let cell = snap_rect_px(cell, scale);
     let root = CALayer::layer();
     root.setFrame(cell);
 
     let local_w = cell.size.width;
     let local_h = cell.size.height;
+    let icon_size = icon_size.round();
     let (icon_y, label_y, label_h, font_size) = tile_vertical_layout(local_h, icon_size);
-    let plate_size = icon_size * 0.88;
-    let plate_x = (local_w - plate_size) * 0.5;
-    let plate_y = icon_y + (icon_size - plate_size) * 0.5;
+    let plate_size = snap_px(icon_size * 0.88, scale);
+    let plate_x = snap_px((local_w - plate_size) * 0.5, scale);
+    let plate_y = snap_px(icon_y + (icon_size - plate_size) * 0.5, scale);
+    let label_y = snap_px(label_y, scale);
     let plate_rect = CGRect::new(CGPoint::new(plate_x, plate_y), CGSize::new(plate_size, plate_size));
 
     let halo_layer = make_selection_halo(plate_rect);
@@ -453,12 +495,12 @@ pub fn build_folder_tile(
 
     root.addSublayer(&icon_holder);
 
-    let label_w = (local_w - 12.0).max(36.0);
+    let label_w = (local_w - 12.0).floor().max(36.0);
     let label_rect = CGRect::new(
-        CGPoint::new((local_w - label_w) * 0.5, label_y),
+        CGPoint::new(snap_px((local_w - label_w) * 0.5, scale), label_y),
         CGSize::new(label_w, label_h),
     );
-    let label_layer = make_label_layer(name, label_rect, font_size, LabelWeight::Regular, scale);
+    let label_layer = make_label_layer(name, label_rect, font_size, LabelWeight::Medium, scale);
     root.addSublayer(&label_layer);
 
     let root_base_pos = root.position();
@@ -487,10 +529,10 @@ fn add_mini_icons_to_layer(
     mini_icons: &[Retained<CGImage>],
     scale: f64,
 ) -> Vec<Retained<CALayer>> {
-    let pad = plate_size * 0.12;
-    let gap = plate_size * 0.062;
+    let pad = snap_px(plate_size * 0.12, scale);
+    let gap = snap_px(plate_size * 0.062, scale);
     let inner = plate_size - pad * 2.0;
-    let mini_s = (inner - gap * 2.0) / 3.0;
+    let mini_s = snap_px((inner - gap * 2.0) / 3.0, scale);
     let mut out = Vec::with_capacity(mini_icons.len().min(9));
     for (idx, cg) in mini_icons.iter().take(9).enumerate() {
         let col = idx % 3;
@@ -498,13 +540,13 @@ fn add_mini_icons_to_layer(
         let ml = CALayer::layer();
         ml.setFrame(CGRect::new(
             CGPoint::new(
-                pad + col as f64 * (mini_s + gap),
-                pad + row as f64 * (mini_s + gap),
+                snap_px(pad + col as f64 * (mini_s + gap), scale),
+                snap_px(pad + row as f64 * (mini_s + gap), scale),
             ),
             CGSize::new(mini_s, mini_s),
         ));
         ml.setContentsScale(scale);
-        set_layer_cgimage(&ml, cg, false);
+        set_layer_cgimage_exact(&ml, cg);
         parent.addSublayer(&ml);
         out.push(ml);
     }
@@ -669,6 +711,7 @@ pub fn make_label_layer(
     weight: LabelWeight,
     scale: f64,
 ) -> Retained<CALayer> {
+    let s = scale.max(1.0);
     let max_w = frame.size.width.ceil().max(4.0);
     let h = frame.size.height.ceil().max(4.0);
     let weight_id: u8 = match weight {
@@ -681,17 +724,21 @@ pub fn make_label_layer(
         (font_size * 10.0).round() as u16,
         weight_id,
         max_w as u16,
+        (s * 10.0).round() as u16,
     );
 
     if let Some((cg, cached_w)) = LABEL_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
         let tight_frame = CGRect::new(
-            CGPoint::new(frame.origin.x + (frame.size.width - cached_w) * 0.5, frame.origin.y),
+            CGPoint::new(
+                snap_px(frame.origin.x + (frame.size.width - cached_w) * 0.5, s),
+                snap_px(frame.origin.y, s),
+            ),
             CGSize::new(cached_w, h),
         );
         let layer = CALayer::layer();
         layer.setFrame(tight_frame);
-        layer.setContentsScale(scale);
-        set_layer_cgimage(&layer, &cg, false);
+        layer.setContentsScale(s);
+        set_layer_cgimage_exact(&layer, &cg);
         return layer;
     }
 
@@ -706,17 +753,17 @@ pub fn make_label_layer(
             NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightSemibold })
         }
     };
-    let color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.98);
+    let color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.99);
     let para = NSMutableParagraphStyle::new();
     para.setAlignment(NSTextAlignment::Center);
     para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
 
-    // High-legibility macOS Launchpad text shadow (crisp on both bright skies and dark cliffs)
+    // Tight, crisp macOS Launchpad text shadow (preserves razor-sharp CJK strokes with zero dark smudge)
     let shadow = NSShadow::new();
-    shadow.setShadowOffset(CGSize::new(0.0, -1.0));
-    shadow.setShadowBlurRadius(3.8);
+    shadow.setShadowOffset(CGSize::new(0.0, -0.75));
+    shadow.setShadowBlurRadius(1.6);
     shadow.setShadowColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.0, 0.0, 0.0, 0.68,
+        0.0, 0.0, 0.0, 0.48,
     )));
 
     let keys: [&NSString; 4] = unsafe {
@@ -736,20 +783,22 @@ pub fn make_label_layer(
     let attrs = NSDictionary::from_slices(&keys, &values);
     let ns_text = NSString::from_str(text);
 
-    // Crop texture width tightly to measured text width (+ shadow margin) so short labels
-    // like "系统" don't waste a 248pt-wide backing bitmap.
+    // Crop texture width tightly to measured text width (+ shadow margin) on exact integer points.
     let measured = unsafe { objc2_app_kit::NSStringDrawing::sizeWithAttributes(&*ns_text, Some(&attrs)) };
-    let w = (measured.width.ceil() + 14.0).clamp(24.0, max_w);
+    let w = (measured.width.ceil() + 12.0).clamp(24.0, max_w).ceil();
     let tight_frame = CGRect::new(
-        CGPoint::new(frame.origin.x + (frame.size.width - w) * 0.5, frame.origin.y),
+        CGPoint::new(
+            snap_px(frame.origin.x + (frame.size.width - w) * 0.5, s),
+            snap_px(frame.origin.y, s),
+        ),
         CGSize::new(w, h),
     );
 
     let layer = CALayer::layer();
     layer.setFrame(tight_frame);
-    layer.setContentsScale(scale);
+    layer.setContentsScale(s);
 
-    if let Some(cg) = render_srgb_bitmap(CGSize::new(w, h), scale, || {
+    if let Some(cg) = render_srgb_bitmap(CGSize::new(w, h), s, || {
         let draw_rect = CGRect::new(CGPoint::new(0.0, 1.0), CGSize::new(w, h - 1.0));
         unsafe {
             objc2_app_kit::NSStringDrawing::drawInRect_withAttributes(
@@ -759,7 +808,7 @@ pub fn make_label_layer(
             );
         }
     }) {
-        set_layer_cgimage(&layer, &cg, false);
+        set_layer_cgimage_exact(&layer, &cg);
         LABEL_CACHE.with(|c| {
             let mut map = c.borrow_mut();
             if map.len() > 512 {
@@ -800,6 +849,17 @@ fn render_srgb_bitmap(
     let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
     let prev = NSGraphicsContext::currentContext();
     NSGraphicsContext::setCurrentContext(Some(&ctx));
+    ctx.setShouldAntialias(true);
+    ctx.setImageInterpolation(NSImageInterpolation::High);
+    let cg_ctx = ctx.CGContext();
+    CGContext::set_allows_antialiasing(Some(&cg_ctx), true);
+    CGContext::set_should_antialias(Some(&cg_ctx), true);
+    CGContext::set_allows_font_smoothing(Some(&cg_ctx), true);
+    CGContext::set_should_smooth_fonts(Some(&cg_ctx), true);
+    CGContext::set_allows_font_subpixel_positioning(Some(&cg_ctx), true);
+    CGContext::set_should_subpixel_position_fonts(Some(&cg_ctx), true);
+    CGContext::set_allows_font_subpixel_quantization(Some(&cg_ctx), true);
+    CGContext::set_should_subpixel_quantize_fonts(Some(&cg_ctx), true);
     draw();
     ctx.flushGraphics();
     NSGraphicsContext::setCurrentContext(prev.as_deref());

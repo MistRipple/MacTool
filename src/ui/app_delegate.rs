@@ -100,16 +100,10 @@ define_class!(
 
         #[unsafe(method(applicationDidResignActive:))]
         fn application_did_resign_active(&self, _notification: &NSNotification) {
-            let settings_visible = self
-                .ivars()
-                .settings_ctrl
-                .borrow()
-                .as_ref()
-                .is_some_and(|c| c.is_visible());
-            if self.ivars().is_launchpad_open.get()
-                && !self.ivars().modal_open.get()
-                && !settings_visible
-            {
+            // Focusing our own `SettingsPanelWindow` stays within the Pano process and never
+            // triggers `applicationDidResignActive:`. Resign ONLY fires when switching to another
+            // app (e.g. clicking the Dock or Cmd+Tab), so dismiss Pano + Settings together cleanly!
+            if self.ivars().is_launchpad_open.get() && !self.ivars().modal_open.get() {
                 self.hide_launchpad();
             }
         }
@@ -314,6 +308,13 @@ impl PanoAppDelegate {
             cover_for_sync.set_visual_opacity(present_ease, folder_anim);
         });
 
+        let settings_delegate: Retained<PanoAppDelegate> = self.retain();
+        launchpad_view.set_settings_sync_hook(move |t, opening| {
+            if let Some(ref ctrl) = *settings_delegate.ivars().settings_ctrl.borrow() {
+                ctrl.set_present_progress(t, opening);
+            }
+        });
+
         *self.ivars().menubar_cover.borrow_mut() = Some(menubar_cover);
         *self.ivars().launchpad_view.borrow_mut() = Some(launchpad_view);
         *self.ivars().window.borrow_mut() = Some(window);
@@ -334,12 +335,7 @@ impl PanoAppDelegate {
                     .as_ref()
                     .is_some_and(|c| c.is_visible());
                 if settings_open {
-                    if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
-                        ctrl.close();
-                    }
-                    if let Some(ref win) = *self.ivars().window.borrow() {
-                        win.makeKeyAndOrderFront(None);
-                    }
+                    self.close_settings();
                 } else {
                     self.hide_launchpad();
                 }
@@ -349,6 +345,11 @@ impl PanoAppDelegate {
                 self.load_apps_and_layout(false);
             }
             LaunchpadAction::OpenSettings => self.open_settings(mtm),
+            LaunchpadAction::CloseSettings => {
+                if !self.ivars().modal_open.get() {
+                    self.close_settings();
+                }
+            }
             LaunchpadAction::LayoutChanged => {
                 if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
                     let snapshot = view.snapshot_layout();
@@ -684,8 +685,8 @@ impl PanoAppDelegate {
         self.ivars().anim_gen.set(epoch);
         self.ivars().is_launchpad_open.set(false);
 
-        if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
-            ctrl.close();
+        if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
+            view.set_settings_open(false);
         }
 
         let win_opt = self.ivars().window.borrow().clone();
@@ -695,6 +696,9 @@ impl PanoAppDelegate {
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
             view.begin_close_animation(move || {
                 if delegate_done.ivars().anim_gen.get() == epoch {
+                    if let Some(ref ctrl) = *delegate_done.ivars().settings_ctrl.borrow() {
+                        ctrl.close();
+                    }
                     if let Some(ref c) = cover_opt {
                         c.orderOut(None);
                     }
@@ -704,6 +708,9 @@ impl PanoAppDelegate {
                 }
             });
         } else {
+            if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
+                ctrl.close();
+            }
             if let Some(ref c) = cover_opt {
                 c.orderOut(None);
             }
@@ -742,9 +749,21 @@ impl PanoAppDelegate {
         if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
             ctrl.show(&current, hidden_count, can_undo, mtm);
         }
+        if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
+            view.set_settings_open(true);
+        }
         let app = NSApplication::sharedApplication(mtm);
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
+    }
+
+    fn close_settings(&self) {
+        if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
+            view.set_settings_open(false);
+        }
+        if let Some(ref win) = *self.ivars().window.borrow() {
+            win.makeKeyAndOrderFront(None);
+        }
     }
 
     fn handle_settings_event(&self, ev: SettingsEvent, mtm: MainThreadMarker) {
@@ -773,6 +792,11 @@ impl PanoAppDelegate {
             SettingsEvent::ExportLayout => self.export_layout_dialog(mtm),
             SettingsEvent::ImportLayout => self.import_layout_dialog(mtm),
             SettingsEvent::ResetLayout => self.confirm_and_reset_layout(mtm),
+            SettingsEvent::RequestClose => {
+                if !self.ivars().modal_open.get() {
+                    self.close_settings();
+                }
+            }
         }
     }
 
