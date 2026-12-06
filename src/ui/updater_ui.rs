@@ -21,16 +21,24 @@ use objc2_foundation::{
 use crate::core::updater::{
     EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, InstallOrigin, LATEST_MANIFEST_URL,
     MAX_UPDATE_ARCHIVE_BYTES, RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome,
-    UpdateManifest, current_release_arch, detect_install_origin, evaluate_manifest_json,
-    verify_archive_bytes, verify_manifest_with_pubkey,
+    UpdateManifest, cleanup_orphaned_staged_updates, current_release_arch, detect_install_origin,
+    evaluate_manifest_json, verify_archive_bytes, verify_manifest_with_pubkey,
 };
 use crate::ui::{copy_text_to_pasteboard, open_external_url};
 
 const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
 const PREF_LAST_UPDATE_CHECK_TS: &str = "lastUpdateCheckTimestamp";
-const AUTO_CHECK_INTERVAL_SECS: f64 = 7.0 * 24.0 * 3600.0;
+const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static UPDATE_APPLYING: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` while an update archive is actively downloading or being staged for atomic swap.
+/// Callers such as `applicationShouldTerminateAfterLastWindowClosed:` can consult this so closing
+/// a window never accidentally aborts an in-flight update (explicit `⌘Q` still terminates immediately).
+pub fn is_update_applying() -> bool {
+    UPDATE_APPLYING.load(Ordering::SeqCst)
+}
 
 type SheetHostProvider = Rc<dyn Fn(MainThreadMarker) -> Option<Retained<NSWindow>>>;
 type ModalGuardSetter = Rc<dyn Fn(bool)>;
@@ -136,8 +144,8 @@ fn read_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
     val.downcast::<NSString>().ok().map(|s| s.to_string())
 }
 
-/// Schedules a silent weekly background update check after launch if the user opted in.
-pub fn maybe_schedule_weekly_auto_check() {
+/// Schedules a silent daily (24h) background update check after launch if the user opted in.
+pub fn maybe_schedule_daily_auto_check() {
     if !should_run_auto_check_now() {
         return;
     }
@@ -151,7 +159,7 @@ pub fn maybe_schedule_weekly_auto_check() {
 
 /// Starts an asynchronous update check via native `NSURLSession`.
 /// When `interactive` is `true` (manual menu/settings action), shows up-to-date and error sheets.
-/// When `interactive` is `false` (opt-in weekly auto-check), only prompts when a verified update exists.
+/// When `interactive` is `false` (opt-in daily auto-check), only prompts when a verified update exists.
 pub fn start_update_check(interactive: bool) {
     if UPDATE_IN_PROGRESS
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -168,6 +176,8 @@ pub fn start_update_check(interactive: bool) {
     }
 
     let (current_version, current_build, bundle_path) = current_bundle_info();
+    // Opportunistically reap any orphaned `.Pano.app.update-*` / temp dirs from prior crash or power loss.
+    cleanup_orphaned_staged_updates(&bundle_path);
     fetch_url_bytes(LATEST_MANIFEST_URL, 12.0, move |result| {
         run_on_main_thread(move || {
             let Some(mtm) = MainThreadMarker::new() else {
@@ -367,6 +377,7 @@ fn prompt_for_update(
 }
 
 fn download_and_apply_update(manifest: UpdateManifest, target_app: PathBuf) {
+    UPDATE_APPLYING.store(true, Ordering::SeqCst);
     let url = manifest.url.clone();
     fetch_url_bytes(&url, 60.0, move |result| {
         let staged = match result {
@@ -376,12 +387,14 @@ fn download_and_apply_update(manifest: UpdateManifest, target_app: PathBuf) {
 
         run_on_main_thread(move || {
             let Some(mtm) = MainThreadMarker::new() else {
+                UPDATE_APPLYING.store(false, Ordering::SeqCst);
                 UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                 return;
             };
 
             match staged {
                 Err(err) => {
+                    UPDATE_APPLYING.store(false, Ordering::SeqCst);
                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                     show_error_with_releases_button("自动更新失败", &err, mtm);
                 }
@@ -393,6 +406,7 @@ fn download_and_apply_update(manifest: UpdateManifest, target_app: PathBuf) {
                     }
                     Err(err) => {
                         cleanup_staged_plan(&plan);
+                        UPDATE_APPLYING.store(false, Ordering::SeqCst);
                         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                         show_error_with_releases_button("启动更新器失败", &err, mtm);
                     }

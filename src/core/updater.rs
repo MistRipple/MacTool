@@ -359,6 +359,40 @@ pub fn detect_install_origin(bundle_path: &Path) -> InstallOrigin {
     InstallOrigin::ReadOnly
 }
 
+/// Removes orphaned staging directories left behind by a prior crashed/power-lost update
+/// (e.g. `.Pano.app.update-*`, leftover temp `pano-update-*`, and orphaned `.pano-backup.*`
+/// when `target_app` itself is intact). Safe to call at the start of any update check.
+pub fn cleanup_orphaned_staged_updates(target_app: &Path) {
+    let is_app_bundle = target_app
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    if is_app_bundle && let Some(parent) = target_app.parent() {
+        let target_intact = target_app.join("Contents/MacOS/pano").is_file();
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let lower = name.to_string_lossy().to_ascii_lowercase();
+                let is_orphan_stage = lower.starts_with(".pano.app.update-");
+                let is_orphan_backup =
+                    target_intact && lower.starts_with("pano.app.pano-backup.");
+                if is_orphan_stage || is_orphan_backup {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("pano-update-") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,5 +486,36 @@ mod tests {
         manifest.url = "https://evil.example.com/Pano-v0.1.5-arm64.zip".to_string();
         let err = verify_manifest_with_pubkey(&manifest, &pubkey_hex, "arm64").unwrap_err();
         assert!(err.contains("受信任"));
+    }
+
+    #[test]
+    fn cleanup_removes_only_orphaned_update_artifacts() {
+        let root = std::env::temp_dir().join(format!(
+            "pano-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("Pano.app");
+        let other_app = root.join("Other.app");
+        let orphan_stage_upper = root.join(".Pano.app.update-123-456");
+        let orphan_stage_lower = root.join(".pano.app.update-789-012");
+        let orphan_backup = root.join("Pano.app.pano-backup.999");
+
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/pano"), b"bin").unwrap();
+        std::fs::create_dir_all(&other_app).unwrap();
+        std::fs::create_dir_all(&orphan_stage_upper).unwrap();
+        std::fs::create_dir_all(&orphan_stage_lower).unwrap();
+        std::fs::create_dir_all(&orphan_backup).unwrap();
+
+        cleanup_orphaned_staged_updates(&app);
+
+        assert!(app.exists(), "active Pano.app must remain untouched");
+        assert!(other_app.exists(), "unrelated apps must remain untouched");
+        assert!(!orphan_stage_upper.exists(), "orphan .Pano.app.update-* must be removed");
+        assert!(!orphan_stage_lower.exists(), "orphan .pano.app.update-* must be removed");
+        assert!(!orphan_backup.exists(), "orphan backup must be removed when Pano.app is intact");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

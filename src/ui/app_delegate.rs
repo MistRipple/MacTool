@@ -102,8 +102,8 @@ define_class!(
                 self.show_launchpad(mtm);
             }
 
-            // Opt-in weekly silent update check (default OFF -> zero background network calls).
-            updater_ui::maybe_schedule_weekly_auto_check();
+            // Opt-in daily (24h) silent update check (default OFF -> zero background network calls).
+            updater_ui::maybe_schedule_daily_auto_check();
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
@@ -125,8 +125,9 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
-            // Stay warm in the background for instant <5ms reopen via pinned Dock icon.
-            false
+            // Never terminate while an in-app update is downloading/staging, and stay warm in
+            // the background for instant <5ms reopen via pinned Dock icon (Cmd+Q still quits).
+            !updater_ui::is_update_applying() && self.allows_terminate_without_windows()
         }
 
         #[unsafe(method(applicationDidChangeScreenParameters:))]
@@ -854,8 +855,12 @@ impl PanoAppDelegate {
         }
     }
 
+    fn allows_terminate_without_windows(&self) -> bool {
+        false
+    }
+
     /// Ensures a visible Pano host window exists for an updater Sheet (if Pano is hidden in
-    /// `--background` when a weekly update arrives, opens Launchpad first so the Sheet is visible).
+    /// `--background` when a daily update arrives, opens Launchpad first so the Sheet is visible).
     fn prepare_update_sheet_host(&self, mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
         if !self.ivars().is_launchpad_open.get() {
             self.show_launchpad(mtm);
@@ -1276,7 +1281,7 @@ impl PanoAppDelegate {
         self.add_item(&app_menu, "检查更新…", sel!(menuCheckForUpdates:), "", NSEventModifierFlags::empty(), mtm);
         let auto_update_item = self.add_item(
             &app_menu,
-            "自动检查更新（每周）",
+            "自动检查更新（每天）",
             sel!(menuToggleAutoCheckUpdates:),
             "",
             NSEventModifierFlags::empty(),

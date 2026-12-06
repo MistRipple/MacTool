@@ -567,7 +567,7 @@ impl SettingsWindowController {
         }
         content.addSubview(&sep2);
 
-        // Row 8: Opt-in weekly auto-update toggle + manual Check for Updates button
+        // Row 8: Opt-in daily (24h) auto-update toggle + manual Check for Updates button
         let cy7 = 58.0;
         add_label(
             &content,
@@ -584,7 +584,7 @@ impl SettingsWindowController {
             ),
         );
         auto_upd_chk.setButtonType(NSButtonType::Switch);
-        auto_upd_chk.setTitle(&NSString::from_str("自动检查更新（每周）"));
+        auto_upd_chk.setTitle(&NSString::from_str("自动检查更新（每天）"));
         auto_upd_chk.setState(if crate::ui::updater_ui::load_auto_check_pref() {
             NSControlStateValueOn
         } else {

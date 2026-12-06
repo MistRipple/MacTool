@@ -5650,7 +5650,7 @@ impl PanoLaunchpadView {
                 let auto_check_on = crate::ui::updater_ui::load_auto_check_pref();
                 self.add_menu_item(
                     &menu,
-                    "自动检查更新（每周）",
+                    "自动检查更新（每天）",
                     sel!(ctxToggleAutoCheckUpdates:),
                     0,
                     auto_check_on,
