@@ -3,11 +3,30 @@ pub mod glass;
 pub mod launchpad_view;
 pub mod settings_window;
 pub mod tile_layer;
+pub mod updater_ui;
 pub mod window;
 
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSEvent, NSScreen};
+use objc2_app_kit::{NSEvent, NSPasteboard, NSPasteboardTypeString, NSScreen, NSWorkspace};
+use objc2_foundation::{NSString, NSURL};
+
+/// Opens an `https://` URL in the user's default web browser.
+pub fn open_external_url(url_str: &str) {
+    let ns = NSString::from_str(url_str);
+    if let Some(url) = NSURL::URLWithString(&ns) {
+        let ws = NSWorkspace::sharedWorkspace();
+        ws.openURL(&url);
+    }
+}
+
+/// Copies arbitrary plain text to the macOS clipboard.
+pub fn copy_text_to_pasteboard(text: &str) -> bool {
+    let s = NSString::from_str(text);
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    unsafe { pb.setString_forType(&s, NSPasteboardTypeString) }
+}
 
 /// Returns the `NSScreen` currently containing the mouse cursor, falling back to `mainScreen`.
 /// Checks half-open `[origin, origin + size)` bounds first so shared multi-monitor borders

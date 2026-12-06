@@ -60,7 +60,7 @@ fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> io::Result<
     }
     let tmp = path.with_extension("json.tmp");
     let serialized = serde_json::to_string_pretty(value)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     fs::write(&tmp, serialized)?;
     fs::rename(&tmp, path)?;
     Ok(())

@@ -81,15 +81,14 @@ fn read_bundle_display_name(bundle_dir: &Path) -> Option<String> {
     let info = bundle.infoDictionary()?;
     for key in ["CFBundleName", "CFBundleDisplayName"] {
         let k = NSString::from_str(key);
-        if let Some(obj) = info.objectForKey(&k) {
-            if let Ok(ns_val) = obj.downcast::<NSString>() {
+        if let Some(obj) = info.objectForKey(&k)
+            && let Ok(ns_val) = obj.downcast::<NSString>() {
                 let val = ns_val.to_string();
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     return Some(trimmed.to_string());
                 }
             }
-        }
     }
     None
 }
@@ -169,11 +168,10 @@ fn collect_bundle_ids(app_path: &Path, fallback_bundle_id: Option<&str>) -> Vec<
 
     if let Some(bid) = read_bundle_id(app_path) {
         push_id(bid);
-    } else if let Some(fb) = fallback_bundle_id {
-        if is_safe_third_party_bundle_id(fb) {
+    } else if let Some(fb) = fallback_bundle_id
+        && is_safe_third_party_bundle_id(fb) {
             push_id(fb.to_string());
         }
-    }
 
     let child_dirs = [
         app_path.join("Contents/PlugIns"),
@@ -184,13 +182,11 @@ fn collect_bundle_ids(app_path: &Path, fallback_bundle_id: Option<&str>) -> Vec<
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                    if matches!(ext, "appex" | "app" | "xpc") {
-                        if let Some(child_bid) = read_bundle_id(&p) {
+                if let Some(ext) = p.extension().and_then(|e| e.to_str())
+                    && matches!(ext, "appex" | "app" | "xpc")
+                        && let Some(child_bid) = read_bundle_id(&p) {
                             push_id(child_bid);
                         }
-                    }
-                }
             }
         }
     }

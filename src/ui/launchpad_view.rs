@@ -44,6 +44,8 @@ pub enum LaunchpadAction {
     UndoOptimizeLayout,
     ImportLegacyLayout,
     ResetLayout,
+    CheckForUpdates,
+    ToggleAutoCheckUpdates,
     QuitApp,
 }
 
@@ -299,14 +301,17 @@ struct ViewState {
     on_action: Option<Box<dyn Fn(LaunchpadAction)>>,
 }
 
+type BackdropSyncHook = Box<dyn Fn(f32, f32)>;
+type SettingsSyncHook = Box<dyn Fn(f64, bool)>;
+
 pub struct LaunchpadViewIvars {
     state: RefCell<ViewState>,
     layers: RefCell<Option<SceneLayers>>,
     search_field: RefCell<Option<Retained<NSTextField>>>,
     folder_title_field: RefCell<Option<Retained<NSTextField>>>,
     anim_timer: RefCell<Option<Retained<NSTimer>>>,
-    on_backdrop_sync: RefCell<Option<Box<dyn Fn(f32, f32)>>>,
-    on_settings_sync: RefCell<Option<Box<dyn Fn(f64, bool)>>>,
+    on_backdrop_sync: RefCell<Option<BackdropSyncHook>>,
+    on_settings_sync: RefCell<Option<SettingsSyncHook>>,
 }
 
 define_class!(
@@ -694,11 +699,9 @@ define_class!(
                         DragSource::MainIntoOpenFolder { .. } | DragSource::FolderApp { .. },
                         Some(fm),
                     ) = (&drag.source, fm_opt)
-                    {
-                        if rect_contains(fm.panel_rect, pt) {
+                        && rect_contains(fm.panel_rect, pt) {
                             drag.entered_open_folder = true;
                         }
-                    }
 
                     let intent = self.compute_drop_intent(&st, &drag, pt);
                     drag.intent = intent.clone();
@@ -858,13 +861,14 @@ define_class!(
                 self.set_tile_pressed(p, false);
             }
 
-            if let Some(d) = drag {
-                if d.active {
-                    self.clear_drag_visual(&d.source);
-                    self.finish_drag(d);
+            if let Some(d) = drag
+                && d.active {
+                    let (prev_page, prev_main) = self.capture_main_tile_positions();
+                    let prev_folder = self.capture_folder_tile_positions();
+                    let floating_ghost = self.clear_drag_visual_taking_ghost(&d.source);
+                    self.finish_drag(d, pt, floating_ghost, prev_page, prev_main, prev_folder);
                     return;
                 }
-            }
 
             let Some(orig_pressed) = pressed else {
                 return;
@@ -1050,8 +1054,8 @@ define_class!(
             let key_code = event.keyCode();
             let mods = event.modifierFlags();
 
-            if mods.contains(NSEventModifierFlags::Command) {
-                if let Some(chars) = event.charactersIgnoringModifiers() {
+            if mods.contains(NSEventModifierFlags::Command)
+                && let Some(chars) = event.charactersIgnoringModifiers() {
                     let c = chars.to_string().to_lowercase();
                     if c == "f" {
                         self.focus_search();
@@ -1066,7 +1070,6 @@ define_class!(
                         return;
                     }
                 }
-            }
 
             match key_code {
                 53 => {
@@ -1115,14 +1118,12 @@ define_class!(
                 _ => {
                     if !mods.contains(NSEventModifierFlags::Command)
                         && !mods.contains(NSEventModifierFlags::Control)
-                    {
-                        if let Some(chars) = event.characters() {
+                        && let Some(chars) = event.characters() {
                             let s = chars.to_string();
                             if !s.is_empty() && s.chars().all(|c| !c.is_control()) {
                                 self.focus_search_with_initial(&s);
                             }
                         }
-                    }
                 }
             }
         }
@@ -1170,22 +1171,34 @@ define_class!(
                 _ => None,
             };
             if let Some((fid, path)) = target {
+                self.spawn_vanish_ghost_for_app(&path);
+                let (prev_page, prev_main) = self.capture_main_tile_positions();
+                let prev_folder = self.capture_folder_tile_positions();
                 let mut changed = false;
+                let mut folder_unwrapped = false;
                 {
                     let mut st = self.ivars().state.borrow_mut();
                     let per_page = st.settings.per_page();
                     if st.layout.remove_app_from_folder(&fid, &path, per_page) {
                         changed = true;
                         if st.layout.find_folder(&fid).is_none() {
+                            folder_unwrapped = true;
                             st.open_folder_id = None;
                             st.folder_anim = 0.0;
+                            st.folder_vel = 0.0;
                             st.folder_target_anim = 0.0;
                         }
                     }
                 }
                 if changed {
                     self.rebuild_all_grid_layers();
+                    self.apply_main_flip_animations(prev_page, &prev_main, None, None, true);
                     self.rebuild_folder_overlay_layers();
+                    if !folder_unwrapped {
+                        self.apply_folder_flip_animations(&prev_folder, None, false);
+                    } else {
+                        self.sync_folder_overlay_anim();
+                    }
                     self.emit(LaunchpadAction::LayoutChanged);
                 }
             }
@@ -1198,16 +1211,21 @@ define_class!(
                 _ => None,
             };
             if let Some(p) = path {
+                self.spawn_vanish_ghost_for_app(&p);
+                let (prev_page, prev_main) = self.capture_main_tile_positions();
+                let prev_folder = self.capture_folder_tile_positions();
+                let mut folder_closed = false;
                 {
                     let mut st = self.ivars().state.borrow_mut();
                     st.layout.hide_app(&p);
-                    if let Some(fid) = st.open_folder_id.clone() {
-                        if st.layout.find_folder(&fid).is_none() {
+                    if let Some(fid) = st.open_folder_id.clone()
+                        && st.layout.find_folder(&fid).is_none() {
+                            folder_closed = true;
                             st.open_folder_id = None;
                             st.folder_anim = 0.0;
+                            st.folder_vel = 0.0;
                             st.folder_target_anim = 0.0;
                         }
-                    }
                     let max_p = st.layout.pages.len().saturating_sub(1);
                     st.current_page = st.current_page.min(max_p);
                     st.scroll_offset = st.current_page as f64;
@@ -1216,8 +1234,14 @@ define_class!(
                     }
                 }
                 self.rebuild_all_grid_layers();
+                self.apply_main_flip_animations(prev_page, &prev_main, None, None, false);
                 self.rebuild_search_results_layers();
                 self.rebuild_folder_overlay_layers();
+                if folder_closed {
+                    self.sync_folder_overlay_anim();
+                } else {
+                    self.apply_folder_flip_animations(&prev_folder, None, false);
+                }
                 self.emit(LaunchpadAction::LayoutChanged);
             }
         }
@@ -1273,6 +1297,7 @@ define_class!(
             if let Some(ContextSubject::Folder { folder_id }) =
                 self.ivars().state.borrow().context_subject.clone()
             {
+                let (prev_page, prev_main) = self.capture_main_tile_positions();
                 let mut changed = false;
                 {
                     let mut st = self.ivars().state.borrow_mut();
@@ -1282,13 +1307,16 @@ define_class!(
                         if st.open_folder_id.as_deref() == Some(folder_id.as_str()) {
                             st.open_folder_id = None;
                             st.folder_anim = 0.0;
+                            st.folder_vel = 0.0;
                             st.folder_target_anim = 0.0;
                         }
                     }
                 }
                 if changed {
                     self.rebuild_all_grid_layers();
+                    self.apply_main_flip_animations(prev_page, &prev_main, None, None, true);
                     self.rebuild_folder_overlay_layers();
+                    self.sync_folder_overlay_anim();
                     self.emit(LaunchpadAction::LayoutChanged);
                 }
             }
@@ -1357,6 +1385,16 @@ define_class!(
         #[unsafe(method(ctxResetLayout:))]
         fn ctx_reset_layout(&self, _sender: Option<&AnyObject>) {
             self.emit(LaunchpadAction::ResetLayout);
+        }
+
+        #[unsafe(method(ctxCheckForUpdates:))]
+        fn ctx_check_for_updates(&self, _sender: Option<&AnyObject>) {
+            self.emit(LaunchpadAction::CheckForUpdates);
+        }
+
+        #[unsafe(method(ctxToggleAutoCheckUpdates:))]
+        fn ctx_toggle_auto_check_updates(&self, _sender: Option<&AnyObject>) {
+            self.emit(LaunchpadAction::ToggleAutoCheckUpdates);
         }
 
         #[unsafe(method(ctxQuit:))]
@@ -1766,6 +1804,14 @@ impl PanoLaunchpadView {
     }
 
     pub fn set_data(&self, apps: Vec<AppEntry>, layout: LayoutData, settings: AppSettings) {
+        let should_animate = self.ivars().state.borrow().present_progress > 0.5;
+        let (prev_page, prev_main, prev_folder) = if should_animate {
+            let (p, m) = self.capture_main_tile_positions();
+            let f = self.capture_folder_tile_positions();
+            (p, m, f)
+        } else {
+            (0, HashMap::new(), HashMap::new())
+        };
         let (has_search, has_folder) = {
             let mut st_guard = self.ivars().state.borrow_mut();
             let st = &mut *st_guard;
@@ -1783,15 +1829,15 @@ impl PanoLaunchpadView {
             st.prev_merge_target = None;
             st.prev_reflow_slot = None;
             st.prev_folder_reflow = None;
-            if let Some(ref fid) = st.open_folder_id.clone() {
-                if st.layout.find_folder(fid).is_none() {
+            if let Some(ref fid) = st.open_folder_id.clone()
+                && st.layout.find_folder(fid).is_none() {
                     st.open_folder_id = None;
                     st.folder_scroll_y = 0.0;
                     st.folder_scroll_vel_y = 0.0;
                     st.folder_anim = 0.0;
+                    st.folder_vel = 0.0;
                     st.folder_target_anim = 0.0;
                 }
-            }
             if !st.search_query.trim().is_empty() {
                 st.search_results = st.layout.search_apps(&st.search_query, &st.apps);
                 st.selected_index = if st.search_results.is_empty() {
@@ -1804,11 +1850,17 @@ impl PanoLaunchpadView {
         };
         self.sync_backdrop_visuals();
         self.rebuild_all_grid_layers();
+        if should_animate {
+            self.apply_main_flip_animations(prev_page, &prev_main, None, None, true);
+        }
         if has_search {
             self.rebuild_search_results_layers();
         }
         if has_folder {
             self.rebuild_folder_overlay_layers();
+            if should_animate {
+                self.apply_folder_flip_animations(&prev_folder, None, false);
+            }
             self.sync_folder_overlay_anim();
         }
     }
@@ -1955,17 +2007,17 @@ impl PanoLaunchpadView {
                 st.settings_anim.clamp(0.0, 1.0),
             )
         };
-        // Organic Apple optical curves driven directly by the physical critically-damped spring `p`:
-        // - Opening: blurred wallpaper washes in slightly ahead of the icons gliding gently from 1.17x -> 1.0x
-        // - Closing: smooth immediate departure with zero cliff drop, gliding 1.0x -> 1.13x into the desktop
+        // Unified Plan A ("Quiet Fluid") optical curves driven by the critically-damped spring `p`:
+        // - Opening: wallpaper washes in slightly ahead of icons gliding softly `1.10x -> 1.0x`
+        // - Closing: calm immediate retreat `1.0x -> 1.06x` dissolving smoothly into the desktop
         let opening = target >= 0.5;
         let backdrop_op = if opening {
-            smoothstep(0.0, 0.80, p)
+            smoothstep(0.0, 0.78, p)
         } else {
             smoothstep(0.0, 0.92, p)
         };
         let grid_reveal = if opening {
-            smoothstep(0.04, 0.94, p)
+            smoothstep(0.04, 0.92, p)
         } else {
             smoothstep(0.06, 1.0, p)
         };
@@ -1973,9 +2025,9 @@ impl PanoLaunchpadView {
         let cx = bounds.size.width * 0.5;
         let cy = bounds.size.height * 0.5;
 
-        let zoom_span = if opening { 0.17 } else { 0.13 };
+        let zoom_span = if opening { 0.10 } else { 0.06 };
         let present_scale = 1.0 + zoom_span * (1.0 - p);
-        let folder_scale = 1.0 - 0.06 * folder_anim;
+        let folder_scale = 1.0 - 0.05 * folder_anim;
         let settings_scale = 1.0 - 0.025 * settings_anim;
         let combined_scale = present_scale * folder_scale * settings_scale;
         let centered_zoom = if (combined_scale - 1.0).abs() < 0.0005 {
@@ -1987,7 +2039,7 @@ impl PanoLaunchpadView {
         let raw_grid_op = (grid_reveal * (1.0 - 0.84 * folder_anim)) as f32;
         let grid_opacity = if raw_grid_op > 0.998 { 1.0 } else { raw_grid_op };
         let pill_reveal = if opening {
-            smoothstep(0.08, 0.96, p)
+            smoothstep(0.06, 0.94, p)
         } else {
             grid_reveal
         };
@@ -1995,7 +2047,7 @@ impl PanoLaunchpadView {
         let pill_dy = if (1.0 - p).abs() < 0.0005 {
             0.0
         } else {
-            -16.0 * (1.0 - p)
+            -12.0 * (1.0 - p)
         };
         let dots_opacity = (grid_reveal * (1.0 - folder_anim)) as f32;
         let dim_level = folder_anim.max(settings_anim * 0.78);
@@ -2105,11 +2157,10 @@ impl PanoLaunchpadView {
                 layers
                     .search_pill_layer
                     .setCornerRadius(pill.size.height * 0.5);
-                if let Some(sublayers) = unsafe { layers.search_pill_layer.sublayers() } {
-                    if let Some(first) = sublayers.iter().next() {
+                if let Some(sublayers) = unsafe { layers.search_pill_layer.sublayers() }
+                    && let Some(first) = sublayers.iter().next() {
                         first.setFrame(local_pill);
                     }
-                }
             }
             for sv in layers.search_pill_host.subviews().iter() {
                 sv.setFrame(local_pill);
@@ -2194,14 +2245,13 @@ impl PanoLaunchpadView {
         for sv in old_subviews {
             sv.removeFromSuperview();
         }
-        if let Some(strip_layer) = layers.pages_strip_view.layer() {
-            if let Some(old) = unsafe { strip_layer.sublayers() } {
+        if let Some(strip_layer) = layers.pages_strip_view.layer()
+            && let Some(old) = unsafe { strip_layer.sublayers() } {
                 let to_remove: Vec<Retained<CALayer>> = old.iter().collect();
                 for sub in to_remove {
                     sub.removeFromSuperlayer();
                 }
             }
-        }
         layers.main_tiles.clear();
 
         // Keep pages_strip_view fixed at origin (0, 0) spanning all pages, and drive paging purely
@@ -2272,8 +2322,8 @@ impl PanoLaunchpadView {
                         )
                     }
                 };
-                if let Some(ref d) = st.drag {
-                    if d.active {
+                if let Some(ref d) = st.drag
+                    && d.active {
                         match &d.source {
                             DragSource::MainGrid {
                                 origin: DragOrigin::MainGrid { page: sp, index: si },
@@ -2299,7 +2349,6 @@ impl PanoLaunchpadView {
                             _ => {}
                         }
                     }
-                }
                 if st.jiggle_mode {
                     node.set_jiggle(true, page_idx * 40 + idx);
                 }
@@ -2827,7 +2876,7 @@ impl PanoLaunchpadView {
         let mut st = self.ivars().state.borrow_mut();
         let gm = self.grid_metrics(&st);
         let scale = st.backing_scale;
-        let drag_size = gm.icon_size * 1.12;
+        let drag_size = gm.icon_size * tile_layer::motion::DRAG_LIFT_SCALE;
 
         let floating = match source {
             DragSource::MainGrid {
@@ -2913,11 +2962,10 @@ impl PanoLaunchpadView {
                 }
             }
         }
-        if let Some((fp, fi, mini_idx)) = folder_mini_hide {
-            if let Some(node) = layers.main_tiles.get(fp).and_then(|p| p.get(fi)) {
+        if let Some((fp, fi, mini_idx)) = folder_mini_hide
+            && let Some(node) = layers.main_tiles.get(fp).and_then(|p| p.get(fi)) {
                 node.set_mini_icon_hidden(mini_idx, true);
             }
-        }
         CATransaction::commit();
     }
 
@@ -3047,27 +3095,23 @@ impl PanoLaunchpadView {
             CATransaction::setAnimationTimingFunction(Some(&timing));
 
             if prev_merge != new_merge {
-                if let Some((op, oi)) = prev_merge {
-                    if let Some(node) = layers.main_tiles.get(op).and_then(|p| p.get(oi)) {
+                if let Some((op, oi)) = prev_merge
+                    && let Some(node) = layers.main_tiles.get(op).and_then(|p| p.get(oi)) {
                         node.set_merge_target(false);
                     }
-                }
-                if let Some((np, ni)) = new_merge {
-                    if let Some(node) = layers.main_tiles.get(np).and_then(|p| p.get(ni)) {
+                if let Some((np, ni)) = new_merge
+                    && let Some(node) = layers.main_tiles.get(np).and_then(|p| p.get(ni)) {
                         node.set_merge_target(true);
                     }
-                }
             }
 
-            if let Some((old_p, _)) = prev_reflow {
-                if new_reflow.is_none_or(|(np, _)| np != old_p) {
-                    if let Some(page_nodes) = layers.main_tiles.get(old_p) {
+            if let Some((old_p, _)) = prev_reflow
+                && new_reflow.is_none_or(|(np, _)| np != old_p)
+                    && let Some(page_nodes) = layers.main_tiles.get(old_p) {
                         for node in page_nodes {
                             node.set_drag_shift(0.0, 0.0, true);
                         }
                     }
-                }
-            }
 
             if let Some((dst_page, land_slot)) = new_reflow {
                 if let Some(page_nodes) = layers.main_tiles.get(dst_page) {
@@ -3176,7 +3220,7 @@ impl PanoLaunchpadView {
         }
     }
 
-    fn clear_drag_visual(&self, source: &DragSource) {
+    fn clear_drag_visual_taking_ghost(&self, source: &DragSource) -> Option<Retained<CALayer>> {
         let (prev_merge, prev_reflow, folder_mini_restore) = {
             let mut st = self.ivars().state.borrow_mut();
             st.prev_folder_reflow = None;
@@ -3195,32 +3239,26 @@ impl PanoLaunchpadView {
             (st.prev_merge_target.take(), st.prev_reflow_slot.take(), restore)
         };
         let mut layers_opt = self.ivars().layers.borrow_mut();
-        let Some(ref mut layers) = *layers_opt else {
-            return;
-        };
+        let layers = (*layers_opt).as_mut()?;
 
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        if let Some(f) = layers.drag_floating_layer.take() {
-            f.removeFromSuperlayer();
-        }
+        let floating = layers.drag_floating_layer.take();
         if let Some(h) = layers.drag_hint_layer.take() {
             h.removeFromSuperlayer();
         }
         layers.insertion_bar_layer.setHidden(true);
         layers.folder_drop_slot_layer.setHidden(true);
-        if let Some((op, oi)) = prev_merge {
-            if let Some(node) = layers.main_tiles.get(op).and_then(|p| p.get(oi)) {
+        if let Some((op, oi)) = prev_merge
+            && let Some(node) = layers.main_tiles.get(op).and_then(|p| p.get(oi)) {
                 node.set_merge_target(false);
             }
-        }
-        if let Some((rp, _)) = prev_reflow {
-            if let Some(page_nodes) = layers.main_tiles.get(rp) {
+        if let Some((rp, _)) = prev_reflow
+            && let Some(page_nodes) = layers.main_tiles.get(rp) {
                 for node in page_nodes {
                     node.set_drag_shift(0.0, 0.0, false);
                 }
             }
-        }
         for node in &layers.folder_tiles {
             node.set_drag_shift(0.0, 0.0, false);
         }
@@ -3251,12 +3289,304 @@ impl PanoLaunchpadView {
                 }
             }
         }
-        if let Some((fp, fi, mini_idx)) = folder_mini_restore {
-            if let Some(node) = layers.main_tiles.get(fp).and_then(|p| p.get(fi)) {
+        if let Some((fp, fi, mini_idx)) = folder_mini_restore
+            && let Some(node) = layers.main_tiles.get(fp).and_then(|p| p.get(fi)) {
                 node.set_mini_icon_hidden(mini_idx, false);
             }
-        }
         CATransaction::commit();
+        floating
+    }
+
+    fn grid_item_key(item: &GridItem) -> String {
+        match item {
+            GridItem::App { path } => format!("a:{path}"),
+            GridItem::Folder(f) => format!("f:{}", f.id),
+        }
+    }
+
+    /// Snapshots live onscreen GPU positions of every tile on the active page (sampling
+    /// `presentationLayer` so in-flight reflows transition seamlessly with zero snap-back).
+    fn capture_main_tile_positions(&self) -> (usize, HashMap<String, (CGPoint, Option<CGPoint>)>) {
+        let mut out = HashMap::new();
+        let st = self.ivars().state.borrow();
+        let page = st.current_page;
+        let Some(items) = st.layout.pages.get(page) else {
+            return (page, out);
+        };
+        let layers_opt = self.ivars().layers.borrow();
+        let Some(ref layers) = *layers_opt else {
+            return (page, out);
+        };
+        let Some(nodes) = layers.main_tiles.get(page) else {
+            return (page, out);
+        };
+        for (item, node) in items.iter().zip(nodes.iter()) {
+            let root_pos = tile_layer::live_layer_position(&node.root);
+            let glass_pos = node
+                .glass_view
+                .as_ref()
+                .and_then(|gv| gv.layer())
+                .map(|l| tile_layer::live_layer_position(&l));
+            out.insert(Self::grid_item_key(item), (root_pos, glass_pos));
+        }
+        (page, out)
+    }
+
+    /// Snapshots live onscreen GPU positions of every tile inside the currently open folder.
+    fn capture_folder_tile_positions(&self) -> HashMap<String, CGPoint> {
+        let mut out = HashMap::new();
+        let st = self.ivars().state.borrow();
+        let Some(ref fid) = st.open_folder_id else {
+            return out;
+        };
+        let Some(folder) = st.layout.find_folder(fid) else {
+            return out;
+        };
+        let layers_opt = self.ivars().layers.borrow();
+        let Some(ref layers) = *layers_opt else {
+            return out;
+        };
+        for (path, node) in folder.apps.iter().zip(layers.folder_tiles.iter()) {
+            out.insert(path.clone(), tile_layer::live_layer_position(&node.root));
+        }
+        out
+    }
+
+    /// Applies pure-GPU FLIP reflow, drag-landing glide, folder absorb bounce, and bloom-in
+    /// animations to the freshly rebuilt active main-grid page.
+    fn apply_main_flip_animations(
+        &self,
+        prev_page: usize,
+        prev: &HashMap<String, (CGPoint, Option<CGPoint>)>,
+        landed_key: Option<(&str, CGPoint)>,
+        absorb_folder_id: Option<&str>,
+        pop_new: bool,
+    ) {
+        let st = self.ivars().state.borrow();
+        let page = st.current_page;
+        if page != prev_page {
+            return;
+        }
+        let Some(items) = st.layout.pages.get(page) else {
+            return;
+        };
+        let gm = self.grid_metrics(&st);
+        let page_w = self.bounds().size.width;
+        let layers_opt = self.ivars().layers.borrow();
+        let Some(ref layers) = *layers_opt else {
+            return;
+        };
+        let Some(nodes) = layers.main_tiles.get(page) else {
+            return;
+        };
+
+        for (idx, (item, node)) in items.iter().zip(nodes.iter()).enumerate() {
+            let key = Self::grid_item_key(item);
+            if let Some((lk, drop_pt)) = landed_key
+                && lk == key {
+                    let cell = Self::cell_rect(&gm, idx);
+                    let icon_rect = Self::icon_rect_in_cell(cell, gm.icon_size);
+                    let icon_cx = icon_rect.origin.x + icon_rect.size.width * 0.5;
+                    let icon_cy = icon_rect.origin.y + icon_rect.size.height * 0.5;
+                    let dx = drop_pt.x - icon_cx;
+                    let dy = drop_pt.y - icon_cy;
+                    let from_root =
+                        CGPoint::new(node.root_base_pos.x + dx, node.root_base_pos.y + dy);
+                    let from_glass = node.glass_base_pos.map(|gb| {
+                        CGPoint::new(gb.x + dx + (page as f64 - st.scroll_offset) * page_w, gb.y + dy)
+                    });
+                    node.animate_flip_from(from_root, from_glass, tile_layer::motion::DUR_REFLOW);
+                    node.animate_land_scale(
+                        tile_layer::motion::DRAG_LIFT_SCALE,
+                        tile_layer::motion::DUR_REFLOW,
+                    );
+                    continue;
+                }
+            if let Some(afid) = absorb_folder_id
+                && matches!(item, GridItem::Folder(f) if f.id == afid) {
+                    if let Some((old_root, old_glass)) = prev.get(&key) {
+                        node.animate_flip_from(*old_root, *old_glass, tile_layer::motion::DUR_REFLOW);
+                    }
+                    node.animate_absorb_settle();
+                    continue;
+                }
+            if let Some((old_root, old_glass)) = prev.get(&key) {
+                node.animate_flip_from(*old_root, *old_glass, tile_layer::motion::DUR_REFLOW);
+            } else if pop_new {
+                node.animate_pop_in();
+            }
+        }
+    }
+
+    /// Applies pure-GPU FLIP reflow and drag-landing glide inside the expanded folder panel.
+    fn apply_folder_flip_animations(
+        &self,
+        prev: &HashMap<String, CGPoint>,
+        landed_app: Option<(&str, CGPoint)>,
+        pop_new: bool,
+    ) {
+        let st = self.ivars().state.borrow();
+        let Some(ref fid) = st.open_folder_id else {
+            return;
+        };
+        let Some(folder) = st.layout.find_folder(fid) else {
+            return;
+        };
+        let Some(fm) = self.folder_overlay_metrics_for_state(&st) else {
+            return;
+        };
+        let layers_opt = self.ivars().layers.borrow();
+        let Some(ref layers) = *layers_opt else {
+            return;
+        };
+        for (idx, (path, node)) in folder.apps.iter().zip(layers.folder_tiles.iter()).enumerate() {
+            if let Some((lp, drop_pt)) = landed_app
+                && lp == path {
+                    let col = idx % fm.cols;
+                    let row = idx / fm.cols;
+                    let cell = CGRect::new(
+                        CGPoint::new(
+                            fm.grid_rect.origin.x + col as f64 * fm.cell_w,
+                            fm.grid_rect.origin.y + row as f64 * fm.cell_h - st.folder_scroll_y,
+                        ),
+                        CGSize::new(fm.cell_w, fm.cell_h),
+                    );
+                    let icon_rect = Self::icon_rect_in_cell(cell, fm.icon_size);
+                    let dx = drop_pt.x - (icon_rect.origin.x + icon_rect.size.width * 0.5);
+                    let dy = drop_pt.y - (icon_rect.origin.y + icon_rect.size.height * 0.5);
+                    let from_root =
+                        CGPoint::new(node.root_base_pos.x + dx, node.root_base_pos.y + dy);
+                    node.animate_flip_from(from_root, None, tile_layer::motion::DUR_REFLOW);
+                    node.animate_land_scale(
+                        tile_layer::motion::DRAG_LIFT_SCALE,
+                        tile_layer::motion::DUR_REFLOW,
+                    );
+                    continue;
+                }
+            if let Some(old_pos) = prev.get(path) {
+                node.animate_flip_from(*old_pos, None, tile_layer::motion::DUR_REFLOW);
+            } else if pop_new {
+                node.animate_pop_in();
+            }
+        }
+    }
+
+    fn schedule_remove_ghost(ghost: Retained<CALayer>, delay_secs: f64) {
+        let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            ghost.removeFromSuperlayer();
+            CATransaction::commit();
+        });
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(delay_secs, false, &block)
+        };
+        unsafe {
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        }
+    }
+
+    /// Spawns a native macOS shrink-and-dissolve vanish animation at the exact onscreen position
+    /// of `path` right before removing/uninstalling/hiding it so it gracefully poofs away while
+    /// neighboring icons smoothly FLIP-glide into the vacated slot.
+    pub fn spawn_vanish_ghost_for_app(&self, path: &str) {
+        let info = {
+            let mut st = self.ivars().state.borrow_mut();
+            let scale = st.backing_scale.max(1.0);
+            let mut found: Option<(CGPoint, f64)> = None;
+
+            if st.open_folder_id.is_some() && st.folder_target_anim > 0.5 {
+                if let (Some(fid), Some(fm)) = (
+                    st.open_folder_id.clone(),
+                    self.folder_overlay_metrics_for_state(&st),
+                )
+                    && let Some(idx) = st
+                        .layout
+                        .find_folder(&fid)
+                        .and_then(|f| f.apps.iter().position(|p| p == path))
+                    {
+                        let col = idx % fm.cols;
+                        let row = idx / fm.cols;
+                        let cell = CGRect::new(
+                            CGPoint::new(
+                                fm.grid_rect.origin.x + col as f64 * fm.cell_w,
+                                fm.grid_rect.origin.y + row as f64 * fm.cell_h - st.folder_scroll_y,
+                            ),
+                            CGSize::new(fm.cell_w, fm.cell_h),
+                        );
+                        let ir = Self::icon_rect_in_cell(cell, fm.icon_size);
+                        found = Some((
+                            CGPoint::new(
+                                ir.origin.x + ir.size.width * 0.5,
+                                ir.origin.y + ir.size.height * 0.5,
+                            ),
+                            fm.icon_size,
+                        ));
+                    }
+            } else if !st.search_query.trim().is_empty() {
+                if let Some(idx) = st.search_results.iter().position(|p| p == path) {
+                    let gm = self.grid_metrics(&st);
+                    let cell = Self::cell_rect(&gm, idx);
+                    let ir = Self::icon_rect_in_cell(cell, gm.icon_size);
+                    found = Some((
+                        CGPoint::new(
+                            ir.origin.x + ir.size.width * 0.5,
+                            ir.origin.y + ir.size.height * 0.5,
+                        ),
+                        gm.icon_size,
+                    ));
+                }
+            } else {
+                let page = st.current_page;
+                let gm = self.grid_metrics(&st);
+                let page_w = self.bounds().size.width;
+                if let Some(idx) = st.layout.pages.get(page).and_then(|items| {
+                    items
+                        .iter()
+                        .position(|it| matches!(it, GridItem::App { path: p } if p == path))
+                }) {
+                    let mut cell = Self::cell_rect(&gm, idx);
+                    cell.origin.x += (page as f64 - st.scroll_offset) * page_w;
+                    let ir = Self::icon_rect_in_cell(cell, gm.icon_size);
+                    found = Some((
+                        CGPoint::new(
+                            ir.origin.x + ir.size.width * 0.5,
+                            ir.origin.y + ir.size.height * 0.5,
+                        ),
+                        gm.icon_size,
+                    ));
+                }
+            }
+
+            found.and_then(|(center, icon_size)| {
+                let cg = st.icon_cache.cgimage_for_app(path, icon_size * scale)?;
+                Some((center, icon_size, cg, scale))
+            })
+        };
+
+        let Some((center, icon_size, cg, scale)) = info else {
+            return;
+        };
+
+        let ghost = tile_layer::build_drag_preview_layer(icon_size, Some(&cg), None, scale);
+        if let Some(ref layers) = *self.ivars().layers.borrow()
+            && let Some(dl) = layers.drag_host_view.layer() {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                dl.addSublayer(&ghost);
+                tile_layer::animate_ghost_layer(
+                    &ghost,
+                    center,
+                    center,
+                    1.0,
+                    tile_layer::motion::VANISH_SCALE,
+                    1.0,
+                    0.0,
+                    tile_layer::motion::DUR_EXIT,
+                );
+                CATransaction::commit();
+                Self::schedule_remove_ghost(ghost, tile_layer::motion::DUR_EXIT + 0.05);
+            }
     }
 
     fn find_folder_grid_slot(st: &ViewState, folder_id: &str) -> Option<(usize, usize)> {
@@ -3491,9 +3821,9 @@ impl PanoLaunchpadView {
 
         // Only intercept input for folder overlay while logically open (`folder_target_anim > 0.5`),
         // so clicking outside to close makes the main grid IMMEDIATELY clickable with zero lag!
-        if st.folder_target_anim > 0.5 {
-            if let Some(ref fid) = st.open_folder_id {
-                if let (Some(folder), Some(fm)) =
+        if st.folder_target_anim > 0.5
+            && let Some(ref fid) = st.open_folder_id
+                && let (Some(folder), Some(fm)) =
                     (st.layout.find_folder(fid), self.folder_overlay_metrics_for_state(&st))
                 {
                     let title_hit_w = (folder.name.chars().count() as f64 * 26.0 + 48.0)
@@ -3510,8 +3840,8 @@ impl PanoLaunchpadView {
                     }
                     if rect_contains(fm.panel_rect, pt) {
                         let content_pt = CGPoint::new(pt.x, pt.y + st.folder_scroll_y);
-                        if st.jiggle_mode {
-                            if let Some(ref layers) = *self.ivars().layers.borrow() {
+                        if st.jiggle_mode
+                            && let Some(ref layers) = *self.ivars().layers.borrow() {
                                 for (idx, path) in folder.apps.iter().enumerate() {
                                     if let Some(badge_local) = layers
                                         .folder_tiles
@@ -3537,7 +3867,6 @@ impl PanoLaunchpadView {
                                     }
                                 }
                             }
-                        }
                         for idx in 0..folder.apps.len() {
                             let col = idx % fm.cols;
                             let row = idx / fm.cols;
@@ -3557,8 +3886,6 @@ impl PanoLaunchpadView {
                     }
                     return HitTarget::EmptyBackground;
                 }
-            }
-        }
 
         let pill = self.search_pill_rect();
         if rect_contains(self.search_right_btn_rect(pill), pt) {
@@ -3597,11 +3924,11 @@ impl PanoLaunchpadView {
         if let Some(items) = st.layout.pages.get(page) {
             let shift = (page as f64 - st.scroll_offset) * b.size.width;
             // In jiggle mode, check uninstall `×` badges first so clicking `×` never gets eaten by tile hit box
-            if st.jiggle_mode {
-                if let Some(ref layers) = *self.ivars().layers.borrow() {
+            if st.jiggle_mode
+                && let Some(ref layers) = *self.ivars().layers.borrow() {
                     for (idx, item) in items.iter().enumerate() {
-                        if let GridItem::App { path } = item {
-                            if let Some(badge_local) = layers
+                        if let GridItem::App { path } = item
+                            && let Some(badge_local) = layers
                                 .main_tiles
                                 .get(page)
                                 .and_then(|pg| pg.get(idx))
@@ -3624,10 +3951,8 @@ impl PanoLaunchpadView {
                                     return HitTarget::UninstallBadge { path: path.clone() };
                                 }
                             }
-                        }
                     }
                 }
-            }
             for (idx, item) in items.iter().enumerate() {
                 let mut cell = Self::cell_rect(&gm, idx);
                 cell.origin.x += shift;
@@ -3717,11 +4042,10 @@ impl PanoLaunchpadView {
             }
             HitTarget::PageDot(p) => self.go_to_page(p),
             HitTarget::SearchResult(idx) => {
-                if !jiggle {
-                    if let Some(p) = self.ivars().state.borrow().search_results.get(idx).cloned() {
+                if !jiggle
+                    && let Some(p) = self.ivars().state.borrow().search_results.get(idx).cloned() {
                         self.launch_and_dismiss(&p);
                     }
-                }
             }
             HitTarget::FolderApp(idx) => {
                 if jiggle {
@@ -3773,8 +4097,8 @@ impl PanoLaunchpadView {
         let page_w = self.bounds().size.width;
         for (p_idx, page) in st.layout.pages.iter().enumerate() {
             for (i_idx, item) in page.iter().enumerate() {
-                if let GridItem::Folder(f) = item {
-                    if f.id == folder_id {
+                if let GridItem::Folder(f) = item
+                    && f.id == folder_id {
                         let cell = Self::cell_rect(&gm, i_idx);
                         let (icon_y, _, _, _) =
                             tile_layer::tile_vertical_layout(cell.size.height, gm.icon_size);
@@ -3788,7 +4112,6 @@ impl PanoLaunchpadView {
                             CGSize::new(plate_size, plate_size),
                         ));
                     }
-                }
             }
         }
         None
@@ -3890,13 +4213,11 @@ impl PanoLaunchpadView {
         }
         if is_open_header {
             self.rebuild_folder_overlay_layers();
-        } else if let Some((p, idx)) = main_grid_slot {
-            if let Some(ref layers) = *self.ivars().layers.borrow() {
-                if let Some(node) = layers.main_tiles.get(p).and_then(|pg| pg.get(idx)) {
+        } else if let Some((p, idx)) = main_grid_slot
+            && let Some(ref layers) = *self.ivars().layers.borrow()
+                && let Some(node) = layers.main_tiles.get(p).and_then(|pg| pg.get(idx)) {
                     node.label_layer.setHidden(true);
                 }
-            }
-        }
 
         let tf_opt = self.ivars().folder_title_field.borrow().clone();
         if let Some(tf) = tf_opt {
@@ -3993,11 +4314,10 @@ impl PanoLaunchpadView {
         }
         if let Some(ref layers) = *self.ivars().layers.borrow() {
             layers.title_edit_pill_layer.setHidden(true);
-            if let Some(FolderRenameTarget::MainGridLabel { page, index, .. }) = target {
-                if let Some(node) = layers.main_tiles.get(*page).and_then(|pg| pg.get(*index)) {
+            if let Some(FolderRenameTarget::MainGridLabel { page, index, .. }) = target
+                && let Some(node) = layers.main_tiles.get(*page).and_then(|pg| pg.get(*index)) {
                     node.label_layer.setHidden(false);
                 }
-            }
         }
     }
 
@@ -4085,11 +4405,10 @@ impl PanoLaunchpadView {
     }
 
     fn focus_search(&self) {
-        if let Some(ref sf) = *self.ivars().search_field.borrow() {
-            if let Some(win) = self.window() {
+        if let Some(ref sf) = *self.ivars().search_field.borrow()
+            && let Some(win) = self.window() {
                 win.makeFirstResponder(Some(sf));
             }
-        }
         self.ivars().state.borrow_mut().search_focused = true;
         self.sync_search_pill_visuals();
     }
@@ -4201,12 +4520,11 @@ impl PanoLaunchpadView {
                 }
                 return true;
             }
-            if command == sel!(moveLeft:)
+            if (command == sel!(moveLeft:)
                 || command == sel!(moveRight:)
                 || command == sel!(moveUp:)
-                || command == sel!(moveDown:)
-            {
-                if !self.ivars().state.borrow().search_results.is_empty() {
+                || command == sel!(moveDown:))
+                && !self.ivars().state.borrow().search_results.is_empty() {
                     let dir = if command == sel!(moveLeft:) {
                         (-1, 0)
                     } else if command == sel!(moveRight:) {
@@ -4219,7 +4537,6 @@ impl PanoLaunchpadView {
                     self.move_search_selection(dir.0, dir.1);
                     return true;
                 }
-            }
         }
         false
     }
@@ -4459,8 +4776,8 @@ impl PanoLaunchpadView {
                 let page_items = st.layout.pages.get(dst_page);
                 let page_len = page_items.map(|p| p.len()).unwrap_or(0);
 
-                if matches!(src_item, GridItem::App { .. }) {
-                    if let Some(items) = page_items {
+                if matches!(src_item, GridItem::App { .. })
+                    && let Some(items) = page_items {
                         let folder_merge_rect = |s: usize| -> CGRect {
                             let c = Self::cell_rect(&gm, s);
                             let ir = Self::icon_rect_in_cell(c, gm.icon_size);
@@ -4482,8 +4799,8 @@ impl PanoLaunchpadView {
                         };
 
                         // 1. Sticky hysteresis for an already-locked merge target (prevents flicker!)
-                        if let Some((pm_p, pm_i)) = st.prev_merge_target {
-                            if pm_p == dst_page
+                        if let Some((pm_p, pm_i)) = st.prev_merge_target
+                            && pm_p == dst_page
                                 && pm_i < items.len()
                                 && same_main_src != Some(pm_i)
                             {
@@ -4498,7 +4815,6 @@ impl PanoLaunchpadView {
                                     });
                                 }
                             }
-                        }
 
                         // 2. Direct hit on the natural slot under cursor
                         if slot < items.len() && same_main_src != Some(slot) {
@@ -4516,8 +4832,8 @@ impl PanoLaunchpadView {
 
                         // 3. If reflow had temporarily shifted a Folder tile into the slot under cursor,
                         //    allow dropping directly onto that visually-displayed Folder bubble too!
-                        if let Some((rp, land_slot)) = st.prev_reflow_slot {
-                            if rp == dst_page {
+                        if let Some((rp, land_slot)) = st.prev_reflow_slot
+                            && rp == dst_page {
                                 let per_page = st.settings.per_page();
                                 for (i, item) in items.iter().enumerate() {
                                     if !matches!(item, GridItem::Folder(_)) || same_main_src == Some(i) {
@@ -4547,9 +4863,7 @@ impl PanoLaunchpadView {
                                     }
                                 }
                             }
-                        }
                     }
-                }
 
                 let insert_idx = if slot >= page_len {
                     page_len
@@ -4569,13 +4883,53 @@ impl PanoLaunchpadView {
         }
     }
 
-    fn finish_drag(&self, drag: DragState) {
+    fn finish_drag(
+        &self,
+        drag: DragState,
+        drop_pt: CGPoint,
+        floating_ghost: Option<Retained<CALayer>>,
+        prev_page: usize,
+        prev_main: HashMap<String, (CGPoint, Option<CGPoint>)>,
+        prev_folder: HashMap<String, CGPoint>,
+    ) {
         let Some(intent) = drag.intent else {
+            // Cancelled drag: smoothly glide the original tile back from cursor -> original slot!
+            if let Some(g) = floating_ghost {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                g.removeFromSuperlayer();
+                CATransaction::commit();
+            }
+            match &drag.source {
+                DragSource::MainGrid { item, .. } => {
+                    let key = Self::grid_item_key(item);
+                    self.apply_main_flip_animations(
+                        prev_page,
+                        &prev_main,
+                        Some((&key, drop_pt)),
+                        None,
+                        false,
+                    );
+                }
+                DragSource::FolderApp { app_path, .. } => {
+                    self.apply_folder_flip_animations(
+                        &prev_folder,
+                        Some((app_path.as_str(), drop_pt)),
+                        false,
+                    );
+                }
+                _ => {}
+            }
             return;
         };
+
         let mut changed = false;
         let mut folder_changed = false;
         let mut close_spring_folder_after_drop = false;
+        let mut landed_main_key: Option<String> = None;
+        let mut landed_folder_app: Option<String> = None;
+        let mut absorbed_folder_id: Option<String> = None;
+
         {
             let mut st = self.ivars().state.borrow_mut();
             let per_page = st.settings.per_page();
@@ -4585,6 +4939,7 @@ impl PanoLaunchpadView {
                     DragSource::MainGrid { origin, item },
                     DropIntent::ReorderMain { page: dp, insert_index: di },
                 ) => {
+                    let item_key = Self::grid_item_key(&item);
                     changed = match origin {
                         DragOrigin::MainGrid { page: sp, index: si } => {
                             st.layout.move_item(sp, si, dp, di, per_page)
@@ -4596,6 +4951,9 @@ impl PanoLaunchpadView {
                             GridItem::Folder(_) => false,
                         },
                     };
+                    if changed {
+                        landed_main_key = Some(item_key);
+                    }
                     let max_p = st.layout.pages.len().saturating_sub(1);
                     st.current_page = st.current_page.min(max_p);
                     st.scroll_offset = st.current_page as f64;
@@ -4604,20 +4962,20 @@ impl PanoLaunchpadView {
                     DragSource::MainGrid { origin, item },
                     DropIntent::MergeIntoFolder { page: dp, target_index: ti },
                 ) => {
-                    let merged = match origin {
+                    let merged_fid = match origin {
                         DragOrigin::MainGrid { page: sp, index: si } => {
-                            st.layout.drop_app_onto_target(sp, si, dp, ti).is_some()
+                            st.layout.drop_app_onto_target(sp, si, dp, ti)
                         }
                         DragOrigin::Folder { folder_id, .. } => match item {
                             GridItem::App { path } => st
                                 .layout
-                                .move_app_from_folder_to_target(&folder_id, &path, dp, ti)
-                                .is_some(),
-                            GridItem::Folder(_) => false,
+                                .move_app_from_folder_to_target(&folder_id, &path, dp, ti),
+                            GridItem::Folder(_) => None,
                         },
                     };
-                    if merged {
+                    if let Some(fid) = merged_fid {
                         changed = true;
+                        absorbed_folder_id = Some(fid);
                         let max_p = st.layout.pages.len().saturating_sub(1);
                         st.current_page = st.current_page.min(max_p);
                         st.scroll_offset = st.current_page as f64;
@@ -4644,6 +5002,7 @@ impl PanoLaunchpadView {
                     if moved {
                         changed = true;
                         folder_changed = true;
+                        landed_folder_app = Some(app_path);
                         let max_p = st.layout.pages.len().saturating_sub(1);
                         st.current_page = st.current_page.min(max_p);
                         st.scroll_offset = st.current_page as f64;
@@ -4655,12 +5014,13 @@ impl PanoLaunchpadView {
                     }
                 }
                 (
-                    DragSource::FolderApp { folder_id, index: si, .. },
+                    DragSource::FolderApp { folder_id, index: si, app_path },
                     DropIntent::ReorderFolder { insert_index: di },
                 ) => {
                     if st.layout.reorder_in_folder(&folder_id, si, di) {
                         changed = true;
                         folder_changed = true;
+                        landed_folder_app = Some(app_path);
                     }
                 }
                 (
@@ -4673,6 +5033,7 @@ impl PanoLaunchpadView {
                         if st.layout.find_folder(&folder_id).is_none() {
                             st.open_folder_id = None;
                             st.folder_anim = 0.0;
+                            st.folder_vel = 0.0;
                             st.folder_target_anim = 0.0;
                         }
                     }
@@ -4680,10 +5041,57 @@ impl PanoLaunchpadView {
                 _ => {}
             }
         }
+
+        // Consume floating drag ghost: either animate smooth suction into the collapsed folder
+        // bubble, or dismiss immediately when the landed real tile itself glides smoothly into place!
+        if let Some(ghost) = floating_ghost {
+            let suction_center = absorbed_folder_id.as_deref().and_then(|fid| {
+                let st = self.ivars().state.borrow();
+                self.find_folder_plate_rect(&st, fid).map(|r| {
+                    CGPoint::new(r.origin.x + r.size.width * 0.5, r.origin.y + r.size.height * 0.5)
+                })
+            });
+            if let Some(dest_center) = suction_center {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                // `ghost` is already rendered at `DRAG_LIFT_SCALE`, so animate smoothly from `1.0`
+                // (zero 1-frame jump!) into restrained `SUCTION_SCALE` at the folder center.
+                tile_layer::animate_ghost_layer(
+                    &ghost,
+                    drop_pt,
+                    dest_center,
+                    1.0,
+                    tile_layer::motion::SUCTION_SCALE,
+                    1.0,
+                    0.0,
+                    tile_layer::motion::DUR_EXIT,
+                );
+                CATransaction::commit();
+                Self::schedule_remove_ghost(ghost, tile_layer::motion::DUR_EXIT + 0.05);
+            } else {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                ghost.removeFromSuperlayer();
+                CATransaction::commit();
+            }
+        }
+
         if changed {
             self.rebuild_all_grid_layers();
+            self.apply_main_flip_animations(
+                prev_page,
+                &prev_main,
+                landed_main_key.as_deref().map(|k| (k, drop_pt)),
+                absorbed_folder_id.as_deref(),
+                false,
+            );
             if folder_changed {
                 self.rebuild_folder_overlay_layers();
+                self.apply_folder_flip_animations(
+                    &prev_folder,
+                    landed_folder_app.as_deref().map(|p| (p, drop_pt)),
+                    false,
+                );
                 self.sync_folder_overlay_anim();
             }
             if close_spring_folder_after_drop {
@@ -4740,14 +5148,13 @@ impl PanoLaunchpadView {
                 .unwrap_or(1.0 / 120.0);
             st.last_anim_tick = Some(now);
 
-            // 0. Silky 120Hz critically-damped Apple spring for Launchpad entrance & exit
-            //    (organic ~300ms bloom open, ~230ms fluid retreat — zero sudden pop or cliff drop!)
+            // 0. Unified Plan A critically-damped Apple spring for Launchpad open (~280ms) & close (~220ms)
             let pdiff = st.present_target - st.present_progress;
             if pdiff.abs() > 0.0025 || st.present_vel.abs() > 0.02 {
                 let (stiffness, damping) = if st.present_target > 0.5 {
-                    (260.0, 32.25) // exact critical damping 2*sqrt(260) ≈ 32.25
+                    tile_layer::motion::SPRING_OPEN
                 } else {
-                    (360.0, 37.95) // exact critical damping 2*sqrt(360) ≈ 37.95
+                    tile_layer::motion::SPRING_CLOSE
                 };
                 let accel = pdiff * stiffness - st.present_vel * damping;
                 st.present_vel += accel * dt;
@@ -4761,13 +5168,13 @@ impl PanoLaunchpadView {
                 present_done_cb = st.present_done_cb.take();
             }
 
-            // 0b. Silky 120Hz critically-damped spring for borderless Settings glass card
+            // 0b. Unified Plan A critically-damped spring for borderless Settings glass card
             let sdiff = st.settings_target_anim - st.settings_anim;
             if sdiff.abs() > 0.002 || st.settings_vel.abs() > 0.02 {
                 let (stiffness, damping) = if st.settings_target_anim > 0.5 {
-                    (320.0, 35.78)
+                    tile_layer::motion::SPRING_OPEN
                 } else {
-                    (400.0, 40.0)
+                    tile_layer::motion::SPRING_CLOSE
                 };
                 let accel = sdiff * stiffness - st.settings_vel * damping;
                 st.settings_vel += accel * dt;
@@ -4782,13 +5189,12 @@ impl PanoLaunchpadView {
                 present_moved = true;
             }
 
-            // 1. Critically-damped spring for buttery Apple page transitions
+            // 1. Unified Plan A critically-damped spring for horizontal page transitions
             if !st.swiping {
                 let target = st.current_page as f64;
                 let displacement = target - st.scroll_offset;
                 if displacement.abs() > 0.0008 || st.scroll_vel.abs() > 0.015 {
-                    let stiffness = 240.0;
-                    let damping = 28.0;
+                    let (stiffness, damping) = tile_layer::motion::SPRING_PAGE;
                     let accel = displacement * stiffness - st.scroll_vel * damping;
                     st.scroll_vel += accel * dt;
                     st.scroll_offset += st.scroll_vel * dt;
@@ -4803,13 +5209,13 @@ impl PanoLaunchpadView {
                 }
             }
 
-            // 2. Organic critically-damped Apple spring for folder Hero morph open/close
+            // 2. Unified Plan A critically-damped spring for folder Hero morph open & close
             let fdisp = st.folder_target_anim - st.folder_anim;
             if fdisp.abs() > 0.002 || st.folder_vel.abs() > 0.02 {
                 let (stiffness, damping) = if st.folder_target_anim > 0.5 {
-                    (300.0, 34.64) // smooth ~260ms organic Hero bloom from 3x3 folder bubble
+                    tile_layer::motion::SPRING_OPEN
                 } else {
-                    (360.0, 37.95) // silky ~220ms cushioned tuck back into bubble
+                    tile_layer::motion::SPRING_CLOSE
                 };
                 let accel = fdisp * stiffness - st.folder_vel * damping;
                 st.folder_vel += accel * dt;
@@ -4842,9 +5248,9 @@ impl PanoLaunchpadView {
             }
 
             // 2c. Smooth 120Hz vertical inertial scroll & rubber-band spring inside overflowing folders
-            if st.open_folder_id.is_some() && !st.folder_scrolling {
-                if let Some(fm) = self.folder_overlay_metrics_for_state(&st) {
-                    if fm.max_scroll_y > 0.5 {
+            if st.open_folder_id.is_some() && !st.folder_scrolling
+                && let Some(fm) = self.folder_overlay_metrics_for_state(&st)
+                    && fm.max_scroll_y > 0.5 {
                         if st.folder_scroll_y < 0.0 || st.folder_scroll_y > fm.max_scroll_y {
                             let target = st.folder_scroll_y.clamp(0.0, fm.max_scroll_y);
                             let disp = target - st.folder_scroll_y;
@@ -4870,8 +5276,6 @@ impl PanoLaunchpadView {
                             folder_scrolled = true;
                         }
                     }
-                }
-            }
 
             // 3. Drag timers: main-grid edge-flip, iOS spring-loaded folder open,
             //    in-folder smooth vertical auto-scroll, and spring-close back to main grid!
@@ -4880,19 +5284,18 @@ impl PanoLaunchpadView {
             let mut trigger_spring_open: Option<String> = None;
             let mut trigger_spring_close = false;
 
-            if let Some(ref mut drag) = st.drag {
-                if drag.active {
+            if let Some(ref mut drag) = st.drag
+                && drag.active {
                     post_drag_pt = Some(drag.current_point);
                     if drag.edge_hover_dir != 0 {
                         still_running = true;
                         match drag.source {
                             DragSource::MainGrid { .. } => {
-                                if let Some(since) = drag.edge_hover_since {
-                                    if since.elapsed().as_millis() >= 440 {
+                                if let Some(since) = drag.edge_hover_since
+                                    && since.elapsed().as_millis() >= 440 {
                                         edge_flip = Some(drag.edge_hover_dir);
                                         drag.edge_hover_since = Some(now);
                                     }
-                                }
                             }
                             DragSource::MainIntoOpenFolder { .. }
                             | DragSource::FolderApp { .. } => {
@@ -4934,11 +5337,10 @@ impl PanoLaunchpadView {
                         }
                     }
                 }
-            }
 
-            if let Some(fid) = trigger_spring_open {
-                if let Some(ref mut drag) = st.drag {
-                    if let DragSource::MainGrid {
+            if let Some(fid) = trigger_spring_open
+                && let Some(ref mut drag) = st.drag
+                    && let DragSource::MainGrid {
                         origin,
                         item: GridItem::App { path },
                     } = drag.source.clone()
@@ -4957,11 +5359,9 @@ impl PanoLaunchpadView {
                         spring_open_folder = Some(fid);
                         still_running = true;
                     }
-                }
-            }
 
-            if trigger_spring_close {
-                if let Some(ref mut drag) = st.drag {
+            if trigger_spring_close
+                && let Some(ref mut drag) = st.drag {
                     let transitioned = match drag.source.clone() {
                         DragSource::MainIntoOpenFolder {
                             origin, app_path, ..
@@ -4990,11 +5390,10 @@ impl PanoLaunchpadView {
                         still_running = true;
                     }
                 }
-            }
 
-            if in_folder_scroll_dir != 0 {
-                if let Some(fm) = self.folder_overlay_metrics_for_state(&st) {
-                    if fm.max_scroll_y > 0.5 {
+            if in_folder_scroll_dir != 0
+                && let Some(fm) = self.folder_overlay_metrics_for_state(&st)
+                    && fm.max_scroll_y > 0.5 {
                         let next_y = (st.folder_scroll_y + in_folder_scroll_dir as f64 * 360.0 * dt)
                             .clamp(0.0, fm.max_scroll_y);
                         if (next_y - st.folder_scroll_y).abs() > 0.05 {
@@ -5003,8 +5402,6 @@ impl PanoLaunchpadView {
                             still_running = true;
                         }
                     }
-                }
-            }
 
             if let Some(dir) = edge_flip {
                 if dir < 0 && st.current_page > 0 {
@@ -5109,11 +5506,10 @@ impl PanoLaunchpadView {
             self.apply_page_strip_transform();
             self.sync_page_dots();
         }
-        if let Some((s_val, s_opening)) = settings_moved {
-            if let Some(ref hook) = *self.ivars().on_settings_sync.borrow() {
+        if let Some((s_val, s_opening)) = settings_moved
+            && let Some(ref hook) = *self.ivars().on_settings_sync.borrow() {
                 hook(s_val, s_opening);
             }
-        }
         if folder_moved {
             self.sync_folder_overlay_layers_only();
         }
@@ -5125,11 +5521,10 @@ impl PanoLaunchpadView {
             self.rebuild_folder_overlay_layers();
         }
 
-        if !still_running {
-            if let Some(timer) = self.ivars().anim_timer.borrow_mut().take() {
+        if !still_running
+            && let Some(timer) = self.ivars().anim_timer.borrow_mut().take() {
                 timer.invalidate();
             }
-        }
         if let Some(cb) = present_done_cb {
             cb();
         }
@@ -5250,6 +5645,17 @@ impl PanoLaunchpadView {
                 self.add_menu_item(&menu, "偏好设置…", sel!(ctxOpenSettings:), 0, false, mtm);
                 self.add_menu_item(&menu, "导入原版启动台布局", sel!(ctxImportLegacy:), 0, false, mtm);
                 self.add_menu_item(&menu, "恢复默认布局", sel!(ctxResetLayout:), 0, false, mtm);
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                self.add_menu_item(&menu, "检查更新…", sel!(ctxCheckForUpdates:), 0, false, mtm);
+                let auto_check_on = crate::ui::updater_ui::load_auto_check_pref();
+                self.add_menu_item(
+                    &menu,
+                    "自动检查更新（每周）",
+                    sel!(ctxToggleAutoCheckUpdates:),
+                    0,
+                    auto_check_on,
+                    mtm,
+                );
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
                 self.add_menu_item(&menu, "退出 Pano", sel!(ctxQuit:), 0, false, mtm);
             }

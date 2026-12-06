@@ -14,10 +14,39 @@ ARCH="$(uname -m)"
 ZIP_NAME="Pano-v${VERSION}-${ARCH}.zip"
 DMG_NAME="Pano-v${VERSION}-${ARCH}.dmg"
 DIST_DIR="$ROOT_DIR/dist"
+MANIFEST_PATH="$DIST_DIR/latest.json"
+UPDATE_KEY="${PANO_UPDATE_KEY:-$HOME/.config/pano/update_signing.key}"
+BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$ROOT_DIR/assets/Info.plist" 2>/dev/null || echo 1)"
+RELEASE_NOTES="${PANO_RELEASE_NOTES:-Pano ${TAG} 常规优化与问题修复。}"
 
 "$ROOT_DIR/scripts/package_release.sh" "$VERSION"
 
 ZIP_SHA="$(shasum -a 256 "$DIST_DIR/$ZIP_NAME" | awk '{print $1}')"
+RELEASE_FILES=(
+    "$DIST_DIR/$ZIP_NAME"
+    "$DIST_DIR/$DMG_NAME"
+    "$DIST_DIR/SHA256SUMS.txt"
+)
+
+if [[ "${SKIP_UPDATE_MANIFEST:-0}" != "1" ]]; then
+    if [[ ! -f "$UPDATE_KEY" ]]; then
+        echo "ERROR: Missing Ed25519 update signing key at: $UPDATE_KEY" >&2
+        echo "Set PANO_UPDATE_KEY=/path/to/key or restore ~/.config/pano/update_signing.key." >&2
+        exit 1
+    fi
+    echo "==> Signing in-app update manifest (latest.json, build ${BUILD_NUM})..."
+    cargo run --quiet --bin pano-sign -- sign \
+        --key "$UPDATE_KEY" \
+        --version "$VERSION" \
+        --build "$BUILD_NUM" \
+        --arch "$ARCH" \
+        --min-macos "13.0" \
+        --url "https://github.com/${DIST_REPO}/releases/download/${TAG}/${ZIP_NAME}" \
+        --zip "$DIST_DIR/$ZIP_NAME" \
+        --notes "$RELEASE_NOTES" \
+        --out "$MANIFEST_PATH"
+    RELEASE_FILES+=("$MANIFEST_PATH")
+fi
 
 echo "==> Ensuring git tag $TAG exists on origin..."
 if ! git rev-parse "$TAG" >/dev/null 2>&1; then
@@ -27,16 +56,9 @@ git push origin "$TAG"
 
 echo "==> Publishing GitHub Release $TAG on private source repo $MAIN_REPO..."
 if gh release view "$TAG" --repo "$MAIN_REPO" >/dev/null 2>&1; then
-    gh release upload "$TAG" \
-        "$DIST_DIR/$ZIP_NAME" \
-        "$DIST_DIR/$DMG_NAME" \
-        "$DIST_DIR/SHA256SUMS.txt" \
-        --repo "$MAIN_REPO" --clobber
+    gh release upload "$TAG" "${RELEASE_FILES[@]}" --repo "$MAIN_REPO" --clobber
 else
-    gh release create "$TAG" \
-        "$DIST_DIR/$ZIP_NAME" \
-        "$DIST_DIR/$DMG_NAME" \
-        "$DIST_DIR/SHA256SUMS.txt" \
+    gh release create "$TAG" "${RELEASE_FILES[@]}" \
         --repo "$MAIN_REPO" \
         --title "Pano $TAG" \
         --generate-notes
@@ -44,19 +66,12 @@ fi
 
 echo "==> Publishing public Release $TAG on $DIST_REPO..."
 if gh release view "$TAG" --repo "$DIST_REPO" >/dev/null 2>&1; then
-    gh release upload "$TAG" \
-        "$DIST_DIR/$ZIP_NAME" \
-        "$DIST_DIR/$DMG_NAME" \
-        "$DIST_DIR/SHA256SUMS.txt" \
-        --repo "$DIST_REPO" --clobber
+    gh release upload "$TAG" "${RELEASE_FILES[@]}" --repo "$DIST_REPO" --clobber
 else
-    gh release create "$TAG" \
-        "$DIST_DIR/$ZIP_NAME" \
-        "$DIST_DIR/$DMG_NAME" \
-        "$DIST_DIR/SHA256SUMS.txt" \
+    gh release create "$TAG" "${RELEASE_FILES[@]}" \
         --repo "$DIST_REPO" \
         --title "Pano $TAG" \
-        --notes "Pano ${TAG} for macOS (${ARCH}). Install via Homebrew: \`brew install --cask MistRipple/tap/pano\`."
+        --notes "${RELEASE_NOTES}"
 fi
 
 echo "==> Updating Casks/pano.rb in pure index repo $TAP_REPO..."

@@ -1,5 +1,3 @@
-use std::ffi::CStr;
-
 use objc2::rc::Retained;
 use objc2::runtime::AnyClass;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
@@ -65,7 +63,7 @@ pub fn create_glass_effect_view(
     style: GlassStyle,
     _mtm: MainThreadMarker,
 ) -> Option<Retained<NSView>> {
-    let cls = AnyClass::get(CStr::from_bytes_with_nul(b"NSGlassEffectView\0").ok()?)?;
+    let cls = AnyClass::get(c"NSGlassEffectView")?;
     unsafe {
         let alloc: *mut NSView = msg_send![cls, alloc];
         if alloc.is_null() {

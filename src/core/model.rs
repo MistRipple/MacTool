@@ -299,12 +299,11 @@ impl LayoutData {
             self.pages.push(vec![item]);
             return;
         }
-        if let Some(last) = self.pages.last_mut() {
-            if last.len() < per_page {
+        if let Some(last) = self.pages.last_mut()
+            && last.len() < per_page {
                 last.push(item);
                 return;
             }
-        }
         self.pages.push(vec![item]);
     }
 
@@ -373,6 +372,7 @@ impl LayoutData {
     /// Drops an app item `(src_page, src_idx)` onto target `(dst_page, dst_idx)`:
     /// - If target is an App, creates a new Folder containing `[target_app, dragged_app]`.
     /// - If target is a Folder, appends `dragged_app` into that Folder.
+    ///
     /// Returns the folder ID if a folder was created or updated.
     pub fn drop_app_onto_target(
         &mut self,
@@ -471,8 +471,8 @@ impl LayoutData {
                 let mut remaining_single: Option<String> = None;
                 let mut remove_slot = false;
 
-                if let GridItem::Folder(folder) = &mut self.pages[page_idx][pos] {
-                    if let Some(app_pos) = folder.apps.iter().position(|p| p == app_path) {
+                if let GridItem::Folder(folder) = &mut self.pages[page_idx][pos]
+                    && let Some(app_pos) = folder.apps.iter().position(|p| p == app_path) {
                         folder.apps.remove(app_pos);
                         extracted = true;
                         if folder.apps.is_empty() {
@@ -481,7 +481,6 @@ impl LayoutData {
                             remaining_single = Some(folder.apps[0].clone());
                         }
                     }
-                }
 
                 if !extracted {
                     return None;
@@ -577,11 +576,10 @@ impl LayoutData {
         insert_idx: usize,
     ) -> bool {
         if src_folder_id == dst_folder_id {
-            if let Some(folder) = self.find_folder(src_folder_id) {
-                if let Some(cur_idx) = folder.apps.iter().position(|p| p == app_path) {
+            if let Some(folder) = self.find_folder(src_folder_id)
+                && let Some(cur_idx) = folder.apps.iter().position(|p| p == app_path) {
                     return self.reorder_in_folder(src_folder_id, cur_idx, insert_idx);
                 }
-            }
             return false;
         }
         if self.find_folder(dst_folder_id).is_none() {
@@ -616,8 +614,8 @@ impl LayoutData {
                 let mut remaining_single: Option<String> = None;
                 let mut remove_folder = false;
 
-                if let GridItem::Folder(folder) = &mut self.pages[page_idx][pos] {
-                    if let Some(app_pos) = folder.apps.iter().position(|p| p == app_path) {
+                if let GridItem::Folder(folder) = &mut self.pages[page_idx][pos]
+                    && let Some(app_pos) = folder.apps.iter().position(|p| p == app_path) {
                         folder.apps.remove(app_pos);
                         extracted = true;
                         if folder.apps.is_empty() {
@@ -626,7 +624,6 @@ impl LayoutData {
                             remaining_single = Some(folder.apps[0].clone());
                         }
                     }
-                }
 
                 if !extracted {
                     return false;
@@ -673,15 +670,13 @@ impl LayoutData {
             if let Some(pos) = self.pages[page_idx]
                 .iter()
                 .position(|it| matches!(it, GridItem::Folder(f) if f.id == folder_id))
-            {
-                if let GridItem::Folder(folder) = self.pages[page_idx].remove(pos) {
+                && let GridItem::Folder(folder) = self.pages[page_idx].remove(pos) {
                     for (offset, app_path) in folder.apps.into_iter().enumerate() {
                         self.pages[page_idx].insert(pos + offset, GridItem::app(app_path));
                     }
                     self.enforce_page_capacity(per_page);
                     return true;
                 }
-            }
         }
         false
     }
@@ -701,11 +696,10 @@ impl LayoutData {
     pub fn find_folder(&self, folder_id: &str) -> Option<&FolderItem> {
         for page in &self.pages {
             for item in page {
-                if let GridItem::Folder(f) = item {
-                    if f.id == folder_id {
+                if let GridItem::Folder(f) = item
+                    && f.id == folder_id {
                         return Some(f);
                     }
-                }
             }
         }
         None
@@ -714,11 +708,10 @@ impl LayoutData {
     pub fn find_folder_mut(&mut self, folder_id: &str) -> Option<&mut FolderItem> {
         for page in &mut self.pages {
             for item in page {
-                if let GridItem::Folder(f) = item {
-                    if f.id == folder_id {
+                if let GridItem::Folder(f) = item
+                    && f.id == folder_id {
                         return Some(f);
                     }
-                }
             }
         }
         None
@@ -753,19 +746,17 @@ impl LayoutData {
             for item in page {
                 match item {
                     GridItem::App { path } => {
-                        if let Some(entry) = app_map.get(path) {
-                            if entry.matches_query(&q, &self.custom_names) {
+                        if let Some(entry) = app_map.get(path)
+                            && entry.matches_query(&q, &self.custom_names) {
                                 results.push(path.clone());
                             }
-                        }
                     }
                     GridItem::Folder(folder) => {
                         for path in &folder.apps {
-                            if let Some(entry) = app_map.get(path) {
-                                if entry.matches_query(&q, &self.custom_names) {
+                            if let Some(entry) = app_map.get(path)
+                                && entry.matches_query(&q, &self.custom_names) {
                                     results.push(path.clone());
                                 }
-                            }
                         }
                     }
                 }

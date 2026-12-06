@@ -20,6 +20,7 @@ use objc2_image_io::{
 /// - Hardware-decodes the right solar time-of-day frame at ~512px via ImageIO (`~576 KB`)
 /// - Runs an O(1)-per-pixel 3-pass separable box blur (converges cleanly to Gaussian blur in < 1 ms)
 /// - Applies subtle macOS vibrancy & computes exact perceived luminance for adaptive text contrast.
+///
 /// Eliminates ~25–30 MB of CoreImage/Metal/IOSurface overhead while keeping identical 5K visual quality.
 #[derive(Default)]
 pub struct WallpaperCache {

@@ -154,23 +154,21 @@ fn read_bundle_metadata(ns_path: &NSString, fallback_name: &str) -> (String, Str
     let mut category = String::new();
     if let Some(info) = bundle.infoDictionary() {
         let key_bundle_name = NSString::from_str("CFBundleName");
-        if let Some(obj) = info.objectForKey(&key_bundle_name) {
-            if let Ok(s) = obj.downcast::<NSString>() {
+        if let Some(obj) = info.objectForKey(&key_bundle_name)
+            && let Ok(s) = obj.downcast::<NSString>() {
                 let txt = s.to_string();
                 if !txt.trim().is_empty() {
                     english_name = txt;
                 }
             }
-        }
         let key_cat = NSString::from_str("LSApplicationCategoryType");
-        if let Some(obj) = info.objectForKey(&key_cat) {
-            if let Ok(s) = obj.downcast::<NSString>() {
+        if let Some(obj) = info.objectForKey(&key_cat)
+            && let Ok(s) = obj.downcast::<NSString>() {
                 let txt = s.to_string();
                 if !txt.trim().is_empty() {
                     category = txt;
                 }
             }
-        }
     }
 
     (bundle_id, english_name, category)

@@ -16,9 +16,9 @@ use objc2_core_graphics::{CGColor, CGContext, CGImage};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSValue};
 use objc2_quartz_core::{
     kCACornerCurveContinuous, kCAFilterTrilinear, kCAGravityResize, kCAGravityResizeAspect,
-    kCAGravityResizeAspectFill, kCAMediaTimingFunctionEaseOut, CAAnimation, CABasicAnimation,
-    CAGradientLayer, CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
-    CATransform3D, NSValueCATransform3DAdditions,
+    kCAGravityResizeAspectFill, CAAnimation, CABasicAnimation, CAGradientLayer,
+    CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransform3D,
+    NSValueCATransform3DAdditions,
 };
 
 use crate::ui::glass::{self, GlassStyle, PassThroughView};
@@ -39,10 +39,13 @@ pub fn snap_rect_px(r: CGRect, scale: f64) -> CGRect {
     )
 }
 
+type LabelCacheKey = (String, u16, u8, u16, u16);
+type LabelCacheMap = HashMap<LabelCacheKey, (Retained<CGImage>, f64)>;
+
 thread_local! {
     /// Main-thread cache of rendered SF Pro label `CGImage`s keyed by
     /// `(text, font_x10, weight, max_w, scale_x10)` so 1x & 2x monitors never cross-contaminate.
-    static LABEL_CACHE: RefCell<HashMap<(String, u16, u8, u16, u16), (Retained<CGImage>, f64)>> =
+    static LABEL_CACHE: RefCell<LabelCacheMap> =
         RefCell::new(HashMap::new());
     /// Shared single 24×24pt Retina `×` badge glyph reused across all uninstallable app tiles (~2 KB total).
     static DELETE_BADGE_GLYPH: RefCell<Option<Retained<CGImage>>> = const { RefCell::new(None) };
@@ -81,6 +84,42 @@ fn centered_layer_rotate(layer: &CALayer, radians: f64) -> CATransform3D {
     to_origin.concat(rot).concat(back)
 }
 
+/// Unified Plan A ("Quiet Fluid" / macOS HIG) motion language tokens:
+/// every open, close, vanish, suction, landing, and reflow animation across Pano shares
+/// ONE critically-damped (`ζ = 1.0`, zero overshoot) physics grammar and ONE easing curve.
+pub mod motion {
+    /// Critically-damped spring `(stiffness, damping)` for all entrances / expansions (~280ms).
+    pub const SPRING_OPEN: (f64, f64) = (300.0, 34.64);
+    /// Critically-damped spring `(stiffness, damping)` for all exits / collapses (~220ms).
+    pub const SPRING_CLOSE: (f64, f64) = (400.0, 40.0);
+    /// Critically-damped spring `(stiffness, damping)` for horizontal page transitions (~290ms).
+    pub const SPRING_PAGE: (f64, f64) = (280.0, 33.47);
+
+    /// GPU duration (seconds) for smooth reflow, landing glide, and calm folder absorb settle.
+    pub const DUR_REFLOW: f64 = 0.26;
+    /// GPU duration (seconds) for restrained shrink-dissolve vanish and folder suction.
+    pub const DUR_EXIT: f64 = 0.22;
+    /// GPU duration (seconds) for gentle bloom-in of newly unveiled tiles.
+    pub const DUR_ENTER: f64 = 0.24;
+
+    /// Unified restrained elevation scale while dragging an icon.
+    pub const DRAG_LIFT_SCALE: f64 = 1.08;
+    /// Unified target scale for a folder bubble preparing to absorb a dragged app.
+    pub const FOLDER_MERGE_SCALE: f64 = 1.06;
+    /// Restrained shrink scale when an app vanishes (delete / hide / remove from folder).
+    pub const VANISH_SCALE: f64 = 0.65;
+    /// Restrained shrink scale when a dragged app smoothly glides into a collapsed folder bubble.
+    pub const SUCTION_SCALE: f64 = 0.48;
+    /// Gentle starting scale when a newly created/unveiled tile blooms in.
+    pub const POP_IN_SCALE: f64 = 0.90;
+}
+
+/// Apple's signature fluid ease-out deceleration curve (`cubic-bezier(0.22, 1.0, 0.36, 1.0)`):
+/// snappy departure with a silky, cushioned, zero-overshoot landing — matched to `ζ = 1.0` springs.
+pub fn apple_fluid_timing() -> Retained<CAMediaTimingFunction> {
+    CAMediaTimingFunction::functionWithControlPoints(0.22, 1.0, 0.36, 1.0)
+}
+
 /// Smoothly translates a `CALayer` via `position` (decoupled from `transform` so jiggle rotation
 /// never multiplies a cross-row translation vector into vertical thrashing!).
 fn set_layer_position_animated(layer: &CALayer, target: CGPoint, animated: bool) {
@@ -109,11 +148,86 @@ fn set_layer_position_animated(layer: &CALayer, target: CGPoint, animated: bool)
         anim.setFromValue(Some(v_from.as_ref()));
         anim.setToValue(Some(v_to.as_ref()));
     }
-    anim.setDuration(0.20);
-    let timing = CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
+    anim.setDuration(motion::DUR_REFLOW);
+    let timing = apple_fluid_timing();
     anim.setTimingFunction(Some(&timing));
     let base: &CAAnimation = anim.as_ref();
     layer.addAnimation_forKey(base, Some(&key));
+}
+
+/// Returns a `CALayer`'s live onscreen `position` (sampling `presentationLayer` if currently animating).
+pub fn live_layer_position(layer: &CALayer) -> CGPoint {
+    unsafe {
+        let pres: Option<Retained<CALayer>> = msg_send![layer, presentationLayer];
+        pres.map(|pl| pl.position()).unwrap_or_else(|| layer.position())
+    }
+}
+
+/// Animates a transient ghost `CALayer` smoothly from `(from_pos, from_scale, from_opacity)` to
+/// `(to_pos, to_scale, to_opacity)` purely on the GPU using Apple's fluid ease-out curve.
+#[allow(clippy::too_many_arguments)]
+pub fn animate_ghost_layer(
+    layer: &CALayer,
+    from_pos: CGPoint,
+    to_pos: CGPoint,
+    from_scale: f64,
+    to_scale: f64,
+    from_opacity: f32,
+    to_opacity: f32,
+    duration: f64,
+) {
+    let timing = apple_fluid_timing();
+
+    // Commit final model state without implicit actions so there is zero snap-back when animations finish.
+    layer.setPosition(to_pos);
+    layer.setTransform(CATransform3D::new_scale(to_scale, to_scale, 1.0));
+    layer.setOpacity(to_opacity);
+
+    if (from_pos.x - to_pos.x).abs() > 0.25 || (from_pos.y - to_pos.y).abs() > 0.25 {
+        let pos_anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
+        unsafe {
+            let v_from = NSValue::valueWithPoint(from_pos);
+            let v_to = NSValue::valueWithPoint(to_pos);
+            pos_anim.setFromValue(Some(v_from.as_ref()));
+            pos_anim.setToValue(Some(v_to.as_ref()));
+        }
+        pos_anim.setDuration(duration);
+        pos_anim.setTimingFunction(Some(&timing));
+        layer.addAnimation_forKey(pos_anim.as_ref(), Some(&NSString::from_str("pano.ghost.pos")));
+    }
+
+    if (from_scale - to_scale).abs() > 0.005 {
+        let scale_anim =
+            CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform.scale")));
+        let v_from = NSNumber::new_f64(from_scale);
+        let v_to = NSNumber::new_f64(to_scale);
+        unsafe {
+            scale_anim.setFromValue(Some(v_from.as_ref()));
+            scale_anim.setToValue(Some(v_to.as_ref()));
+        }
+        scale_anim.setDuration(duration);
+        scale_anim.setTimingFunction(Some(&timing));
+        layer.addAnimation_forKey(
+            scale_anim.as_ref(),
+            Some(&NSString::from_str("pano.ghost.scale")),
+        );
+    }
+
+    if (from_opacity - to_opacity).abs() > 0.005 {
+        let op_anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+        let v_from = NSNumber::new_f32(from_opacity);
+        let v_to = NSNumber::new_f32(to_opacity);
+        unsafe {
+            op_anim.setFromValue(Some(v_from.as_ref()));
+            op_anim.setToValue(Some(v_to.as_ref()));
+        }
+        op_anim.setDuration(duration * 0.92);
+        op_anim.setTimingFunction(Some(&timing));
+        layer.addAnimation_forKey(
+            op_anim.as_ref(),
+            Some(&NSString::from_str("pano.ghost.opacity")),
+        );
+    }
 }
 
 /// Holds GPU layer + optional native `NSGlassEffectView` references for a single App or Folder tile.
@@ -138,7 +252,7 @@ impl TileNode {
         if self.glass_view.is_some() {
             return;
         }
-        let s = if pressed { 0.94 } else { 1.0 };
+        let s = if pressed { 0.95 } else { 1.0 };
         let t = CATransform3D::new_scale(s, s, 1.0);
         self.icon_holder.setTransform(t);
     }
@@ -148,23 +262,21 @@ impl TileNode {
         let s = if selected { 1.035 } else { 1.0 };
         let t = CATransform3D::new_scale(s, s, 1.0);
         self.icon_holder.setTransform(t);
-        if let Some(ref gv) = self.glass_view {
-            if let Some(layer) = gv.layer() {
+        if let Some(ref gv) = self.glass_view
+            && let Some(layer) = gv.layer() {
                 layer.setTransform(centered_layer_scale(&layer, s));
             }
-        }
     }
 
     pub fn set_merge_target(&self, active: bool) {
         self.merge_ring.setOpacity(if active { 1.0 } else { 0.0 });
-        let s = if active { 1.07 } else { 1.0 };
+        let s = if active { motion::FOLDER_MERGE_SCALE } else { 1.0 };
         let t = CATransform3D::new_scale(s, s, 1.0);
         self.icon_holder.setTransform(t);
-        if let Some(ref gv) = self.glass_view {
-            if let Some(layer) = gv.layer() {
+        if let Some(ref gv) = self.glass_view
+            && let Some(layer) = gv.layer() {
                 layer.setTransform(centered_layer_scale(&layer, s));
             }
-        }
     }
 
     pub fn set_hidden_for_drag(&self, hidden: bool) {
@@ -188,12 +300,113 @@ impl TileNode {
     pub fn set_drag_shift(&self, dx: f64, dy: f64, animated: bool) {
         let root_target = CGPoint::new(self.root_base_pos.x + dx, self.root_base_pos.y + dy);
         set_layer_position_animated(&self.root, root_target, animated);
-        if let (Some(gv), Some(gb)) = (&self.glass_view, self.glass_base_pos) {
-            if let Some(layer) = gv.layer() {
+        if let (Some(gv), Some(gb)) = (&self.glass_view, self.glass_base_pos)
+            && let Some(layer) = gv.layer() {
                 let glass_target = CGPoint::new(gb.x + dx, gb.y + dy);
                 set_layer_position_animated(&layer, glass_target, animated);
             }
+    }
+
+    /// FLIP reflow animation: smoothly glides this freshly built tile from its previous screen
+    /// `position` into its new settled slot purely on `position` (100% compatible with jiggle!).
+    pub fn animate_flip_from(&self, old_root_pos: CGPoint, old_glass_pos: Option<CGPoint>, duration: f64) {
+        let timing = apple_fluid_timing();
+        let key = NSString::from_str("pano.flip");
+
+        if (old_root_pos.x - self.root_base_pos.x).abs() > 0.4
+            || (old_root_pos.y - self.root_base_pos.y).abs() > 0.4
+        {
+            let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
+            unsafe {
+                let v_from = NSValue::valueWithPoint(old_root_pos);
+                let v_to = NSValue::valueWithPoint(self.root_base_pos);
+                anim.setFromValue(Some(v_from.as_ref()));
+                anim.setToValue(Some(v_to.as_ref()));
+            }
+            anim.setDuration(duration);
+            anim.setTimingFunction(Some(&timing));
+            self.root.addAnimation_forKey(anim.as_ref(), Some(&key));
         }
+
+        if let (Some(gv), Some(new_gb), Some(old_gb)) =
+            (&self.glass_view, self.glass_base_pos, old_glass_pos)
+            && ((old_gb.x - new_gb.x).abs() > 0.4 || (old_gb.y - new_gb.y).abs() > 0.4)
+                && let Some(layer) = gv.layer() {
+                    let anim =
+                        CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
+                    unsafe {
+                        let v_from = NSValue::valueWithPoint(old_gb);
+                        let v_to = NSValue::valueWithPoint(new_gb);
+                        anim.setFromValue(Some(v_from.as_ref()));
+                        anim.setToValue(Some(v_to.as_ref()));
+                    }
+                    anim.setDuration(duration);
+                    anim.setTimingFunction(Some(&timing));
+                    layer.addAnimation_forKey(anim.as_ref(), Some(&key));
+                }
+    }
+
+    /// Smoothly settles a freshly landed tile's icon from elevated drag scale (`from_scale`, e.g. `1.12`)
+    /// down to `1.0`, while keeping `root`'s jiggle rotation completely undisturbed.
+    pub fn animate_land_scale(&self, from_scale: f64, duration: f64) {
+        let timing = apple_fluid_timing();
+        let key = NSString::from_str("pano.land.scale");
+        let anim =
+            CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform.scale")));
+        let v_from = NSNumber::new_f64(from_scale);
+        let v_to = NSNumber::new_f64(1.0);
+        unsafe {
+            anim.setFromValue(Some(v_from.as_ref()));
+            anim.setToValue(Some(v_to.as_ref()));
+        }
+        anim.setDuration(duration);
+        anim.setTimingFunction(Some(&timing));
+        self.icon_holder.addAnimation_forKey(anim.as_ref(), Some(&key));
+
+        if let Some(ref gv) = self.glass_view
+            && let Some(layer) = gv.layer() {
+                let g_anim =
+                    CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform")));
+                let t_from = centered_layer_scale(&layer, from_scale);
+                let t_to = CATransform3D::new_scale(1.0, 1.0, 1.0);
+                unsafe {
+                    let v0 = NSValue::valueWithCATransform3D(t_from);
+                    let v1 = NSValue::valueWithCATransform3D(t_to);
+                    g_anim.setFromValue(Some(v0.as_ref()));
+                    g_anim.setToValue(Some(v1.as_ref()));
+                }
+                g_anim.setDuration(duration);
+                g_anim.setTimingFunction(Some(&timing));
+                layer.addAnimation_forKey(g_anim.as_ref(), Some(&key));
+            }
+    }
+
+    /// Gentle bloom-in for newly unveiled tiles (e.g. newly created folder or dissolved folder apps),
+    /// matching Plan A's restrained `0.90 -> 1.0` zero-overshoot aesthetic.
+    pub fn animate_pop_in(&self) {
+        self.animate_land_scale(motion::POP_IN_SCALE, motion::DUR_ENTER);
+        let timing = apple_fluid_timing();
+        let op_anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+        let v_from = NSNumber::new_f32(0.0);
+        let v_to = NSNumber::new_f32(1.0);
+        unsafe {
+            op_anim.setFromValue(Some(v_from.as_ref()));
+            op_anim.setToValue(Some(v_to.as_ref()));
+        }
+        op_anim.setDuration(motion::DUR_ENTER);
+        op_anim.setTimingFunction(Some(&timing));
+        let key = NSString::from_str("pano.pop.opacity");
+        self.root.addAnimation_forKey(op_anim.as_ref(), Some(&key));
+        if let Some(ref gv) = self.glass_view
+            && let Some(layer) = gv.layer() {
+                layer.addAnimation_forKey(op_anim.as_ref(), Some(&key));
+            }
+    }
+
+    /// Calm, zero-overshoot Plan A settle played on a collapsed folder bubble right as a dropped
+    /// app glides into it (`FOLDER_MERGE_SCALE 1.06 -> 1.0`, matching `set_merge_target` seamlessly).
+    pub fn animate_absorb_settle(&self) {
+        self.animate_land_scale(motion::FOLDER_MERGE_SCALE, motion::DUR_REFLOW);
     }
 
     /// Toggles pure-GPU iOS/macOS Launchpad jiggle animation (`0.0%` CPU in WindowServer!)
@@ -205,11 +418,10 @@ impl TileNode {
         }
         if !active {
             self.root.removeAnimationForKey(&key);
-            if let Some(ref gv) = self.glass_view {
-                if let Some(layer) = gv.layer() {
+            if let Some(ref gv) = self.glass_view
+                && let Some(layer) = gv.layer() {
                     layer.removeAnimationForKey(&key);
                 }
-            }
             return;
         }
 
@@ -239,8 +451,8 @@ impl TileNode {
         self.root.addAnimation_forKey(root_base, Some(&key));
 
         // Folder tiles also own a live sibling `NSGlassEffectView` rotating around its own center
-        if let Some(ref gv) = self.glass_view {
-            if let Some(layer) = gv.layer() {
+        if let Some(ref gv) = self.glass_view
+            && let Some(layer) = gv.layer() {
                 let anim = CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str(
                     "transform",
                 )));
@@ -263,7 +475,6 @@ impl TileNode {
                 let base: &CAAnimation = anim.as_ref();
                 layer.addAnimation_forKey(base, Some(&key));
             }
-        }
     }
 }
 
@@ -414,6 +625,7 @@ pub fn build_app_tile_cg(
 /// Builds an authentic macOS 26/27 Liquid Glass 3×3 Folder tile:
 /// uses Apple's genuine hardware `NSGlassEffectView` (Clear style) when available,
 /// falling back gracefully to our `CALayer` Liquid Glass squircle on older macOS.
+#[allow(clippy::too_many_arguments)]
 pub fn build_folder_tile(
     cell: CGRect,
     page_offset_x: f64,

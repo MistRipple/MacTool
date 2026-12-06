@@ -10,7 +10,7 @@ ICON_PATH="$ROOT_DIR/assets/AppIcon.icns"
 cd "$ROOT_DIR"
 
 echo "==> Building Pano (release)..."
-cargo build --release
+cargo build --release --bin pano
 
 if [[ ! -f "$ICON_PATH" ]]; then
     echo "==> Generating AppIcon.icns..."

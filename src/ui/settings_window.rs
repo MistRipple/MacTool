@@ -27,6 +27,8 @@ pub enum SettingsEvent {
     ExportLayout,
     ImportLayout,
     ResetLayout,
+    CheckForUpdates,
+    AutoCheckUpdatesChanged(bool),
     RequestClose,
 }
 
@@ -108,16 +110,19 @@ impl SettingsPanelWindow {
     }
 }
 
+type SettingsEventCallback = Box<dyn Fn(SettingsEvent)>;
+
 pub struct SettingsControllerIvars {
     window: RefCell<Option<Retained<SettingsPanelWindow>>>,
     grid_popup: RefCell<Option<Retained<NSPopUpButton>>>,
     corner_popup: RefCell<Option<Retained<NSPopUpButton>>>,
     autostart_check: RefCell<Option<Retained<NSButton>>>,
+    auto_update_check: RefCell<Option<Retained<NSButton>>>,
     hidden_label: RefCell<Option<Retained<NSTextField>>>,
     restore_btn: RefCell<Option<Retained<NSButton>>>,
     undo_optimize_btn: RefCell<Option<Retained<NSButton>>>,
     settings: RefCell<AppSettings>,
-    on_event: RefCell<Option<Box<dyn Fn(SettingsEvent)>>>,
+    on_event: RefCell<Option<SettingsEventCallback>>,
 }
 
 define_class!(
@@ -170,6 +175,22 @@ define_class!(
         fn on_reset_layout(&self, _sender: Option<&AnyObject>) {
             self.emit(SettingsEvent::ResetLayout);
         }
+
+        #[unsafe(method(onCheckForUpdates:))]
+        fn on_check_for_updates(&self, _sender: Option<&AnyObject>) {
+            self.emit(SettingsEvent::CheckForUpdates);
+        }
+
+        #[unsafe(method(onAutoUpdateChanged:))]
+        fn on_auto_update_changed(&self, _sender: Option<&AnyObject>) {
+            let enabled = self
+                .ivars()
+                .auto_update_check
+                .borrow()
+                .as_ref()
+                .is_some_and(|chk| chk.state() == NSControlStateValueOn);
+            self.emit(SettingsEvent::AutoCheckUpdatesChanged(enabled));
+        }
     }
 );
 
@@ -184,6 +205,7 @@ impl SettingsWindowController {
             grid_popup: RefCell::new(None),
             corner_popup: RefCell::new(None),
             autostart_check: RefCell::new(None),
+            auto_update_check: RefCell::new(None),
             hidden_label: RefCell::new(None),
             restore_btn: RefCell::new(None),
             undo_optimize_btn: RefCell::new(None),
@@ -205,6 +227,7 @@ impl SettingsWindowController {
         *self.ivars().settings.borrow_mut() = current.clone();
         self.sync_controls(current, hidden_count);
         self.update_undo_optimize(can_undo_optimize);
+        self.update_auto_check_updates(crate::ui::updater_ui::load_auto_check_pref());
         if let Some(ref win) = *self.ivars().window.borrow() {
             let already_visible = win.isVisible();
             if let Some(screen) = crate::ui::screen_for_mouse(mtm).or_else(|| NSScreen::mainScreen(mtm)) {
@@ -243,15 +266,15 @@ impl SettingsWindowController {
     }
 
     fn apply_present_frame_inner(&self, win: &SettingsPanelWindow, t: f64) {
-        // Gentle smoothstep alpha + subtle Apple card bloom (0.94 -> 1.0, exact identity at rest)
+        // Unified Plan A restrained bloom (`0.95 -> 1.0`, zero overshoot, exact identity at rest)
         let alpha = (t * t * (3.0 - 2.0 * t)).clamp(0.0, 1.0);
         win.setAlphaValue(if alpha > 0.998 { 1.0 } else { alpha });
-        if let Some(content) = win.contentView() {
-            if let Some(layer) = content.layer() {
+        if let Some(content) = win.contentView()
+            && let Some(layer) = content.layer() {
                 let b = layer.bounds();
                 let cx = b.size.width * 0.5;
                 let cy = b.size.height * 0.5;
-                let s = 0.94 + 0.06 * t;
+                let s = 0.95 + 0.05 * t;
                 let xform = if (s - 1.0).abs() < 0.0005 {
                     CATransform3D::new_scale(1.0, 1.0, 1.0)
                 } else {
@@ -264,7 +287,6 @@ impl SettingsWindowController {
                 layer.setTransform(xform);
                 CATransaction::commit();
             }
-        }
     }
 
     pub fn close(&self) {
@@ -315,6 +337,16 @@ impl SettingsWindowController {
         }
     }
 
+    pub fn update_auto_check_updates(&self, enabled: bool) {
+        if let Some(ref chk) = *self.ivars().auto_update_check.borrow() {
+            chk.setState(if enabled {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
+    }
+
     fn emit(&self, ev: SettingsEvent) {
         if let Some(ref cb) = *self.ivars().on_event.borrow() {
             cb(ev);
@@ -323,7 +355,7 @@ impl SettingsWindowController {
 
     fn build_window(&self, mtm: MainThreadMarker) {
         let w = 452.0;
-        let h = 374.0;
+        let h = 420.0;
         let rect = CGRect::new(CGPoint::new(300.0, 300.0), CGSize::new(w, h));
         let ctrl_for_esc: Retained<SettingsWindowController> = self.retain();
         let window = SettingsPanelWindow::new(
@@ -373,7 +405,7 @@ impl SettingsWindowController {
         let ctrl_w = w - ctrl_x - margin_x;    // 302.0 (flush right at 426.0 = w - 26.0)
 
         // Row 1: Grid density
-        let cy1 = 300.0;
+        let cy1 = 346.0;
         add_label(&content, "网格布局：", CGRect::new(CGPoint::new(label_x, cy1 - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let grid_popup = make_popup(
             CGRect::new(CGPoint::new(ctrl_x, cy1 - 13.0), CGSize::new(ctrl_w, 26.0)),
@@ -386,7 +418,7 @@ impl SettingsWindowController {
         *self.ivars().grid_popup.borrow_mut() = Some(grid_popup);
 
         // Row 2: Multi-monitor Hot Corner activation
-        let cy_corner = 264.0;
+        let cy_corner = 310.0;
         add_label(&content, "屏幕触发角：", CGRect::new(CGPoint::new(label_x, cy_corner - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let corner_popup = make_popup(
             CGRect::new(CGPoint::new(ctrl_x, cy_corner - 13.0), CGSize::new(ctrl_w, 26.0)),
@@ -399,7 +431,7 @@ impl SettingsWindowController {
         *self.ivars().corner_popup.borrow_mut() = Some(corner_popup);
 
         // Row 3: Login auto-start resident daemon
-        let cy2 = 228.0;
+        let cy2 = 274.0;
         add_label(&content, "启动方式：", CGRect::new(CGPoint::new(label_x, cy2 - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let auto_chk = NSButton::initWithFrame(
             NSButton::alloc(mtm),
@@ -417,7 +449,7 @@ impl SettingsWindowController {
         // Balanced divider line (exact midpoint between Row 3 and Row 4)
         let sep = NSView::initWithFrame(
             NSView::alloc(mtm),
-            CGRect::new(CGPoint::new(margin_x, 202.0), CGSize::new(w - margin_x * 2.0, 1.0)),
+            CGRect::new(CGPoint::new(margin_x, 248.0), CGSize::new(w - margin_x * 2.0, 1.0)),
         );
         sep.setWantsLayer(true);
         if let Some(layer) = sep.layer() {
@@ -426,7 +458,7 @@ impl SettingsWindowController {
         content.addSubview(&sep);
 
         // Row 4: Hidden apps
-        let cy3 = 176.0;
+        let cy3 = 222.0;
         add_label(&content, "隐藏应用：", CGRect::new(CGPoint::new(label_x, cy3 - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let restore_w = 96.0;
         let hidden_lbl = NSTextField::labelWithString(&NSString::from_str("当前无隐藏应用"), mtm);
@@ -452,7 +484,7 @@ impl SettingsWindowController {
         *self.ivars().restore_btn.borrow_mut() = Some(restore_btn);
 
         // Row 5: One-click smart layout optimization + reversible 1-step Undo
-        let cy4 = 136.0;
+        let cy4 = 182.0;
         add_label(&content, "布局管理：", CGRect::new(CGPoint::new(label_x, cy4 - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let undo_w = 92.0;
         let opt_gap = 8.0;
@@ -480,7 +512,7 @@ impl SettingsWindowController {
         *self.ivars().undo_optimize_btn.borrow_mut() = Some(undo_btn);
 
         // Row 6: Import legacy macOS Launchpad layout
-        let cy5 = 100.0;
+        let cy5 = 146.0;
         let legacy_btn = make_push_button(
             "导入 macOS 原版启动台布局…",
             CGRect::new(CGPoint::new(ctrl_x, cy5 - 14.0), CGSize::new(ctrl_w, 28.0)),
@@ -491,7 +523,7 @@ impl SettingsWindowController {
         content.addSubview(&legacy_btn);
 
         // Row 7: Three equal buttons flush-aligned with `ctrl_x .. ctrl_x + ctrl_w`
-        let cy6 = 64.0;
+        let cy6 = 110.0;
         let gap = 8.0;
         let b1_w = 95.0;
         let b2_w = 96.0;
@@ -524,12 +556,65 @@ impl SettingsWindowController {
         content.addSubview(&import_btn);
         content.addSubview(&reset_btn);
 
+        // Divider above Software Update row
+        let sep2 = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            CGRect::new(CGPoint::new(margin_x, 84.0), CGSize::new(w - margin_x * 2.0, 1.0)),
+        );
+        sep2.setWantsLayer(true);
+        if let Some(layer) = sep2.layer() {
+            layer.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.14)));
+        }
+        content.addSubview(&sep2);
+
+        // Row 8: Opt-in weekly auto-update toggle + manual Check for Updates button
+        let cy7 = 58.0;
+        add_label(
+            &content,
+            "软件更新：",
+            CGRect::new(CGPoint::new(label_x, cy7 - 8.5), CGSize::new(label_w, 17.0)),
+            mtm,
+        );
+        let check_w = 96.0;
+        let auto_upd_chk = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            CGRect::new(
+                CGPoint::new(ctrl_x, cy7 - 10.0),
+                CGSize::new(ctrl_w - check_w - 8.0, 20.0),
+            ),
+        );
+        auto_upd_chk.setButtonType(NSButtonType::Switch);
+        auto_upd_chk.setTitle(&NSString::from_str("自动检查更新（每周）"));
+        auto_upd_chk.setState(if crate::ui::updater_ui::load_auto_check_pref() {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        unsafe {
+            auto_upd_chk.setTarget(Some(self));
+            auto_upd_chk.setAction(Some(sel!(onAutoUpdateChanged:)));
+        }
+        content.addSubview(&auto_upd_chk);
+        *self.ivars().auto_update_check.borrow_mut() = Some(auto_upd_chk);
+
+        let check_btn = make_push_button(
+            "检查更新…",
+            CGRect::new(
+                CGPoint::new(ctrl_x + ctrl_w - check_w, cy7 - 14.0),
+                CGSize::new(check_w, 28.0),
+            ),
+            self,
+            sel!(onCheckForUpdates:),
+            mtm,
+        );
+        content.addSubview(&check_btn);
+
         // Subtle footer tip matching the borderless folder-card dismissal model
         let tip = NSTextField::labelWithString(
             &NSString::from_str("网格修改实时预览 · 点击卡片外部或按 Esc 关闭"),
             mtm,
         );
-        tip.setFrame(CGRect::new(CGPoint::new(margin_x, 20.0), CGSize::new(w - margin_x * 2.0, 16.0)));
+        tip.setFrame(CGRect::new(CGPoint::new(margin_x, 18.0), CGSize::new(w - margin_x * 2.0, 16.0)));
         tip.setFont(Some(&NSFont::systemFontOfSize(11.5)));
         tip.setTextColor(Some(&NSColor::secondaryLabelColor()));
         tip.setAlignment(NSTextAlignment::Center);

@@ -9,9 +9,10 @@ use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadMarker, MainTh
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn, NSAppearance,
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions, NSEvent,
-    NSEventMask, NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
-    NSOpenPanel, NSSavePanel, NSScreen, NSWindow, NSWorkspace,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen,
+    NSWindow, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -28,6 +29,7 @@ use crate::platform::wallpaper::WallpaperCache;
 use crate::ui::launchpad_view::{LaunchpadAction, PanoLaunchpadView};
 use crate::ui::screen_for_mouse;
 use crate::ui::settings_window::{SettingsEvent, SettingsWindowController};
+use crate::ui::updater_ui;
 use crate::ui::window::{MenuBarCoverWindow, PanoWindow};
 
 pub const TOGGLE_NOTIFICATION_NAME: &str = "dev.pano.launcher.toggle";
@@ -46,6 +48,8 @@ pub struct AppDelegateIvars {
     corner_global_monitor: RefCell<Option<Retained<AnyObject>>>,
     corner_local_monitor: RefCell<Option<Retained<AnyObject>>>,
     corner_dwell_timer: RefCell<Option<Retained<NSTimer>>>,
+    auto_update_pref_item: RefCell<Option<Retained<NSMenuItem>>>,
+    auto_check_updates: Cell<bool>,
     start_in_background: Cell<bool>,
     is_launchpad_open: Cell<bool>,
     modal_open: Cell<bool>,
@@ -80,6 +84,14 @@ define_class!(
             // Install zero-permission, zero-idle-CPU hot-corner event monitors if enabled.
             self.sync_hot_corner_monitor(mtm);
 
+            // Register unified non-blocking Sheet presenter for native in-app updater.
+            let host_delegate: Retained<PanoAppDelegate> = self.retain();
+            let modal_delegate: Retained<PanoAppDelegate> = self.retain();
+            updater_ui::register_presenter(
+                move |mtm| host_delegate.prepare_update_sheet_host(mtm),
+                move |open| modal_delegate.ivars().modal_open.set(open),
+            );
+
             // When launched at login with `--background`, wait 1.5s so macOS login stays instant,
             // then silently pre-warm the hidden window, Liquid Glass tiles, icons, and blurred
             // wallpaper once so even the VERY FIRST click opens in < 1ms with zero hitch!
@@ -89,6 +101,9 @@ define_class!(
                 self.ensure_window_ready(mtm);
                 self.show_launchpad(mtm);
             }
+
+            // Opt-in weekly silent update check (default OFF -> zero background network calls).
+            updater_ui::maybe_schedule_weekly_auto_check();
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
@@ -154,6 +169,17 @@ define_class!(
             self.open_settings(mtm);
         }
 
+        #[unsafe(method(menuCheckForUpdates:))]
+        fn menu_check_for_updates(&self, _sender: Option<&AnyObject>) {
+            updater_ui::start_update_check(true);
+        }
+
+        #[unsafe(method(menuToggleAutoCheckUpdates:))]
+        fn menu_toggle_auto_check_updates(&self, _sender: Option<&AnyObject>) {
+            let next = !self.ivars().auto_check_updates.get();
+            self.set_auto_check_updates(next);
+        }
+
         #[unsafe(method(menuQuit:))]
         fn menu_quit(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
@@ -165,6 +191,7 @@ define_class!(
 impl PanoAppDelegate {
     pub fn new(start_in_background: bool, mtm: MainThreadMarker) -> Retained<Self> {
         let settings = storage::load_settings();
+        let auto_check_updates = updater_ui::load_auto_check_pref();
         let this = mtm.alloc::<Self>().set_ivars(AppDelegateIvars {
             window: RefCell::new(None),
             menubar_cover: RefCell::new(None),
@@ -179,6 +206,8 @@ impl PanoAppDelegate {
             corner_global_monitor: RefCell::new(None),
             corner_local_monitor: RefCell::new(None),
             corner_dwell_timer: RefCell::new(None),
+            auto_update_pref_item: RefCell::new(None),
+            auto_check_updates: Cell::new(auto_check_updates),
             start_in_background: Cell::new(start_in_background),
             is_launchpad_open: Cell::new(false),
             modal_open: Cell::new(false),
@@ -207,11 +236,10 @@ impl PanoAppDelegate {
         self.setup_launchpad_window(mtm);
         let apps = self.ivars().apps.borrow().clone();
         let settings = self.ivars().settings.borrow().clone();
-        if let Some(layout) = self.ivars().layout_cache.borrow().clone() {
-            if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
+        if let Some(layout) = self.ivars().layout_cache.borrow().clone()
+            && let Some(ref view) = *self.ivars().launchpad_view.borrow() {
                 view.set_data(apps, layout, settings);
             }
-        }
     }
 
     /// One-shot 1.5s delayed offscreen warmup for `--background` boot:
@@ -378,6 +406,13 @@ impl PanoAppDelegate {
             }
             LaunchpadAction::ResetLayout => {
                 self.confirm_and_reset_layout(mtm);
+            }
+            LaunchpadAction::CheckForUpdates => {
+                updater_ui::start_update_check(true);
+            }
+            LaunchpadAction::ToggleAutoCheckUpdates => {
+                let next = !self.ivars().auto_check_updates.get();
+                self.set_auto_check_updates(next);
             }
             LaunchpadAction::QuitApp => {
                 NSApplication::sharedApplication(mtm).terminate(None);
@@ -792,6 +827,10 @@ impl PanoAppDelegate {
             SettingsEvent::ExportLayout => self.export_layout_dialog(mtm),
             SettingsEvent::ImportLayout => self.import_layout_dialog(mtm),
             SettingsEvent::ResetLayout => self.confirm_and_reset_layout(mtm),
+            SettingsEvent::CheckForUpdates => updater_ui::start_update_check(true),
+            SettingsEvent::AutoCheckUpdatesChanged(enabled) => {
+                self.set_auto_check_updates(enabled);
+            }
             SettingsEvent::RequestClose => {
                 if !self.ivars().modal_open.get() {
                     self.close_settings();
@@ -800,17 +839,39 @@ impl PanoAppDelegate {
         }
     }
 
+    fn set_auto_check_updates(&self, enabled: bool) {
+        self.ivars().auto_check_updates.set(enabled);
+        updater_ui::save_auto_check_pref(enabled);
+        if let Some(ref item) = *self.ivars().auto_update_pref_item.borrow() {
+            item.setState(if enabled {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
+        if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
+            ctrl.update_auto_check_updates(enabled);
+        }
+    }
+
+    /// Ensures a visible Pano host window exists for an updater Sheet (if Pano is hidden in
+    /// `--background` when a weekly update arrives, opens Launchpad first so the Sheet is visible).
+    fn prepare_update_sheet_host(&self, mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+        if !self.ivars().is_launchpad_open.get() {
+            self.show_launchpad(mtm);
+        }
+        self.sheet_host_window()
+    }
+
     /// Returns the topmost visible Pano window to host native sheets (`Settings` at level 28
     /// if open, otherwise `PanoWindow` at level 19). Sheets ALWAYS render strictly above their
     /// host window — unlike `runModal()` which AppKit resets down to level 8 behind Pano!
     fn sheet_host_window(&self) -> Option<Retained<NSWindow>> {
-        if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
-            if ctrl.is_visible() {
-                if let Some(w) = ctrl.window() {
+        if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow()
+            && ctrl.is_visible()
+                && let Some(w) = ctrl.window() {
                     return Some(w);
                 }
-            }
-        }
         self.ivars()
             .window
             .borrow()
@@ -1030,6 +1091,10 @@ impl PanoAppDelegate {
             let mtm = MainThreadMarker::from(&*delegate_ref);
             let report = uninstall::execute_uninstall(&plan, clean_related);
             if report.app_trashed {
+                if let Some(ref view) = *delegate_ref.ivars().launchpad_view.borrow() {
+                    let app_path_str = plan.app_path.to_string_lossy();
+                    view.spawn_vanish_ghost_for_app(&app_path_str);
+                }
                 delegate_ref.ivars().wallpaper_cache.borrow_mut().invalidate();
                 delegate_ref.load_apps_and_layout(false);
             } else if let Some(err) = report.app_error {
@@ -1147,16 +1212,14 @@ impl PanoAppDelegate {
         let block = RcBlock::new(move |resp: NSModalResponse| {
             panel_ref.orderOut(None);
             delegate_ref.ivars().modal_open.set(false);
-            if resp == NSModalResponseOK {
-                if let Some(url) = panel_ref.URL() {
-                    if let Some(p) = url.path() {
+            if resp == NSModalResponseOK
+                && let Some(url) = panel_ref.URL()
+                    && let Some(p) = url.path() {
                         let path = PathBuf::from(p.to_string());
                         if let Some(ref view) = *delegate_ref.ivars().launchpad_view.borrow() {
                             let _ = storage::export_layout_to(&path, &view.snapshot_layout());
                         }
                     }
-                }
-            }
         });
         panel.beginSheetModalForWindow_completionHandler(&host, &block);
     }
@@ -1176,9 +1239,9 @@ impl PanoAppDelegate {
         let block = RcBlock::new(move |resp: NSModalResponse| {
             panel_ref.orderOut(None);
             delegate_ref.ivars().modal_open.set(false);
-            if resp == NSModalResponseOK {
-                if let Some(url) = panel_ref.URL() {
-                    if let Some(p) = url.path() {
+            if resp == NSModalResponseOK
+                && let Some(url) = panel_ref.URL()
+                    && let Some(p) = url.path() {
                         let path = PathBuf::from(p.to_string());
                         if let Ok(mut imported) = storage::import_layout_from(&path) {
                             let installed = scanner::scan_installed_apps();
@@ -1196,8 +1259,6 @@ impl PanoAppDelegate {
                             }
                         }
                     }
-                }
-            }
         });
         panel.beginSheetModalForWindow_completionHandler(&host, &block);
     }
@@ -1211,6 +1272,22 @@ impl PanoAppDelegate {
         let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Pano"));
         self.add_item(&app_menu, "打开 / 收起启动台", sel!(menuToggleLaunchpad:), "l", NSEventModifierFlags::Command, mtm);
         self.add_item(&app_menu, "偏好设置…", sel!(menuOpenSettings:), ",", NSEventModifierFlags::Command, mtm);
+        app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        self.add_item(&app_menu, "检查更新…", sel!(menuCheckForUpdates:), "", NSEventModifierFlags::empty(), mtm);
+        let auto_update_item = self.add_item(
+            &app_menu,
+            "自动检查更新（每周）",
+            sel!(menuToggleAutoCheckUpdates:),
+            "",
+            NSEventModifierFlags::empty(),
+            mtm,
+        );
+        auto_update_item.setState(if self.ivars().auto_check_updates.get() {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        *self.ivars().auto_update_pref_item.borrow_mut() = Some(auto_update_item);
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));
         self.add_item(&app_menu, "退出 Pano", sel!(menuQuit:), "q", NSEventModifierFlags::Command, mtm);
         app_item.setSubmenu(Some(&app_menu));
@@ -1250,7 +1327,7 @@ impl PanoAppDelegate {
         key: &str,
         mods: NSEventModifierFlags,
         mtm: MainThreadMarker,
-    ) {
+    ) -> Retained<NSMenuItem> {
         let mi = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -1266,5 +1343,6 @@ impl PanoAppDelegate {
             mi.setKeyEquivalentModifierMask(mods);
         }
         menu.addItem(&mi);
+        mi
     }
 }
