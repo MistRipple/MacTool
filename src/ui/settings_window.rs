@@ -609,9 +609,12 @@ impl SettingsWindowController {
         );
         content.addSubview(&check_btn);
 
-        // Subtle footer tip matching the borderless folder-card dismissal model
+        // Subtle footer showing exact running version + dismissal tip
+        let ver_label = crate::ui::updater_ui::app_version_label();
         let tip = NSTextField::labelWithString(
-            &NSString::from_str("网格修改实时预览 · 点击卡片外部或按 Esc 关闭"),
+            &NSString::from_str(&format!(
+                "Pano {ver_label} · 网格修改实时预览 · 点击外部或 Esc 关闭"
+            )),
             mtm,
         );
         tip.setFrame(CGRect::new(CGPoint::new(margin_x, 18.0), CGSize::new(w - margin_x * 2.0, 16.0)));

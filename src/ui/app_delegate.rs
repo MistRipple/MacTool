@@ -170,6 +170,12 @@ define_class!(
             self.open_settings(mtm);
         }
 
+        #[unsafe(method(menuAboutPano:))]
+        fn menu_about_pano(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            updater_ui::show_about_sheet(mtm);
+        }
+
         #[unsafe(method(menuCheckForUpdates:))]
         fn menu_check_for_updates(&self, _sender: Option<&AnyObject>) {
             updater_ui::start_update_check(true);
@@ -414,6 +420,9 @@ impl PanoAppDelegate {
             LaunchpadAction::ToggleAutoCheckUpdates => {
                 let next = !self.ivars().auto_check_updates.get();
                 self.set_auto_check_updates(next);
+            }
+            LaunchpadAction::ShowAbout => {
+                updater_ui::show_about_sheet(mtm);
             }
             LaunchpadAction::QuitApp => {
                 NSApplication::sharedApplication(mtm).terminate(None);
@@ -1275,6 +1284,9 @@ impl PanoAppDelegate {
         // App menu
         let app_item = NSMenuItem::new(mtm);
         let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Pano"));
+        let about_title = format!("关于 Pano (v{})…", updater_ui::app_short_version());
+        self.add_item(&app_menu, &about_title, sel!(menuAboutPano:), "", NSEventModifierFlags::empty(), mtm);
+        app_menu.addItem(&NSMenuItem::separatorItem(mtm));
         self.add_item(&app_menu, "打开 / 收起启动台", sel!(menuToggleLaunchpad:), "l", NSEventModifierFlags::Command, mtm);
         self.add_item(&app_menu, "偏好设置…", sel!(menuOpenSettings:), ",", NSEventModifierFlags::Command, mtm);
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));

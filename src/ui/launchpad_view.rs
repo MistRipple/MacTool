@@ -46,6 +46,7 @@ pub enum LaunchpadAction {
     ResetLayout,
     CheckForUpdates,
     ToggleAutoCheckUpdates,
+    ShowAbout,
     QuitApp,
 }
 
@@ -1395,6 +1396,11 @@ define_class!(
         #[unsafe(method(ctxToggleAutoCheckUpdates:))]
         fn ctx_toggle_auto_check_updates(&self, _sender: Option<&AnyObject>) {
             self.emit(LaunchpadAction::ToggleAutoCheckUpdates);
+        }
+
+        #[unsafe(method(ctxAboutPano:))]
+        fn ctx_about_pano(&self, _sender: Option<&AnyObject>) {
+            self.emit(LaunchpadAction::ShowAbout);
         }
 
         #[unsafe(method(ctxQuit:))]
@@ -5656,6 +5662,11 @@ impl PanoLaunchpadView {
                     auto_check_on,
                     mtm,
                 );
+                let about_title = format!(
+                    "关于 Pano (v{})…",
+                    crate::ui::updater_ui::app_short_version()
+                );
+                self.add_menu_item(&menu, &about_title, sel!(ctxAboutPano:), 0, false, mtm);
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
                 self.add_menu_item(&menu, "退出 Pano", sel!(ctxQuit:), 0, false, mtm);
             }

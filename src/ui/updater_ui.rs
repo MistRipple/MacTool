@@ -14,25 +14,26 @@ use objc2::{
     AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType,
-    NSBezelStyle, NSButton, NSColor, NSFont, NSFontWeightRegular, NSFontWeightSemibold,
-    NSModalResponse, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTextAlignment,
-    NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
+    NSAlertThirdButtonReturn, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua,
+    NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSFont,
+    NSFontWeightRegular, NSFontWeightSemibold, NSModalResponse, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSScreen, NSTextAlignment, NSTextField, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSBundle, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSOperationQueue,
-    NSString, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
-    NSURLSessionConfiguration, NSURLSessionDataDelegate, NSURLSessionDataTask,
+    NSProcessInfo, NSString, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse,
+    NSURLSession, NSURLSessionConfiguration, NSURLSessionDataDelegate, NSURLSessionDataTask,
     NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
     NSURLSessionTaskDelegate, NSUserDefaults,
 };
 use objc2_quartz_core::kCACornerCurveContinuous;
 
 use crate::core::updater::{
-    EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, InstallOrigin, LATEST_MANIFEST_URL,
+    EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, ISSUES_PAGE_URL, InstallOrigin, LATEST_MANIFEST_URL,
     MAX_UPDATE_ARCHIVE_BYTES, RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome,
     UpdateManifest, cleanup_orphaned_staged_updates, current_release_arch, detect_install_origin,
     evaluate_manifest_json, format_download_progress, verify_archive_bytes,
@@ -185,6 +186,60 @@ pub fn current_bundle_info() -> (String, u32, PathBuf) {
         .unwrap_or(1);
 
     (short_ver, build_num, bundle_path)
+}
+
+/// Returns a concise version string such as `"0.1.5"` for menus.
+pub fn app_short_version() -> String {
+    current_bundle_info().0
+}
+
+/// Returns a full version + build label such as `"v0.1.5 (Build 6)"` for product info surfaces.
+pub fn app_version_label() -> String {
+    let (ver, build, _) = current_bundle_info();
+    format!("v{ver} (Build {build})")
+}
+
+/// Shows a native non-blocking "About Pano" Sheet displaying exact version, build, architecture,
+/// macOS version, install origin, and one-click buttons to copy diagnostic info or open Issues.
+pub fn show_about_sheet(mtm: MainThreadMarker) {
+    let (ver, build, bundle_path) = current_bundle_info();
+    let arch = current_release_arch();
+    let os_ver = NSProcessInfo::processInfo()
+        .operatingSystemVersionString()
+        .to_string();
+    let origin_label = match detect_install_origin(&bundle_path) {
+        InstallOrigin::Homebrew => "Homebrew Cask",
+        InstallOrigin::StandaloneWritable => "独立应用 (.app)",
+        InstallOrigin::ReadOnly => "只读位置",
+        InstallOrigin::Development => "开发环境",
+    };
+    let diagnostic = format!(
+        "Pano v{ver} (Build {build})\n架构：{arch}\n系统：macOS {os_ver}\n安装方式：{origin_label}"
+    );
+
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Informational);
+    alert.setMessageText(&NSString::from_str(&format!("Pano v{ver}")));
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "原生纯 Rust macOS 经典启动台\n\n版本号：v{ver} (Build {build})\n架构：{arch}\n系统：macOS {os_ver}\n安装方式：{origin_label}\n\n反馈问题时可点击「复制版本信息」一键附带环境信息。"
+    )));
+    let ok_btn = alert.addButtonWithTitle(&NSString::from_str("好"));
+    ok_btn.setKeyEquivalent(&NSString::from_str("\r"));
+    alert.addButtonWithTitle(&NSString::from_str("复制版本信息"));
+    alert.addButtonWithTitle(&NSString::from_str("问题反馈"));
+
+    let _ = present_sheet_alert(alert, mtm, move |resp, mtm| {
+        if resp == NSAlertSecondButtonReturn {
+            let _ = copy_text_to_pasteboard(&diagnostic);
+            show_info_sheet(
+                "已复制版本信息",
+                &format!("以下环境信息已复制到剪贴板，可直接粘贴至反馈页面：\n\n{diagnostic}"),
+                mtm,
+            );
+        } else if resp == NSAlertThirdButtonReturn {
+            open_external_url(ISSUES_PAGE_URL);
+        }
+    });
 }
 
 fn read_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
