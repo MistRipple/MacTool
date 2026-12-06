@@ -99,8 +99,8 @@ define_class!(
             #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
 
-            // Opt-in weekly update check (no-op by default so zero background network calls occur)
-            updater_ui::maybe_schedule_weekly_auto_check(Vec::new);
+            // Opt-in daily update check (no-op by default so zero background network calls occur)
+            updater_ui::maybe_schedule_daily_auto_check(Vec::new);
         }
 
         #[unsafe(method(application:openURLs:))]
@@ -135,7 +135,7 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
-            true
+            !updater_ui::is_downloading_update()
         }
 
         #[unsafe(method_id(applicationDockMenu:))]
@@ -417,7 +417,7 @@ impl VeloAppDelegate {
         );
         let auto_update_item = add_menu_item(
             &app_menu,
-            "自动检查更新（每周）",
+            "自动检查更新（每天）",
             delegate_target,
             Some(objc2::sel!(veloToggleAutoCheckUpdates:)),
             "",

@@ -25,9 +25,17 @@ use crate::ui::{copy_text_to_pasteboard, open_external_url};
 
 const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
 const PREF_LAST_UPDATE_CHECK_TS: &str = "lastUpdateCheckTimestamp";
-const AUTO_CHECK_INTERVAL_SECS: f64 = 7.0 * 24.0 * 3600.0;
+const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
+const STALE_STAGE_MAX_AGE_SECS: u64 = 3600;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static UPDATE_DOWNLOADING: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` while an update archive is actively downloading or staging so closing
+/// the last viewer window will not abort an in-flight user-approved update.
+pub fn is_downloading_update() -> bool {
+    UPDATE_DOWNLOADING.load(Ordering::SeqCst)
+}
 
 pub fn load_auto_check_pref() -> bool {
     let defaults = NSUserDefaults::standardUserDefaults();
@@ -89,8 +97,8 @@ fn read_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
     val.downcast::<NSString>().ok().map(|s| s.to_string())
 }
 
-/// Schedules a silent weekly background update check after launch if the user opted in.
-pub fn maybe_schedule_weekly_auto_check(get_open_files: impl Fn() -> Vec<PathBuf> + Send + 'static) {
+/// Schedules a silent daily background update check after launch if the user opted in.
+pub fn maybe_schedule_daily_auto_check(get_open_files: impl Fn() -> Vec<PathBuf> + Send + 'static) {
     if !should_run_auto_check_now() {
         return;
     }
@@ -122,6 +130,8 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
     }
 
     let (current_version, current_build, bundle_path) = current_bundle_info();
+    let cleanup_target = bundle_path.clone();
+    std::thread::spawn(move || cleanup_stale_staged_updates(&cleanup_target));
     fetch_url_bytes(LATEST_MANIFEST_URL, 12.0, move |result| {
         DispatchQueue::main().exec_async(move || {
             let Some(mtm) = MainThreadMarker::new() else {
@@ -286,6 +296,7 @@ fn download_and_apply_update(
     target_app: PathBuf,
     open_files: Vec<PathBuf>,
 ) {
+    UPDATE_DOWNLOADING.store(true, Ordering::SeqCst);
     let url = manifest.url.clone();
     fetch_url_bytes(&url, 60.0, move |result| {
         let staged = match result {
@@ -295,29 +306,70 @@ fn download_and_apply_update(
 
         DispatchQueue::main().exec_async(move || {
             let Some(mtm) = MainThreadMarker::new() else {
+                UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                 UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                 return;
             };
 
             match staged {
                 Err(err) => {
+                    UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                     show_error_with_releases_button("自动更新失败", &err, mtm);
+                    terminate_if_no_visible_windows(mtm);
                 }
                 Ok(plan) => match spawn_atomic_swap_helper(&plan, &open_files) {
                     Ok(()) => {
                         // Terminate cleanly so the detached helper performs the atomic APFS swap & relaunch.
+                        UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                         NSApplication::sharedApplication(mtm).terminate(None);
                     }
                     Err(err) => {
                         cleanup_staged_plan(&plan);
+                        UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                         show_error_with_releases_button("启动更新器失败", &err, mtm);
+                        terminate_if_no_visible_windows(mtm);
                     }
                 },
             }
         });
     });
+}
+
+fn terminate_if_no_visible_windows(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    let has_visible = app.windows().iter().any(|w| w.isVisible());
+    if !has_visible {
+        app.terminate(None);
+    }
+}
+
+/// Removes orphaned `.Velo.app.update-*` sibling directories left behind by a hard kill/power loss.
+fn cleanup_stale_staged_updates(target_app: &Path) {
+    let Some(parent_dir) = target_app.parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(parent_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with(".Velo.app.update-") {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age.as_secs() >= STALE_STAGE_MAX_AGE_SECS);
+        if is_stale {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 struct StagedUpdatePlan {
