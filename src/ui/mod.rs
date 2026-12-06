@@ -1,6 +1,7 @@
 pub mod app_delegate;
 pub mod canvas_view;
 pub mod hud;
+pub mod updater_ui;
 
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,23 @@ use objc2_app_kit::{
     NSPasteboardWriting, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSFileManager, NSString, NSURL};
+
+/// Opens an `https://` URL in the user's default web browser.
+pub fn open_external_url(url_str: &str) {
+    let ns = NSString::from_str(url_str);
+    if let Some(url) = NSURL::URLWithString(&ns) {
+        let ws = NSWorkspace::sharedWorkspace();
+        ws.openURL(&url);
+    }
+}
+
+/// Copies arbitrary plain text to the macOS clipboard.
+pub fn copy_text_to_pasteboard(text: &str) -> bool {
+    let s = NSString::from_str(text);
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    unsafe { pb.setString_forType(&s, NSPasteboardTypeString) }
+}
 
 /// Moves `path` to the macOS Trash (reversible via Finder Undo).
 pub fn trash_file(path: &Path) -> Result<(), String> {

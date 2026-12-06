@@ -21,6 +21,7 @@ use objc2_foundation::{
 use crate::decode::cache::ImageLoader;
 use crate::ui::canvas_view::VeloCanvasView;
 use crate::ui::nsurl_to_path;
+use crate::ui::updater_ui;
 
 const PREF_OPEN_IN_NEW_WINDOW: &str = "openInNewWindow";
 
@@ -35,8 +36,10 @@ pub struct AppDelegateIvars {
     pending_paths: RefCell<Vec<PathBuf>>,
     launched: Cell<bool>,
     open_in_new_window: Cell<bool>,
+    auto_check_updates: Cell<bool>,
     cascade_counter: Cell<usize>,
     new_window_pref_item: RefCell<Option<Retained<NSMenuItem>>>,
+    auto_update_pref_item: RefCell<Option<Retained<NSMenuItem>>>,
 }
 
 define_class!(
@@ -95,6 +98,9 @@ define_class!(
 
             #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
+
+            // Opt-in weekly update check (no-op by default so zero background network calls occur)
+            updater_ui::maybe_schedule_weekly_auto_check(Vec::new);
         }
 
         #[unsafe(method(application:openURLs:))]
@@ -171,22 +177,54 @@ define_class!(
                 });
             }
         }
+
+        #[unsafe(method(veloCheckForUpdates:))]
+        fn act_check_for_updates(&self, _sender: Option<&AnyObject>) {
+            let open_files = self.collect_open_file_paths();
+            updater_ui::start_update_check(true, open_files);
+        }
+
+        #[unsafe(method(veloToggleAutoCheckUpdates:))]
+        fn act_toggle_auto_check_updates(&self, _sender: Option<&AnyObject>) {
+            let next = !self.ivars().auto_check_updates.get();
+            self.ivars().auto_check_updates.set(next);
+            updater_ui::save_auto_check_pref(next);
+            if let Some(ref item) = *self.ivars().auto_update_pref_item.borrow() {
+                item.setState(if next {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+            }
+        }
     }
 );
 
 impl VeloAppDelegate {
     pub fn new(initial_paths: Vec<PathBuf>, mtm: MainThreadMarker) -> Retained<Self> {
         let open_in_new_window = load_open_in_new_window_pref();
+        let auto_check_updates = updater_ui::load_auto_check_pref();
         let this = mtm.alloc::<Self>().set_ivars(AppDelegateIvars {
             loader: Arc::new(ImageLoader::new()),
             windows: RefCell::new(Vec::new()),
             pending_paths: RefCell::new(initial_paths),
             launched: Cell::new(false),
             open_in_new_window: Cell::new(open_in_new_window),
+            auto_check_updates: Cell::new(auto_check_updates),
             cascade_counter: Cell::new(0),
             new_window_pref_item: RefCell::new(None),
+            auto_update_pref_item: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn collect_open_file_paths(&self) -> Vec<PathBuf> {
+        self.ivars()
+            .windows
+            .borrow()
+            .iter()
+            .filter_map(|entry| entry.canvas.current_file_path())
+            .collect()
     }
 
     fn open_paths(&self, paths: &[PathBuf], mtm: MainThreadMarker) {
@@ -365,9 +403,34 @@ impl VeloAppDelegate {
         let main_menu = NSMenu::new(mtm);
         let delegate_target: Option<&AnyObject> = Some(self as &AnyObject);
 
-        // App menu (includes persistent preference toggle)
+        // App menu (update actions + persistent preference toggles)
         let app_menu_item = NSMenuItem::new(mtm);
         let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Velo"));
+        add_menu_item(
+            &app_menu,
+            "检查更新…",
+            delegate_target,
+            Some(objc2::sel!(veloCheckForUpdates:)),
+            "",
+            NSEventModifierFlags::empty(),
+            mtm,
+        );
+        let auto_update_item = add_menu_item(
+            &app_menu,
+            "自动检查更新（每周）",
+            delegate_target,
+            Some(objc2::sel!(veloToggleAutoCheckUpdates:)),
+            "",
+            NSEventModifierFlags::empty(),
+            mtm,
+        );
+        auto_update_item.setState(if self.ivars().auto_check_updates.get() {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        *self.ivars().auto_update_pref_item.borrow_mut() = Some(auto_update_item);
+        app_menu.addItem(&NSMenuItem::separatorItem(mtm));
         let pref_item = add_menu_item(
             &app_menu,
             "打开文件时新建窗口",

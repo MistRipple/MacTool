@@ -5,9 +5,10 @@
 - **What Velo is**: A 100% pure Rust native macOS photo & common video viewer (no Swift/Xcode runtime, no WebView). Dedicated solely to media viewing—file manager and Finder context-menu tools are separate projects.
 - **Tech Stack**: `objc2` / `objc2-app-kit` + CoreAnimation (`CALayer` GPU compositing) + `ImageIO` (HEIC/RAW/P3/GIF/WebP/PNG/JPG) + `AVFoundation` (`AVPlayer` / `AVPlayerLayer` hardware decoding for `.mp4`/`.mov`/`.m4v`).
 - **Source Layout**:
-  - `src/core/` — Pure Rust logic (unit-testable): `formats.rs` (extensions, sizes, durations), `gallery.rs` (natural-sorted directory scanning, prefetch filtering), `viewport.rs` (fit/zoom/pan/rotate math & initial window sizing).
+  - `src/core/` — Pure Rust logic (unit-testable): `formats.rs` (extensions, sizes, durations), `gallery.rs` (natural-sorted directory scanning, prefetch filtering), `updater.rs` (Ed25519 manifest signature verification, SHA-256 checks, semver/build comparison, install origin detection), `viewport.rs` (fit/zoom/pan/rotate math & initial window sizing).
+  - `src/bin/velo-sign.rs` — Local-only release helper CLI (`keygen`, `pubkey`, `sign`) for Ed25519-signed `latest.json` manifests (never bundled into `Velo.app`).
   - `src/decode/` — `image_io.rs` (native `ImageIO` eager decoding, EXIF orientation, animated frames), `cache.rs` (2-thread background preloader + bounded LRU cache with generation cancellation).
-  - `src/ui/` — `app_delegate.rs` (window, menu bar, `application:openURLs:`), `canvas_view.rs` (GPU photo/video canvas, input handling), `hud.rs` (immersive frosted-glass overlays), `mod.rs` (Trash, Finder reveal, pasteboard, external open).
+  - `src/ui/` — `app_delegate.rs` (window, menu bar, `application:openURLs:`), `canvas_view.rs` (GPU photo/video canvas, input handling), `hud.rs` (immersive frosted-glass overlays), `updater_ui.rs` (native `NSURLSession` + `NSAlert` self-updater with atomic APFS swap & rollback), `mod.rs` (Trash, Finder reveal, pasteboard, external open).
   - `assets/` — `Info.plist`, `AppIcon.icns`, `icon_source.jpg`.
   - `scripts/` — `bundle_app.sh`, `package_release.sh`, `release.sh`, `set_default_app.sh`, `generate_icon.py`.
 
@@ -55,9 +56,10 @@ When asked to package & release a new version (e.g. `0.1.1`):
    This automatically:
    - runs `cargo test` and `./scripts/bundle_app.sh`
    - builds `dist/Velo-v0.1.1-arm64.zip` (`ditto`), `dist/Velo-v0.1.1-arm64.dmg` (`hdiutil`), and `dist/SHA256SUMS.txt`
+   - signs `dist/latest.json` using Ed25519 private key `${VELO_UPDATE_KEY:-~/.config/velo/update_signing.key}` (set `VELO_RELEASE_NOTES="..."` for custom Chinese changelog notes)
    - creates & pushes annotated git tag `v0.1.1`
-   - publishes GitHub Release `v0.1.1` on private `MistRipple/Velo`
-   - publishes public GitHub Release `v0.1.1` on `MistRipple/velo-releases`
+   - publishes GitHub Release `v0.1.1` (including `latest.json`) on private `MistRipple/Velo`
+   - publishes public GitHub Release `v0.1.1` (including `latest.json`) on `MistRipple/velo-releases`
    - updates `Casks/velo.rb` in `MistRipple/homebrew-tap` with the new `version` and `sha256` pointing to `MistRipple/velo-releases`
 4. **Verify Homebrew Cask locally**:
    ```bash

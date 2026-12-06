@@ -13,7 +13,7 @@ cd "$ROOT_DIR"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
 echo "==> Building Velo (release, MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET})..."
-cargo build --release
+cargo build --release --bin velo
 
 if [[ ! -f "$ICON_PATH" ]]; then
     echo "==> Generating AppIcon.icns..."
