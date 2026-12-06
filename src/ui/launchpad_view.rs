@@ -26,7 +26,7 @@ use objc2_quartz_core::{
     CAMediaTimingFunction, CATransaction, CATransform3D,
 };
 
-use crate::core::model::{AppEntry, AppSettings, GridItem, LayoutData};
+use crate::core::model::{AppEntry, AppSettings, GridItem, HotCorner, LayoutData};
 use crate::platform::icons::{self, IconCache};
 use crate::ui::glass::{self, GlassStyle, PassThroughView};
 use crate::ui::tile_layer::{self, LabelWeight, SearchGlyph, TileNode};
@@ -63,24 +63,49 @@ enum HitTarget {
 }
 
 #[derive(Debug, Clone)]
+enum DragOrigin {
+    MainGrid { page: usize, index: usize },
+    Folder { folder_id: String, index: usize },
+}
+
+#[derive(Debug, Clone)]
 enum DragSource {
+    /// Actively dragging on the main Launchpad grid (either started on the main grid,
+    /// or pulled out of an open folder after auto-closing that folder!).
     MainGrid {
-        page: usize,
-        index: usize,
+        origin: DragOrigin,
         item: GridItem,
     },
-    /// Dragged from the main grid, then spring-loaded into an automatically opened folder.
+    /// Dragging an app into a spring-opened folder (from either the main grid OR another folder!).
     MainIntoOpenFolder {
-        src_page: usize,
-        src_index: usize,
+        origin: DragOrigin,
         app_path: String,
         folder_id: String,
     },
+    /// Dragging an app inside the currently open folder before pulling outside its bounds.
     FolderApp {
         folder_id: String,
         index: usize,
         app_path: String,
     },
+}
+
+impl DragSource {
+    /// If the currently dragged app originally belongs to `open_folder_id`, returns its index
+    /// inside that folder so its tile stays hidden and internal reflow reuses its own slot
+    /// (covers BOTH direct `FolderApp` drags AND pulling out -> dragging back into the same folder!).
+    fn same_open_folder_index(&self, open_folder_id: Option<&str>) -> Option<usize> {
+        let open_id = open_folder_id?;
+        match self {
+            DragSource::FolderApp { folder_id, index, .. } if folder_id == open_id => Some(*index),
+            DragSource::MainIntoOpenFolder {
+                origin: DragOrigin::Folder { folder_id: src_fid, index },
+                folder_id: dst_fid,
+                ..
+            } if src_fid == open_id && dst_fid == open_id => Some(*index),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -541,8 +566,10 @@ define_class!(
                             .and_then(|p| p.get(*index))
                             .cloned()
                             .map(|item| DragSource::MainGrid {
-                                page: *page,
-                                index: *index,
+                                origin: DragOrigin::MainGrid {
+                                    page: *page,
+                                    index: *index,
+                                },
                                 item,
                             }),
                         HitTarget::FolderApp(index) => st.open_folder_id.as_ref().and_then(|fid| {
@@ -645,7 +672,7 @@ define_class!(
                     active_intent = intent.clone();
 
                     match &drag.source {
-                        DragSource::MainGrid { .. } if st.open_folder_id.is_none() => {
+                        DragSource::MainGrid { .. } if st.folder_target_anim < 0.5 => {
                             // 1. Edge-flip across main pages
                             let edge_margin = 64.0;
                             let dir = if pt.x < edge_margin && st.current_page > 0 {
@@ -1146,6 +1173,15 @@ define_class!(
                     self.add_menu_item(&grid_sub, "8 × 6（高密度）", sel!(ctxGridPreset:), 3, settings.cols == 8 && settings.rows == 6, mtm);
                     grid_item.setSubmenu(Some(&grid_sub));
 
+                    let corner_item = self.add_menu_item(&menu, "屏幕触发角", sel!(ctxNoop:), 0, false, mtm);
+                    let corner_sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("屏幕触发角"));
+                    self.add_menu_item(&corner_sub, "关闭", sel!(ctxHotCorner:), 0, settings.hot_corner == HotCorner::None, mtm);
+                    self.add_menu_item(&corner_sub, "左上角", sel!(ctxHotCorner:), 1, settings.hot_corner == HotCorner::TopLeft, mtm);
+                    self.add_menu_item(&corner_sub, "右上角", sel!(ctxHotCorner:), 2, settings.hot_corner == HotCorner::TopRight, mtm);
+                    self.add_menu_item(&corner_sub, "左下角", sel!(ctxHotCorner:), 3, settings.hot_corner == HotCorner::BottomLeft, mtm);
+                    self.add_menu_item(&corner_sub, "右下角", sel!(ctxHotCorner:), 4, settings.hot_corner == HotCorner::BottomRight, mtm);
+                    corner_item.setSubmenu(Some(&corner_sub));
+
                     menu.addItem(&NSMenuItem::separatorItem(mtm));
                     self.add_menu_item(&menu, "偏好设置…", sel!(ctxOpenSettings:), 0, false, mtm);
                     self.add_menu_item(&menu, "导入原版启动台布局", sel!(ctxImportLegacy:), 0, false, mtm);
@@ -1340,6 +1376,23 @@ define_class!(
             let mut next = self.ivars().state.borrow().settings.clone();
             next.cols = cols;
             next.rows = rows;
+            self.emit(LaunchpadAction::SettingsQuickChanged(next));
+        }
+
+        #[unsafe(method(ctxHotCorner:))]
+        fn ctx_hot_corner(&self, sender: Option<&NSMenuItem>) {
+            let Some(item) = sender else {
+                return;
+            };
+            let corner = match item.tag() {
+                1 => HotCorner::TopLeft,
+                2 => HotCorner::TopRight,
+                3 => HotCorner::BottomLeft,
+                4 => HotCorner::BottomRight,
+                _ => HotCorner::None,
+            };
+            let mut next = self.ivars().state.borrow().settings.clone();
+            next.hot_corner = corner;
             self.emit(LaunchpadAction::SettingsQuickChanged(next));
         }
 
@@ -1736,6 +1789,12 @@ impl PanoLaunchpadView {
     }
 
     // ---- Public API called by PanoAppDelegate ----
+
+    /// Updates non-grid settings (e.g. `hot_corner`, `launch_at_login`) without dirtying or
+    /// rebuilding any grid layers or `NSGlassEffectView` tiles.
+    pub fn update_settings_only(&self, settings: AppSettings) {
+        self.ivars().state.borrow_mut().settings = settings;
+    }
 
     pub fn set_data(&self, apps: Vec<AppEntry>, layout: LayoutData, settings: AppSettings) {
         let (has_search, has_folder) = {
@@ -2169,6 +2228,34 @@ impl PanoLaunchpadView {
                         )
                     }
                 };
+                if let Some(ref d) = st.drag {
+                    if d.active {
+                        match &d.source {
+                            DragSource::MainGrid {
+                                origin: DragOrigin::MainGrid { page: sp, index: si },
+                                ..
+                            }
+                            | DragSource::MainIntoOpenFolder {
+                                origin: DragOrigin::MainGrid { page: sp, index: si },
+                                ..
+                            } if *sp == page_idx && *si == idx => {
+                                node.set_hidden_for_drag(true);
+                            }
+                            DragSource::FolderApp { folder_id, index: mi, .. }
+                            | DragSource::MainGrid {
+                                origin: DragOrigin::Folder { folder_id, index: mi },
+                                ..
+                            }
+                            | DragSource::MainIntoOpenFolder {
+                                origin: DragOrigin::Folder { folder_id, index: mi },
+                                ..
+                            } if matches!(item, GridItem::Folder(f) if &f.id == folder_id) => {
+                                node.set_mini_icon_hidden(*mi, true);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if st.jiggle_mode {
                     node.set_jiggle(true, page_idx * 40 + idx);
                 }
@@ -2368,14 +2455,7 @@ impl PanoLaunchpadView {
 
             let active_folder_drag_idx = st.drag.as_ref().and_then(|d| {
                 if d.active {
-                    match &d.source {
-                        DragSource::FolderApp { folder_id, index, .. }
-                            if open_id.as_deref() == Some(folder_id.as_str()) =>
-                        {
-                            Some(*index)
-                        }
-                        _ => None,
-                    }
+                    d.source.same_open_folder_index(open_id.as_deref())
                 } else {
                     None
                 }
@@ -2697,6 +2777,24 @@ impl PanoLaunchpadView {
         };
         drop(st);
 
+        // Also locate the collapsed source folder on the main grid so its 3×3 mini-icon
+        // hides the grabbed app immediately (true global icon uniqueness!).
+        let folder_mini_hide = match source {
+            DragSource::FolderApp { folder_id, index, .. }
+            | DragSource::MainGrid {
+                origin: DragOrigin::Folder { folder_id, index },
+                ..
+            }
+            | DragSource::MainIntoOpenFolder {
+                origin: DragOrigin::Folder { folder_id, index },
+                ..
+            } => {
+                let st = self.ivars().state.borrow();
+                Self::find_folder_grid_slot(&st, folder_id).map(|(fp, fi)| (fp, fi, *index))
+            }
+            _ => None,
+        };
+
         let mut layers_opt = self.ivars().layers.borrow_mut();
         let Some(ref mut layers) = *layers_opt else {
             return;
@@ -2712,27 +2810,42 @@ impl PanoLaunchpadView {
         layers.drag_floating_layer = Some(floating);
 
         match source {
-            DragSource::MainGrid { page, index, .. }
+            DragSource::MainGrid {
+                origin: DragOrigin::MainGrid { page, index },
+                ..
+            }
             | DragSource::MainIntoOpenFolder {
-                src_page: page,
-                src_index: index,
+                origin: DragOrigin::MainGrid { page, index },
                 ..
             } => {
                 if let Some(node) = layers.main_tiles.get(*page).and_then(|p| p.get(*index)) {
                     node.set_hidden_for_drag(true);
                 }
             }
-            DragSource::FolderApp { index, .. } => {
+            DragSource::FolderApp { index, .. }
+            | DragSource::MainGrid {
+                origin: DragOrigin::Folder { index, .. },
+                ..
+            }
+            | DragSource::MainIntoOpenFolder {
+                origin: DragOrigin::Folder { index, .. },
+                ..
+            } => {
                 if let Some(node) = layers.folder_tiles.get(*index) {
                     node.set_hidden_for_drag(true);
                 }
+            }
+        }
+        if let Some((fp, fi, mini_idx)) = folder_mini_hide {
+            if let Some(node) = layers.main_tiles.get(fp).and_then(|p| p.get(fi)) {
+                node.set_mini_icon_hidden(mini_idx, true);
             }
         }
         CATransaction::commit();
     }
 
     fn update_drag_visual(&self, pt: CGPoint, intent: Option<&DropIntent>) {
-        let (gm, fm_opt, prev_merge, prev_reflow, prev_freflow, scale, drag_src, per_page) = {
+        let (gm, fm_opt, prev_merge, prev_reflow, prev_freflow, scale, drag_src, open_fid, per_page) = {
             let st = self.ivars().state.borrow();
             (
                 self.grid_metrics(&st),
@@ -2742,6 +2855,7 @@ impl PanoLaunchpadView {
                 st.prev_folder_reflow,
                 st.backing_scale,
                 st.drag.as_ref().map(|d| d.source.clone()),
+                st.open_folder_id.clone(),
                 st.settings.per_page(),
             )
         };
@@ -2752,7 +2866,10 @@ impl PanoLaunchpadView {
         let new_reflow = match intent {
             Some(DropIntent::ReorderMain { page, insert_index }) => {
                 let land = match &drag_src {
-                    Some(DragSource::MainGrid { page: sp, index: si, .. }) if *sp == *page => {
+                    Some(DragSource::MainGrid {
+                        origin: DragOrigin::MainGrid { page: sp, index: si },
+                        ..
+                    }) if *sp == *page => {
                         if *insert_index > *si {
                             insert_index.saturating_sub(1)
                         } else {
@@ -2766,17 +2883,20 @@ impl PanoLaunchpadView {
             }
             _ => None,
         };
+        let same_folder_src = drag_src
+            .as_ref()
+            .and_then(|s| s.same_open_folder_index(open_fid.as_deref()));
         let new_freflow = match intent {
             Some(DropIntent::ReorderFolder { insert_index }) => {
-                let land = match &drag_src {
-                    Some(DragSource::FolderApp { index: si, .. }) => {
-                        if *insert_index > *si {
+                let land = match same_folder_src {
+                    Some(si) => {
+                        if *insert_index > si {
                             insert_index.saturating_sub(1)
                         } else {
                             *insert_index
                         }
                     }
-                    _ => *insert_index,
+                    None => *insert_index,
                 };
                 Some(land)
             }
@@ -2809,8 +2929,8 @@ impl PanoLaunchpadView {
         let show_pull = matches!(intent, Some(DropIntent::PullOutOfFolder));
         if show_pull {
             let hint_text = match &drag_src {
-                Some(DragSource::MainIntoOpenFolder { .. }) => "停顿返回桌面网格",
-                _ => "松开移出文件夹",
+                Some(DragSource::MainIntoOpenFolder { .. }) => "返回桌面网格",
+                _ => "移出至桌面网格",
             };
             let hint_rect = CGRect::new(
                 CGPoint::new(pt.x - 66.0, pt.y + gm.icon_size * 0.62),
@@ -2875,11 +2995,10 @@ impl PanoLaunchpadView {
             if let Some((dst_page, land_slot)) = new_reflow {
                 if let Some(page_nodes) = layers.main_tiles.get(dst_page) {
                     let same_page_src = match &drag_src {
-                        Some(DragSource::MainGrid { page: sp, index: si, .. })
-                            if *sp == dst_page =>
-                        {
-                            Some(*si)
-                        }
+                        Some(DragSource::MainGrid {
+                            origin: DragOrigin::MainGrid { page: sp, index: si },
+                            ..
+                        }) if *sp == dst_page => Some(*si),
                         _ => None,
                     };
                     for (i, node) in page_nodes.iter().enumerate() {
@@ -2925,10 +3044,6 @@ impl PanoLaunchpadView {
 
             // 3. Live iOS Reflow + Centered Drop Squircle INSIDE Open Folder Panel (1-to-1 scroll layer)!
             if let (Some(land_idx), Some(fm)) = (new_freflow, fm_opt) {
-                let same_folder_src = match &drag_src {
-                    Some(DragSource::FolderApp { index: si, .. }) => Some(*si),
-                    _ => None,
-                };
                 let fcell = |slot: usize| -> CGPoint {
                     let c = slot % fm.cols;
                     let r = slot / fm.cols;
@@ -2985,10 +3100,22 @@ impl PanoLaunchpadView {
     }
 
     fn clear_drag_visual(&self, source: &DragSource) {
-        let (prev_merge, prev_reflow) = {
+        let (prev_merge, prev_reflow, folder_mini_restore) = {
             let mut st = self.ivars().state.borrow_mut();
             st.prev_folder_reflow = None;
-            (st.prev_merge_target.take(), st.prev_reflow_slot.take())
+            let restore = match source {
+                DragSource::FolderApp { folder_id, index, .. }
+                | DragSource::MainGrid {
+                    origin: DragOrigin::Folder { folder_id, index },
+                    ..
+                }
+                | DragSource::MainIntoOpenFolder {
+                    origin: DragOrigin::Folder { folder_id, index },
+                    ..
+                } => Self::find_folder_grid_slot(&st, folder_id).map(|(fp, fi)| (fp, fi, *index)),
+                _ => None,
+            };
+            (st.prev_merge_target.take(), st.prev_reflow_slot.take(), restore)
         };
         let mut layers_opt = self.ivars().layers.borrow_mut();
         let Some(ref mut layers) = *layers_opt else {
@@ -3021,23 +3148,49 @@ impl PanoLaunchpadView {
             node.set_drag_shift(0.0, 0.0, false);
         }
         match source {
-            DragSource::MainGrid { page, index, .. }
+            DragSource::MainGrid {
+                origin: DragOrigin::MainGrid { page, index },
+                ..
+            }
             | DragSource::MainIntoOpenFolder {
-                src_page: page,
-                src_index: index,
+                origin: DragOrigin::MainGrid { page, index },
                 ..
             } => {
                 if let Some(node) = layers.main_tiles.get(*page).and_then(|p| p.get(*index)) {
                     node.set_hidden_for_drag(false);
                 }
             }
-            DragSource::FolderApp { index, .. } => {
+            DragSource::FolderApp { index, .. }
+            | DragSource::MainGrid {
+                origin: DragOrigin::Folder { index, .. },
+                ..
+            }
+            | DragSource::MainIntoOpenFolder {
+                origin: DragOrigin::Folder { index, .. },
+                ..
+            } => {
                 if let Some(node) = layers.folder_tiles.get(*index) {
                     node.set_hidden_for_drag(false);
                 }
             }
         }
+        if let Some((fp, fi, mini_idx)) = folder_mini_restore {
+            if let Some(node) = layers.main_tiles.get(fp).and_then(|p| p.get(fi)) {
+                node.set_mini_icon_hidden(mini_idx, false);
+            }
+        }
         CATransaction::commit();
+    }
+
+    fn find_folder_grid_slot(st: &ViewState, folder_id: &str) -> Option<(usize, usize)> {
+        for (p_idx, page) in st.layout.pages.iter().enumerate() {
+            for (i_idx, item) in page.iter().enumerate() {
+                if matches!(item, GridItem::Folder(f) if f.id == folder_id) {
+                    return Some((p_idx, i_idx));
+                }
+            }
+        }
+        None
     }
 
     // ---- Proportions & Layout Geometry (Balanced across 13" MacBook to 27" 5K & 6x4..8x6) ----
@@ -4165,12 +4318,15 @@ impl PanoLaunchpadView {
                 Some(DropIntent::ReorderFolder { insert_index: insert_idx })
             }
             DragSource::MainGrid {
-                page: src_page,
-                index: src_idx,
+                origin,
                 item: src_item,
             } => {
                 let gm = self.grid_metrics(st);
                 let dst_page = st.current_page;
+                let same_main_src = match origin {
+                    DragOrigin::MainGrid { page, index } if *page == dst_page => Some(*index),
+                    _ => None,
+                };
                 let col = (((pt.x - gm.grid_rect.origin.x) / gm.cell_w).floor() as isize)
                     .clamp(0, gm.cols as isize - 1) as usize;
                 let row = (((pt.y - gm.grid_rect.origin.y) / gm.cell_h).floor() as isize)
@@ -4205,7 +4361,7 @@ impl PanoLaunchpadView {
                         if let Some((pm_p, pm_i)) = st.prev_merge_target {
                             if pm_p == dst_page
                                 && pm_i < items.len()
-                                && !(dst_page == *src_page && pm_i == *src_idx)
+                                && same_main_src != Some(pm_i)
                             {
                                 let sticky = match items[pm_i] {
                                     GridItem::Folder(_) => inset_rect(folder_merge_rect(pm_i), -8.0, -8.0),
@@ -4221,7 +4377,7 @@ impl PanoLaunchpadView {
                         }
 
                         // 2. Direct hit on the natural slot under cursor
-                        if slot < items.len() && !(dst_page == *src_page && slot == *src_idx) {
+                        if slot < items.len() && same_main_src != Some(slot) {
                             let mz = match items[slot] {
                                 GridItem::Folder(_) => folder_merge_rect(slot),
                                 GridItem::App { .. } => app_merge_rect(slot),
@@ -4239,12 +4395,11 @@ impl PanoLaunchpadView {
                         if let Some((rp, land_slot)) = st.prev_reflow_slot {
                             if rp == dst_page {
                                 let per_page = st.settings.per_page();
-                                let same_src = if *src_page == dst_page { Some(*src_idx) } else { None };
                                 for (i, item) in items.iter().enumerate() {
-                                    if !matches!(item, GridItem::Folder(_)) || same_src == Some(i) {
+                                    if !matches!(item, GridItem::Folder(_)) || same_main_src == Some(i) {
                                         continue;
                                     }
-                                    let vis_slot = if let Some(si) = same_src {
+                                    let vis_slot = if let Some(si) = same_main_src {
                                         let compacted = if i > si { i - 1 } else { i };
                                         if compacted >= land_slot {
                                             (compacted + 1).min(per_page.saturating_sub(1))
@@ -4301,19 +4456,41 @@ impl PanoLaunchpadView {
             let per_page = st.settings.per_page();
             match (drag.source, intent) {
                 (
-                    DragSource::MainGrid { page: sp, index: si, .. },
+                    DragSource::MainGrid { origin, item },
                     DropIntent::ReorderMain { page: dp, insert_index: di },
                 ) => {
-                    changed = st.layout.move_item(sp, si, dp, di, per_page);
+                    changed = match origin {
+                        DragOrigin::MainGrid { page: sp, index: si } => {
+                            st.layout.move_item(sp, si, dp, di, per_page)
+                        }
+                        DragOrigin::Folder { folder_id, .. } => match item {
+                            GridItem::App { path } => st.layout.extract_app_from_folder_to_main(
+                                &folder_id, &path, dp, di, per_page,
+                            ),
+                            GridItem::Folder(_) => false,
+                        },
+                    };
                     let max_p = st.layout.pages.len().saturating_sub(1);
                     st.current_page = st.current_page.min(max_p);
                     st.scroll_offset = st.current_page as f64;
                 }
                 (
-                    DragSource::MainGrid { page: sp, index: si, .. },
+                    DragSource::MainGrid { origin, item },
                     DropIntent::MergeIntoFolder { page: dp, target_index: ti },
                 ) => {
-                    if st.layout.drop_app_onto_target(sp, si, dp, ti).is_some() {
+                    let merged = match origin {
+                        DragOrigin::MainGrid { page: sp, index: si } => {
+                            st.layout.drop_app_onto_target(sp, si, dp, ti).is_some()
+                        }
+                        DragOrigin::Folder { folder_id, .. } => match item {
+                            GridItem::App { path } => st
+                                .layout
+                                .move_app_from_folder_to_target(&folder_id, &path, dp, ti)
+                                .is_some(),
+                            GridItem::Folder(_) => false,
+                        },
+                    };
+                    if merged {
                         changed = true;
                         let max_p = st.layout.pages.len().saturating_sub(1);
                         st.current_page = st.current_page.min(max_p);
@@ -4322,14 +4499,23 @@ impl PanoLaunchpadView {
                 }
                 (
                     DragSource::MainIntoOpenFolder {
-                        src_page: sp,
-                        src_index: si,
+                        origin,
+                        app_path,
                         folder_id,
-                        ..
                     },
                     DropIntent::ReorderFolder { insert_index: di },
                 ) => {
-                    if st.layout.insert_app_into_folder_at(sp, si, &folder_id, di) {
+                    let moved = match origin {
+                        DragOrigin::MainGrid { page: sp, index: si } => {
+                            st.layout.insert_app_into_folder_at(sp, si, &folder_id, di)
+                        }
+                        DragOrigin::Folder {
+                            folder_id: src_fid, ..
+                        } => st
+                            .layout
+                            .move_app_between_folders(&src_fid, &app_path, &folder_id, di),
+                    };
+                    if moved {
                         changed = true;
                         folder_changed = true;
                         let max_p = st.layout.pages.len().saturating_sub(1);
@@ -4564,13 +4750,26 @@ impl PanoLaunchpadView {
                         }
                     }
 
-                    // iOS Spring-close back to main grid when pulling a spring-opened drag outside panel
+                    // iOS Spring-close back to main grid whenever ANY dragged app is pulled outside
+                    // the open folder card:
+                    // - `FolderApp` (pulled out of its own folder): crisp 220ms auto-close so the user
+                    //   can place it anywhere on the main grid or directly into another folder!
+                    // - `MainIntoOpenFolder` (pulled back out after entering): 420ms dwell to return.
                     if let Some(since) = drag.outside_folder_since {
-                        if matches!(drag.source, DragSource::MainIntoOpenFolder { .. }) {
-                            still_running = true;
-                            if since.elapsed().as_millis() >= 480 {
-                                trigger_spring_close = true;
+                        match drag.source {
+                            DragSource::FolderApp { .. } => {
+                                still_running = true;
+                                if since.elapsed().as_millis() >= 220 {
+                                    trigger_spring_close = true;
+                                }
                             }
+                            DragSource::MainIntoOpenFolder { .. } => {
+                                still_running = true;
+                                if since.elapsed().as_millis() >= 420 {
+                                    trigger_spring_close = true;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -4579,14 +4778,12 @@ impl PanoLaunchpadView {
             if let Some(fid) = trigger_spring_open {
                 if let Some(ref mut drag) = st.drag {
                     if let DragSource::MainGrid {
-                        page,
-                        index,
+                        origin,
                         item: GridItem::App { path },
                     } = drag.source.clone()
                     {
                         drag.source = DragSource::MainIntoOpenFolder {
-                            src_page: page,
-                            src_index: index,
+                            origin,
                             app_path: path,
                             folder_id: fid.clone(),
                         };
@@ -4604,18 +4801,25 @@ impl PanoLaunchpadView {
 
             if trigger_spring_close {
                 if let Some(ref mut drag) = st.drag {
-                    if let DragSource::MainIntoOpenFolder {
-                        src_page,
-                        src_index,
-                        app_path,
-                        ..
-                    } = drag.source.clone()
-                    {
-                        drag.source = DragSource::MainGrid {
-                            page: src_page,
-                            index: src_index,
+                    let transitioned = match drag.source.clone() {
+                        DragSource::MainIntoOpenFolder {
+                            origin, app_path, ..
+                        } => Some(DragSource::MainGrid {
+                            origin,
                             item: GridItem::app(app_path),
-                        };
+                        }),
+                        DragSource::FolderApp {
+                            folder_id,
+                            index,
+                            app_path,
+                        } => Some(DragSource::MainGrid {
+                            origin: DragOrigin::Folder { folder_id, index },
+                            item: GridItem::app(app_path),
+                        }),
+                        _ => None,
+                    };
+                    if let Some(next_source) = transitioned {
+                        drag.source = next_source;
                         drag.outside_folder_since = None;
                         drag.entered_open_folder = false;
                         drag.spring_opened_at = None;

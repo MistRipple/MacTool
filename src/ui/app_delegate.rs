@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -8,18 +9,20 @@ use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadMarker, MainTh
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn, NSAppearance,
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSSavePanel, NSScreen, NSWindow, NSWorkspace,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions, NSEvent,
+    NSEventMask, NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
+    NSOpenPanel, NSSavePanel, NSScreen, NSWindow, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSDistributedNotificationCenter, NSNotification, NSObject, NSObjectProtocol, NSString, NSTimer,
+    NSDistributedNotificationCenter, NSNotification, NSObject, NSObjectProtocol, NSRunLoop,
+    NSRunLoopCommonModes, NSString, NSTimer,
 };
 
-use crate::core::model::{AppEntry, AppSettings, LayoutData, OptimizeMode};
+use crate::core::model::{AppEntry, AppSettings, HotCorner, LayoutData, OptimizeMode};
 use crate::core::{legacy_import, scanner, storage};
 use crate::platform::autostart;
+use crate::platform::hot_corner::{CornerAction, HotCornerMonitor, SHARED_CORNER_DWELL_SECS};
 use crate::platform::uninstall;
 use crate::platform::wallpaper::WallpaperCache;
 use crate::ui::launchpad_view::{LaunchpadAction, PanoLaunchpadView};
@@ -39,6 +42,10 @@ pub struct AppDelegateIvars {
     layout_cache: RefCell<Option<LayoutData>>,
     pre_optimize_layout: RefCell<Option<LayoutData>>,
     settings: RefCell<AppSettings>,
+    hot_corner_monitor: RefCell<HotCornerMonitor>,
+    corner_global_monitor: RefCell<Option<Retained<AnyObject>>>,
+    corner_local_monitor: RefCell<Option<Retained<AnyObject>>>,
+    corner_dwell_timer: RefCell<Option<Retained<NSTimer>>>,
     start_in_background: Cell<bool>,
     is_launchpad_open: Cell<bool>,
     modal_open: Cell<bool>,
@@ -69,6 +76,9 @@ define_class!(
             // Keep LaunchAgent in sync with user's login auto-start preference.
             let autostart_on = self.ivars().settings.borrow().launch_at_login;
             let _ = autostart::set_autostart_enabled(autostart_on);
+
+            // Install zero-permission, zero-idle-CPU hot-corner event monitors if enabled.
+            self.sync_hot_corner_monitor(mtm);
 
             // When launched at login with `--background`, wait 1.5s so macOS login stays instant,
             // then silently pre-warm the hidden window, Liquid Glass tiles, icons, and blurred
@@ -108,6 +118,21 @@ define_class!(
         fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
             // Stay warm in the background for instant <5ms reopen via pinned Dock icon.
             false
+        }
+
+        #[unsafe(method(applicationDidChangeScreenParameters:))]
+        fn application_did_change_screen_parameters(&self, _notification: &NSNotification) {
+            let mtm = MainThreadMarker::from(self);
+            self.ivars()
+                .hot_corner_monitor
+                .borrow_mut()
+                .refresh_screens(mtm);
+            self.ivars().wallpaper_cache.borrow_mut().invalidate();
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &NSNotification) {
+            self.teardown_hot_corner_monitor();
         }
     }
 
@@ -156,6 +181,10 @@ impl PanoAppDelegate {
             layout_cache: RefCell::new(None),
             pre_optimize_layout: RefCell::new(None),
             settings: RefCell::new(settings),
+            hot_corner_monitor: RefCell::new(HotCornerMonitor::new()),
+            corner_global_monitor: RefCell::new(None),
+            corner_local_monitor: RefCell::new(None),
+            corner_dwell_timer: RefCell::new(None),
             start_in_background: Cell::new(start_in_background),
             is_launchpad_open: Cell::new(false),
             modal_open: Cell::new(false),
@@ -391,7 +420,7 @@ impl PanoAppDelegate {
         }
     }
 
-    fn apply_settings(&self, next: AppSettings, _mtm: MainThreadMarker) {
+    fn apply_settings(&self, next: AppSettings, mtm: MainThreadMarker) {
         let next = next.sanitized();
         let prev = self.ivars().settings.borrow().clone();
         *self.ivars().settings.borrow_mut() = next.clone();
@@ -400,21 +429,179 @@ impl PanoAppDelegate {
         if prev.launch_at_login != next.launch_at_login {
             let _ = autostart::set_autostart_enabled(next.launch_at_login);
         }
+        if prev.hot_corner != next.hot_corner {
+            self.sync_hot_corner_monitor(mtm);
+        }
 
-        // Re-flow layout if grid dimensions changed, and refresh view + settings window in sync.
+        // Re-flow & rebuild grid ONLY when grid dimensions actually changed; non-grid changes
+        // (hot corner, launch at login) sync silently with zero NSGlassEffectView churn.
+        let grid_changed = prev.cols != next.cols || prev.rows != next.rows;
         let mut hidden_count = 0usize;
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
-            let mut layout = view.snapshot_layout();
-            if prev.cols != next.cols || prev.rows != next.rows {
+            if grid_changed {
+                let mut layout = view.snapshot_layout();
                 layout.enforce_page_capacity(next.per_page());
                 let _ = storage::save_layout(&layout);
+                hidden_count = layout.hidden_apps.len();
+                *self.ivars().layout_cache.borrow_mut() = Some(layout.clone());
+                let apps = self.ivars().apps.borrow().clone();
+                view.set_data(apps, layout, next.clone());
+            } else {
+                hidden_count = self
+                    .ivars()
+                    .layout_cache
+                    .borrow()
+                    .as_ref()
+                    .map(|l| l.hidden_apps.len())
+                    .unwrap_or_else(|| view.snapshot_layout().hidden_apps.len());
+                view.update_settings_only(next.clone());
             }
-            hidden_count = layout.hidden_apps.len();
-            let apps = self.ivars().apps.borrow().clone();
-            view.set_data(apps, layout, next.clone());
         }
         if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
             ctrl.sync_from_external(&next, hidden_count);
+        }
+    }
+
+    fn teardown_hot_corner_monitor(&self) {
+        self.cancel_hot_corner_dwell();
+        if let Some(m) = self.ivars().corner_global_monitor.borrow_mut().take() {
+            unsafe { NSEvent::removeMonitor(&m) };
+        }
+        if let Some(m) = self.ivars().corner_local_monitor.borrow_mut().take() {
+            unsafe { NSEvent::removeMonitor(&m) };
+        }
+        self.ivars().hot_corner_monitor.borrow_mut().reset();
+    }
+
+    fn cancel_hot_corner_dwell(&self) {
+        if let Some(t) = self.ivars().corner_dwell_timer.borrow_mut().take() {
+            t.invalidate();
+        }
+    }
+
+    fn sync_hot_corner_monitor(&self, mtm: MainThreadMarker) {
+        let corner = self.ivars().settings.borrow().hot_corner;
+        if corner == HotCorner::None {
+            self.teardown_hot_corner_monitor();
+            return;
+        }
+
+        self.cancel_hot_corner_dwell();
+        {
+            let mut mon = self.ivars().hot_corner_monitor.borrow_mut();
+            mon.reset();
+            mon.refresh_screens(mtm);
+        }
+
+        if self.ivars().corner_global_monitor.borrow().is_none() {
+            let delegate_ref: Retained<PanoAppDelegate> = self.retain();
+            let block = RcBlock::new(move |_ev: NonNull<NSEvent>| {
+                let mtm = MainThreadMarker::from(&*delegate_ref);
+                delegate_ref.on_mouse_moved_for_hot_corner(mtm);
+            });
+            let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+                NSEventMask::MouseMoved,
+                &block,
+            );
+            *self.ivars().corner_global_monitor.borrow_mut() = monitor;
+        }
+
+        if self.ivars().corner_local_monitor.borrow().is_none() {
+            let delegate_ref: Retained<PanoAppDelegate> = self.retain();
+            let block = RcBlock::new(move |ev: NonNull<NSEvent>| -> *mut NSEvent {
+                let mtm = MainThreadMarker::from(&*delegate_ref);
+                delegate_ref.on_mouse_moved_for_hot_corner(mtm);
+                ev.as_ptr()
+            });
+            let monitor = unsafe {
+                NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                    NSEventMask::MouseMoved,
+                    &block,
+                )
+            };
+            *self.ivars().corner_local_monitor.borrow_mut() = monitor;
+        }
+    }
+
+    fn on_mouse_moved_for_hot_corner(&self, mtm: MainThreadMarker) {
+        let corner = self.ivars().settings.borrow().hot_corner;
+        let action = self
+            .ivars()
+            .hot_corner_monitor
+            .borrow_mut()
+            .evaluate(corner, mtm);
+        match action {
+            CornerAction::None => self.cancel_hot_corner_dwell(),
+            CornerAction::KeepDwell => {}
+            CornerAction::TriggerNow => {
+                self.cancel_hot_corner_dwell();
+                self.handle_hot_corner_trigger(mtm);
+            }
+            CornerAction::ArmDwell => {
+                self.cancel_hot_corner_dwell();
+                let delegate_ref: Retained<PanoAppDelegate> = self.retain();
+                let block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+                    let mtm = MainThreadMarker::from(&*delegate_ref);
+                    *delegate_ref.ivars().corner_dwell_timer.borrow_mut() = None;
+                    let corner = delegate_ref.ivars().settings.borrow().hot_corner;
+                    let fired = delegate_ref
+                        .ivars()
+                        .hot_corner_monitor
+                        .borrow_mut()
+                        .confirm_dwell(corner, mtm);
+                    if fired {
+                        delegate_ref.handle_hot_corner_trigger(mtm);
+                    }
+                });
+                let timer = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                        SHARED_CORNER_DWELL_SECS,
+                        false,
+                        &block,
+                    )
+                };
+                let run_loop = NSRunLoop::mainRunLoop();
+                unsafe {
+                    run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
+                }
+                *self.ivars().corner_dwell_timer.borrow_mut() = Some(timer);
+            }
+        }
+    }
+
+    fn handle_hot_corner_trigger(&self, mtm: MainThreadMarker) {
+        if self.ivars().modal_open.get() {
+            return;
+        }
+        let settings_visible = self
+            .ivars()
+            .settings_ctrl
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.is_visible());
+        if settings_visible {
+            return;
+        }
+
+        if self.ivars().is_launchpad_open.get() {
+            // Multi-monitor UX: if Pano is open on Display A and the user hits the hot corner on
+            // Display B, seamlessly move Pano onto Display B instead of dismissing it!
+            let on_different_screen = screen_for_mouse(mtm)
+                .zip(self.ivars().window.borrow().as_ref().map(|w| w.frame()))
+                .is_some_and(|(target, cur)| {
+                    let f = target.frame();
+                    (cur.origin.x - f.origin.x).abs() > 1.0
+                        || (cur.origin.y - f.origin.y).abs() > 1.0
+                        || (cur.size.width - f.size.width).abs() > 1.0
+                        || (cur.size.height - f.size.height).abs() > 1.0
+                });
+            if on_different_screen {
+                self.show_launchpad(mtm);
+            } else {
+                self.hide_launchpad();
+            }
+        } else {
+            self.show_launchpad(mtm);
         }
     }
 
@@ -451,15 +638,10 @@ impl PanoAppDelegate {
             .borrow()
             .as_ref()
             .is_some_and(|w| w.isVisible());
-        if let Some(ref cover) = *self.ivars().menubar_cover.borrow() {
-            cover.update_for_screen(frame, visible_frame, wallpaper.as_ref(), luminance);
-            if !was_visible {
-                cover.set_visual_opacity(0.0, 0.0);
-            }
-        }
+        let mut frame_changed = false;
         if let Some(ref win) = *self.ivars().window.borrow() {
             let cur = win.frame();
-            let frame_changed = (cur.origin.x - frame.origin.x).abs() > 0.5
+            frame_changed = (cur.origin.x - frame.origin.x).abs() > 0.5
                 || (cur.origin.y - frame.origin.y).abs() > 0.5
                 || (cur.size.width - frame.size.width).abs() > 0.5
                 || (cur.size.height - frame.size.height).abs() > 0.5;
@@ -468,11 +650,18 @@ impl PanoAppDelegate {
             }
             win.setAlphaValue(1.0);
         }
+        let reverse_in_place = was_visible && !frame_changed;
+        if let Some(ref cover) = *self.ivars().menubar_cover.borrow() {
+            cover.update_for_screen(frame, visible_frame, wallpaper.as_ref(), luminance);
+            if !reverse_in_place {
+                cover.set_visual_opacity(0.0, 0.0);
+            }
+        }
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
             view.set_wallpaper(wallpaper, scale, luminance);
             view.prepare_for_show();
-            // Prepare frame 0 synchronously (or smoothly reverse if interrupted mid-close!).
-            view.begin_open_animation(was_visible);
+            // Prepare frame 0 synchronously (or smoothly reverse if interrupted mid-close on same screen!).
+            view.begin_open_animation(reverse_in_place);
         }
 
         if let Some(ref win) = *self.ivars().window.borrow() {

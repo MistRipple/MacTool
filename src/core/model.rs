@@ -458,6 +458,147 @@ impl LayoutData {
         true
     }
 
+    /// Internal helper: removes `app_path` from `folder_id`.
+    /// Unwraps the folder in-place if 1 app remains, or removes the slot if 0 apps remain.
+    /// Returns `Some((folder_page, folder_pos, removed_slot))`.
+    fn take_app_from_folder(&mut self, folder_id: &str, app_path: &str) -> Option<(usize, usize, bool)> {
+        for page_idx in 0..self.pages.len() {
+            if let Some(pos) = self.pages[page_idx]
+                .iter()
+                .position(|it| matches!(it, GridItem::Folder(f) if f.id == folder_id))
+            {
+                let mut extracted = false;
+                let mut remaining_single: Option<String> = None;
+                let mut remove_slot = false;
+
+                if let GridItem::Folder(folder) = &mut self.pages[page_idx][pos] {
+                    if let Some(app_pos) = folder.apps.iter().position(|p| p == app_path) {
+                        folder.apps.remove(app_pos);
+                        extracted = true;
+                        if folder.apps.is_empty() {
+                            remove_slot = true;
+                        } else if folder.apps.len() == 1 {
+                            remaining_single = Some(folder.apps[0].clone());
+                        }
+                    }
+                }
+
+                if !extracted {
+                    return None;
+                }
+                if remove_slot {
+                    self.pages[page_idx].remove(pos);
+                } else if let Some(last_app) = remaining_single {
+                    self.pages[page_idx][pos] = GridItem::app(last_app);
+                }
+                return Some((page_idx, pos, remove_slot));
+            }
+        }
+        None
+    }
+
+    /// Extracts an app from `folder_id` directly to an exact `(dst_page, insert_idx)` slot on the main grid.
+    pub fn extract_app_from_folder_to_main(
+        &mut self,
+        folder_id: &str,
+        app_path: &str,
+        dst_page: usize,
+        mut insert_idx: usize,
+        per_page: usize,
+    ) -> bool {
+        let Some((src_page, src_pos, removed_slot)) = self.take_app_from_folder(folder_id, app_path)
+        else {
+            return false;
+        };
+        if removed_slot && src_page == dst_page && insert_idx > src_pos {
+            insert_idx -= 1;
+        }
+        while self.pages.len() <= dst_page {
+            self.pages.push(Vec::new());
+        }
+        let pos = insert_idx.min(self.pages[dst_page].len());
+        self.pages[dst_page].insert(pos, GridItem::app(app_path));
+        self.enforce_page_capacity(per_page);
+        self.compact_pages();
+        true
+    }
+
+    /// Moves an app extracted from `src_folder_id` directly onto main-grid target `(dst_page, target_idx)`
+    /// (appending into another Folder, or forming a new Folder with a standalone App).
+    pub fn move_app_from_folder_to_target(
+        &mut self,
+        src_folder_id: &str,
+        app_path: &str,
+        dst_page: usize,
+        mut target_idx: usize,
+    ) -> Option<String> {
+        if dst_page >= self.pages.len() || target_idx >= self.pages[dst_page].len() {
+            return None;
+        }
+        // Dropping back onto the exact same source folder is a clean no-op.
+        if matches!(&self.pages[dst_page][target_idx], GridItem::Folder(f) if f.id == src_folder_id) {
+            return Some(src_folder_id.to_string());
+        }
+        let (src_page, src_pos, removed_slot) = self.take_app_from_folder(src_folder_id, app_path)?;
+        if removed_slot && src_page == dst_page && target_idx > src_pos {
+            target_idx -= 1;
+        }
+        if dst_page >= self.pages.len() || target_idx >= self.pages[dst_page].len() {
+            return None;
+        }
+        let folder_id = match &mut self.pages[dst_page][target_idx] {
+            GridItem::Folder(folder) => {
+                if !folder.apps.iter().any(|p| p == app_path) {
+                    folder.apps.push(app_path.to_string());
+                }
+                folder.id.clone()
+            }
+            GridItem::App { path: target_path } => {
+                let target = target_path.clone();
+                let id = self.allocate_folder_id();
+                self.pages[dst_page][target_idx] = GridItem::Folder(FolderItem {
+                    id: id.clone(),
+                    name: "新文件夹".to_string(),
+                    apps: vec![target, app_path.to_string()],
+                });
+                id
+            }
+        };
+        self.compact_pages();
+        Some(folder_id)
+    }
+
+    /// Moves an app from `src_folder_id` directly into `dst_folder_id` at `insert_idx`.
+    pub fn move_app_between_folders(
+        &mut self,
+        src_folder_id: &str,
+        app_path: &str,
+        dst_folder_id: &str,
+        insert_idx: usize,
+    ) -> bool {
+        if src_folder_id == dst_folder_id {
+            if let Some(folder) = self.find_folder(src_folder_id) {
+                if let Some(cur_idx) = folder.apps.iter().position(|p| p == app_path) {
+                    return self.reorder_in_folder(src_folder_id, cur_idx, insert_idx);
+                }
+            }
+            return false;
+        }
+        if self.find_folder(dst_folder_id).is_none() {
+            return false;
+        }
+        if self.take_app_from_folder(src_folder_id, app_path).is_none() {
+            return false;
+        }
+        if let Some(dst) = self.find_folder_mut(dst_folder_id) {
+            dst.apps.retain(|p| p != app_path);
+            let pos = insert_idx.min(dst.apps.len());
+            dst.apps.insert(pos, app_path.to_string());
+        }
+        self.compact_pages();
+        true
+    }
+
     /// Removes an app from a folder and places it back onto the folder's page.
     /// If the folder becomes empty, removes it; if only 1 app remains, unwraps it cleanly.
     pub fn remove_app_from_folder(
@@ -1014,6 +1155,17 @@ fn classify_app_bucket(app: &AppEntry) -> usize {
     8
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HotCorner {
+    #[default]
+    None,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_cols")]
@@ -1022,6 +1174,8 @@ pub struct AppSettings {
     pub rows: usize,
     #[serde(default = "default_true")]
     pub launch_at_login: bool,
+    #[serde(default)]
+    pub hot_corner: HotCorner,
 }
 
 fn default_cols() -> usize {
@@ -1040,6 +1194,7 @@ impl Default for AppSettings {
             cols: default_cols(),
             rows: default_rows(),
             launch_at_login: true,
+            hot_corner: HotCorner::None,
         }
     }
 }
@@ -1264,5 +1419,49 @@ mod tests {
         let folder2 = layout.find_folder(&fid).unwrap();
         assert_eq!(folder2.apps.len(), 3);
         assert_eq!(folder2.apps[2], "/Applications/Visual Studio Code.app");
+    }
+
+    #[test]
+    fn pull_out_of_folder_to_main_slot_and_between_folders() {
+        let apps = sample_apps();
+        let mut layout = LayoutData::build_default(&apps, 35);
+        // Put Safari + VSCode into a second folder ("B"), while "其他" has [Terminal]
+        let f_b = layout.drop_app_onto_target(0, 1, 0, 0).unwrap();
+        let f_other = match &layout.pages[0][1] {
+            GridItem::Folder(f) => f.id.clone(),
+            _ => panic!("expected 其他 folder"),
+        };
+
+        // 1. Move VSCode from folder B directly into folder 其他 at index 0
+        assert!(layout.move_app_between_folders(
+            &f_b,
+            "/Applications/Visual Studio Code.app",
+            &f_other,
+            0
+        ));
+        // Folder B had only Safari left so it unwrapped to standalone Safari at slot 0!
+        assert!(matches!(
+            &layout.pages[0][0],
+            GridItem::App { path } if path == "/Applications/Safari.app"
+        ));
+        let other = layout.find_folder(&f_other).unwrap();
+        assert_eq!(other.apps, vec![
+            "/Applications/Visual Studio Code.app",
+            "/System/Applications/Utilities/Terminal.app",
+        ]);
+
+        // 2. Extract VSCode out of 其他 directly onto main-grid slot 0 (before Safari!)
+        assert!(layout.extract_app_from_folder_to_main(
+            &f_other,
+            "/Applications/Visual Studio Code.app",
+            0,
+            0,
+            35
+        ));
+        assert_eq!(layout.pages[0].len(), 3);
+        assert!(matches!(
+            &layout.pages[0][0],
+            GridItem::App { path } if path == "/Applications/Visual Studio Code.app"
+        ));
     }
 }

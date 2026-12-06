@@ -111,6 +111,7 @@ pub struct TileNode {
     pub merge_ring: Retained<CALayer>,
     pub delete_badge: Option<Retained<CALayer>>,
     pub delete_badge_rect: Option<CGRect>,
+    pub mini_layers: Vec<Retained<CALayer>>,
 }
 
 impl TileNode {
@@ -153,6 +154,14 @@ impl TileNode {
         self.root.setOpacity(if hidden { 0.0 } else { 1.0 });
         if let Some(ref gv) = self.glass_view {
             gv.setHidden(hidden);
+        }
+    }
+
+    /// Hides or restores a specific mini-icon inside a collapsed 3×3 folder bubble
+    /// while that app is being dragged out of the folder (preserves global icon uniqueness).
+    pub fn set_mini_icon_hidden(&self, idx: usize, hidden: bool) {
+        if let Some(ml) = self.mini_layers.get(idx) {
+            ml.setOpacity(if hidden { 0.0 } else { 1.0 });
         }
     }
 
@@ -359,6 +368,7 @@ pub fn build_app_tile_cg(
         merge_ring,
         delete_badge,
         delete_badge_rect,
+        mini_layers: Vec::new(),
     }
 }
 
@@ -396,6 +406,7 @@ pub fn build_folder_tile(
     icon_holder.setFrame(plate_rect);
 
     let mut glass_view_out: Option<Retained<NSView>> = None;
+    let mut mini_layers: Vec<Retained<CALayer>> = Vec::new();
 
     // Try native macOS 26/27 NSGlassEffectView (genuine Apple Liquid Glass!)
     if let Some(host) = host_view {
@@ -414,7 +425,7 @@ pub fn build_folder_tile(
                 mtm,
             );
             if let Some(content_layer) = content.layer() {
-                add_mini_icons_to_layer(&content_layer, plate_size, mini_icons, scale);
+                mini_layers = add_mini_icons_to_layer(&content_layer, plate_size, mini_icons, scale);
             }
             glass::set_glass_content_view(&gv, &content);
             host.addSubview(&gv);
@@ -436,7 +447,7 @@ pub fn build_folder_tile(
             0.08,
             scale,
         );
-        add_mini_icons_to_layer(&plate, plate_size, mini_icons, scale);
+        mini_layers = add_mini_icons_to_layer(&plate, plate_size, mini_icons, scale);
         icon_holder.addSublayer(&plate);
     }
 
@@ -466,6 +477,7 @@ pub fn build_folder_tile(
         merge_ring,
         delete_badge: None,
         delete_badge_rect: None,
+        mini_layers,
     }
 }
 
@@ -474,11 +486,12 @@ fn add_mini_icons_to_layer(
     plate_size: f64,
     mini_icons: &[Retained<CGImage>],
     scale: f64,
-) {
+) -> Vec<Retained<CALayer>> {
     let pad = plate_size * 0.12;
     let gap = plate_size * 0.062;
     let inner = plate_size - pad * 2.0;
     let mini_s = (inner - gap * 2.0) / 3.0;
+    let mut out = Vec::with_capacity(mini_icons.len().min(9));
     for (idx, cg) in mini_icons.iter().take(9).enumerate() {
         let col = idx % 3;
         let row = idx / 3;
@@ -493,7 +506,9 @@ fn add_mini_icons_to_layer(
         ml.setContentsScale(scale);
         set_layer_cgimage(&ml, cg, false);
         parent.addSublayer(&ml);
+        out.push(ml);
     }
+    out
 }
 
 /// Creates a macOS Liquid Glass continuous-squircle layer with translucent glass body

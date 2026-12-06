@@ -12,7 +12,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 
-use crate::core::model::AppSettings;
+use crate::core::model::{AppSettings, HotCorner};
 
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
@@ -29,6 +29,7 @@ pub enum SettingsEvent {
 pub struct SettingsControllerIvars {
     window: RefCell<Option<Retained<NSWindow>>>,
     grid_popup: RefCell<Option<Retained<NSPopUpButton>>>,
+    corner_popup: RefCell<Option<Retained<NSPopUpButton>>>,
     autostart_check: RefCell<Option<Retained<NSButton>>>,
     hidden_label: RefCell<Option<Retained<NSTextField>>>,
     restore_btn: RefCell<Option<Retained<NSButton>>>,
@@ -99,6 +100,7 @@ impl SettingsWindowController {
         let this = mtm.alloc::<Self>().set_ivars(SettingsControllerIvars {
             window: RefCell::new(None),
             grid_popup: RefCell::new(None),
+            corner_popup: RefCell::new(None),
             autostart_check: RefCell::new(None),
             hidden_label: RefCell::new(None),
             restore_btn: RefCell::new(None),
@@ -184,8 +186,8 @@ impl SettingsWindowController {
     }
 
     fn build_window(&self, mtm: MainThreadMarker) {
-        let w = 432.0;
-        let h = 322.0;
+        let w = 444.0;
+        let h = 358.0;
         let rect = CGRect::new(CGPoint::new(300.0, 300.0), CGSize::new(w, h));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -224,12 +226,12 @@ impl SettingsWindowController {
         // with every row aligned to its exact horizontal centerline `cy`.
         let margin_x = 24.0;
         let label_x = margin_x;
-        let label_w = 76.0;
-        let ctrl_x = label_x + label_w + 12.0; // 112.0
-        let ctrl_w = w - ctrl_x - margin_x;    // 296.0 (flush right at 408.0 = w - 24.0)
+        let label_w = 88.0;
+        let ctrl_x = label_x + label_w + 10.0; // 122.0
+        let ctrl_w = w - ctrl_x - margin_x;    // 298.0 (flush right at 420.0 = w - 24.0)
 
         // Row 1: Grid density
-        let cy1 = 260.0;
+        let cy1 = 296.0;
         add_label(&content, "网格布局：", CGRect::new(CGPoint::new(label_x, cy1 - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let grid_popup = make_popup(
             CGRect::new(CGPoint::new(ctrl_x, cy1 - 13.0), CGSize::new(ctrl_w, 26.0)),
@@ -241,7 +243,20 @@ impl SettingsWindowController {
         content.addSubview(&grid_popup);
         *self.ivars().grid_popup.borrow_mut() = Some(grid_popup);
 
-        // Row 2: Login auto-start resident daemon
+        // Row 2: Multi-monitor Hot Corner activation
+        let cy_corner = 260.0;
+        add_label(&content, "屏幕触发角：", CGRect::new(CGPoint::new(label_x, cy_corner - 8.5), CGSize::new(label_w, 17.0)), mtm);
+        let corner_popup = make_popup(
+            CGRect::new(CGPoint::new(ctrl_x, cy_corner - 13.0), CGSize::new(ctrl_w, 26.0)),
+            &["关闭", "左上角", "右上角", "左下角", "右下角"],
+            self,
+            sel!(onControlChanged:),
+            mtm,
+        );
+        content.addSubview(&corner_popup);
+        *self.ivars().corner_popup.borrow_mut() = Some(corner_popup);
+
+        // Row 3: Login auto-start resident daemon
         let cy2 = 224.0;
         add_label(&content, "启动方式：", CGRect::new(CGPoint::new(label_x, cy2 - 8.5), CGSize::new(label_w, 17.0)), mtm);
         let auto_chk = NSButton::initWithFrame(
@@ -369,7 +384,7 @@ impl SettingsWindowController {
 
         // Crisp, legible footer tip
         let tip = NSTextField::labelWithString(
-            &NSString::from_str("切换网格密度后，后方启动台会立即实时预览效果。"),
+            &NSString::from_str("网格修改实时预览；触发角支持多显示器，任意屏幕角落均可呼出。"),
             mtm,
         );
         tip.setFrame(CGRect::new(CGPoint::new(margin_x, 16.0), CGSize::new(w - margin_x * 2.0, 16.0)));
@@ -396,6 +411,16 @@ impl SettingsWindowController {
             };
             p.selectItemAtIndex(idx);
         }
+        if let Some(ref p) = *self.ivars().corner_popup.borrow() {
+            let idx = match s.hot_corner {
+                HotCorner::None => 0,
+                HotCorner::TopLeft => 1,
+                HotCorner::TopRight => 2,
+                HotCorner::BottomLeft => 3,
+                HotCorner::BottomRight => 4,
+            };
+            p.selectItemAtIndex(idx);
+        }
         if let Some(ref chk) = *self.ivars().autostart_check.borrow() {
             chk.setState(if s.launch_at_login {
                 NSControlStateValueOn
@@ -418,6 +443,15 @@ impl SettingsWindowController {
             };
             s.cols = c;
             s.rows = r;
+        }
+        if let Some(ref p) = *self.ivars().corner_popup.borrow() {
+            s.hot_corner = match p.indexOfSelectedItem() {
+                1 => HotCorner::TopLeft,
+                2 => HotCorner::TopRight,
+                3 => HotCorner::BottomLeft,
+                4 => HotCorner::BottomRight,
+                _ => HotCorner::None,
+            };
         }
         if let Some(ref chk) = *self.ivars().autostart_check.borrow() {
             s.launch_at_login = chk.state() == NSControlStateValueOn;
