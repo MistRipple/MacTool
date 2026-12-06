@@ -25,12 +25,16 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSBundle, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSOperationQueue,
-    NSProcessInfo, NSString, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse,
-    NSURLSession, NSURLSessionConfiguration, NSURLSessionDataDelegate, NSURLSessionDataTask,
-    NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
-    NSURLSessionTaskDelegate, NSUserDefaults,
+    NSProcessInfo, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL, NSURLRequest,
+    NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
+    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
+    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate, NSUserDefaults,
 };
-use objc2_quartz_core::kCACornerCurveContinuous;
+use objc2_quartz_core::{
+    CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransaction,
+    CATransform3D, NSValueCATransform3DAdditions, kCACornerCurveContinuous, kCAFilterTrilinear,
+    kCAGravityResizeAspect,
+};
 
 use crate::core::updater::{
     EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, ISSUES_PAGE_URL, InstallOrigin, LATEST_MANIFEST_URL,
@@ -99,7 +103,15 @@ fn with_presenter<R>(f: impl FnOnce(&UpdatePresenter) -> R) -> Option<R> {
 fn close_active_progress() {
     ACTIVE_PROGRESS.with(|slot| {
         if let Some(ctrl) = slot.borrow_mut().take() {
-            ctrl.close();
+            ctrl.close_animated();
+        }
+    });
+}
+
+fn close_active_progress_immediately() {
+    ACTIVE_PROGRESS.with(|slot| {
+        if let Some(ctrl) = slot.borrow_mut().take() {
+            ctrl.close_immediately();
         }
     });
 }
@@ -282,8 +294,50 @@ pub fn start_update_check(interactive: bool) {
     let (current_version, current_build, bundle_path) = current_bundle_info();
     // Opportunistically reap any orphaned `.Pano.app.update-*` / temp dirs from prior crash or power loss.
     cleanup_orphaned_staged_updates(&bundle_path);
-    fetch_url_bytes(LATEST_MANIFEST_URL, 12.0, move |result| {
+
+    let check_cancelled = Arc::new(AtomicBool::new(false));
+    let check_task_slot: Rc<RefCell<Option<Retained<NSURLSessionDataTask>>>> =
+        Rc::new(RefCell::new(None));
+
+    // Manual "检查更新…" shows an immediate frosted-glass animated checking HUD with Cancel support
+    // so slow networks never feel unresponsive; silent daily checks stay 100% invisible.
+    if interactive && let Some(mtm) = MainThreadMarker::new() {
+        with_presenter(|p| (p.set_modal_open)(true));
+        let cancel_flag = Arc::clone(&check_cancelled);
+        let cancel_task = Rc::clone(&check_task_slot);
+        let check_ctrl = UpdateProgressController::new(
+            "正在检查 Pano 更新",
+            "正在连接 GitHub Releases 获取最新版本…",
+            move || {
+                cancel_flag.store(true, Ordering::SeqCst);
+                if let Some(task) = cancel_task.borrow_mut().take() {
+                    task.cancel();
+                }
+                close_active_progress();
+                with_presenter(|p| (p.set_modal_open)(false));
+                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+            },
+            mtm,
+        );
+        check_ctrl.show(mtm);
+        ACTIVE_PROGRESS.with(|slot| {
+            if let Some(prev) = slot.borrow_mut().replace(check_ctrl) {
+                prev.close_immediately();
+            }
+        });
+    }
+
+    let cancelled_for_cb = Arc::clone(&check_cancelled);
+    let task_opt = fetch_url_bytes(LATEST_MANIFEST_URL, 12.0, move |result| {
         run_on_main_thread(move || {
+            if cancelled_for_cb.load(Ordering::SeqCst) {
+                return;
+            }
+            if interactive {
+                close_active_progress();
+                with_presenter(|p| (p.set_modal_open)(false));
+            }
+
             let Some(mtm) = MainThreadMarker::new() else {
                 UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                 return;
@@ -337,6 +391,7 @@ pub fn start_update_check(interactive: bool) {
             }
         });
     });
+    *check_task_slot.borrow_mut() = task_opt;
 }
 
 fn present_sheet_alert(
@@ -498,6 +553,8 @@ define_class!(
 
 struct ProgressControllerIvars {
     window: Retained<ProgressHudWindow>,
+    content_view: Retained<NSVisualEffectView>,
+    icon_layer: Retained<CALayer>,
     status_label: Retained<NSTextField>,
     progress_bar: Retained<NSProgressIndicator>,
     cancel_btn: Retained<NSButton>,
@@ -507,7 +564,8 @@ struct ProgressControllerIvars {
 
 define_class!(
     /// Sleek borderless dark frosted-glass floating HUD card matching Pano's `SettingsPanelWindow`,
-    /// displaying real-time byte download progress, verification phases, and a Cancel action.
+    /// with Plan A ("Quiet Fluid") bloom-in/fade-out animations, pure-GPU breathing app icon,
+    /// real-time byte download progress, verification phases, and a Cancel action.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = ProgressControllerIvars]
@@ -525,14 +583,24 @@ define_class!(
     }
 );
 
+fn centered_hud_scale(layer: &CALayer, s: f64) -> CATransform3D {
+    let b = layer.bounds();
+    let cx = b.size.width * 0.5;
+    let cy = b.size.height * 0.5;
+    CATransform3D::new_translation(-cx, -cy, 0.0)
+        .concat(CATransform3D::new_scale(s, s, 1.0))
+        .concat(CATransform3D::new_translation(cx, cy, 0.0))
+}
+
 impl UpdateProgressController {
     fn new(
-        version: &str,
+        title_text: &str,
+        initial_status: &str,
         on_cancel: impl Fn() + 'static,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
-        let w = 396.0;
-        let h = 136.0;
+        let w = 424.0;
+        let h = 128.0;
         let frame = CGRect::new(CGPoint::new(300.0, 300.0), CGSize::new(w, h));
         let window: Retained<ProgressHudWindow> = unsafe {
             msg_send![
@@ -575,12 +643,52 @@ impl UpdateProgressController {
             layer.setBorderColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.22)));
         }
 
-        let pad_x = 22.0;
-        let title =
-            NSTextField::labelWithString(&NSString::from_str(&format!("正在更新 Pano v{version}")), mtm);
+        // Left Pano app icon CALayer with pure-GPU gentle breathing animation (0.0% CPU)
+        let scale = screen_for_mouse(mtm)
+            .or_else(|| NSScreen::mainScreen(mtm))
+            .map(|s| s.backingScaleFactor())
+            .unwrap_or(2.0);
+        let icon_size = 54.0;
+        let icon_layer = CALayer::layer();
+        icon_layer.setBounds(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(icon_size, icon_size),
+        ));
+        icon_layer.setPosition(CGPoint::new(22.0 + icon_size * 0.5, h * 0.5));
+        icon_layer.setContentsScale(scale);
+        icon_layer.setContentsGravity(unsafe { kCAGravityResizeAspect });
+        icon_layer.setMinificationFilter(unsafe { kCAFilterTrilinear });
+        if let Some(app_icon) = NSApplication::sharedApplication(mtm).applicationIconImage() {
+            let mut proposed = CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(icon_size * scale, icon_size * scale),
+            );
+            let cg_ptr: *mut objc2_core_graphics::CGImage = unsafe {
+                msg_send![
+                    &*app_icon,
+                    CGImageForProposedRect: &mut proposed as *mut CGRect,
+                    context: std::ptr::null::<AnyObject>(),
+                    hints: std::ptr::null::<AnyObject>()
+                ]
+            };
+            if !cg_ptr.is_null() {
+                unsafe {
+                    icon_layer.setContents(Some(&*(cg_ptr as *const AnyObject)));
+                }
+            }
+        }
+        if let Some(root_layer) = content.layer() {
+            root_layer.addSublayer(&icon_layer);
+        }
+
+        let right_x = 92.0;
+        let right_pad = 22.0;
+        let right_w = w - right_x - right_pad;
+
+        let title = NSTextField::labelWithString(&NSString::from_str(title_text), mtm);
         title.setFrame(CGRect::new(
-            CGPoint::new(pad_x, h - 38.0),
-            CGSize::new(w - pad_x * 2.0, 20.0),
+            CGPoint::new(right_x, h - 38.0),
+            CGSize::new(right_w, 20.0),
         ));
         title.setFont(Some(&NSFont::systemFontOfSize_weight(14.5, unsafe {
             NSFontWeightSemibold
@@ -591,7 +699,7 @@ impl UpdateProgressController {
 
         let progress_bar = NSProgressIndicator::initWithFrame(
             NSProgressIndicator::alloc(mtm),
-            CGRect::new(CGPoint::new(pad_x, 66.0), CGSize::new(w - pad_x * 2.0, 14.0)),
+            CGRect::new(CGPoint::new(right_x, 60.0), CGSize::new(right_w, 14.0)),
         );
         progress_bar.setStyle(NSProgressIndicatorStyle::Bar);
         progress_bar.setMinValue(0.0);
@@ -602,12 +710,11 @@ impl UpdateProgressController {
         }
         content.addSubview(&progress_bar);
 
-        let cancel_w = 70.0;
-        let status_label =
-            NSTextField::labelWithString(&NSString::from_str("正在连接更新服务器…"), mtm);
+        let cancel_w = 68.0;
+        let status_label = NSTextField::labelWithString(&NSString::from_str(initial_status), mtm);
         status_label.setFrame(CGRect::new(
-            CGPoint::new(pad_x, 26.0),
-            CGSize::new(w - pad_x * 2.0 - cancel_w - 10.0, 18.0),
+            CGPoint::new(right_x, 23.0),
+            CGSize::new(right_w - cancel_w - 8.0, 18.0),
         ));
         status_label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
             12.0,
@@ -620,7 +727,7 @@ impl UpdateProgressController {
         let cancel_btn = NSButton::initWithFrame(
             NSButton::alloc(mtm),
             CGRect::new(
-                CGPoint::new(w - pad_x - cancel_w, 21.0),
+                CGPoint::new(w - right_pad - cancel_w, 18.0),
                 CGSize::new(cancel_w, 26.0),
             ),
         );
@@ -632,6 +739,8 @@ impl UpdateProgressController {
 
         let this = mtm.alloc::<Self>().set_ivars(ProgressControllerIvars {
             window,
+            content_view: content,
+            icon_layer,
             status_label,
             progress_bar,
             cancel_btn,
@@ -648,6 +757,25 @@ impl UpdateProgressController {
         ctrl
     }
 
+    fn start_icon_breathing(&self) {
+        let icon = &self.ivars().icon_layer;
+        let scale_anim =
+            CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform.scale")));
+        let v0 = objc2_foundation::NSNumber::new_f64(1.0);
+        let v1 = objc2_foundation::NSNumber::new_f64(1.055);
+        unsafe {
+            scale_anim.setFromValue(Some(v0.as_ref()));
+            scale_anim.setToValue(Some(v1.as_ref()));
+        }
+        scale_anim.setDuration(1.05);
+        scale_anim.setAutoreverses(true);
+        scale_anim.setRepeatCount(f32::INFINITY);
+        let ease = CAMediaTimingFunction::functionWithControlPoints(0.42, 0.0, 0.58, 1.0);
+        scale_anim.setTimingFunction(Some(&ease));
+        let base: &CAAnimation = scale_anim.as_ref();
+        icon.addAnimation_forKey(base, Some(&NSString::from_str("pano.hud.breathe")));
+    }
+
     fn show(&self, mtm: MainThreadMarker) {
         let win = &self.ivars().window;
         if let Some(screen) = screen_for_mouse(mtm).or_else(|| NSScreen::mainScreen(mtm)) {
@@ -657,7 +785,51 @@ impl UpdateProgressController {
             let y = (sf.origin.y + (sf.size.height - wf.size.height) * 0.56).round();
             win.setFrameOrigin(CGPoint::new(x, y));
         }
+
+        // Plan A ("Quiet Fluid") bloom-in animation: 0.95 -> 1.0 + opacity 0 -> 1 (zero overshoot)
         win.makeKeyAndOrderFront(None);
+        if let Some(layer) = self.ivars().content_view.layer() {
+            let timing = tile_layer::apple_fluid_timing();
+            let t_from = centered_hud_scale(&layer, 0.95);
+            let t_to = CATransform3D::new_scale(1.0, 1.0, 1.0);
+
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.setTransform(t_to);
+            layer.setOpacity(1.0);
+
+            let scale_anim =
+                CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform")));
+            unsafe {
+                let v0 = objc2_foundation::NSValue::valueWithCATransform3D(t_from);
+                let v1 = objc2_foundation::NSValue::valueWithCATransform3D(t_to);
+                scale_anim.setFromValue(Some(v0.as_ref()));
+                scale_anim.setToValue(Some(v1.as_ref()));
+            }
+            scale_anim.setDuration(tile_layer::motion::DUR_ENTER);
+            scale_anim.setTimingFunction(Some(&timing));
+            layer.addAnimation_forKey(
+                scale_anim.as_ref(),
+                Some(&NSString::from_str("pano.hud.enter.scale")),
+            );
+
+            let op_anim =
+                CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+            let o0 = objc2_foundation::NSNumber::new_f32(0.0);
+            let o1 = objc2_foundation::NSNumber::new_f32(1.0);
+            unsafe {
+                op_anim.setFromValue(Some(o0.as_ref()));
+                op_anim.setToValue(Some(o1.as_ref()));
+            }
+            op_anim.setDuration(tile_layer::motion::DUR_EXIT);
+            op_anim.setTimingFunction(Some(&timing));
+            layer.addAnimation_forKey(
+                op_anim.as_ref(),
+                Some(&NSString::from_str("pano.hud.enter.opacity")),
+            );
+            CATransaction::commit();
+        }
+        self.start_icon_breathing();
     }
 
     fn set_download_progress(&self, received: u64, total: u64) {
@@ -694,8 +866,77 @@ impl UpdateProgressController {
         self.ivars().cancel_btn.setEnabled(enabled);
     }
 
-    fn close(&self) {
+    fn close_animated(&self) {
         *self.ivars().on_cancel.borrow_mut() = None;
+        self.ivars()
+            .icon_layer
+            .removeAnimationForKey(&NSString::from_str("pano.hud.breathe"));
+        unsafe {
+            self.ivars().progress_bar.stopAnimation(None);
+        }
+
+        if let Some(layer) = self.ivars().content_view.layer() {
+            let timing = tile_layer::apple_fluid_timing();
+            let t_from = CATransform3D::new_scale(1.0, 1.0, 1.0);
+            let t_to = centered_hud_scale(&layer, 0.96);
+            let dur = 0.16;
+
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.setTransform(t_to);
+            layer.setOpacity(0.0);
+
+            let scale_anim =
+                CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform")));
+            unsafe {
+                let v0 = objc2_foundation::NSValue::valueWithCATransform3D(t_from);
+                let v1 = objc2_foundation::NSValue::valueWithCATransform3D(t_to);
+                scale_anim.setFromValue(Some(v0.as_ref()));
+                scale_anim.setToValue(Some(v1.as_ref()));
+            }
+            scale_anim.setDuration(dur);
+            scale_anim.setTimingFunction(Some(&timing));
+            layer.addAnimation_forKey(
+                scale_anim.as_ref(),
+                Some(&NSString::from_str("pano.hud.exit.scale")),
+            );
+
+            let op_anim =
+                CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+            let o0 = objc2_foundation::NSNumber::new_f32(1.0);
+            let o1 = objc2_foundation::NSNumber::new_f32(0.0);
+            unsafe {
+                op_anim.setFromValue(Some(o0.as_ref()));
+                op_anim.setToValue(Some(o1.as_ref()));
+            }
+            op_anim.setDuration(dur);
+            op_anim.setTimingFunction(Some(&timing));
+            layer.addAnimation_forKey(
+                op_anim.as_ref(),
+                Some(&NSString::from_str("pano.hud.exit.opacity")),
+            );
+            CATransaction::commit();
+
+            let win = self.ivars().window.clone();
+            let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
+                win.orderOut(None);
+            });
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_repeats_block(dur + 0.02, false, &block)
+            };
+            unsafe {
+                NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+            }
+        } else {
+            self.ivars().window.orderOut(None);
+        }
+    }
+
+    fn close_immediately(&self) {
+        *self.ivars().on_cancel.borrow_mut() = None;
+        self.ivars()
+            .icon_layer
+            .removeAnimationForKey(&NSString::from_str("pano.hud.breathe"));
         unsafe {
             self.ivars().progress_bar.stopAnimation(None);
         }
@@ -911,7 +1152,8 @@ fn download_and_apply_update(
     let cancel_session = Rc::clone(&session_slot);
     let cancel_flag_ui = Arc::clone(&cancelled_flag);
     let progress_ctrl = UpdateProgressController::new(
-        &manifest.version,
+        &format!("正在更新 Pano v{}", manifest.version),
+        "正在连接更新服务器…",
         move || {
             cancel_flag_ui.store(true, Ordering::SeqCst);
             if let Some(s) = cancel_session.borrow_mut().take() {
@@ -926,7 +1168,7 @@ fn download_and_apply_update(
     progress_ctrl.show(mtm);
     ACTIVE_PROGRESS.with(|slot| {
         if let Some(prev) = slot.borrow_mut().replace(progress_ctrl) {
-            prev.close();
+            prev.close_immediately();
         }
     });
 
@@ -979,7 +1221,7 @@ fn download_and_apply_update(
                             update_active_progress_stage("正在替换并重启 Pano…", false);
                             match spawn_atomic_swap_helper(&plan) {
                                 Ok(()) => {
-                                    close_active_progress();
+                                    close_active_progress_immediately();
                                     // Terminate cleanly (exit code 0 -> LaunchAgent SuccessfulExit=false won't interfere)
                                     // so the detached helper performs the atomic APFS swap & relaunch.
                                     NSApplication::sharedApplication(mtm).terminate(None);
@@ -1196,16 +1438,16 @@ fi
 }
 
 /// Performs an async HTTP GET via native macOS `NSURLSession` (respects system proxies & TLS)
-/// for lightweight JSON manifest fetches.
+/// for lightweight JSON manifest fetches, returning the active task so callers can cancel it.
 fn fetch_url_bytes(
     url_str: &str,
     timeout_secs: f64,
     on_complete: impl FnOnce(Result<Vec<u8>, String>) + 'static,
-) {
+) -> Option<Retained<NSURLSessionDataTask>> {
     let ns_url_str = NSString::from_str(url_str);
     let Some(url) = NSURL::URLWithString(&ns_url_str) else {
         on_complete(Err("无效的更新地址".to_string()));
-        return;
+        return None;
     };
 
     let request = NSURLRequest::requestWithURL_cachePolicy_timeoutInterval(
@@ -1251,6 +1493,7 @@ fn fetch_url_bytes(
     let session = NSURLSession::sharedSession();
     let task = unsafe { session.dataTaskWithRequest_completionHandler(&request, &block) };
     task.resume();
+    Some(task)
 }
 
 fn show_info_sheet(title: &str, body: &str, mtm: MainThreadMarker) {
