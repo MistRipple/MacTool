@@ -359,6 +359,21 @@ pub fn detect_install_origin(bundle_path: &Path) -> InstallOrigin {
     InstallOrigin::ReadOnly
 }
 
+/// Formats download progress bytes into a clean localized status string (e.g. `"正在下载更新包… 1.2 MB / 2.0 MB (60%)"`).
+pub fn format_download_progress(received: u64, total: u64) -> (f64, String) {
+    let mb = 1024.0 * 1024.0;
+    let recv_mb = received as f64 / mb;
+    if total == 0 {
+        return (0.0, format!("正在下载更新包… {recv_mb:.2} MB"));
+    }
+    let total_mb = total as f64 / mb;
+    let pct = ((received as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+    (
+        pct,
+        format!("正在下载更新包… {recv_mb:.2} MB / {total_mb:.2} MB ({pct:.0}%)"),
+    )
+}
+
 /// Removes orphaned staging directories left behind by a prior crashed/power-lost update
 /// (e.g. `.Pano.app.update-*`, leftover temp `pano-update-*`, and orphaned `.pano-backup.*`
 /// when `target_app` itself is intact). Safe to call at the start of any update check.
@@ -517,5 +532,24 @@ mod tests {
         assert!(!orphan_backup.exists(), "orphan backup must be removed when Pano.app is intact");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_progress_formatting_clamps_and_formats_mb() {
+        let (pct0, text0) = format_download_progress(0, 2 * 1024 * 1024);
+        assert_eq!(pct0, 0.0);
+        assert!(text0.contains("0.00 MB / 2.00 MB (0%)"));
+
+        let (pct50, text50) = format_download_progress(1024 * 1024, 2 * 1024 * 1024);
+        assert!((pct50 - 50.0).abs() < 0.01);
+        assert!(text50.contains("1.00 MB / 2.00 MB (50%)"));
+
+        let (pct_over, text_over) = format_download_progress(3 * 1024 * 1024, 2 * 1024 * 1024);
+        assert_eq!(pct_over, 100.0);
+        assert!(text_over.contains("(100%)"));
+
+        let (pct_unknown, text_unknown) = format_download_progress(512 * 1024, 0);
+        assert_eq!(pct_unknown, 0.0);
+        assert!(text_unknown.contains("0.50 MB"));
     }
 }
