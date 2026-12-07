@@ -21,6 +21,64 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
     long _cachedMtimeNsec;
     NSCache<NSString *, NSImage *> *_iconCache;
     NSImage *_submenuIcon;
+    NSImage *_toolbarIcon;
+}
+
+- (NSImage *)makeTemplateSymbol:(NSString *)symbolName
+                      pointSize:(CGFloat)ptSize
+                     canvasSize:(CGFloat)canvasPt {
+    NSImage *sym = [NSImage imageWithSystemSymbolName:symbolName
+                             accessibilityDescription:@"新建文件"];
+    if (!sym) {
+        return nil;
+    }
+    NSImageSymbolConfiguration *cfg =
+        [NSImageSymbolConfiguration configurationWithPointSize:ptSize weight:NSFontWeightMedium];
+    NSImage *configured = [sym imageWithSymbolConfiguration:cfg] ?: sym;
+
+    NSInteger px = (NSInteger)llround(canvasPt * 2.0);
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL
+                      pixelsWide:px
+                      pixelsHigh:px
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSCalibratedRGBColorSpace
+                    bitmapFormat:0
+                     bytesPerRow:0
+                    bitsPerPixel:0];
+    if (!rep) {
+        NSImage *fallback = [configured copy];
+        fallback.size = NSMakeSize(canvasPt, canvasPt);
+        fallback.template = YES;
+        return fallback;
+    }
+
+    rep.size = NSMakeSize(canvasPt, canvasPt);
+    NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    if (ctx) {
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:ctx];
+        ctx.imageInterpolation = NSImageInterpolationHigh;
+        NSSize srcSize = configured.size;
+        CGFloat maxDim = MAX(srcSize.width, srcSize.height);
+        CGFloat scale = (maxDim > 0.0) ? MIN(1.0, (canvasPt - 1.0) / maxDim) : 1.0;
+        CGFloat dw = (srcSize.width > 0.0) ? (srcSize.width * scale) : canvasPt;
+        CGFloat dh = (srcSize.height > 0.0) ? (srcSize.height * scale) : canvasPt;
+        NSRect dst = NSMakeRect((canvasPt - dw) * 0.5, (canvasPt - dh) * 0.5, dw, dh);
+        [configured drawInRect:dst
+                      fromRect:NSZeroRect
+                     operation:NSCompositingOperationSourceOver
+                      fraction:1.0];
+        [NSGraphicsContext restoreGraphicsState];
+    }
+
+    NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(canvasPt, canvasPt)];
+    [img addRepresentation:rep];
+    img.template = YES;
+    return img;
 }
 
 - (instancetype)init {
@@ -31,12 +89,8 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
         _iconCache = [[NSCache alloc] init];
         _iconCache.countLimit = 48;
 
-        NSImage *sym = [NSImage imageWithSystemSymbolName:@"doc.badge.plus"
-                                 accessibilityDescription:@"新建文件"];
-        if (sym) {
-            _submenuIcon = [sym copy];
-            _submenuIcon.size = NSMakeSize(16.0, 16.0);
-        }
+        _submenuIcon = [self makeTemplateSymbol:@"doc.badge.plus" pointSize:13.5 canvasSize:16.0];
+        _toolbarIcon = [self makeTemplateSymbol:@"doc.badge.plus" pointSize:15.5 canvasSize:18.0];
 
         [self reloadWatchedDirectoriesForce:YES];
 
@@ -192,6 +246,18 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
     }
 }
 
+- (NSString *)toolbarItemName {
+    return @"新建文件";
+}
+
+- (NSString *)toolbarItemToolTip {
+    return @"在当前目录快速新建文件";
+}
+
+- (NSImage *)toolbarItemImage {
+    return _toolbarIcon;
+}
+
 - (NSMenu *)menuForMenuKind:(FIMenuKind)menuKind {
     if (menuKind != FIMenuKindContextualMenuForContainer &&
         menuKind != FIMenuKindContextualMenuForItems &&
@@ -200,9 +266,21 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
     }
 
     @autoreleasepool {
+        BOOL isToolbar = (menuKind == FIMenuKindToolbarItemMenu);
+        BOOL preferContainer = (isToolbar || menuKind == FIMenuKindContextualMenuForContainer);
+
         // Avoid offering "New File" inside read-only folders (e.g. /System or read-only DMG mounts).
-        NSURL *targetDir = [self resolveTargetDirectory];
-        if (targetDir.path.length > 0 && access(targetDir.path.fileSystemRepresentation, W_OK) != 0) {
+        NSURL *targetDir = [self resolveTargetDirectoryPreferContainer:preferContainer];
+        if (!targetDir.path.length || access(targetDir.path.fileSystemRepresentation, W_OK) != 0) {
+            if (isToolbar) {
+                NSMenu *roMenu = [[NSMenu alloc] initWithTitle:@""];
+                NSMenuItem *roItem = [[NSMenuItem alloc] initWithTitle:@"当前目录为只读，无法新建文件"
+                                                                action:nil
+                                                         keyEquivalent:@""];
+                roItem.enabled = NO;
+                [roMenu addItem:roItem];
+                return roMenu;
+            }
             return nil;
         }
 
@@ -220,7 +298,8 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
 
         NSMenu *rootMenu = [[NSMenu alloc] initWithTitle:@""];
 
-        if ([layout isEqualToString:@"flat"]) {
+        // Toolbar button opens the enabled types directly (no redundant nested "新建文件 ▶" submenu).
+        if (isToolbar || [layout isEqualToString:@"flat"]) {
             for (id obj in items) {
                 if (![obj isKindOfClass:[NSDictionary class]]) {
                     continue;
@@ -233,19 +312,21 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
                     continue;
                 }
 
-                NSString *title = [NSString stringWithFormat:@"新建 %@", displayName];
+                NSString *title = isToolbar
+                                      ? displayName
+                                      : [NSString stringWithFormat:@"新建 %@", displayName];
                 NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
                                                               action:@selector(createNewFile:)
                                                        keyEquivalent:@""];
                 item.target = self;
-                item.representedObject = typeId;
+                item.representedObject = @{@"id": typeId, @"dir": targetDir.path};
                 item.image = [self iconForExtension:[ext isKindOfClass:[NSString class]] ? ext : @""];
                 [rootMenu addItem:item];
             }
             return rootMenu;
         }
 
-        // Default: collapsed into a clean submenu ("新建文件 ▶")
+        // Default context menu: collapsed into a clean submenu ("新建文件 ▶")
         NSMenu *subMenu = [[NSMenu alloc] initWithTitle:submenuTitle];
         for (id obj in items) {
             if (![obj isKindOfClass:[NSDictionary class]]) {
@@ -263,7 +344,7 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
                                                           action:@selector(createNewFile:)
                                                    keyEquivalent:@""];
             item.target = self;
-            item.representedObject = typeId;
+            item.representedObject = @{@"id": typeId, @"dir": targetDir.path};
             item.image = [self iconForExtension:[ext isKindOfClass:[NSString class]] ? ext : @""];
             [subMenu addItem:item];
         }
@@ -278,12 +359,12 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
     }
 }
 
-- (NSURL *)resolveTargetDirectory {
+- (NSURL *)resolveTargetDirectoryPreferContainer:(BOOL)preferContainer {
     FIFinderSyncController *ctrl = [FIFinderSyncController defaultController];
     NSURL *targeted = ctrl.targetedURL;
     NSArray<NSURL *> *selected = ctrl.selectedItemURLs;
 
-    if (selected.count == 1) {
+    if (!preferContainer && selected.count == 1) {
         NSURL *onlyItem = selected.firstObject;
         BOOL isDir = NO;
         if (onlyItem.isFileURL &&
@@ -309,21 +390,34 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
             return;
         }
         NSMenuItem *menuItem = (NSMenuItem *)sender;
-        NSString *typeId = [menuItem.representedObject isKindOfClass:[NSString class]]
-                               ? (NSString *)menuItem.representedObject
-                               : nil;
+        NSString *typeId = nil;
+        NSString *dirPath = nil;
+        if ([menuItem.representedObject isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *payload = (NSDictionary *)menuItem.representedObject;
+            if ([payload[@"id"] isKindOfClass:[NSString class]]) {
+                typeId = payload[@"id"];
+            }
+            if ([payload[@"dir"] isKindOfClass:[NSString class]]) {
+                dirPath = payload[@"dir"];
+            }
+        } else if ([menuItem.representedObject isKindOfClass:[NSString class]]) {
+            typeId = (NSString *)menuItem.representedObject;
+        }
         if (typeId.length == 0) {
             return;
         }
 
-        NSURL *targetDir = [self resolveTargetDirectory];
-        if (!targetDir.path.length) {
+        if (dirPath.length == 0) {
+            NSURL *targetDir = [self resolveTargetDirectoryPreferContainer:NO];
+            dirPath = targetDir.path;
+        }
+        if (dirPath.length == 0) {
             os_log_error(_log, "Could not resolve target directory for Finder new file action");
             return;
         }
 
         char *errCStr = NULL;
-        char *createdCStr = meno_ext_create_file(targetDir.path.UTF8String, typeId.UTF8String, &errCStr);
+        char *createdCStr = meno_ext_create_file(dirPath.UTF8String, typeId.UTF8String, &errCStr);
         if (createdCStr) {
             NSString *createdPath = [NSString stringWithUTF8String:createdCStr];
             meno_ext_free_string(createdCStr);
@@ -336,7 +430,7 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
         } else if (errCStr) {
             NSString *errMsg = [NSString stringWithUTF8String:errCStr];
             meno_ext_free_string(errCStr);
-            os_log_error(_log, "Failed to create file in %{public}@: %{public}@", targetDir.path, errMsg);
+            os_log_error(_log, "Failed to create file in %{public}@: %{public}@", dirPath, errMsg);
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSBeep();
             });
