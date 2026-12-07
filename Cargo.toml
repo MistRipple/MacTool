@@ -1,6 +1,6 @@
 [package]
 name = "pano"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 default-run = "pano"
 description = "Pano — Classic native macOS Launchpad in pure Rust"
@@ -15,6 +15,7 @@ path = "src/bin/pano-sign.rs"
 
 [dependencies]
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+libc = "0.2"
 natord = "1.0.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

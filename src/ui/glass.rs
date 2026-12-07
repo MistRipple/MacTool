@@ -1,8 +1,11 @@
 use objc2::rc::Retained;
 use objc2::runtime::AnyClass;
-use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::NSView;
-use objc2_core_foundation::{CGPoint, CGRect};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSBezierPath, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColor, NSGraphicsContext, NSImage,
+    NSView,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSObjectProtocol;
 
 /// Style values for macOS 26+ `NSGlassEffectView`.
@@ -84,6 +87,50 @@ pub fn set_glass_corner_radius(view: &NSView, corner_radius: f64) {
     unsafe {
         let _: () = msg_send![view, setCornerRadius: corner_radius];
     }
+}
+
+/// Generates a crisp 2× Retina rounded-rect mask `NSImage` for `NSVisualEffectView::setMaskImage:`
+/// so `BehindWindow` frosted blur and `Borderless` window drop shadows clip cleanly to the exact
+/// rounded corners with zero square corner bleed.
+pub fn rounded_mask_image(width: f64, height: f64, radius: f64) -> Option<Retained<NSImage>> {
+    let scale = 2.0;
+    let px_w = (width * scale).ceil().max(1.0) as isize;
+    let px_h = (height * scale).ceil().max(1.0) as isize;
+    let pt_size = CGSize::new(width, height);
+
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            px_w,
+            px_h,
+            8,
+            4,
+            true,
+            false,
+            NSCalibratedRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    rep.setSize(pt_size);
+
+    let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    let prev = NSGraphicsContext::currentContext();
+    NSGraphicsContext::setCurrentContext(Some(&ctx));
+    ctx.setShouldAntialias(true);
+
+    let rect = CGRect::new(CGPoint::new(0.0, 0.0), pt_size);
+    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius);
+    NSColor::blackColor().setFill();
+    path.fill();
+
+    ctx.flushGraphics();
+    NSGraphicsContext::setCurrentContext(prev.as_deref());
+
+    let image = NSImage::initWithSize(NSImage::alloc(), pt_size);
+    image.addRepresentation(&rep);
+    Some(image)
 }
 
 /// Assigns a `contentView` inside an `NSGlassEffectView` (falling back to `addSubview`).

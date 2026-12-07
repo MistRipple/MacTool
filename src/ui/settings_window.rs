@@ -12,10 +12,10 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
-use objc2_quartz_core::{kCACornerCurveContinuous, CATransaction, CATransform3D};
+use objc2_quartz_core::{CATransaction, CATransform3D};
 
 use crate::core::model::{AppSettings, HotCorner};
-use crate::ui::tile_layer;
+use crate::ui::{glass, tile_layer};
 
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
@@ -370,14 +370,18 @@ impl SettingsWindowController {
             NSVisualEffectView::alloc(mtm),
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h)),
         );
-        // Dark frosted glass card matching Pano's expanded Liquid Glass folder aesthetic (zero traffic lights).
+        // Dark frosted glass card matching Pano's expanded folder aesthetic (zero traffic lights).
+        // `setMaskImage` clips WindowServer's behind-window blur & drop shadow to the exact rounded corners.
+        let corner_radius = 24.0;
         content.setMaterial(NSVisualEffectMaterial::HUDWindow);
         content.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         content.setState(NSVisualEffectState::Active);
+        if let Some(mask) = glass::rounded_mask_image(w, h, corner_radius) {
+            content.setMaskImage(Some(&mask));
+        }
         content.setWantsLayer(true);
         if let Some(layer) = content.layer() {
-            layer.setCornerRadius(24.0);
-            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            layer.setCornerRadius(corner_radius);
             layer.setMasksToBounds(true);
             layer.setBorderWidth(1.0);
             layer.setBorderColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.22)));
@@ -624,6 +628,7 @@ impl SettingsWindowController {
         content.addSubview(&tip);
 
         window.setContentView(Some(&content));
+        window.invalidateShadow();
         *self.ivars().window.borrow_mut() = Some(window);
 
         let initial = self.ivars().settings.borrow().clone();

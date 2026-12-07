@@ -261,10 +261,11 @@ dependencies = [
 
 [[package]]
 name = "pano"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "block2",
  "ed25519-dalek",
+ "libc",
  "natord",
  "objc2",
  "objc2-app-kit",

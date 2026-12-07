@@ -32,8 +32,7 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{
     CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransaction,
-    CATransform3D, NSValueCATransform3DAdditions, kCACornerCurveContinuous, kCAFilterTrilinear,
-    kCAGravityResizeAspect,
+    CATransform3D, NSValueCATransform3DAdditions, kCAFilterTrilinear, kCAGravityResizeAspect,
 };
 
 use crate::core::updater::{
@@ -43,7 +42,7 @@ use crate::core::updater::{
     evaluate_manifest_json, format_download_progress, verify_archive_bytes,
     verify_manifest_with_pubkey,
 };
-use crate::ui::{copy_text_to_pasteboard, open_external_url, screen_for_mouse, tile_layer};
+use crate::ui::{copy_text_to_pasteboard, glass, open_external_url, screen_for_mouse, tile_layer};
 
 const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
 const PREF_LAST_UPDATE_CHECK_TS: &str = "lastUpdateCheckTimestamp";
@@ -631,13 +630,16 @@ impl UpdateProgressController {
             NSVisualEffectView::alloc(mtm),
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h)),
         );
+        let corner_radius = 20.0;
         content.setMaterial(NSVisualEffectMaterial::HUDWindow);
         content.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         content.setState(NSVisualEffectState::Active);
+        if let Some(mask) = glass::rounded_mask_image(w, h, corner_radius) {
+            content.setMaskImage(Some(&mask));
+        }
         content.setWantsLayer(true);
         if let Some(layer) = content.layer() {
-            layer.setCornerRadius(20.0);
-            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            layer.setCornerRadius(corner_radius);
             layer.setMasksToBounds(true);
             layer.setBorderWidth(1.0);
             layer.setBorderColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.22)));
@@ -736,6 +738,7 @@ impl UpdateProgressController {
         content.addSubview(&cancel_btn);
 
         window.setContentView(Some(&content));
+        window.invalidateShadow();
 
         let this = mtm.alloc::<Self>().set_ivars(ProgressControllerIvars {
             window,

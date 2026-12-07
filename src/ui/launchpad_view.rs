@@ -4020,6 +4020,18 @@ impl PanoLaunchpadView {
         self.ivars().state.borrow_mut().can_undo_optimize = can_undo;
     }
 
+    /// Returns `true` while the user is actively dragging a tile or renaming a folder so
+    /// background filesystem sync never interrupts an in-progress interaction.
+    pub fn is_busy_interacting(&self) -> bool {
+        let st = self.ivars().state.borrow();
+        st.drag.is_some() || st.rename_target.is_some()
+    }
+
+    /// Clears cached app icon textures (used on manual Refresh so updated app icons reload).
+    pub fn clear_icon_cache(&self) {
+        self.ivars().state.borrow_mut().icon_cache.clear();
+    }
+
     fn handle_click(&self, hit: HitTarget) {
         let jiggle = self.ivars().state.borrow().jiggle_mode;
         match hit {
