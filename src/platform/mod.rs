@@ -258,7 +258,6 @@ pub fn inspect_local_app(spec: &ManagedAppSpec) -> Option<LocalAppInfo> {
                 version,
                 build,
                 via_homebrew: is_installed_via_homebrew(&spec.cask_name),
-                is_running: is_app_running(&bid),
                 has_quarantine,
             });
         }

@@ -8,7 +8,7 @@
   - Zero-residency lifecycle: `applicationShouldTerminateAfterLastWindowClosed:` returns `!has_active_tasks()`.
   - Live Open Registry: syncs directly with public `MistRipple/misthub-registry` (`registry.json`) + `qulangya.com/api/releases` + per-app Ed25519 `latest.json`.
   - Dual Verified Install Engine: supports both `ed25519-manifest` and `verified-archive` (SHA-256 pinned `.zip` and `.dmg` with silent `hdiutil` RAII mount/detach), verifying `CFBundleIdentifier` + `codesign --verify --deep --strict` before APFS atomic swap with automatic rollback.
-  - Dual-Option Safe Uninstall: exact allowlisted `~/Library` residual scan (`residualPaths`) moving `.app` (and optionally user configs/caches) safely to macOS Trash, auto-restoring Preview/QuickTime when uninstalling Velo.
+  - Dual-Option Safe Uninstall: exact allowlisted `~/Library` residual scan (`residualPaths`) moving `.app` (and optionally user configs/caches) safely to macOS Trash. Zero per-app hardcoding in MistHub; app-specific maintenance helpers live in `MistRipple/misthub-registry/app-scripts/<id>/*.sh` with pinned SHA-256.
   - Built-in Interactive Submission Builder: lets developers fill app metadata inside MistHub to generate compliant `apps/<id>.json` and jump directly to pre-filled GitHub Issue Forms or PR file creation on `MistRipple/misthub-registry`.
 
 ## Repositories & Distribution Model
@@ -31,8 +31,8 @@ cargo test
 ./scripts/bundle_app.sh
 
 # Package ZIP + DMG + SHA256SUMS.txt
-./scripts/package_release.sh 0.1.0
+./scripts/package_release.sh <version>
 
 # Full Scheme A release (signs latest.json, publishes Releases, updates homebrew-tap)
-./scripts/release.sh 0.1.0
+./scripts/release.sh <version>
 ```

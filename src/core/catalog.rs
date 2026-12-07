@@ -11,7 +11,6 @@ use crate::core::updater::{
 pub const WEBSITE_HOME_URL: &str = "https://qulangya.com";
 pub const WEBSITE_RELEASES_API_URL: &str = "https://qulangya.com/api/releases";
 pub const GITHUB_ORG_URL: &str = "https://github.com/MistRipple";
-pub const HOMEBREW_TAP_URL: &str = "https://github.com/MistRipple/homebrew-tap";
 
 /// Real live public registry repository & endpoints for MistHub community submissions.
 pub const REGISTRY_REPO_URL: &str = "https://github.com/MistRipple/misthub-registry";
@@ -25,9 +24,6 @@ pub const REGISTRY_NEW_PR_URL: &str =
     "https://github.com/MistRipple/misthub-registry/new/main/apps";
 pub const REGISTRY_EDIT_APP_BASE_URL: &str =
     "https://github.com/MistRipple/misthub-registry/edit/main/apps";
-
-pub const HOMEBREW_BUNDLE_CMD: &str =
-    "brew tap MistRipple/tap && brew install --cask MistRipple/tap/pano MistRipple/tap/velo MistRipple/tap/meno";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppCategory {
@@ -151,7 +147,6 @@ pub struct ManagedAppSpec {
     pub summary_en: String,
     pub residency_zh: String,
     pub residency_en: String,
-    pub accent_rgb: (f64, f64, f64),
     pub icon_url: String,
     pub screenshots: Vec<String>,
     pub github_stars: Option<u64>,
@@ -191,7 +186,6 @@ pub fn builtin_managed_apps() -> Vec<ManagedAppSpec> {
             summary_en: "120Hz trackpad paging, adaptive Liquid Glass folders, smart organize, and safe uninstall.".to_string(),
             residency_zh: "单进程轻量常驻（~11 MB 冷待机）".to_string(),
             residency_en: "Single-process resident (~11 MB cold)".to_string(),
-            accent_rgb: (0.145, 0.388, 0.922),
             icon_url: "https://qulangya.com/icons/pano.png".to_string(),
             screenshots: Vec::new(),
             github_stars: None,
@@ -242,7 +236,6 @@ pub fn builtin_managed_apps() -> Vec<ManagedAppSpec> {
             summary_en: "Natural-sorted browsing, ±2 background pre-decoding, Display P3, and hardware video.".to_string(),
             residency_zh: "按需启动，关闭窗口即释放".to_string(),
             residency_en: "On-demand launch, zero idle footprint".to_string(),
-            accent_rgb: (0.918, 0.345, 0.047),
             icon_url: "https://qulangya.com/icons/velo.png".to_string(),
             screenshots: Vec::new(),
             github_stars: None,
@@ -292,7 +285,6 @@ pub fn builtin_managed_apps() -> Vec<ManagedAppSpec> {
             summary_en: "Spec-compliant Office OOXML & dev templates via sandboxed FinderSync extension.".to_string(),
             residency_zh: "主程序零常驻（关窗即退）".to_string(),
             residency_en: "Zero resident main app (quits on close)".to_string(),
-            accent_rgb: (0.051, 0.580, 0.533),
             icon_url: "https://qulangya.com/icons/meno.png".to_string(),
             screenshots: Vec::new(),
             github_stars: None,
@@ -412,7 +404,6 @@ pub struct LocalAppInfo {
     pub version: String,
     pub build: u32,
     pub via_homebrew: bool,
-    pub is_running: bool,
     pub has_quarantine: bool,
 }
 
@@ -444,21 +435,6 @@ pub fn evaluate_app_status(
     } else {
         AppStatus::UpToDate
     }
-}
-
-fn parse_hex_color(raw: &str) -> (f64, f64, f64) {
-    let s = raw.trim().trim_start_matches('#');
-    if s.len() == 6
-        && let Ok(bytes) = hex_to_bytes(s)
-        && bytes.len() == 3
-    {
-        return (
-            bytes[0] as f64 / 255.0,
-            bytes[1] as f64 / 255.0,
-            bytes[2] as f64 / 255.0,
-        );
-    }
-    (0.24, 0.44, 0.92)
 }
 
 pub const REGISTRY_AUDITED_SCRIPT_PREFIX: &str =
@@ -639,7 +615,6 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
             residency_zh: get_str("residencyZh").unwrap_or_else(|| "独立原生 .app".to_string()),
             residency_en: get_str("residencyEn")
                 .unwrap_or_else(|| "Standalone native .app".to_string()),
-            accent_rgb: parse_hex_color(&get_str("accentHex").unwrap_or_default()),
             icon_url: get_str("iconUrl").unwrap_or_default(),
             screenshots,
             github_stars,

@@ -5,8 +5,8 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBezelStyle, NSButton, NSButtonType,
-    NSCellImagePosition, NSColor, NSControlSize, NSEvent, NSFont, NSImage, NSImageScaling,
+    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSButton, NSButtonType,
+    NSCellImagePosition, NSColor, NSEvent, NSFont, NSImage, NSImageScaling,
     NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSMenu, NSTextAlignment,
     NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
 };
@@ -880,35 +880,6 @@ pub fn make_apple_segmented_tabs(
     }
 
     track
-}
-
-#[allow(dead_code)]
-pub fn make_push_button(
-    title: &str,
-    frame: CGRect,
-    small: bool,
-    accent: bool,
-    mtm: MainThreadMarker,
-) -> Retained<NSButton> {
-    unsafe {
-        let btn = NSButton::buttonWithTitle_target_action(
-            &NSString::from_str(title),
-            None,
-            None,
-            mtm,
-        );
-        btn.setBezelStyle(NSBezelStyle::Push);
-        btn.setControlSize(if small {
-            NSControlSize::Small
-        } else {
-            NSControlSize::Regular
-        });
-        if accent {
-            btn.setBezelColor(Some(&NSColor::controlAccentColor()));
-        }
-        btn.setFrame(frame);
-        btn
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

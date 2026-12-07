@@ -71,7 +71,6 @@ pub struct GitHubRepoItem {
     pub description: String,
     pub language: String,
     pub stargazers_count: u64,
-    pub archived: bool,
     pub fork: bool,
 }
 
@@ -122,7 +121,6 @@ impl GitHubRepoItem {
 pub struct GitHubReleaseProbe {
     pub version: String,
     pub asset_name: Option<String>,
-    pub asset_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -420,7 +418,7 @@ pub fn fetch_latest_release_probe(
         return None;
     }
 
-    let mut best_asset: Option<(i32, String, String)> = None;
+    let mut best_asset: Option<(i32, String)> = None;
     if let Some(assets) = v.get("assets").and_then(Value::as_array) {
         for a in assets {
             let Some(name) = a.get("name").and_then(Value::as_str) else {
@@ -443,15 +441,14 @@ pub fn fetch_latest_release_probe(
                 score += 2;
             }
             if best_asset.as_ref().is_none_or(|b| score > b.0) {
-                best_asset = Some((score, name.to_string(), dl.to_string()));
+                best_asset = Some((score, name.to_string()));
             }
         }
     }
 
     Some(GitHubReleaseProbe {
         version,
-        asset_name: best_asset.as_ref().map(|b| b.1.clone()),
-        asset_url: best_asset.map(|b| b.2),
+        asset_name: best_asset.map(|b| b.1),
     })
 }
 
@@ -711,7 +708,6 @@ pub fn parse_repos_json(bytes: &[u8]) -> Result<Vec<GitHubRepoItem>, String> {
                 .get("stargazers_count")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
-            archived,
             fork,
         });
     }
