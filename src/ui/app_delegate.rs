@@ -831,7 +831,9 @@ impl PanoAppDelegate {
         }
 
         if let Some(ref win) = *self.ivars().window.borrow() {
+            win.setIgnoresMouseEvents(false);
             if let Some(ref cover) = *self.ivars().menubar_cover.borrow() {
+                cover.setIgnoresMouseEvents(false);
                 cover.orderFront(None);
             }
             win.makeKeyAndOrderFront(None);
@@ -856,6 +858,14 @@ impl PanoAppDelegate {
 
         let win_opt = self.ivars().window.borrow().clone();
         let cover_opt = self.ivars().menubar_cover.borrow().clone();
+        // Immediately stop intercepting pointer events on frame 0 of closing so desktop apps
+        // or system Gatekeeper alerts are clickable immediately without waiting for fade-out.
+        if let Some(ref w) = win_opt {
+            w.setIgnoresMouseEvents(true);
+        }
+        if let Some(ref c) = cover_opt {
+            c.setIgnoresMouseEvents(true);
+        }
         let delegate_done: Retained<PanoAppDelegate> = self.retain();
 
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {

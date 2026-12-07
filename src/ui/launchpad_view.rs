@@ -4106,8 +4106,10 @@ impl PanoLaunchpadView {
     }
 
     fn launch_and_dismiss(&self, path: &str) {
-        icons::launch_app(path);
+        // Dismiss Pano FIRST so level-19/26 windows yield immediately, then launch asynchronously
+        // so Gatekeeper/quarantine prompts never trap or deadlock behind Pano.
         self.emit(LaunchpadAction::Dismiss);
+        icons::launch_app(path);
     }
 
     fn find_folder_plate_rect(&self, st: &ViewState, folder_id: &str) -> Option<CGRect> {

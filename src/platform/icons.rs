@@ -6,7 +6,7 @@ use objc2::runtime::AnyObject;
 use objc2::{msg_send, AnyThread};
 use objc2_app_kit::{
     NSBitmapImageRep, NSCalibratedRGBColorSpace, NSCompositingOperation, NSGraphicsContext,
-    NSImageInterpolation, NSWorkspace,
+    NSImageInterpolation, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
@@ -128,12 +128,15 @@ fn render_icon_exact_px(
     rep.CGImage()
 }
 
-/// Launches a macOS `.app` bundle natively via `NSWorkspace`.
-pub fn launch_app(path: &str) -> bool {
+/// Launches a macOS `.app` bundle asynchronously via `NSWorkspace` so Gatekeeper / quarantine /
+/// Rosetta system alerts shown by `CoreServicesUIAgent` NEVER block Pano's main thread or deadlock
+/// behind Pano's level-19 fullscreen window.
+pub fn launch_app(path: &str) {
     let ws = NSWorkspace::sharedWorkspace();
     let ns_path = NSString::from_str(path);
     let url = NSURL::fileURLWithPath(&ns_path);
-    ws.openURL(&url)
+    let config = NSWorkspaceOpenConfiguration::configuration();
+    ws.openApplicationAtURL_configuration_completionHandler(&url, &config, None);
 }
 
 /// Reveals the `.app` bundle in Finder.
