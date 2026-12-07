@@ -1,0 +1,1643 @@
+use super::*;
+
+impl HubWindowController {
+    pub(super) fn apply_inspected_local_app_bundle(&self, path: &std::path::Path) {
+        let lang = self.ivars().lang.get();
+        let info = match inspect_app_bundle_for_submission(path) {
+            Ok(i) => i,
+            Err(err) => {
+                self.show_toast(&err, ToastTone::Warning);
+                return;
+            }
+        };
+
+        let existing = self
+            .ivars()
+            .catalog
+            .borrow()
+            .iter()
+            .find(|s| s.bundle_id.eq_ignore_ascii_case(&info.bundle_id))
+            .map(|s| s.name.clone());
+
+        let mut draft = self.capture_submit_draft();
+        draft.bundle_id = info.bundle_id.clone();
+        draft.app_bundle_name = info.bundle_name.clone();
+        if draft.name.trim().is_empty() || self.ivars().selected_repo_idx.get().is_none() {
+            draft.name = info.display_name.clone();
+        }
+        *self.ivars().submit_draft.borrow_mut() = draft;
+        *self.ivars().last_inspected_app.borrow_mut() =
+            Some(format!("{} · {}", info.bundle_name, info.bundle_id));
+
+        let sign_note = if info.is_signed {
+            lang.pick("签名有效", "Signed")
+        } else {
+            lang.pick("未签名或签名异常", "Unsigned")
+        };
+        let ext_note = match (&info.finder_sync_ext_id, lang) {
+            (Some(eid), Lang::Zh) => format!(" · 访达扩展 {eid}"),
+            (Some(eid), Lang::En) => format!(" · FinderSync {eid}"),
+            (None, _) => String::new(),
+        };
+        let min_note = match (&info.min_macos, lang) {
+            (Some(v), Lang::Zh) => format!(" · macOS {v}+"),
+            (Some(v), Lang::En) => format!(" · macOS {v}+"),
+            (None, _) => String::new(),
+        };
+
+        let summary = if let Some(ref listed_name) = existing {
+            match lang {
+                Lang::Zh => format!(
+                    "已读取 {}（{}），但该 Bundle ID 已上架为「{listed_name}」，提交时将被防重拦截",
+                    info.bundle_name, info.bundle_id
+                ),
+                Lang::En => format!(
+                    "Read {} ({}), but this Bundle ID is already listed as {listed_name}",
+                    info.bundle_name, info.bundle_id
+                ),
+            }
+        } else {
+            match lang {
+                Lang::Zh => format!(
+                    "✓ 已读取 {} · Bundle ID: {} · v{}（{sign_note}{min_note}{ext_note}）",
+                    info.bundle_name, info.bundle_id, info.version
+                ),
+                Lang::En => format!(
+                    "✓ Inspected {} · Bundle ID: {} · v{} ({sign_note}{min_note}{ext_note})",
+                    info.bundle_name, info.bundle_id, info.version
+                ),
+            }
+        };
+
+        *self.ivars().last_release_probe.borrow_mut() = Some(summary.clone());
+        self.rebuild_ui();
+        self.show_toast(
+            &summary,
+            if existing.is_some() {
+                ToastTone::Warning
+            } else {
+                ToastTone::Success
+            },
+        );
+    }
+
+    pub(super) fn run_health_scan_async(&self, interactive: bool) {
+        if self.ivars().is_scanning_health.get() {
+            return;
+        }
+        self.ivars().is_scanning_health.set(true);
+        if interactive {
+            self.rebuild_ui();
+        }
+        let specs = self.ivars().catalog.borrow().clone();
+        let local_map = self.ivars().local_apps.borrow().clone();
+
+        std::thread::spawn(move || {
+            let reports = diagnose_all_installed_apps(&specs, &local_map);
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        ctrl.ivars().is_scanning_health.set(false);
+                        let unhealthy = reports.iter().filter(|r| !r.is_healthy()).count();
+                        let total = reports.len();
+                        *ctrl.ivars().health_reports.borrow_mut() = reports;
+                        if ctrl.ivars().active_tab.get() == NavTab::Settings {
+                            ctrl.rebuild_ui();
+                        }
+                        if interactive {
+                            let lang = ctrl.ivars().lang.get();
+                            if unhealthy == 0 {
+                                ctrl.show_toast(
+                                    &match lang {
+                                        Lang::Zh => format!(
+                                            "检测完成：共 {total} 款已安装应用，全部可正常打开"
+                                        ),
+                                        Lang::En => format!(
+                                            "Scan complete: all {total} installed app(s) are healthy"
+                                        ),
+                                    },
+                                    ToastTone::Success,
+                                );
+                            } else {
+                                ctrl.show_toast(
+                                    &match lang {
+                                        Lang::Zh => format!(
+                                            "检测到 {unhealthy} 款应用存在隔离标记或签名异常，可一键修复"
+                                        ),
+                                        Lang::En => format!(
+                                            "Found {unhealthy} app(s) with quarantine or signature issues"
+                                        ),
+                                    },
+                                    ToastTone::Warning,
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn capture_submit_draft(&self) -> SubmissionDraft {
+        let prev = self.ivars().submit_draft.borrow().clone();
+        if let Some(ref refs) = *self.ivars().submit_form_refs.borrow() {
+            let mode = prev.mode;
+            let cat = prev.category;
+            let dl_input = refs.download_url.stringValue().to_string();
+            let (asset_regex, download_url) = if prev.mode == SubmissionMode::GithubReleases {
+                (dl_input, prev.download_url.clone())
+            } else {
+                (prev.asset_regex.clone(), dl_input)
+            };
+            let sha256 = if prev.mode == SubmissionMode::GithubReleases {
+                prev.sha256.clone()
+            } else if let Some(ref f_sha) = refs.sha256 {
+                f_sha.stringValue().to_string()
+            } else {
+                prev.sha256.clone()
+            };
+            let github_handle = self
+                .ivars()
+                .github_session
+                .borrow()
+                .as_ref()
+                .map(|s| s.login.clone())
+                .unwrap_or_default();
+            let draft = SubmissionDraft {
+                mode,
+                id: String::new(),
+                name: refs.name.stringValue().to_string(),
+                author: refs.author.stringValue().to_string(),
+                github_handle,
+                category: cat,
+                bundle_id: refs.bundle_id.stringValue().to_string(),
+                app_bundle_name: prev.app_bundle_name.clone(),
+                icon_url: refs.icon_url.stringValue().to_string(),
+                rust_stack: refs.rust_stack.stringValue().to_string(),
+                repo_url: refs.repo_url.stringValue().to_string(),
+                asset_regex,
+                download_url,
+                sha256,
+                tagline: refs.tagline.stringValue().to_string(),
+            };
+            *self.ivars().submit_draft.borrow_mut() = draft.clone();
+            return draft;
+        }
+        prev
+    }
+
+    pub(super) fn ensure_github_signed_in_for_submit(&self, lang: Lang) -> bool {
+        if self.ivars().github_session.borrow().is_some() {
+            return true;
+        }
+        if let Some(mtm) = MainThreadMarker::new() {
+            let start = confirm_alert(
+                lang.pick("提交应用前需先登录 GitHub", "Sign in with GitHub to Submit"),
+                lang.pick(
+                    "普通下载和更新无需登录；提交新应用需通过 GitHub 授权以核验维护者身份并自动关联你的 Rust 仓库（仅申请最小只读权限 read:user）。",
+                    "Downloading and updating apps never requires sign-in. Submitting an app uses read-only GitHub sign-in to verify maintainer ownership and import your Rust repositories.",
+                ),
+                lang.pick("使用 GitHub 登录", "Sign in with GitHub"),
+                lang.pick("取消", "Cancel"),
+                NSAlertStyle::Informational,
+                mtm,
+            );
+            if start {
+                self.start_github_device_login();
+            }
+        }
+        false
+    }
+
+    pub(super) fn start_github_device_login(&self) {
+        if !matches!(*self.ivars().github_auth_flow.borrow(), GitHubAuthFlow::Idle) {
+            return;
+        }
+        *self.ivars().github_auth_flow.borrow_mut() = GitHubAuthFlow::RequestingCode;
+        self.rebuild_ui();
+
+        std::thread::spawn(move || {
+            let dc = match request_device_code() {
+                Ok(c) => c,
+                Err(err) => {
+                    DispatchQueue::main().exec_async(move || {
+                        ACTIVE_CONTROLLER.with(|cell| {
+                            if let Some(ref ctrl) = *cell.borrow() {
+                                *ctrl.ivars().github_auth_flow.borrow_mut() = GitHubAuthFlow::Idle;
+                                ctrl.rebuild_ui();
+                                ctrl.show_toast(&err, ToastTone::Warning);
+                            }
+                        });
+                    });
+                    return;
+                }
+            };
+
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let dc_for_ui = dc.clone();
+            let cancel_for_ui = Arc::clone(&cancelled);
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        let lang = ctrl.ivars().lang.get();
+                        let _ = copy_text_to_pasteboard(&dc_for_ui.user_code);
+                        let _ = open_external_url(&dc_for_ui.verification_uri);
+                        *ctrl.ivars().github_auth_flow.borrow_mut() =
+                            GitHubAuthFlow::AwaitingApproval {
+                                code: dc_for_ui.clone(),
+                                cancelled: cancel_for_ui,
+                            };
+                        ctrl.rebuild_ui();
+                        let msg = match lang {
+                            Lang::Zh => format!(
+                                "授权码 {} 已自动复制！请在浏览器粘贴并授权",
+                                dc_for_ui.user_code
+                            ),
+                            Lang::En => format!(
+                                "Code {} copied! Paste & authorize in your browser",
+                                dc_for_ui.user_code
+                            ),
+                        };
+                        ctrl.show_toast(&msg, ToastTone::Info);
+                    }
+                });
+            });
+
+            // Poll GitHub Device Flow until authorized, denied, expired, or cancelled
+            let started = std::time::Instant::now();
+            let max_wait = Duration::from_secs(dc.expires_in.clamp(60, 900));
+            let mut interval_secs = dc.interval.max(5);
+
+            loop {
+                let sleep_steps = (interval_secs * 2).max(2);
+                for _ in 0..sleep_steps {
+                    if cancelled.load(Ordering::SeqCst) || started.elapsed() >= max_wait {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
+
+                match poll_device_token(&dc.device_code) {
+                    DevicePollOutcome::Pending => continue,
+                    DevicePollOutcome::SlowDown(next_iv) => {
+                        interval_secs = next_iv.max(interval_secs + 5);
+                        continue;
+                    }
+                    DevicePollOutcome::Authorized(token) => {
+                        match fetch_authenticated_session(&token) {
+                            Ok(session) => {
+                                let _ = save_github_session(&session);
+                                let _ = fetch_avatar_to_cache(&session.avatar_url, &session.login);
+                                let repos = fetch_user_public_repos(&session).unwrap_or_default();
+                                DispatchQueue::main().exec_async(move || {
+                                    ACTIVE_CONTROLLER.with(|cell| {
+                                        if let Some(ref ctrl) = *cell.borrow() {
+                                            let lang = ctrl.ivars().lang.get();
+                                            let login = session.login.clone();
+                                            invalidate_github_avatar_cache(&login);
+                                            let repo_cnt = repos.len();
+                                            {
+                                                let mut draft = ctrl.ivars().submit_draft.borrow_mut();
+                                                draft.github_handle = session.login.clone();
+                                                if draft.author.trim().is_empty() {
+                                                    draft.author = session.display_name().to_string();
+                                                }
+                                            }
+                                            *ctrl.ivars().github_session.borrow_mut() = Some(session);
+                                            *ctrl.ivars().github_repos.borrow_mut() = repos;
+                                            ctrl.ivars().github_loading_repos.set(false);
+                                            *ctrl.ivars().github_auth_flow.borrow_mut() =
+                                                GitHubAuthFlow::Idle;
+                                            ctrl.rebuild_ui();
+                                            let msg = match lang {
+                                                Lang::Zh => format!(
+                                                    "GitHub 登录成功：欢迎 @{login}，已自动加载 {repo_cnt} 个公开仓库"
+                                                ),
+                                                Lang::En => format!(
+                                                    "Signed in as @{login}; loaded {repo_cnt} public repo(s)"
+                                                ),
+                                            };
+                                            ctrl.show_toast(&msg, ToastTone::Success);
+                                        }
+                                    });
+                                });
+                            }
+                            Err(e) => {
+                                DispatchQueue::main().exec_async(move || {
+                                    ACTIVE_CONTROLLER.with(|cell| {
+                                        if let Some(ref ctrl) = *cell.borrow() {
+                                            *ctrl.ivars().github_auth_flow.borrow_mut() =
+                                                GitHubAuthFlow::Idle;
+                                            ctrl.rebuild_ui();
+                                            ctrl.show_toast(&e, ToastTone::Warning);
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    DevicePollOutcome::Expired => {
+                        DispatchQueue::main().exec_async(move || {
+                            ACTIVE_CONTROLLER.with(|cell| {
+                                if let Some(ref ctrl) = *cell.borrow() {
+                                    let lang = ctrl.ivars().lang.get();
+                                    *ctrl.ivars().github_auth_flow.borrow_mut() =
+                                        GitHubAuthFlow::Idle;
+                                    ctrl.rebuild_ui();
+                                    ctrl.show_toast(
+                                        lang.pick(
+                                            "GitHub 授权码已过期，请重新发起登录",
+                                            "GitHub device code expired; please sign in again",
+                                        ),
+                                        ToastTone::Warning,
+                                    );
+                                }
+                            });
+                        });
+                        return;
+                    }
+                    DevicePollOutcome::Denied => {
+                        DispatchQueue::main().exec_async(move || {
+                            ACTIVE_CONTROLLER.with(|cell| {
+                                if let Some(ref ctrl) = *cell.borrow() {
+                                    let lang = ctrl.ivars().lang.get();
+                                    *ctrl.ivars().github_auth_flow.borrow_mut() =
+                                        GitHubAuthFlow::Idle;
+                                    ctrl.rebuild_ui();
+                                    ctrl.show_toast(
+                                        lang.pick(
+                                            "你取消了 GitHub 授权",
+                                            "GitHub authorization was declined",
+                                        ),
+                                        ToastTone::Info,
+                                    );
+                                }
+                            });
+                        });
+                        return;
+                    }
+                    DevicePollOutcome::Error(err) => {
+                        DispatchQueue::main().exec_async(move || {
+                            ACTIVE_CONTROLLER.with(|cell| {
+                                if let Some(ref ctrl) = *cell.borrow() {
+                                    *ctrl.ivars().github_auth_flow.borrow_mut() =
+                                        GitHubAuthFlow::Idle;
+                                    ctrl.rebuild_ui();
+                                    ctrl.show_toast(&err, ToastTone::Warning);
+                                }
+                            });
+                        });
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn refresh_github_profile_and_repos_async(&self, interactive: bool) {
+        let Some(existing) = self.ivars().github_session.borrow().clone() else {
+            return;
+        };
+        if self.ivars().github_loading_repos.get() {
+            return;
+        }
+        self.ivars().github_loading_repos.set(true);
+        if interactive {
+            self.rebuild_ui();
+        }
+
+        let token = existing.access_token.clone();
+        std::thread::spawn(move || {
+            let res = fetch_authenticated_session(&token).map(|session| {
+                let _ = save_github_session(&session);
+                let _ = fetch_avatar_to_cache(&session.avatar_url, &session.login);
+                let repos = fetch_user_public_repos(&session).unwrap_or_default();
+                (session, repos)
+            });
+
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        ctrl.ivars().github_loading_repos.set(false);
+                        let lang = ctrl.ivars().lang.get();
+                        match res {
+                            Ok((session, repos)) => {
+                                let cnt = repos.len();
+                                invalidate_github_avatar_cache(&session.login);
+                                {
+                                    let prev_disp = ctrl
+                                        .ivars()
+                                        .github_session
+                                        .borrow()
+                                        .as_ref()
+                                        .map(|s| (s.display_name().to_string(), s.login.clone()));
+                                    let mut draft = ctrl.ivars().submit_draft.borrow_mut();
+                                    let should_update_author = draft.author.trim().is_empty()
+                                        || prev_disp.as_ref().is_some_and(|(d, l)| {
+                                            draft.author == *d || draft.author == *l
+                                        });
+                                    if should_update_author {
+                                        draft.author = session.display_name().to_string();
+                                    }
+                                    draft.github_handle = session.login.clone();
+                                }
+                                *ctrl.ivars().github_session.borrow_mut() = Some(session);
+                                *ctrl.ivars().github_repos.borrow_mut() = repos;
+                                ctrl.rebuild_ui();
+                                if interactive {
+                                    ctrl.show_toast(
+                                        &match lang {
+                                            Lang::Zh => {
+                                                format!("已同步 GitHub 账号与 {cnt} 个公开仓库")
+                                            }
+                                            Lang::En => {
+                                                format!("Synced GitHub profile & {cnt} public repo(s)")
+                                            }
+                                        },
+                                        ToastTone::Success,
+                                    );
+                                }
+                            }
+                            Err(e) if e == "UNAUTHORIZED" => {
+                                if let Some(prev) = ctrl.ivars().github_session.borrow().as_ref() {
+                                    invalidate_github_avatar_cache(&prev.login);
+                                }
+                                clear_github_session();
+                                *ctrl.ivars().github_session.borrow_mut() = None;
+                                ctrl.ivars().github_repos.borrow_mut().clear();
+                                ctrl.rebuild_ui();
+                                if interactive {
+                                    ctrl.show_toast(
+                                        lang.pick(
+                                            "GitHub 授权已失效，请重新登录",
+                                            "GitHub token expired; please sign in again",
+                                        ),
+                                        ToastTone::Warning,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                ctrl.rebuild_ui();
+                                if interactive {
+                                    ctrl.show_toast(&e, ToastTone::Warning);
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn sync_search_placeholder(&self) {
+        let lang = self.ivars().lang.get();
+        let placeholder = lang.pick("搜索", "Search");
+        self.ivars()
+            .search_field
+            .setPlaceholderString(Some(&NSString::from_str(placeholder)));
+    }
+
+    pub(super) fn on_search_changed(&self) {
+        let query = self.ivars().search_field.stringValue().to_string();
+        let changed = {
+            let mut q = self.ivars().search_query.borrow_mut();
+            if *q == query {
+                false
+            } else {
+                *q = query;
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        *self.ivars().selected_detail_app_id.borrow_mut() = None;
+        if !self.ivars().search_query.borrow().trim().is_empty()
+            && matches!(
+                self.ivars().active_tab.get(),
+                NavTab::Settings | NavTab::Submit
+            )
+        {
+            self.ivars().active_tab.set(NavTab::Featured);
+            if let Some(mtm) = MainThreadMarker::new() {
+                self.build_sidebar_nav(mtm);
+            }
+        }
+        if let Some(mtm) = MainThreadMarker::new() {
+            self.ivars().live_progress_views.borrow_mut().clear();
+            self.build_content(mtm);
+        }
+    }
+
+    pub(super) fn launch_local_app(&self, name: &str, path: &std::path::Path) {
+        let lang = self.ivars().lang.get();
+        if has_quarantine_flag(path)
+            && let Some(mtm) = MainThreadMarker::new()
+        {
+            let cmd = quarantine_fix_command(path);
+            let body = match lang {
+                Lang::Zh => format!(
+                    "检测到 {name} 带有系统下载隔离标记，直接打开可能会弹出「Apple 无法验证恶意软件」拦截提示。\n\n修复命令：\n{cmd}"
+                ),
+                Lang::En => format!(
+                    "{name} carries macOS com.apple.quarantine and may be blocked from opening.\n\nFix command:\n{cmd}"
+                ),
+            };
+            match three_way_alert(
+                &match lang {
+                    Lang::Zh => format!("解除「{name}」隔离标记后打开？"),
+                    Lang::En => format!("Clear Quarantine & Open {name}?"),
+                },
+                &body,
+                lang.pick("解除隔离并打开", "Fix & Open"),
+                lang.pick("复制修复命令", "Copy Command"),
+                lang.pick("取消", "Cancel"),
+                NSAlertStyle::Warning,
+                mtm,
+            ) {
+                ThreeWayChoice::First => {
+                    if let Err(err) = clear_quarantine_flag(path) {
+                        let _ = copy_text_to_pasteboard(&cmd);
+                        show_alert(
+                            lang.pick("无法自动解除隔离", "Could Not Clear Automatically"),
+                            &format!(
+                                "{err}\n\n{}\n{cmd}",
+                                lang.pick(
+                                    "已将修复命令复制到剪贴板，可在终端运行：",
+                                    "Fix command copied to clipboard:"
+                                )
+                            ),
+                            NSAlertStyle::Warning,
+                            lang.pick("好", "OK"),
+                            mtm,
+                        );
+                        return;
+                    }
+                    self.rescan_local_state();
+                    self.rebuild_ui();
+                }
+                ThreeWayChoice::Second => {
+                    let _ = copy_text_to_pasteboard(&cmd);
+                    self.show_toast(
+                        lang.pick("已复制 xattr 隔离修复命令", "Copied xattr fix command"),
+                        ToastTone::Success,
+                    );
+                    return;
+                }
+                ThreeWayChoice::Cancel => return,
+            }
+        }
+
+        match launch_app(path) {
+            Ok(()) => {
+                self.show_toast(
+                    &match lang {
+                        Lang::Zh => format!("正在打开 {name}"),
+                        Lang::En => format!("Launching {name}"),
+                    },
+                    ToastTone::Success,
+                );
+            }
+            Err(e) => {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let cmd = quarantine_fix_command(path);
+                    match three_way_alert(
+                        lang.pick("无法打开应用", "Failed to Launch App"),
+                        &format!(
+                            "{e}\n\n{}\n{cmd}",
+                            lang.pick(
+                                "若被 macOS 拦截，可尝试解除隔离标记或前往系统「隐私与安全性」点击「仍要打开」：",
+                                "If blocked by macOS, clear quarantine or click 'Open Anyway' in Privacy & Security:"
+                            )
+                        ),
+                        lang.pick("解除隔离并重试", "Clear Quarantine & Retry"),
+                        lang.pick("打开隐私与安全性", "Open Privacy & Security"),
+                        lang.pick("取消", "Cancel"),
+                        NSAlertStyle::Warning,
+                        mtm,
+                    ) {
+                        ThreeWayChoice::First => {
+                            let _ = clear_quarantine_flag(path);
+                            self.rescan_local_state();
+                            if launch_app(path).is_ok() {
+                                self.show_toast(
+                                    &match lang {
+                                        Lang::Zh => format!("已修复并打开 {name}"),
+                                        Lang::En => format!("Fixed and launched {name}"),
+                                    },
+                                    ToastTone::Success,
+                                );
+                            } else {
+                                let _ = copy_text_to_pasteboard(&cmd);
+                                self.show_toast(
+                                    lang.pick(
+                                        "仍无法打开，已复制终端修复命令",
+                                        "Still blocked; copied Terminal fix command",
+                                    ),
+                                    ToastTone::Warning,
+                                );
+                            }
+                        }
+                        ThreeWayChoice::Second => {
+                            let _ = open_privacy_security_settings();
+                        }
+                        ThreeWayChoice::Cancel => {}
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn show_release_notes_for(&self, spec: &ManagedAppSpec) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let lang = self.ivars().lang.get();
+        let remote = self.ivars().remote_apps.borrow().get(&spec.id).cloned();
+        let ver = remote
+            .as_ref()
+            .map(|r| r.version.as_str())
+            .unwrap_or(&spec.fallback_version);
+        let build_str = remote
+            .as_ref()
+            .and_then(|r| r.build)
+            .map(|b| format!(" (build {b})"))
+            .unwrap_or_default();
+        let size_str = remote
+            .as_ref()
+            .and_then(|r| r.size_bytes)
+            .map(|s| format!(" · {}", format_file_size(s)))
+            .unwrap_or_default();
+        let notes = remote
+            .as_ref()
+            .and_then(|r| r.notes.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(lang.pick(
+                "暂无详细更新说明，可前往 GitHub Releases 查看完整变更记录。",
+                "No detailed release notes provided. Open GitHub Releases for full changelog.",
+            ));
+
+        let open_releases = !confirm_alert(
+            &format!("{} v{ver}{build_str}{size_str}", spec.name),
+            notes,
+            lang.pick("好", "OK"),
+            lang.pick("打开 GitHub Releases", "Open GitHub Releases"),
+            NSAlertStyle::Informational,
+            mtm,
+        );
+        if open_releases {
+            let _ = open_external_url(&spec.releases_url);
+            self.show_toast(
+                &match lang {
+                    Lang::Zh => format!("已打开 {} GitHub Releases", spec.name),
+                    Lang::En => format!("Opened {} GitHub Releases", spec.name),
+                },
+                ToastTone::Info,
+            );
+        }
+    }
+
+    pub(super) fn confirm_and_reinstall(&self, spec: ManagedAppSpec) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let lang = self.ivars().lang.get();
+        if !spec.supports_verified_direct_install() {
+            let _ = open_external_url(&spec.releases_url);
+            self.show_toast(
+                &match lang {
+                    Lang::Zh => format!("已打开 {} Releases 页面", spec.name),
+                    Lang::En => format!("Opened {} Releases page", spec.name),
+                },
+                ToastTone::Info,
+            );
+            return;
+        }
+        let latest_ver = self
+            .ivars()
+            .remote_apps
+            .borrow()
+            .get(&spec.id)
+            .map(|r| r.version.clone())
+            .unwrap_or_else(|| spec.fallback_version.clone());
+
+        let confirmed = confirm_alert(
+            &match lang {
+                Lang::Zh => format!("重新下载并修复安装 {} v{latest_ver}？", spec.name),
+                Lang::En => format!("Reinstall & Repair {} v{latest_ver}?", spec.name),
+            },
+            lang.pick(
+                "将重新拉取最新 Ed25519 签名包（支持 .zip / .dmg）、校验 SHA-256 并原子替换 /Applications 中的应用，用户配置不受影响。",
+                "Downloads the latest Ed25519-signed package (.zip or .dmg), verifies SHA-256, and atomically replaces the app while keeping preferences.",
+            ),
+            lang.pick("开始重装", "Reinstall"),
+            lang.pick("取消", "Cancel"),
+            NSAlertStyle::Informational,
+            mtm,
+        );
+        if confirmed {
+            self.start_install_or_upgrade(spec);
+        }
+    }
+
+    pub(super) fn confirm_and_uninstall(&self, spec: ManagedAppSpec) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(local) = self.ivars().local_apps.borrow().get(&spec.id).cloned() else {
+            return;
+        };
+        let lang = self.ivars().lang.get();
+        let scan = scan_app_residuals(&spec);
+
+        let title = match lang {
+            Lang::Zh => format!("卸载 {}？", spec.name),
+            Lang::En => format!("Uninstall {}?", spec.name),
+        };
+
+        let mode = if scan.items.is_empty() {
+            let body = match lang {
+                Lang::Zh => format!(
+                    "将停止 {} 并把 {} 安全移入废纸篓（未检测到额外残留配置）。",
+                    spec.name,
+                    local.path.display()
+                ),
+                Lang::En => format!(
+                    "Stops {} and moves {} safely to Trash (no extra residual data found).",
+                    spec.name,
+                    local.path.display()
+                ),
+            };
+            if !confirm_alert(
+                &title,
+                &body,
+                lang.pick("移入废纸篓", "Move to Trash"),
+                lang.pick("取消", "Cancel"),
+                NSAlertStyle::Warning,
+                mtm,
+            ) {
+                return;
+            }
+            UninstallMode::AppOnly
+        } else {
+            let mut listing = String::new();
+            for item in scan.items.iter().take(5) {
+                listing.push_str(&format!(
+                    "\n• {} ({})",
+                    item.display_path,
+                    format_file_size(item.size_bytes)
+                ));
+            }
+            let body = match lang {
+                Lang::Zh => format!(
+                    "所有删除项均安全移入废纸篓，随时可还原。\n\n检测到 {} 项精确关联配置与缓存（共 {}）：{listing}",
+                    scan.items.len(),
+                    format_file_size(scan.total_bytes)
+                ),
+                Lang::En => format!(
+                    "All removed items go safely to Trash and can be restored anytime.\n\nDetected {} exact config/cache item(s) ({}):{listing}",
+                    scan.items.len(),
+                    format_file_size(scan.total_bytes)
+                ),
+            };
+            match three_way_alert(
+                &title,
+                &body,
+                lang.pick("仅删除应用（保留配置）", "App Only (Keep Data)"),
+                lang.pick("彻底卸载并清理数据", "Uninstall & Clean Data"),
+                lang.pick("取消", "Cancel"),
+                NSAlertStyle::Warning,
+                mtm,
+            ) {
+                ThreeWayChoice::First => UninstallMode::AppOnly,
+                ThreeWayChoice::Second => UninstallMode::AppAndData,
+                ThreeWayChoice::Cancel => return,
+            }
+        };
+
+        let residual_paths: Vec<std::path::PathBuf> =
+            scan.items.into_iter().map(|i| i.path).collect();
+        let app_id = spec.id.clone();
+        let app_name = spec.name.clone();
+        if !self.mark_quick_action_busy(&app_id) {
+            return;
+        }
+
+        std::thread::spawn(move || {
+            let res = uninstall_app_to_trash(&spec, &local.path, mode, &residual_paths);
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        ctrl.clear_quick_action_busy(&app_id);
+                        let lang = ctrl.ivars().lang.get();
+                        match res {
+                            Ok(report) => {
+                                ctrl.rescan_local_state();
+                                ctrl.rebuild_ui();
+                                let msg = match (lang, mode) {
+                                    (Lang::Zh, UninstallMode::AppAndData) => format!(
+                                        "已彻底卸载 {app_name} 及 {} 项配置缓存（已移入废纸篓）",
+                                        report.trashed_residuals
+                                    ),
+                                    (Lang::Zh, UninstallMode::AppOnly) => format!(
+                                        "已将 {app_name} 安全移入废纸篓（用户配置已保留）"
+                                    ),
+                                    (Lang::En, UninstallMode::AppAndData) => format!(
+                                        "Uninstalled {app_name} + {} item(s) safely to Trash",
+                                        report.trashed_residuals
+                                    ),
+                                    (Lang::En, UninstallMode::AppOnly) => format!(
+                                        "Moved {app_name} safely to Trash (kept user data)"
+                                    ),
+                                };
+                                ctrl.show_toast(&msg, ToastTone::Success);
+                            }
+                            Err(e) => {
+                                ctrl.rebuild_ui();
+                                if let Some(mtm) = MainThreadMarker::new() {
+                                    show_alert(
+                                        lang.pick("卸载失败", "Uninstall Failed"),
+                                        &e,
+                                        NSAlertStyle::Warning,
+                                        lang.pick("好", "OK"),
+                                        mtm,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn mark_quick_action_busy(&self, app_id: &str) -> bool {
+        let inserted = self
+            .ivars()
+            .busy_quick_actions
+            .borrow_mut()
+            .insert(app_id.to_string());
+        if inserted {
+            self.rebuild_ui();
+        }
+        inserted
+    }
+
+    pub(super) fn clear_quick_action_busy(&self, app_id: &str) {
+        self.ivars().busy_quick_actions.borrow_mut().remove(app_id);
+    }
+
+    pub(super) fn show_toast(&self, text: &str, tone: ToastTone) {
+        let next_gen = self.ivars().toast_gen.get().wrapping_add(1);
+        self.ivars().toast_gen.set(next_gen);
+        *self.ivars().toast.borrow_mut() = Some(ToastState {
+            text: text.to_string(),
+            tone,
+            generation: next_gen,
+        });
+        if let Some(mtm) = MainThreadMarker::new() {
+            self.render_toast(mtm);
+        }
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(3800));
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow()
+                        && ctrl.ivars().toast_gen.get() == next_gen
+                    {
+                        *ctrl.ivars().toast.borrow_mut() = None;
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            ctrl.render_toast(mtm);
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn render_toast(&self, mtm: MainThreadMarker) {
+        let host = &self.ivars().toast_host;
+        clear_subviews(host);
+        let state = self.ivars().toast.borrow().clone();
+        if let Some(t) = state {
+            let _ = t.generation;
+            let (pane_w, _, _, _) = self.content_metrics();
+            let pill = make_floating_toast(&t.text, t.tone, pane_w, 4.0, mtm);
+            host.addSubview(&pill);
+            host.setHidden(false);
+        } else {
+            host.setHidden(true);
+        }
+    }
+
+    pub fn refresh_all_async(&self, interactive: bool) {
+        if self.ivars().is_refreshing.get() {
+            return;
+        }
+        self.ivars().is_refreshing.set(true);
+        self.rescan_local_state();
+        self.rebuild_ui();
+
+        let (ver, build, _) = current_bundle_info();
+        std::thread::spawn(move || {
+            let snap = fetch_all_updates_concurrent(ver, build);
+            // Zero-fork native local scan on background thread (0ms main-thread disk I/O)
+            let scanned_local = scan_local_apps(&snap.catalog);
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        *ctrl.ivars().catalog.borrow_mut() = snap.catalog;
+                        *ctrl.ivars().remote_apps.borrow_mut() = snap.remote_apps;
+                        *ctrl.ivars().local_apps.borrow_mut() = scanned_local;
+                        ctrl.ivars().synced_registry.set(snap.synced_registry);
+                        ctrl.ivars().synced_website.set(snap.synced_website);
+                        ctrl.ivars()
+                            .verified_manifests
+                            .set(snap.verified_manifests);
+                        match snap.self_update {
+                            SelfUpdateCheckResult::UpdateAvailable(m) => {
+                                *ctrl.ivars().self_update.borrow_mut() = Some(m);
+                            }
+                            _ => {
+                                *ctrl.ivars().self_update.borrow_mut() = None;
+                            }
+                        }
+                        ctrl.ivars().is_refreshing.set(false);
+                        clear_app_icon_cache();
+                        ctrl.rebuild_ui();
+
+                        if interactive {
+                            let lang = ctrl.ivars().lang.get();
+                            let (installed, updatable, _) = ctrl.count_summary();
+                            let has_self = ctrl.ivars().self_update.borrow().is_some();
+                            let total_updates = updatable + usize::from(has_self);
+                            if total_updates > 0 {
+                                ctrl.show_toast(
+                                    &match lang {
+                                        Lang::Zh => {
+                                            format!("检查完成：发现 {total_updates} 项软件可更新")
+                                        }
+                                        Lang::En => format!(
+                                            "Check complete: {total_updates} update(s) available"
+                                        ),
+                                    },
+                                    ToastTone::Info,
+                                );
+                            } else if snap.synced_website || snap.verified_manifests > 0 {
+                                ctrl.show_toast(
+                                    &match lang {
+                                        Lang::Zh => format!(
+                                            "检查完成：已安装的 {installed} 款工具均为最新版本"
+                                        ),
+                                        Lang::En => format!(
+                                            "All {installed} installed tool(s) are up to date"
+                                        ),
+                                    },
+                                    ToastTone::Success,
+                                );
+                            } else {
+                                ctrl.show_toast(
+                                    lang.pick(
+                                        "网络不可达，暂时显示本地缓存状态",
+                                        "Network unreachable; showing local status",
+                                    ),
+                                    ToastTone::Warning,
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn rescan_local_state(&self) {
+        let specs = self.ivars().catalog.borrow().clone();
+        let local = scan_local_apps(&specs);
+        *self.ivars().local_apps.borrow_mut() = local;
+    }
+
+    pub(super) fn app_by_tag(&self, tag: isize) -> Option<ManagedAppSpec> {
+        let idx = usize::try_from(tag).ok()?;
+        self.ivars().catalog.borrow().get(idx).cloned()
+    }
+
+    pub(super) fn find_spec_by_id(&self, id: &str) -> Option<ManagedAppSpec> {
+        self.ivars()
+            .catalog
+            .borrow()
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+    }
+
+    pub(super) fn count_summary(&self) -> (usize, usize, usize) {
+        let specs = self.ivars().catalog.borrow();
+        let local = self.ivars().local_apps.borrow();
+        let remote = self.ivars().remote_apps.borrow();
+        let mut installed = 0usize;
+        let mut updatable = 0usize;
+        let mut missing = 0usize;
+        for spec in specs.iter() {
+            match evaluate_app_status(
+                local.get(&spec.id),
+                remote.get(&spec.id),
+                &spec.fallback_version,
+            ) {
+                AppStatus::NotInstalled => missing += 1,
+                AppStatus::UpToDate => installed += 1,
+                AppStatus::UpdateAvailable { .. } => {
+                    installed += 1;
+                    updatable += 1;
+                }
+            }
+        }
+        (installed, updatable, missing)
+    }
+
+    pub(super) fn enqueue_all_updatable(&self) {
+        let ids: Vec<String> = {
+            let specs = self.ivars().catalog.borrow();
+            let local = self.ivars().local_apps.borrow();
+            let remote = self.ivars().remote_apps.borrow();
+            specs
+                .iter()
+                .filter(|spec| {
+                    spec.supports_verified_direct_install()
+                        && matches!(
+                            evaluate_app_status(
+                                local.get(&spec.id),
+                                remote.get(&spec.id),
+                                &spec.fallback_version
+                            ),
+                            AppStatus::UpdateAvailable { .. }
+                        )
+                })
+                .map(|s| s.id.clone())
+                .collect()
+        };
+        self.enqueue_batch(ids);
+    }
+
+    pub(super) fn enqueue_all_missing(&self) {
+        let ids: Vec<String> = {
+            let specs = self.ivars().catalog.borrow();
+            let local = self.ivars().local_apps.borrow();
+            specs
+                .iter()
+                .filter(|spec| {
+                    spec.supports_verified_direct_install() && !local.contains_key(&spec.id)
+                })
+                .map(|s| s.id.clone())
+                .collect()
+        };
+        self.enqueue_batch(ids);
+    }
+
+    pub(super) fn enqueue_batch(&self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        {
+            let mut q = self.ivars().queued_installs.borrow_mut();
+            let active = self.ivars().active_tasks.borrow();
+            for id in ids {
+                if !active.contains_key(&id) && !q.contains(&id) {
+                    q.push_back(id);
+                }
+            }
+        }
+        self.pump_install_queue();
+    }
+
+    pub(super) fn pump_install_queue(&self) {
+        if !self.ivars().active_tasks.borrow().is_empty() {
+            return;
+        }
+        let next_id = self.ivars().queued_installs.borrow_mut().pop_front();
+        if let Some(id) = next_id
+            && let Some(spec) = self.find_spec_by_id(&id)
+        {
+            self.start_install_or_upgrade(spec);
+        }
+    }
+
+    pub(super) fn start_install_or_upgrade(&self, spec: ManagedAppSpec) {
+        if self.ivars().active_tasks.borrow().contains_key(&spec.id) {
+            return;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let preverified = self
+            .ivars()
+            .remote_apps
+            .borrow()
+            .get(&spec.id)
+            .and_then(|r| r.verified_manifest.clone());
+
+        self.ivars().active_tasks.borrow_mut().insert(
+            spec.id.clone(),
+            ActiveTaskState {
+                stage: InstallStage::FetchingManifest,
+                cancelled: Arc::clone(&cancelled),
+            },
+        );
+        ACTIVE_TASK_COUNT.fetch_add(1, Ordering::SeqCst);
+        self.rebuild_ui();
+
+        let app_id = spec.id.clone();
+        std::thread::spawn(move || {
+            install_or_upgrade_app(spec, preverified, cancelled, move |stage| {
+                let id_for_ui = app_id.clone();
+                DispatchQueue::main().exec_async(move || {
+                    ACTIVE_CONTROLLER.with(|cell| {
+                        if let Some(ref ctrl) = *cell.borrow() {
+                            ctrl.handle_install_stage(&id_for_ui, stage);
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    pub(super) fn handle_install_stage(&self, app_id: &str, stage: InstallStage) {
+        let lang = self.ivars().lang.get();
+        match stage {
+            InstallStage::Downloading {
+                received,
+                total,
+                speed,
+            } => {
+                if let Some(task) = self.ivars().active_tasks.borrow_mut().get_mut(app_id) {
+                    task.stage = InstallStage::Downloading {
+                        received,
+                        total,
+                        speed,
+                    };
+                }
+                if let Some(refs) = self.ivars().live_progress_views.borrow().get(app_id) {
+                    refs.bar.setIndeterminate(total == 0);
+                    if total > 0 {
+                        let pct = ((received as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                        refs.bar.setDoubleValue(pct);
+                    }
+                    let txt = match lang {
+                        Lang::Zh => format!(
+                            "正在下载 {} / {} · {}",
+                            format_file_size(received),
+                            format_file_size(total.max(received)),
+                            format_speed(speed)
+                        ),
+                        Lang::En => format!(
+                            "Downloading {} / {} · {}",
+                            format_file_size(received),
+                            format_file_size(total.max(received)),
+                            format_speed(speed)
+                        ),
+                    };
+                    refs.label.setStringValue(&NSString::from_str(&txt));
+                }
+            }
+            InstallStage::FetchingManifest
+            | InstallStage::Verifying
+            | InstallStage::Extracting
+            | InstallStage::Installing
+            | InstallStage::PostSetup => {
+                if let Some(task) = self.ivars().active_tasks.borrow_mut().get_mut(app_id) {
+                    task.stage = stage.clone();
+                }
+                if let Some(refs) = self.ivars().live_progress_views.borrow().get(app_id) {
+                    refs.bar.setIndeterminate(true);
+                    unsafe { refs.bar.startAnimation(None) };
+                    let txt = stage_label(&stage, lang);
+                    refs.label.setStringValue(&NSString::from_str(&txt));
+                }
+            }
+            InstallStage::Completed { version } => {
+                self.ivars().active_tasks.borrow_mut().remove(app_id);
+                ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
+                let name = self
+                    .find_spec_by_id(app_id)
+                    .map(|s| s.name)
+                    .unwrap_or_else(|| app_id.to_string());
+                let msg = match lang {
+                    Lang::Zh => format!("{name} v{version} 已通过 Ed25519 校验并安装就绪"),
+                    Lang::En => format!("{name} v{version} verified via Ed25519 and installed"),
+                };
+                self.rescan_local_state();
+                self.rebuild_ui();
+                self.show_toast(&msg, ToastTone::Success);
+                self.pump_install_queue();
+                self.terminate_if_window_closed_and_idle();
+            }
+            InstallStage::Cancelled => {
+                self.ivars().active_tasks.borrow_mut().remove(app_id);
+                ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
+                self.rebuild_ui();
+                self.show_toast(
+                    lang.pick("已取消安装任务", "Installation cancelled"),
+                    ToastTone::Info,
+                );
+                self.pump_install_queue();
+                self.terminate_if_window_closed_and_idle();
+            }
+            InstallStage::Failed(err) => {
+                self.ivars().active_tasks.borrow_mut().remove(app_id);
+                ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
+                self.rebuild_ui();
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let name = self
+                        .find_spec_by_id(app_id)
+                        .map(|s| s.name)
+                        .unwrap_or_else(|| app_id.to_string());
+                    show_alert(
+                        &match lang {
+                            Lang::Zh => format!("安装 {name} 失败"),
+                            Lang::En => format!("Failed to Install {name}"),
+                        },
+                        &err,
+                        NSAlertStyle::Warning,
+                        lang.pick("好", "OK"),
+                        mtm,
+                    );
+                }
+                self.pump_install_queue();
+                self.terminate_if_window_closed_and_idle();
+            }
+        }
+    }
+
+    pub(super) fn terminate_if_window_closed_and_idle(&self) {
+        if !has_active_tasks()
+            && !self.ivars().window.isVisible()
+            && let Some(mtm) = MainThreadMarker::new()
+        {
+            NSApplication::sharedApplication(mtm).terminate(None);
+        }
+    }
+
+    pub(super) fn check_misthub_self_update_interactive(&self) {
+        if self.ivars().is_checking_self_update.get() || self.ivars().is_applying_self_update.get()
+        {
+            return;
+        }
+        self.ivars().is_checking_self_update.set(true);
+        self.rebuild_ui();
+
+        let (cur_ver, cur_build, _) = current_bundle_info();
+        std::thread::spawn(move || {
+            let res = check_misthub_self_update_blocking(&cur_ver, cur_build);
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        ctrl.ivars().is_checking_self_update.set(false);
+                        let lang = ctrl.ivars().lang.get();
+                        let Some(mtm) = MainThreadMarker::new() else {
+                            return;
+                        };
+                        match res {
+                            SelfUpdateCheckResult::UpdateAvailable(manifest) => {
+                                *ctrl.ivars().self_update.borrow_mut() = Some(manifest.clone());
+                                ctrl.rebuild_ui();
+                                let apply = confirm_alert(
+                                    &format!(
+                                        "MistHub v{} {}",
+                                        manifest.version,
+                                        lang.pick("已发布", "is Available")
+                                    ),
+                                    &format!(
+                                        "{}\n\n{}",
+                                        lang.pick(
+                                            "MistHub 将自动下载并校验 Ed25519 签名，完成 APFS 原子替换后自动重启。",
+                                            "MistHub will download, verify Ed25519 & SHA-256, atomically replace itself, and relaunch."
+                                        ),
+                                        manifest.notes
+                                    ),
+                                    lang.pick("立即更新并重启", "Update & Relaunch"),
+                                    lang.pick("稍后", "Later"),
+                                    NSAlertStyle::Informational,
+                                    mtm,
+                                );
+                                if apply {
+                                    ctrl.apply_misthub_self_update(manifest);
+                                }
+                            }
+                            SelfUpdateCheckResult::UpToDate => {
+                                *ctrl.ivars().self_update.borrow_mut() = None;
+                                ctrl.rebuild_ui();
+                                ctrl.show_toast(
+                                    &match lang {
+                                        Lang::Zh => format!("MistHub v{cur_ver} 已是最新版本"),
+                                        Lang::En => format!("MistHub v{cur_ver} is up to date"),
+                                    },
+                                    ToastTone::Success,
+                                );
+                            }
+                            SelfUpdateCheckResult::NotConfiguredYet => {
+                                ctrl.rebuild_ui();
+                                let open_rel = !confirm_alert(
+                                    lang.pick("MistHub 本地预览版", "MistHub Local Preview"),
+                                    &match lang {
+                                        Lang::Zh => format!(
+                                            "当前为 MistHub v{cur_ver} (build {cur_build}) 首个本地构建版，尚未绑定线上 Ed25519 发布公钥。\n\n使用 `misthub-sign keygen` 生成签名密钥并发布至 MistRipple/misthub-releases 后，此处即可一键校验并热更新 MistHub 自身。"
+                                        ),
+                                        Lang::En => format!(
+                                            "Running MistHub v{cur_ver} (build {cur_build}) local preview before first signed public release.\n\nOnce a release key is generated with `misthub-sign keygen` and published to MistRipple/misthub-releases, MistHub will self-update atomically here."
+                                        ),
+                                    },
+                                    lang.pick("好", "OK"),
+                                    lang.pick("打开 MistRipple 主页", "Open MistRipple"),
+                                    NSAlertStyle::Informational,
+                                    mtm,
+                                );
+                                if open_rel {
+                                    let _ = open_external_url(GITHUB_ORG_URL);
+                                }
+                            }
+                            SelfUpdateCheckResult::Failed(e) => {
+                                ctrl.rebuild_ui();
+                                let open_rel = !confirm_alert(
+                                    lang.pick(
+                                        "检查 MistHub 更新失败",
+                                        "MistHub Update Check Failed",
+                                    ),
+                                    &e,
+                                    lang.pick("好", "OK"),
+                                    lang.pick("前往 Releases", "Open Releases"),
+                                    NSAlertStyle::Warning,
+                                    mtm,
+                                );
+                                if open_rel {
+                                    let _ = open_external_url(MISTHUB_RELEASES_PAGE_URL);
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn apply_misthub_self_update(&self, manifest: UpdateManifest) {
+        if self.ivars().is_applying_self_update.get() {
+            return;
+        }
+        let lang = self.ivars().lang.get();
+        let (_, _, bundle_path) = current_bundle_info();
+        self.ivars().is_applying_self_update.set(true);
+        ACTIVE_TASK_COUNT.fetch_add(1, Ordering::SeqCst);
+        self.rebuild_ui();
+        self.show_toast(
+            lang.pick(
+                "正在下载并校验 MistHub 更新包，完成后将自动重启…",
+                "Downloading & verifying MistHub update; will relaunch automatically…",
+            ),
+            ToastTone::Info,
+        );
+
+        std::thread::spawn(move || {
+            let res = stage_and_spawn_misthub_self_update(&manifest, &bundle_path);
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        ctrl.ivars().is_applying_self_update.set(false);
+                        ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
+                        let lang = ctrl.ivars().lang.get();
+                        match res {
+                            Ok(()) => {
+                                if let Some(mtm) = MainThreadMarker::new() {
+                                    NSApplication::sharedApplication(mtm).terminate(None);
+                                }
+                            }
+                            Err(e) => {
+                                ctrl.rebuild_ui();
+                                if let Some(mtm) = MainThreadMarker::new() {
+                                    show_alert(
+                                        lang.pick(
+                                            "MistHub 自更新失败",
+                                            "MistHub Self-Update Failed",
+                                        ),
+                                        &e,
+                                        NSAlertStyle::Warning,
+                                        lang.pick("好", "OK"),
+                                        mtm,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Authentic Apple Mac App Store Rendering
+    // -----------------------------------------------------------------------
+
+
+    pub(super) fn trigger_audited_script(&self, encoded: isize) {
+        let app_tag = encoded >> 16;
+        let script_idx = (encoded & 0xFFFF) as usize;
+        let Some(spec) = self.app_by_tag(app_tag) else {
+            return;
+        };
+        let Some(script) = spec.audited_scripts.get(script_idx).cloned() else {
+            return;
+        };
+        let lang = self.ivars().lang.get();
+        let Some(local) = self.ivars().local_apps.borrow().get(&spec.id).cloned() else {
+            self.show_toast(
+                lang.pick(
+                    "请先安装该应用，再运行其辅助脚本",
+                    "Install the app first before running its helper script",
+                ),
+                ToastTone::Warning,
+            );
+            return;
+        };
+        if !self.mark_quick_action_busy(&spec.id) {
+            return;
+        }
+        self.show_toast(
+            lang.pick(
+                "正在拉取并校验已审核脚本的 SHA-256…",
+                "Fetching & verifying SHA-256 of audited script…",
+            ),
+            ToastTone::Info,
+        );
+
+        let app_id = spec.id.clone();
+        let app_name = spec.name.clone();
+        let app_path = local.path;
+        std::thread::spawn(move || {
+            let verified = fetch_and_verify_audited_script(&script);
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        ctrl.clear_quick_action_busy(&app_id);
+                        ctrl.rebuild_ui();
+                        let lang = ctrl.ivars().lang.get();
+                        let Some(mtm) = MainThreadMarker::new() else {
+                            return;
+                        };
+                        match verified {
+                            Ok(source) => {
+                                let preview = if source.chars().count() > 900 {
+                                    let cut: String = source.chars().take(900).collect();
+                                    format!("{cut}\n…（内容过长，可点击「复制完整脚本」查看全文）")
+                                } else {
+                                    source.clone()
+                                };
+                                let sha_short = &script.sha256[..16.min(script.sha256.len())];
+                                let body = match lang {
+                                    Lang::Zh => format!(
+                                        "⚠️ 安全风险提示：即将执行开发者提交并经 MistHub 特别审核的辅助脚本。\n脚本在你的用户权限下运行，请在确认前仔细核对下方完整源码。\n\n用途：{}\n文件：{}\nSHA-256：{sha_short}…（已通过完整性校验）\n\n----- 脚本源码预览 -----\n{preview}",
+                                        script.description(lang),
+                                        script.script_path,
+                                    ),
+                                    Lang::En => format!(
+                                        "⚠️ Security Warning: You are about to run an audited helper script submitted by the developer and reviewed by MistHub.\nIt runs with your user permissions — inspect the full source below before continuing.\n\nPurpose: {}\nFile: {}\nSHA-256: {sha_short}… (verified)\n\n----- Script Source -----\n{preview}",
+                                        script.description(lang),
+                                        script.script_path,
+                                    ),
+                                };
+                                match three_way_alert(
+                                    &match lang {
+                                        Lang::Zh => format!(
+                                            "确认执行「{app_name}」辅助脚本：{}？",
+                                            script.title(lang)
+                                        ),
+                                        Lang::En => format!(
+                                            "Run Helper Script for {app_name}: {}?",
+                                            script.title(lang)
+                                        ),
+                                    },
+                                    &body,
+                                    lang.pick("确认执行脚本", "Run Script"),
+                                    lang.pick("复制完整脚本", "Copy Full Script"),
+                                    lang.pick("取消", "Cancel"),
+                                    NSAlertStyle::Critical,
+                                    mtm,
+                                ) {
+                                    ThreeWayChoice::First => {
+                                        if !ctrl.mark_quick_action_busy(&app_id) {
+                                            return;
+                                        }
+                                        let run_id = app_id.clone();
+                                        let run_title = script.title(lang).to_string();
+                                        std::thread::spawn(move || {
+                                            let exec_res = execute_audited_script(
+                                                &source, &app_path, &run_id,
+                                            );
+                                            DispatchQueue::main().exec_async(move || {
+                                                ACTIVE_CONTROLLER.with(|cell| {
+                                                    if let Some(ref c) = *cell.borrow() {
+                                                        c.clear_quick_action_busy(&run_id);
+                                                        c.rescan_local_state();
+                                                        c.rebuild_ui();
+                                                        let l = c.ivars().lang.get();
+                                                        match exec_res {
+                                                            Ok(msg) => {
+                                                                if msg.contains('\n')
+                                                                    || msg.chars().count() > 64
+                                                                {
+                                                                    if let Some(m) =
+                                                                        MainThreadMarker::new()
+                                                                    {
+                                                                        let copied = confirm_alert(
+                                                                            &format!(
+                                                                                "{}：{run_title}",
+                                                                                l.pick(
+                                                                                    "脚本执行完成",
+                                                                                    "Script Completed"
+                                                                                )
+                                                                            ),
+                                                                            &msg,
+                                                                            l.pick(
+                                                                                "复制输出",
+                                                                                "Copy Output",
+                                                                            ),
+                                                                            l.pick("好", "OK"),
+                                                                            NSAlertStyle::Informational,
+                                                                            m,
+                                                                        );
+                                                                        if copied {
+                                                                            let _ =
+                                                                                copy_text_to_pasteboard(
+                                                                                    &msg,
+                                                                                );
+                                                                            c.show_toast(
+                                                                                l.pick(
+                                                                                    "已复制脚本输出",
+                                                                                    "Copied script output",
+                                                                                ),
+                                                                                ToastTone::Info,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    c.show_toast(
+                                                                        &format!(
+                                                                            "✓ {run_title}：{msg}"
+                                                                        ),
+                                                                        ToastTone::Success,
+                                                                    );
+                                                                }
+                                                            }
+                                                            Err(err) => {
+                                                                if let Some(m) =
+                                                                    MainThreadMarker::new()
+                                                                {
+                                                                    show_alert(
+                                                                        l.pick(
+                                                                            "脚本执行失败",
+                                                                            "Script Failed",
+                                                                        ),
+                                                                        &err,
+                                                                        NSAlertStyle::Warning,
+                                                                        l.pick("好", "OK"),
+                                                                        m,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    }
+                                    ThreeWayChoice::Second => {
+                                        let _ = copy_text_to_pasteboard(&source);
+                                        ctrl.show_toast(
+                                            lang.pick(
+                                                "已复制完整脚本源码到剪贴板，可自行审阅",
+                                                "Copied full script source to clipboard",
+                                            ),
+                                            ToastTone::Info,
+                                        );
+                                    }
+                                    ThreeWayChoice::Cancel => {}
+                                }
+                            }
+                            Err(err) => {
+                                show_alert(
+                                    lang.pick("脚本校验失败（已拦截）", "Script Blocked"),
+                                    &err,
+                                    NSAlertStyle::Warning,
+                                    lang.pick("好", "OK"),
+                                    mtm,
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+}

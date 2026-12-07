@@ -194,7 +194,11 @@ fn http_request_blocking(
                 };
                 Ok((status, bytes))
             };
-            if let Some(sender) = tx_mutex.lock().unwrap().take() {
+            if let Some(sender) = tx_mutex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 let _ = sender.send(result);
             }
         },

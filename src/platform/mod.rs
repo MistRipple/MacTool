@@ -3,13 +3,19 @@ pub mod github_auth;
 pub mod installer;
 
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSRunningApplication, NSWorkspace};
-use objc2_foundation::{NSBundle, NSFileManager, NSString, NSURL, NSUserDefaults};
-use serde_json::Value;
+use objc2_foundation::{
+    NSBundle, NSData, NSDictionary, NSFileManager, NSNumber, NSPropertyListMutabilityOptions,
+    NSPropertyListSerialization, NSString, NSURL, NSUserDefaults,
+};
 
 use misthub::core::Lang;
 use misthub::core::catalog::{LocalAppInfo, ManagedAppSpec};
@@ -52,37 +58,55 @@ fn read_ns_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
     val.downcast::<NSString>().ok().map(|s| s.to_string())
 }
 
-/// Freshly reads `Contents/Info.plist` via `plutil` so upgrades made while MistHub is open
-/// are never obscured by `NSBundle`'s in-process cache.
+/// Reads any XML or binary `.plist` directly in-process via `NSPropertyListSerialization`
+/// (zero subprocess forks and zero `NSBundle` stale caching).
+fn read_plist_dict(plist_path: &Path) -> Result<Retained<NSDictionary>, String> {
+    let bytes = fs::read(plist_path).map_err(|e| format!("无法读取 Info.plist：{e}"))?;
+    let data = NSData::with_bytes(&bytes);
+    let obj = unsafe {
+        NSPropertyListSerialization::propertyListWithData_options_format_error(
+            &data,
+            NSPropertyListMutabilityOptions::Immutable,
+            std::ptr::null_mut(),
+        )
+    }
+    .map_err(|e| format!("Info.plist 解析失败：{}", e.localizedDescription()))?;
+    obj.downcast::<NSDictionary>()
+        .map_err(|_| "Info.plist 根节点不是字典结构。".to_string())
+}
+
+fn plist_string(dict: &NSDictionary, key: &str) -> Option<String> {
+    let ns_key = NSString::from_str(key);
+    let key_obj: &AnyObject = &ns_key;
+    let val = dict.objectForKey(key_obj)?;
+    if let Ok(s) = val.clone().downcast::<NSString>() {
+        return Some(s.to_string());
+    }
+    if let Ok(n) = val.downcast::<NSNumber>() {
+        return Some(n.stringValue().to_string());
+    }
+    None
+}
+
+fn plist_subdict(dict: &NSDictionary, key: &str) -> Option<Retained<NSDictionary>> {
+    let ns_key = NSString::from_str(key);
+    let key_obj: &AnyObject = &ns_key;
+    let val = dict.objectForKey(key_obj)?;
+    val.downcast::<NSDictionary>().ok()
+}
+
+/// Freshly reads `Contents/Info.plist` natively in-process (zero forks, zero `NSBundle` cache).
 pub fn read_app_plist_info(app_path: &Path) -> Option<(String, String, u32)> {
     let plist_path = app_path.join("Contents/Info.plist");
     if !plist_path.is_file() {
         return None;
     }
-    let out = Command::new("/usr/bin/plutil")
-        .args(["-convert", "json", "-o", "-"])
-        .arg(&plist_path)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let bundle_id = val.get("CFBundleIdentifier")?.as_str()?.to_string();
-    let short_ver = val
-        .get("CFBundleShortVersionString")
-        .and_then(Value::as_str)
-        .unwrap_or("0.0.0")
-        .to_string();
-    let build = val
-        .get("CFBundleVersion")
-        .and_then(Value::as_str)
+    let dict = read_plist_dict(&plist_path).ok()?;
+    let bundle_id = plist_string(&dict, "CFBundleIdentifier")?;
+    let short_ver = plist_string(&dict, "CFBundleShortVersionString")
+        .unwrap_or_else(|| "0.0.0".to_string());
+    let build = plist_string(&dict, "CFBundleVersion")
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .or_else(|| {
-            val.get("CFBundleVersion")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-        })
         .unwrap_or(1);
     Some((bundle_id, short_ver, build))
 }
@@ -98,8 +122,8 @@ pub struct InspectedAppBundle {
     pub finder_sync_ext_id: Option<String>,
 }
 
-/// Inspects a user-selected local `.app` bundle via `plutil` so developers can auto-fill
-/// the exact `CFBundleIdentifier` and display name when submitting an app to MistHub.
+/// Inspects a user-selected local `.app` bundle natively via `NSPropertyListSerialization`
+/// so developers can auto-fill exact `CFBundleIdentifier` and display name when submitting.
 pub fn inspect_app_bundle_for_submission(app_path: &Path) -> Result<InspectedAppBundle, String> {
     let ext = app_path
         .extension()
@@ -113,24 +137,12 @@ pub fn inspect_app_bundle_for_submission(app_path: &Path) -> Result<InspectedApp
         return Err("所选 .app 缺少 Contents/Info.plist，无法读取 Bundle ID。".to_string());
     }
 
-    let out = Command::new("/usr/bin/plutil")
-        .args(["-convert", "json", "-o", "-"])
-        .arg(&plist_path)
-        .output()
-        .map_err(|e| format!("无法执行 plutil：{e}"))?;
-    if !out.status.success() {
-        return Err("无法解析该应用的 Contents/Info.plist。".to_string());
-    }
-    let val: Value =
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("Info.plist JSON 解析失败：{e}"))?;
+    let dict = read_plist_dict(&plist_path)?;
 
-    let bundle_id = val
-        .get("CFBundleIdentifier")
-        .and_then(Value::as_str)
-        .map(str::trim)
+    let bundle_id = plist_string(&dict, "CFBundleIdentifier")
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Contents/Info.plist 中未找到 CFBundleIdentifier。".to_string())?
-        .to_string();
+        .ok_or_else(|| "Contents/Info.plist 中未找到 CFBundleIdentifier。".to_string())?;
 
     let bundle_name = app_path
         .file_name()
@@ -143,33 +155,24 @@ pub fn inspect_app_bundle_for_submission(app_path: &Path) -> Result<InspectedApp
         .unwrap_or("App")
         .to_string();
 
-    let display_name = val
-        .get("CFBundleDisplayName")
-        .and_then(Value::as_str)
-        .or_else(|| val.get("CFBundleName").and_then(Value::as_str))
-        .map(str::trim)
+    let display_name = plist_string(&dict, "CFBundleDisplayName")
+        .or_else(|| plist_string(&dict, "CFBundleName"))
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
         .unwrap_or(stem);
 
-    let version = val
-        .get("CFBundleShortVersionString")
-        .and_then(Value::as_str)
-        .map(str::trim)
+    let version = plist_string(&dict, "CFBundleShortVersionString")
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or("0.1.0")
-        .to_string();
+        .unwrap_or_else(|| "0.1.0".to_string());
 
-    let min_macos = val
-        .get("LSMinimumSystemVersion")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let min_macos = plist_string(&dict, "LSMinimumSystemVersion")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let is_signed = verify_codesign_integrity(app_path);
 
-    // Optional check: detect embedded Finder Sync extension in Contents/PlugIns/*.appex
+    // Optional check: detect embedded Finder Sync extension in Contents/PlugIns/*.appex (zero forks)
     let mut finder_sync_ext_id = None;
     let plugins_dir = app_path.join("Contents/PlugIns");
     if let Ok(entries) = fs::read_dir(&plugins_dir) {
@@ -177,28 +180,16 @@ pub fn inspect_app_bundle_for_submission(app_path: &Path) -> Result<InspectedApp
             let p = entry.path();
             if p.extension().and_then(|s| s.to_str()) == Some("appex") {
                 let ext_plist = p.join("Contents/Info.plist");
-                if let Ok(ext_out) = Command::new("/usr/bin/plutil")
-                    .args(["-convert", "json", "-o", "-"])
-                    .arg(&ext_plist)
-                    .output()
-                    && ext_out.status.success()
-                    && let Ok(ext_val) = serde_json::from_slice::<Value>(&ext_out.stdout)
+                if let Ok(ext_dict) = read_plist_dict(&ext_plist)
+                    && let Some(ns_ext) = plist_subdict(&ext_dict, "NSExtension")
+                    && plist_string(&ns_ext, "NSExtensionPointIdentifier").as_deref()
+                        == Some("com.apple.FinderSync")
+                    && let Some(eid) = plist_string(&ext_dict, "CFBundleIdentifier")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
                 {
-                    let point = ext_val
-                        .get("NSExtension")
-                        .and_then(|n| n.get("NSExtensionPointIdentifier"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if point == "com.apple.FinderSync"
-                        && let Some(eid) = ext_val
-                            .get("CFBundleIdentifier")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    {
-                        finder_sync_ext_id = Some(eid.to_string());
-                        break;
-                    }
+                    finder_sync_ext_id = Some(eid);
+                    break;
                 }
             }
         }
@@ -329,13 +320,32 @@ impl AppHealthReport {
     }
 }
 
-/// Checks whether a `.app` bundle carries `com.apple.quarantine` (fast ~1ms xattr lookup).
+/// Checks whether a `.app` bundle carries `com.apple.quarantine` directly via Darwin `getxattr`
+/// (zero subprocess forks, ~0.01ms syscall).
 pub fn has_quarantine_flag(path: &Path) -> bool {
-    Command::new("/usr/bin/xattr")
-        .args(["-p", "com.apple.quarantine"])
-        .arg(path)
-        .output()
-        .is_ok_and(|o| o.status.success())
+    unsafe extern "C" {
+        fn getxattr(
+            path: *const std::ffi::c_char,
+            name: *const std::ffi::c_char,
+            value: *mut std::ffi::c_void,
+            size: usize,
+            position: u32,
+            options: std::ffi::c_int,
+        ) -> isize;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe {
+        getxattr(
+            c_path.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+        ) >= 0
+    }
 }
 
 /// Verifies strict Mach-O code signature integrity (`codesign --verify --deep --strict`).

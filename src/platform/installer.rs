@@ -119,7 +119,11 @@ pub fn fetch_url_bytes_blocking(url_str: &str, timeout_secs: f64) -> Result<Vec<
                     Ok(d.to_vec())
                 }
             };
-            if let Some(sender) = tx_mutex.lock().unwrap().take() {
+            if let Some(sender) = tx_mutex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 let _ = sender.send(result);
             }
         },
@@ -432,7 +436,11 @@ define_class!(
             error: Option<&NSError>,
         ) {
             session.finishTasksAndInvalidate();
-            let mut st = self.ivars().state.lock().unwrap();
+            let mut st = self
+                .ivars()
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let cancelled = st.cancelled.load(Ordering::SeqCst);
             let result = if cancelled || error.is_some_and(|e| e.code() == NSURL_ERROR_CANCELLED) {
                 Err("__CANCELLED__".to_string())
@@ -460,7 +468,11 @@ define_class!(
         ) {
             let mut allow = true;
             {
-                let mut st = self.ivars().state.lock().unwrap();
+                let mut st = self
+                    .ivars()
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if st.cancelled.load(Ordering::SeqCst) {
                     allow = false;
                 } else if let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() {
@@ -498,7 +510,11 @@ define_class!(
             data: &NSData,
         ) {
             let report = {
-                let mut st = self.ivars().state.lock().unwrap();
+                let mut st = self
+                    .ivars()
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if st.cancelled.load(Ordering::SeqCst) {
                     data_task.cancel();
                     return;
@@ -509,7 +525,9 @@ define_class!(
                     data_task.cancel();
                     return;
                 }
-                st.buffer.extend_from_slice(&data.to_vec());
+                // Zero-copy slice read directly from NSData into pre-allocated buffer
+                let chunk = unsafe { data.as_bytes_unchecked() };
+                st.buffer.extend_from_slice(chunk);
                 let received = st.buffer.len() as u64;
                 let total = st.expected_total;
                 let now = Instant::now();
