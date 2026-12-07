@@ -1,0 +1,1590 @@
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSAlertStyle, NSApplication, NSBackingStoreType, NSBorderType, NSButton, NSColor,
+    NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSImageScaling,
+    NSImageView, NSPopUpButton, NSScreen, NSScrollView, NSScrollerStyle, NSSearchField, NSSwitch,
+    NSTextAlignment, NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+
+use meno::core::config::{
+    EntrySource, FileTypeEntry, MenoConfig, MenuLayout, NamingStyle, TemplateKind, WatchScope,
+    custom_templates_dir, load_config, save_config,
+};
+use meno::core::scanner::{
+    build_file_types_from_apps, friendly_app_name, merge_scanned_types, scan_installed_apps,
+};
+use meno::core::updater::{
+    ISSUES_PAGE_URL, InstallOrigin, current_release_arch, detect_install_origin,
+};
+
+use crate::ui::app_delegate::sync_menu_auto_update_checkmark;
+use crate::ui::custom_sheet::present_custom_type_sheet;
+use crate::ui::preview_card::LayoutPreviewCard;
+use crate::ui::updater_ui::{
+    current_bundle_info, load_auto_check_pref, save_auto_check_pref, start_update_check,
+};
+use crate::ui::widgets::{
+    BadgeTone, CardStyle, DotTone, MenoCardView, MenoFlippedView, MenoHoverRowView,
+    make_file_type_title_label, make_inset_separator, make_label, make_push_button,
+    make_sidebar_icon_badge, make_symbol_icon_button, make_transparent_hit_button, sf_symbol,
+    show_alert,
+};
+use crate::ui::{
+    ExtensionStatus, check_extension_status, copy_text_to_pasteboard,
+    deduplicate_extension_registrations, enable_finder_extension, icon_for_extension,
+    open_external_url, open_system_extensions_settings, post_config_changed_notification,
+};
+
+// Balanced macOS System Settings geometry with generous Tahoe 20pt corner-safe margins
+const WIN_W: f64 = 684.0;
+const WIN_H: f64 = 468.0;
+const SIDEBAR_W: f64 = 176.0;
+const DETAIL_X: f64 = SIDEBAR_W + 0.5;
+const DETAIL_W: f64 = WIN_W - DETAIL_X;
+const HEADER_H: f64 = 52.0;
+const PAD: f64 = 24.0;
+const CARD_W: f64 = DETAIL_W - PAD * 2.0;
+
+static RESCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static ACTIVE_SETTINGS_CTRL: RefCell<Option<Retained<MenoSettingsController>>> =
+        const { RefCell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    General = 0,
+    FileTypes = 1,
+    Updates = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeFilter {
+    All = 0,
+    Enabled = 1,
+    Custom = 2,
+}
+
+// ---------------------------------------------------------------------------
+// Authentic macOS System Settings Controller (684 × 468)
+// ---------------------------------------------------------------------------
+
+pub struct SettingsWindowIvars {
+    window: Retained<NSWindow>,
+    config: RefCell<MenoConfig>,
+    active_tab: Cell<ActiveTab>,
+    type_filter: Cell<TypeFilter>,
+    search_query: RefCell<String>,
+
+    // Sidebar elements
+    nav_bgs: [Retained<MenoCardView>; 3],
+    nav_labels: [Retained<NSTextField>; 3],
+    sidebar_badge: Retained<NSTextField>,
+    sidebar_dot: Retained<MenoCardView>,
+    sidebar_status_lbl: Retained<NSTextField>,
+
+    // Detail panes
+    pane_general: Retained<MenoFlippedView>,
+    pane_types: Retained<MenoFlippedView>,
+    pane_updates: Retained<MenoFlippedView>,
+
+    // General pane dynamic elements
+    warning_banner: Retained<MenoCardView>,
+    warning_title_lbl: Retained<NSTextField>,
+    general_body: Retained<MenoFlippedView>,
+    preview_submenu: LayoutPreviewCard,
+    preview_flat: LayoutPreviewCard,
+    naming_popup: Retained<NSPopUpButton>,
+    naming_example_lbl: Retained<NSTextField>,
+    scope_popup: Retained<NSPopUpButton>,
+    footer_dot: Retained<MenoCardView>,
+    footer_status_lbl: Retained<NSTextField>,
+
+    // File types pane dynamic elements
+    search_field: Retained<NSSearchField>,
+    filter_popup: Retained<NSPopUpButton>,
+    rescan_btn: Retained<NSButton>,
+    list_doc_view: Retained<MenoFlippedView>,
+    list_scroll: Retained<NSScrollView>,
+
+    // Updates pane dynamic elements
+    auto_update_switch: Retained<NSSwitch>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SettingsWindowIvars]
+    pub struct MenoSettingsController;
+
+    unsafe impl NSObjectProtocol for MenoSettingsController {}
+
+    impl MenoSettingsController {
+        #[unsafe(method(menoSelectTab:))]
+        fn act_select_tab(&self, sender: &NSButton) {
+            let tab = match sender.tag() {
+                1 => ActiveTab::FileTypes,
+                2 => ActiveTab::Updates,
+                _ => ActiveTab::General,
+            };
+            self.switch_tab(tab);
+        }
+
+        #[unsafe(method(menoSelectSubmenuLayout:))]
+        fn act_select_submenu_layout(&self, _sender: Option<&AnyObject>) {
+            self.ivars().config.borrow_mut().menu_layout = MenuLayout::Submenu;
+            self.persist_and_notify();
+            self.update_layout_cards();
+        }
+
+        #[unsafe(method(menoSelectFlatLayout:))]
+        fn act_select_flat_layout(&self, _sender: Option<&AnyObject>) {
+            self.ivars().config.borrow_mut().menu_layout = MenuLayout::Flat;
+            self.persist_and_notify();
+            self.update_layout_cards();
+        }
+
+        #[unsafe(method(menoNamingPopupChanged:))]
+        fn act_naming_popup_changed(&self, sender: &NSPopUpButton) {
+            let style = if sender.indexOfSelectedItem() == 1 {
+                NamingStyle::Windows
+            } else {
+                NamingStyle::MacOS
+            };
+            self.ivars().config.borrow_mut().naming_style = style;
+            self.persist_and_notify();
+            self.update_naming_preview();
+        }
+
+        #[unsafe(method(menoScopePopupChanged:))]
+        fn act_scope_popup_changed(&self, sender: &NSPopUpButton) {
+            let scope = if sender.indexOfSelectedItem() == 1 {
+                WatchScope::HomeOnly
+            } else {
+                WatchScope::AllLocal
+            };
+            self.ivars().config.borrow_mut().watch_scope = scope;
+            self.persist_and_notify();
+        }
+
+        #[unsafe(method(menoEnableOrRefreshExtension:))]
+        fn act_enable_or_refresh(&self, _sender: Option<&AnyObject>) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            deduplicate_extension_registrations();
+            if check_extension_status() == ExtensionStatus::Enabled {
+                self.refresh_extension_status();
+                return;
+            }
+            match enable_finder_extension() {
+                Ok(_) => {
+                    post_config_changed_notification();
+                    self.refresh_extension_status();
+                }
+                Err(err) => {
+                    show_alert(
+                        "无法自动启用访达扩展",
+                        &err,
+                        NSAlertStyle::Informational,
+                        mtm,
+                    );
+                    self.refresh_extension_status();
+                }
+            }
+        }
+
+        #[unsafe(method(menoOpenSystemSettings:))]
+        fn act_open_system_settings(&self, _sender: Option<&AnyObject>) {
+            open_system_extensions_settings();
+        }
+
+        #[unsafe(method(menoSearchChanged:))]
+        fn act_search_changed(&self, sender: &NSSearchField) {
+            let q = sender.stringValue().to_string().trim().to_ascii_lowercase();
+            *self.ivars().search_query.borrow_mut() = q;
+            self.rebuild_file_type_rows(true);
+        }
+
+        #[unsafe(method(menoFilterPopupChanged:))]
+        fn act_filter_popup_changed(&self, sender: &NSPopUpButton) {
+            let filter = match sender.indexOfSelectedItem() {
+                1 => TypeFilter::Enabled,
+                2 => TypeFilter::Custom,
+                _ => TypeFilter::All,
+            };
+            self.ivars().type_filter.set(filter);
+            self.rebuild_file_type_rows(true);
+        }
+
+        #[unsafe(method(menoRescanApps:))]
+        fn act_rescan_apps(&self, _sender: Option<&AnyObject>) {
+            self.rescan_installed_apps_async();
+        }
+
+        #[unsafe(method(menoAddCustomType:))]
+        fn act_add_custom_type(&self, _sender: Option<&AnyObject>) {
+            self.open_add_custom_sheet();
+        }
+
+        #[unsafe(method(menoToggleTypeSwitch:))]
+        fn act_toggle_type_switch(&self, sender: &NSSwitch) {
+            let idx = sender.tag() as usize;
+            let checked = sender.state() == NSControlStateValueOn;
+            {
+                let mut cfg = self.ivars().config.borrow_mut();
+                if let Some(entry) = cfg.file_types.get_mut(idx) {
+                    entry.enabled = checked;
+                }
+            }
+            self.persist_and_notify();
+            self.update_counts_and_previews();
+            if self.ivars().type_filter.get() == TypeFilter::Enabled {
+                self.rebuild_file_type_rows(false);
+            }
+        }
+
+        #[unsafe(method(menoMoveUp:))]
+        fn act_move_up(&self, sender: &NSButton) {
+            let idx = sender.tag() as usize;
+            let only_enabled = self.ivars().type_filter.get() == TypeFilter::Enabled;
+            let moved = self
+                .ivars()
+                .config
+                .borrow_mut()
+                .move_file_type(idx, true, only_enabled);
+            if moved {
+                self.persist_and_notify();
+                self.rebuild_file_type_rows(false);
+            }
+        }
+
+        #[unsafe(method(menoMoveDown:))]
+        fn act_move_down(&self, sender: &NSButton) {
+            let idx = sender.tag() as usize;
+            let only_enabled = self.ivars().type_filter.get() == TypeFilter::Enabled;
+            let moved = self
+                .ivars()
+                .config
+                .borrow_mut()
+                .move_file_type(idx, false, only_enabled);
+            if moved {
+                self.persist_and_notify();
+                self.rebuild_file_type_rows(false);
+            }
+        }
+
+        #[unsafe(method(menoDeleteCustom:))]
+        fn act_delete_custom(&self, sender: &NSButton) {
+            let idx = sender.tag() as usize;
+            let removed = {
+                let mut cfg = self.ivars().config.borrow_mut();
+                if idx < cfg.file_types.len() && cfg.file_types[idx].source == EntrySource::Custom {
+                    Some(cfg.file_types.remove(idx))
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = removed {
+                if let Some(ref filename) = entry.custom_template_filename {
+                    let _ = fs::remove_file(custom_templates_dir().join(filename));
+                }
+                self.persist_and_notify();
+                self.rebuild_file_type_rows(false);
+            }
+        }
+
+        #[unsafe(method(menoAboutCheckUpdates:))]
+        fn act_about_check_updates(&self, _sender: Option<&AnyObject>) {
+            start_update_check(true);
+        }
+
+        #[unsafe(method(menoAboutToggleAutoUpdate:))]
+        fn act_about_toggle_auto_update(&self, sender: &NSSwitch) {
+            let enabled = sender.state() == NSControlStateValueOn;
+            save_auto_check_pref(enabled);
+            sync_menu_auto_update_checkmark(enabled);
+        }
+
+        #[unsafe(method(menoAboutCopyVersion:))]
+        fn act_about_copy_version(&self, _sender: Option<&AnyObject>) {
+            let (ver, build, bundle_path) = current_bundle_info();
+            let arch = current_release_arch();
+            let origin_label = install_origin_label(&bundle_path);
+            let summary = format!("Meno v{ver} (Build {build}, {arch}, {origin_label})");
+            let _ = copy_text_to_pasteboard(&summary);
+            if let Some(mtm) = MainThreadMarker::new() {
+                show_alert("已复制版本信息", &summary, NSAlertStyle::Informational, mtm);
+            }
+        }
+
+        #[unsafe(method(menoAboutReportIssue:))]
+        fn act_about_report_issue(&self, _sender: Option<&AnyObject>) {
+            open_external_url(ISSUES_PAGE_URL);
+        }
+    }
+);
+
+impl MenoSettingsController {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let mut config = match load_config() {
+            Some(cfg) if !cfg.file_types.is_empty() => cfg,
+            Some(mut cfg) => {
+                let apps = scan_installed_apps();
+                cfg.file_types = build_file_types_from_apps(&apps);
+                let _ = save_config(&cfg);
+                cfg
+            }
+            None => {
+                let mut cfg = MenoConfig::default();
+                let apps = scan_installed_apps();
+                cfg.file_types = build_file_types_from_apps(&apps);
+                let _ = save_config(&cfg);
+                cfg
+            }
+        };
+
+        let mut normalized = false;
+        for entry in &mut config.file_types {
+            if let Some(ref raw) = entry.app_name {
+                let nice = friendly_app_name(raw, entry.app_bundle_id.as_deref());
+                if nice != *raw {
+                    entry.app_name = Some(nice);
+                    normalized = true;
+                }
+            }
+        }
+        if normalized {
+            let _ = save_config(&config);
+        }
+
+        let rect = if let Some(screen) = NSScreen::mainScreen(mtm) {
+            let vf = screen.visibleFrame();
+            CGRect::new(
+                CGPoint::new(
+                    vf.origin.x + (vf.size.width - WIN_W) * 0.5,
+                    vf.origin.y + (vf.size.height - WIN_H) * 0.56,
+                ),
+                CGSize::new(WIN_W, WIN_H),
+            )
+        } else {
+            CGRect::new(CGPoint::new(220.0, 180.0), CGSize::new(WIN_W, WIN_H))
+        };
+
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect,
+                NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::Miniaturizable
+                    | NSWindowStyleMask::FullSizeContentView,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        window.setTitle(&NSString::from_str("Meno"));
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+        unsafe { window.setReleasedWhenClosed(false) };
+
+        let root = MenoFlippedView::new(
+            CGRect::new(CGPoint::ZERO, CGSize::new(WIN_W, WIN_H)),
+            mtm,
+        );
+        window.setContentView(Some(&root));
+
+        // -------------------------------------------------------------------
+        // Left Authentic macOS System Settings Sidebar (176pt frosted glass)
+        // -------------------------------------------------------------------
+        let sidebar_vfx = NSVisualEffectView::initWithFrame(
+            NSVisualEffectView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W, WIN_H)),
+        );
+        sidebar_vfx.setMaterial(NSVisualEffectMaterial::Sidebar);
+        sidebar_vfx.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        sidebar_vfx.setState(NSVisualEffectState::FollowsWindowActiveState);
+        root.addSubview(&sidebar_vfx);
+
+        let sidebar = MenoFlippedView::new(
+            CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W, WIN_H)),
+            mtm,
+        );
+        sidebar_vfx.addSubview(&sidebar);
+
+        let nav_specs = [
+            (0isize, "gearshape.fill", BadgeTone::Blue, "通用", "菜单布局、命名与范围 (⌘1)"),
+            (1isize, "doc.badge.plus", BadgeTone::Teal, "文件类型", "管理支持的新建文件类型 (⌘2)"),
+            (2isize, "arrow.triangle.2.circlepath", BadgeTone::Green, "关于与更新", "版本信息与软件更新 (⌘3)"),
+        ];
+        let mut nav_bgs_vec = Vec::with_capacity(3);
+        let mut nav_labels_vec = Vec::with_capacity(3);
+        let mut nav_buttons_vec = Vec::with_capacity(3);
+
+        // Start cleanly at HEADER_H (52pt), aligned with right-pane content rhythm
+        for (i, &(tag, sym_name, tone, title, tooltip)) in nav_specs.iter().enumerate() {
+            let y = HEADER_H + 2.0 + (i as f64) * 36.0;
+            let row_w = SIDEBAR_W - 22.0;
+            let row_bg = MenoCardView::new(
+                CGRect::new(CGPoint::new(11.0, y), CGSize::new(row_w, 32.0)),
+                CardStyle::NavRow { selected: i == 0 },
+                false,
+                mtm,
+            );
+            sidebar.addSubview(&row_bg);
+
+            let badge = make_sidebar_icon_badge(
+                sym_name,
+                tone,
+                CGRect::new(CGPoint::new(8.0, 6.0), CGSize::new(20.0, 20.0)),
+                mtm,
+            );
+            row_bg.addSubview(&badge);
+
+            let lbl = make_label(title, 13.0, false, false, mtm);
+            lbl.setFrame(CGRect::new(
+                CGPoint::new(36.0, 7.0),
+                CGSize::new(row_w - 64.0, 18.0),
+            ));
+            row_bg.addSubview(&lbl);
+
+            let hit_btn = make_transparent_hit_button(
+                CGRect::new(CGPoint::ZERO, CGSize::new(row_w, 32.0)),
+                tag,
+                mtm,
+            );
+            hit_btn.setToolTip(Some(&NSString::from_str(tooltip)));
+            row_bg.addSubview(&hit_btn);
+
+            nav_bgs_vec.push(row_bg);
+            nav_labels_vec.push(lbl);
+            nav_buttons_vec.push(hit_btn);
+        }
+
+        let sidebar_badge = make_label("", 11.0, true, true, mtm);
+        sidebar_badge.setAlignment(NSTextAlignment::Right);
+        sidebar_badge.setFrame(CGRect::new(
+            CGPoint::new(SIDEBAR_W - 58.0, 8.5),
+            CGSize::new(26.0, 15.0),
+        ));
+        nav_bgs_vec[1].addSubview(&sidebar_badge);
+
+        // Quiet, unobtrusive status line at bottom-left (safe margin from Tahoe 20pt corner)
+        let status_row = MenoFlippedView::new(
+            CGRect::new(
+                CGPoint::new(14.0, WIN_H - 38.0),
+                CGSize::new(SIDEBAR_W - 28.0, 22.0),
+            ),
+            mtm,
+        );
+        sidebar.addSubview(&status_row);
+
+        let sidebar_dot = MenoCardView::new(
+            CGRect::new(CGPoint::new(4.0, 7.5), CGSize::new(7.0, 7.0)),
+            CardStyle::StatusDot(DotTone::Green),
+            false,
+            mtm,
+        );
+        status_row.addSubview(&sidebar_dot);
+
+        let sidebar_status_lbl = make_label("检测扩展…", 11.0, false, true, mtm);
+        sidebar_status_lbl.setFrame(CGRect::new(
+            CGPoint::new(16.0, 3.5),
+            CGSize::new(SIDEBAR_W - 46.0, 15.0),
+        ));
+        status_row.addSubview(&sidebar_status_lbl);
+
+        let sidebar_status_hit = make_transparent_hit_button(
+            CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W - 28.0, 22.0)),
+            0,
+            mtm,
+        );
+        sidebar_status_hit.setToolTip(Some(&NSString::from_str("点击刷新或一键启用访达扩展")));
+        status_row.addSubview(&sidebar_status_hit);
+
+        // Ultra-fine 0.5pt Retina vertical hairline separating sidebar and detail canvas
+        let v_sep = MenoCardView::new(
+            CGRect::new(CGPoint::new(SIDEBAR_W, 0.0), CGSize::new(0.5, WIN_H)),
+            CardStyle::Hairline,
+            false,
+            mtm,
+        );
+        root.addSubview(&v_sep);
+
+        // -------------------------------------------------------------------
+        // Right Pane 0: 通用 (General)
+        // -------------------------------------------------------------------
+        let pane_general = MenoFlippedView::new(
+            CGRect::new(CGPoint::new(DETAIL_X, 0.0), CGSize::new(DETAIL_W, WIN_H)),
+            mtm,
+        );
+        root.addSubview(&pane_general);
+
+        // Unified 52pt header baseline aligned with traffic lights
+        let gen_title = make_label("通用", 15.0, true, false, mtm);
+        gen_title.setFrame(CGRect::new(
+            CGPoint::new(PAD, 16.0),
+            CGSize::new(220.0, 20.0),
+        ));
+        pane_general.addSubview(&gen_title);
+
+        let warning_banner = MenoCardView::new(
+            CGRect::new(CGPoint::new(PAD, HEADER_H + 2.0), CGSize::new(CARD_W, 44.0)),
+            CardStyle::WarningBanner,
+            false,
+            mtm,
+        );
+        warning_banner.setHidden(true);
+        pane_general.addSubview(&warning_banner);
+
+        let warn_iv = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            CGRect::new(CGPoint::new(12.0, 13.0), CGSize::new(18.0, 18.0)),
+        );
+        warn_iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        if let Some(img) = sf_symbol("exclamationmark.triangle.fill", 14.5, true) {
+            warn_iv.setImage(Some(&img));
+            warn_iv.setContentTintColor(Some(&NSColor::systemOrangeColor()));
+        }
+        warning_banner.addSubview(&warn_iv);
+
+        let warning_title_lbl = make_label("访达扩展尚未启用，右键菜单暂不可用", 12.0, true, false, mtm);
+        warning_title_lbl.setFrame(CGRect::new(
+            CGPoint::new(36.0, 14.0),
+            CGSize::new(CARD_W - 134.0, 16.0),
+        ));
+        warning_banner.addSubview(&warning_title_lbl);
+
+        let enable_ext_btn = make_push_button(
+            "一键启用",
+            CGRect::new(CGPoint::new(CARD_W - 92.0, 8.0), CGSize::new(80.0, 28.0)),
+            mtm,
+        );
+        warning_banner.addSubview(&enable_ext_btn);
+
+        let general_body = MenoFlippedView::new(
+            CGRect::new(
+                CGPoint::new(0.0, HEADER_H + 4.0),
+                CGSize::new(DETAIL_W, WIN_H - HEADER_H - 16.0),
+            ),
+            mtm,
+        );
+        pane_general.addSubview(&general_body);
+
+        let sec1_lbl = make_label("右键菜单展示方式", 12.0, true, true, mtm);
+        sec1_lbl.setFrame(CGRect::new(
+            CGPoint::new(PAD + 2.0, 0.0),
+            CGSize::new(220.0, 16.0),
+        ));
+        general_body.addSubview(&sec1_lbl);
+
+        let preview_gap = 12.0;
+        let preview_w = (CARD_W - preview_gap) * 0.5;
+        let preview_h = 154.0;
+        let preview_submenu = LayoutPreviewCard::new(
+            CGRect::new(CGPoint::new(PAD, 21.0), CGSize::new(preview_w, preview_h)),
+            true,
+            mtm,
+        );
+        general_body.addSubview(&preview_submenu.card);
+
+        let preview_flat = LayoutPreviewCard::new(
+            CGRect::new(
+                CGPoint::new(PAD + preview_w + preview_gap, 21.0),
+                CGSize::new(preview_w, preview_h),
+            ),
+            false,
+            mtm,
+        );
+        general_body.addSubview(&preview_flat.card);
+
+        let sec2_lbl = make_label("文件命名与范围", 12.0, true, true, mtm);
+        sec2_lbl.setFrame(CGRect::new(
+            CGPoint::new(PAD + 2.0, 192.0),
+            CGSize::new(220.0, 16.0),
+        ));
+        general_body.addSubview(&sec2_lbl);
+
+        let prefs_card = MenoCardView::new(
+            CGRect::new(CGPoint::new(PAD, 213.0), CGSize::new(CARD_W, 112.0)),
+            CardStyle::GroupedCard,
+            false,
+            mtm,
+        );
+        general_body.addSubview(&prefs_card);
+
+        let naming_title = make_label("默认新建命名", 13.0, true, false, mtm);
+        naming_title.setFrame(CGRect::new(
+            CGPoint::new(14.0, 10.0),
+            CGSize::new(200.0, 18.0),
+        ));
+        prefs_card.addSubview(&naming_title);
+
+        let naming_example_lbl = make_label("", 11.0, false, true, mtm);
+        naming_example_lbl.setFrame(CGRect::new(
+            CGPoint::new(14.0, 30.0),
+            CGSize::new(252.0, 15.0),
+        ));
+        prefs_card.addSubview(&naming_example_lbl);
+
+        let naming_popup = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(mtm),
+            CGRect::new(CGPoint::new(CARD_W - 188.0, 15.0), CGSize::new(174.0, 26.0)),
+            false,
+        );
+        naming_popup.addItemWithTitle(&NSString::from_str("macOS 风格（未命名）"));
+        naming_popup.addItemWithTitle(&NSString::from_str("Windows 风格（新建…）"));
+        naming_popup.selectItemAtIndex(if config.naming_style == NamingStyle::Windows {
+            1
+        } else {
+            0
+        });
+        prefs_card.addSubview(&naming_popup);
+
+        prefs_card.addSubview(&make_inset_separator(56.0, CARD_W, mtm));
+
+        let scope_title = make_label("右键生效范围", 13.0, true, false, mtm);
+        scope_title.setFrame(CGRect::new(
+            CGPoint::new(14.0, 66.0),
+            CGSize::new(200.0, 18.0),
+        ));
+        prefs_card.addSubview(&scope_title);
+
+        let scope_sub = make_label("控制访达右键生效目录", 11.0, false, true, mtm);
+        scope_sub.setFrame(CGRect::new(
+            CGPoint::new(14.0, 86.0),
+            CGSize::new(244.0, 15.0),
+        ));
+        prefs_card.addSubview(&scope_sub);
+
+        let scope_popup = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(mtm),
+            CGRect::new(CGPoint::new(CARD_W - 188.0, 71.0), CGSize::new(174.0, 26.0)),
+            false,
+        );
+        scope_popup.addItemWithTitle(&NSString::from_str("全部本地与外接磁盘"));
+        scope_popup.addItemWithTitle(&NSString::from_str("仅用户主目录 (~)"));
+        scope_popup.selectItemAtIndex(if config.watch_scope == WatchScope::HomeOnly {
+            1
+        } else {
+            0
+        });
+        prefs_card.addSubview(&scope_popup);
+
+        // Minimal calm footer
+        let footer_dot = MenoCardView::new(
+            CGRect::new(CGPoint::new(PAD + 4.0, 344.0), CGSize::new(7.0, 7.0)),
+            CardStyle::StatusDot(DotTone::Green),
+            false,
+            mtm,
+        );
+        general_body.addSubview(&footer_dot);
+
+        let footer_status_lbl = make_label(
+            "访达扩展运行中 · 关闭窗口即自动退出主程序",
+            11.0,
+            false,
+            true,
+            mtm,
+        );
+        footer_status_lbl.setFrame(CGRect::new(
+            CGPoint::new(PAD + 16.0, 340.0),
+            CGSize::new(340.0, 15.0),
+        ));
+        general_body.addSubview(&footer_status_lbl);
+
+        let footer_sys_btn = make_push_button(
+            "系统设置…",
+            CGRect::new(
+                CGPoint::new(DETAIL_W - PAD - 78.0, 337.0),
+                CGSize::new(78.0, 22.0),
+            ),
+            mtm,
+        );
+        footer_sys_btn.setControlSize(NSControlSize::Small);
+        general_body.addSubview(&footer_sys_btn);
+
+        // -------------------------------------------------------------------
+        // Right Pane 1: 文件类型 (File Types)
+        // -------------------------------------------------------------------
+        let pane_types = MenoFlippedView::new(
+            CGRect::new(CGPoint::new(DETAIL_X, 0.0), CGSize::new(DETAIL_W, WIN_H)),
+            mtm,
+        );
+        pane_types.setHidden(true);
+        root.addSubview(&pane_types);
+
+        let types_title = make_label("文件类型", 15.0, true, false, mtm);
+        types_title.setFrame(CGRect::new(
+            CGPoint::new(PAD, 16.0),
+            CGSize::new(140.0, 20.0),
+        ));
+        pane_types.addSubview(&types_title);
+
+        // Borderless SF Symbol header actions positioned safely inside Tahoe corner margin
+        let rescan_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            CGRect::new(
+                CGPoint::new(DETAIL_W - PAD - 56.0, 14.0),
+                CGSize::new(24.0, 24.0),
+            ),
+        );
+        rescan_btn.setTitle(&NSString::from_str(""));
+        rescan_btn.setBordered(false);
+        rescan_btn.setToolTip(Some(&NSString::from_str("重新扫描本机已安装软件 (⌘R)")));
+        if let Some(img) = sf_symbol("arrow.clockwise", 13.5, false) {
+            rescan_btn.setImage(Some(&img));
+            rescan_btn.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        }
+        pane_types.addSubview(&rescan_btn);
+
+        let add_custom_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            CGRect::new(
+                CGPoint::new(DETAIL_W - PAD - 24.0, 14.0),
+                CGSize::new(24.0, 24.0),
+            ),
+        );
+        add_custom_btn.setTitle(&NSString::from_str(""));
+        add_custom_btn.setBordered(false);
+        add_custom_btn.setToolTip(Some(&NSString::from_str("添加自定义文件类型或模板 (⌘N)")));
+        if let Some(img) = sf_symbol("plus", 14.5, true) {
+            add_custom_btn.setImage(Some(&img));
+            add_custom_btn.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        }
+        pane_types.addSubview(&add_custom_btn);
+
+        let search_field = NSSearchField::initWithFrame(
+            NSSearchField::alloc(mtm),
+            CGRect::new(CGPoint::new(PAD, HEADER_H + 2.0), CGSize::new(316.0, 28.0)),
+        );
+        search_field.setPlaceholderString(Some(&NSString::from_str("搜索类型、后缀或软件名… (⌘F)")));
+        search_field.setSendsSearchStringImmediately(true);
+        pane_types.addSubview(&search_field);
+
+        let filter_popup = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(mtm),
+            CGRect::new(
+                CGPoint::new(PAD + 324.0, HEADER_H + 3.0),
+                CGSize::new(CARD_W - 324.0, 26.0),
+            ),
+            false,
+        );
+        filter_popup.addItemWithTitle(&NSString::from_str("全部"));
+        filter_popup.addItemWithTitle(&NSString::from_str("已启用"));
+        filter_popup.addItemWithTitle(&NSString::from_str("自定义"));
+        filter_popup.selectItemAtIndex(0);
+        pane_types.addSubview(&filter_popup);
+
+        let list_card_y = HEADER_H + 40.0;
+        let list_card_h = WIN_H - list_card_y - 38.0;
+        let list_card = MenoCardView::new(
+            CGRect::new(CGPoint::new(PAD, list_card_y), CGSize::new(CARD_W, list_card_h)),
+            CardStyle::GroupedCard,
+            true,
+            mtm,
+        );
+        pane_types.addSubview(&list_card);
+
+        let list_scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            CGRect::new(
+                CGPoint::new(0.5, 0.5),
+                CGSize::new(CARD_W - 1.0, list_card_h - 1.0),
+            ),
+        );
+        list_scroll.setHasVerticalScroller(true);
+        list_scroll.setHasHorizontalScroller(false);
+        list_scroll.setAutohidesScrollers(true);
+        list_scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        list_scroll.setBorderType(NSBorderType::NoBorder);
+        list_scroll.setDrawsBackground(false);
+
+        let initial_doc_w = list_scroll.contentSize().width;
+        let list_doc_view = MenoFlippedView::new(
+            CGRect::new(CGPoint::ZERO, CGSize::new(initial_doc_w, list_card_h - 1.0)),
+            mtm,
+        );
+        list_scroll.setDocumentView(Some(&list_doc_view));
+        list_card.addSubview(&list_scroll);
+
+        let types_hint = make_label(
+            "悬停任意行可调整菜单顺序或删除自定义类型 · 修改即时生效",
+            11.0,
+            false,
+            true,
+            mtm,
+        );
+        types_hint.setFrame(CGRect::new(
+            CGPoint::new(PAD + 2.0, WIN_H - 28.0),
+            CGSize::new(CARD_W, 15.0),
+        ));
+        pane_types.addSubview(&types_hint);
+
+        // -------------------------------------------------------------------
+        // Right Pane 2: 关于与更新 (Updates & About)
+        // -------------------------------------------------------------------
+        let pane_updates = MenoFlippedView::new(
+            CGRect::new(CGPoint::new(DETAIL_X, 0.0), CGSize::new(DETAIL_W, WIN_H)),
+            mtm,
+        );
+        pane_updates.setHidden(true);
+        root.addSubview(&pane_updates);
+
+        let updates_title = make_label("关于与更新", 15.0, true, false, mtm);
+        updates_title.setFrame(CGRect::new(
+            CGPoint::new(PAD, 16.0),
+            CGSize::new(220.0, 20.0),
+        ));
+        pane_updates.addSubview(&updates_title);
+
+        let (ver, build_num, bundle_path) = current_bundle_info();
+        let arch = current_release_arch();
+        let origin_label = install_origin_label(&bundle_path);
+
+        let hero_card = MenoCardView::new(
+            CGRect::new(CGPoint::new(PAD, HEADER_H + 4.0), CGSize::new(CARD_W, 92.0)),
+            CardStyle::GroupedCard,
+            false,
+            mtm,
+        );
+        pane_updates.addSubview(&hero_card);
+
+        if let Some(icon_img) = NSApplication::sharedApplication(mtm).applicationIconImage() {
+            let iv = NSImageView::imageViewWithImage(&icon_img, mtm);
+            iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            iv.setFrame(CGRect::new(
+                CGPoint::new(16.0, 20.0),
+                CGSize::new(52.0, 52.0),
+            ));
+            hero_card.addSubview(&iv);
+        }
+
+        let hero_name = make_label(&format!("Meno  v{ver}"), 16.0, true, false, mtm);
+        hero_name.setFrame(CGRect::new(
+            CGPoint::new(80.0, 18.0),
+            CGSize::new(CARD_W - 96.0, 21.0),
+        ));
+        hero_card.addSubview(&hero_name);
+
+        let hero_desc = make_label(
+            "纯 Rust 原生 macOS 访达右键「新建文件」工具",
+            12.0,
+            false,
+            false,
+            mtm,
+        );
+        hero_desc.setFrame(CGRect::new(
+            CGPoint::new(80.0, 41.0),
+            CGSize::new(CARD_W - 96.0, 16.0),
+        ));
+        hero_card.addSubview(&hero_desc);
+
+        let hero_meta = make_label(
+            &format!("Build {build_num}  ·  {arch}  ·  {origin_label}"),
+            11.0,
+            false,
+            true,
+            mtm,
+        );
+        hero_meta.setFrame(CGRect::new(
+            CGPoint::new(80.0, 61.0),
+            CGSize::new(CARD_W - 96.0, 15.0),
+        ));
+        hero_card.addSubview(&hero_meta);
+
+        let updates_card = MenoCardView::new(
+            CGRect::new(CGPoint::new(PAD, HEADER_H + 112.0), CGSize::new(CARD_W, 224.0)),
+            CardStyle::GroupedCard,
+            false,
+            mtm,
+        );
+        pane_updates.addSubview(&updates_card);
+
+        let upd_t = make_label("软件更新", 13.0, true, false, mtm);
+        upd_t.setFrame(CGRect::new(CGPoint::new(14.0, 10.0), CGSize::new(200.0, 18.0)));
+        updates_card.addSubview(&upd_t);
+        let upd_s = make_label("校验 Ed25519 签名清单并自动原子升级", 11.0, false, true, mtm);
+        upd_s.setFrame(CGRect::new(CGPoint::new(14.0, 30.0), CGSize::new(272.0, 15.0)));
+        updates_card.addSubview(&upd_s);
+        let check_upd_btn = make_push_button(
+            "检查更新…",
+            CGRect::new(CGPoint::new(CARD_W - 102.0, 14.0), CGSize::new(88.0, 28.0)),
+            mtm,
+        );
+        updates_card.addSubview(&check_upd_btn);
+
+        updates_card.addSubview(&make_inset_separator(56.0, CARD_W, mtm));
+
+        let auto_t = make_label("每天自动检查更新", 13.0, true, false, mtm);
+        auto_t.setFrame(CGRect::new(CGPoint::new(14.0, 66.0), CGSize::new(200.0, 18.0)));
+        updates_card.addSubview(&auto_t);
+        let auto_s = make_label("默认关闭，开启后每天最多静默检查一次", 11.0, false, true, mtm);
+        auto_s.setFrame(CGRect::new(CGPoint::new(14.0, 86.0), CGSize::new(280.0, 15.0)));
+        updates_card.addSubview(&auto_s);
+
+        let auto_update_switch = NSSwitch::initWithFrame(
+            NSSwitch::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(38.0, 22.0)),
+        );
+        auto_update_switch.setControlSize(NSControlSize::Small);
+        auto_update_switch.sizeToFit();
+        let auto_sw_sz = auto_update_switch.frame().size;
+        auto_update_switch.setFrame(CGRect::new(
+            CGPoint::new(
+                CARD_W - auto_sw_sz.width - 14.0,
+                56.0 + (56.0 - auto_sw_sz.height) * 0.5,
+            ),
+            auto_sw_sz,
+        ));
+        auto_update_switch.setState(if load_auto_check_pref() {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        updates_card.addSubview(&auto_update_switch);
+
+        updates_card.addSubview(&make_inset_separator(112.0, CARD_W, mtm));
+
+        let sys_t = make_label("访达扩展系统设置", 13.0, true, false, mtm);
+        sys_t.setFrame(CGRect::new(CGPoint::new(14.0, 122.0), CGSize::new(200.0, 18.0)));
+        updates_card.addSubview(&sys_t);
+        let sys_s = make_label("在 macOS 系统设置中管理 Meno 扩展", 11.0, false, true, mtm);
+        sys_s.setFrame(CGRect::new(CGPoint::new(14.0, 142.0), CGSize::new(272.0, 15.0)));
+        updates_card.addSubview(&sys_s);
+        let about_sys_btn = make_push_button(
+            "打开设置…",
+            CGRect::new(CGPoint::new(CARD_W - 102.0, 126.0), CGSize::new(88.0, 28.0)),
+            mtm,
+        );
+        updates_card.addSubview(&about_sys_btn);
+
+        updates_card.addSubview(&make_inset_separator(168.0, CARD_W, mtm));
+
+        let fb_t = make_label("诊断与反馈", 13.0, true, false, mtm);
+        fb_t.setFrame(CGRect::new(CGPoint::new(14.0, 178.0), CGSize::new(180.0, 18.0)));
+        updates_card.addSubview(&fb_t);
+        let fb_s = make_label("复制版本信息或提交问题建议", 11.0, false, true, mtm);
+        fb_s.setFrame(CGRect::new(CGPoint::new(14.0, 198.0), CGSize::new(236.0, 15.0)));
+        updates_card.addSubview(&fb_s);
+        let copy_ver_btn = make_push_button(
+            "复制版本",
+            CGRect::new(CGPoint::new(CARD_W - 188.0, 182.0), CGSize::new(80.0, 28.0)),
+            mtm,
+        );
+        updates_card.addSubview(&copy_ver_btn);
+        let issue_btn = make_push_button(
+            "反馈问题…",
+            CGRect::new(CGPoint::new(CARD_W - 102.0, 182.0), CGSize::new(88.0, 28.0)),
+            mtm,
+        );
+        updates_card.addSubview(&issue_btn);
+
+        let nav_bgs: [Retained<MenoCardView>; 3] = nav_bgs_vec.try_into().ok().unwrap();
+        let nav_labels: [Retained<NSTextField>; 3] = nav_labels_vec.try_into().ok().unwrap();
+
+        let this = mtm.alloc::<Self>().set_ivars(SettingsWindowIvars {
+            window,
+            config: RefCell::new(config),
+            active_tab: Cell::new(ActiveTab::General),
+            type_filter: Cell::new(TypeFilter::All),
+            search_query: RefCell::new(String::new()),
+            nav_bgs,
+            nav_labels,
+            sidebar_badge,
+            sidebar_dot,
+            sidebar_status_lbl,
+            pane_general,
+            pane_types,
+            pane_updates,
+            warning_banner,
+            warning_title_lbl,
+            general_body,
+            preview_submenu,
+            preview_flat,
+            naming_popup,
+            naming_example_lbl,
+            scope_popup,
+            footer_dot,
+            footer_status_lbl,
+            search_field,
+            filter_popup,
+            rescan_btn,
+            list_doc_view,
+            list_scroll,
+            auto_update_switch,
+        });
+        let ctrl: Retained<Self> = unsafe { msg_send![super(this), init] };
+
+        let target: &AnyObject = &ctrl;
+        unsafe {
+            for btn in nav_buttons_vec {
+                btn.setTarget(Some(target));
+                btn.setAction(Some(objc2::sel!(menoSelectTab:)));
+            }
+            sidebar_status_hit.setTarget(Some(target));
+            sidebar_status_hit.setAction(Some(objc2::sel!(menoEnableOrRefreshExtension:)));
+            enable_ext_btn.setTarget(Some(target));
+            enable_ext_btn.setAction(Some(objc2::sel!(menoEnableOrRefreshExtension:)));
+            footer_sys_btn.setTarget(Some(target));
+            footer_sys_btn.setAction(Some(objc2::sel!(menoOpenSystemSettings:)));
+
+            ctrl.ivars().preview_submenu.hit.setTarget(Some(target));
+            ctrl.ivars()
+                .preview_submenu
+                .hit
+                .setAction(Some(objc2::sel!(menoSelectSubmenuLayout:)));
+            ctrl.ivars().preview_flat.hit.setTarget(Some(target));
+            ctrl.ivars()
+                .preview_flat
+                .hit
+                .setAction(Some(objc2::sel!(menoSelectFlatLayout:)));
+
+            ctrl.ivars().naming_popup.setTarget(Some(target));
+            ctrl.ivars()
+                .naming_popup
+                .setAction(Some(objc2::sel!(menoNamingPopupChanged:)));
+            ctrl.ivars().scope_popup.setTarget(Some(target));
+            ctrl.ivars()
+                .scope_popup
+                .setAction(Some(objc2::sel!(menoScopePopupChanged:)));
+
+            ctrl.ivars().search_field.setTarget(Some(target));
+            ctrl.ivars()
+                .search_field
+                .setAction(Some(objc2::sel!(menoSearchChanged:)));
+            ctrl.ivars().filter_popup.setTarget(Some(target));
+            ctrl.ivars()
+                .filter_popup
+                .setAction(Some(objc2::sel!(menoFilterPopupChanged:)));
+            ctrl.ivars().rescan_btn.setTarget(Some(target));
+            ctrl.ivars()
+                .rescan_btn
+                .setAction(Some(objc2::sel!(menoRescanApps:)));
+            add_custom_btn.setTarget(Some(target));
+            add_custom_btn.setAction(Some(objc2::sel!(menoAddCustomType:)));
+
+            check_upd_btn.setTarget(Some(target));
+            check_upd_btn.setAction(Some(objc2::sel!(menoAboutCheckUpdates:)));
+            ctrl.ivars().auto_update_switch.setTarget(Some(target));
+            ctrl.ivars()
+                .auto_update_switch
+                .setAction(Some(objc2::sel!(menoAboutToggleAutoUpdate:)));
+            about_sys_btn.setTarget(Some(target));
+            about_sys_btn.setAction(Some(objc2::sel!(menoOpenSystemSettings:)));
+            copy_ver_btn.setTarget(Some(target));
+            copy_ver_btn.setAction(Some(objc2::sel!(menoAboutCopyVersion:)));
+            issue_btn.setTarget(Some(target));
+            issue_btn.setAction(Some(objc2::sel!(menoAboutReportIssue:)));
+        }
+
+        ACTIVE_SETTINGS_CTRL.with(|cell| {
+            *cell.borrow_mut() = Some(ctrl.clone());
+        });
+
+        ctrl.update_layout_cards();
+        ctrl.update_naming_preview();
+        ctrl.refresh_extension_status();
+        ctrl.update_counts_and_previews();
+        ctrl.rebuild_file_type_rows(true);
+        ctrl.switch_tab(ActiveTab::General);
+        ctrl
+    }
+
+    pub fn show(&self) {
+        deduplicate_extension_registrations();
+        self.refresh_extension_status();
+        self.sync_auto_update_switch();
+        self.ivars().window.makeKeyAndOrderFront(None);
+    }
+
+    pub fn sync_auto_update_switch(&self) {
+        self.ivars()
+            .auto_update_switch
+            .setState(if load_auto_check_pref() {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+    }
+
+    pub fn switch_tab(&self, tab: ActiveTab) {
+        self.ivars().active_tab.set(tab);
+        let idx = tab as usize;
+        self.ivars().pane_general.setHidden(tab != ActiveTab::General);
+        self.ivars().pane_types.setHidden(tab != ActiveTab::FileTypes);
+        self.ivars().pane_updates.setHidden(tab != ActiveTab::Updates);
+
+        let accent = NSColor::controlAccentColor();
+        let primary = NSColor::labelColor();
+        let semi_font = NSFont::systemFontOfSize_weight(13.0, unsafe {
+            objc2_app_kit::NSFontWeightSemibold
+        });
+        let reg_font = NSFont::systemFontOfSize_weight(13.0, unsafe {
+            objc2_app_kit::NSFontWeightRegular
+        });
+
+        for i in 0..3 {
+            let selected = i == idx;
+            self.ivars().nav_bgs[i].set_style(CardStyle::NavRow { selected });
+            self.ivars().nav_labels[i].setFont(Some(if selected {
+                &semi_font
+            } else {
+                &reg_font
+            }));
+            self.ivars().nav_labels[i].setTextColor(Some(if selected {
+                &accent
+            } else {
+                &primary
+            }));
+        }
+    }
+
+    pub fn focus_search(&self) {
+        self.switch_tab(ActiveTab::FileTypes);
+        self.ivars().window.makeKeyAndOrderFront(None);
+        let _ = self
+            .ivars()
+            .window
+            .makeFirstResponder(Some(&self.ivars().search_field));
+    }
+
+    pub fn open_add_custom_sheet(&self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        self.switch_tab(ActiveTab::FileTypes);
+        self.ivars().window.makeKeyAndOrderFront(None);
+        present_custom_type_sheet(&self.ivars().window, mtm, |new_entry| {
+            ACTIVE_SETTINGS_CTRL.with(|cell| {
+                if let Some(ref ctrl) = *cell.borrow() {
+                    ctrl.insert_custom_entry(new_entry);
+                }
+            });
+        });
+    }
+
+    fn insert_custom_entry(&self, entry: FileTypeEntry) {
+        self.ivars().config.borrow_mut().file_types.insert(0, entry);
+        self.persist_and_notify();
+        self.rebuild_file_type_rows(true);
+    }
+
+    pub fn rescan_installed_apps_async(&self) {
+        if RESCAN_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        self.ivars().rescan_btn.setEnabled(false);
+
+        std::thread::spawn(|| {
+            let apps = scan_installed_apps();
+            let scanned = build_file_types_from_apps(&apps);
+            DispatchQueue::main().exec_async(move || {
+                RESCAN_IN_FLIGHT.store(false, Ordering::SeqCst);
+                ACTIVE_SETTINGS_CTRL.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        ctrl.apply_rescan_results(scanned);
+                    }
+                });
+            });
+        });
+    }
+
+    fn apply_rescan_results(&self, scanned: Vec<FileTypeEntry>) {
+        self.ivars().rescan_btn.setEnabled(true);
+        {
+            let mut cfg = self.ivars().config.borrow_mut();
+            cfg.file_types = merge_scanned_types(&cfg.file_types, scanned);
+        }
+        self.persist_and_notify();
+        self.rebuild_file_type_rows(false);
+    }
+
+    fn persist_and_notify(&self) {
+        let cfg = self.ivars().config.borrow();
+        if let Err(err) = save_config(&cfg) {
+            eprintln!("Failed to save Meno config: {err}");
+        }
+        post_config_changed_notification();
+    }
+
+    fn update_layout_cards(&self) {
+        let is_submenu = self.ivars().config.borrow().menu_layout == MenuLayout::Submenu;
+        self.ivars().preview_submenu.set_selected(is_submenu);
+        self.ivars().preview_flat.set_selected(!is_submenu);
+    }
+
+    fn update_naming_preview(&self) {
+        let style = self.ivars().config.borrow().naming_style;
+        let preview = match style {
+            NamingStyle::MacOS => "示例：未命名.docx、未命名 2.docx",
+            NamingStyle::Windows => "示例：新建 Word 文档.docx、新建 Word 文档 (2).docx",
+        };
+        self.ivars()
+            .naming_example_lbl
+            .setStringValue(&NSString::from_str(preview));
+    }
+
+    fn refresh_extension_status(&self) {
+        let status = check_extension_status();
+        match status {
+            ExtensionStatus::Enabled => {
+                self.ivars().warning_banner.setHidden(true);
+                self.ivars().general_body.setFrame(CGRect::new(
+                    CGPoint::new(0.0, HEADER_H + 4.0),
+                    CGSize::new(DETAIL_W, WIN_H - HEADER_H - 16.0),
+                ));
+                self.ivars()
+                    .footer_dot
+                    .set_style(CardStyle::StatusDot(DotTone::Green));
+                self.ivars()
+                    .sidebar_dot
+                    .set_style(CardStyle::StatusDot(DotTone::Green));
+                self.ivars()
+                    .sidebar_status_lbl
+                    .setStringValue(&NSString::from_str("访达扩展运行中"));
+                self.ivars().footer_status_lbl.setStringValue(&NSString::from_str(
+                    "访达扩展运行中 · 关闭窗口即自动退出主程序",
+                ));
+            }
+            ExtensionStatus::Disabled => {
+                self.ivars()
+                    .warning_title_lbl
+                    .setStringValue(&NSString::from_str("访达扩展尚未启用，右键菜单暂不可用"));
+                self.ivars().warning_banner.setHidden(false);
+                self.ivars().general_body.setFrame(CGRect::new(
+                    CGPoint::new(0.0, HEADER_H + 56.0),
+                    CGSize::new(DETAIL_W, WIN_H - HEADER_H - 56.0),
+                ));
+                self.ivars()
+                    .footer_dot
+                    .set_style(CardStyle::StatusDot(DotTone::Amber));
+                self.ivars()
+                    .sidebar_dot
+                    .set_style(CardStyle::StatusDot(DotTone::Amber));
+                self.ivars()
+                    .sidebar_status_lbl
+                    .setStringValue(&NSString::from_str("扩展未启用 · 点击启用"));
+                self.ivars().footer_status_lbl.setStringValue(&NSString::from_str(
+                    "点击上方「一键启用」或在系统设置中勾选 Meno 扩展",
+                ));
+            }
+            ExtensionStatus::NotRegistered => {
+                self.ivars()
+                    .warning_title_lbl
+                    .setStringValue(&NSString::from_str("未检测到访达扩展注册，请先安装并启用"));
+                self.ivars().warning_banner.setHidden(false);
+                self.ivars().general_body.setFrame(CGRect::new(
+                    CGPoint::new(0.0, HEADER_H + 56.0),
+                    CGSize::new(DETAIL_W, WIN_H - HEADER_H - 56.0),
+                ));
+                self.ivars()
+                    .footer_dot
+                    .set_style(CardStyle::StatusDot(DotTone::Red));
+                self.ivars()
+                    .sidebar_dot
+                    .set_style(CardStyle::StatusDot(DotTone::Red));
+                self.ivars()
+                    .sidebar_status_lbl
+                    .setStringValue(&NSString::from_str("扩展未注册 · 点击修复"));
+                self.ivars().footer_status_lbl.setStringValue(&NSString::from_str(
+                    "请将 Meno.app 移至「应用程序」后点击一键启用",
+                ));
+            }
+        }
+    }
+
+    fn update_counts_and_previews(&self) {
+        let cfg = self.ivars().config.borrow();
+        let enabled_items: Vec<(String, String)> = cfg
+            .file_types
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| (e.display_name.clone(), e.extension.clone()))
+            .collect();
+        let enabled = enabled_items.len();
+        let total = cfg.file_types.len();
+        let custom = cfg
+            .file_types
+            .iter()
+            .filter(|e| e.source == EntrySource::Custom)
+            .count();
+
+        self.ivars()
+            .sidebar_badge
+            .setStringValue(&NSString::from_str(&format!("{enabled}")));
+
+        let popup = &self.ivars().filter_popup;
+        if let Some(item0) = popup.itemAtIndex(0) {
+            item0.setTitle(&NSString::from_str(&format!("全部 ({total})")));
+        }
+        if let Some(item1) = popup.itemAtIndex(1) {
+            item1.setTitle(&NSString::from_str(&format!("已启用 ({enabled})")));
+        }
+        if let Some(item2) = popup.itemAtIndex(2) {
+            item2.setTitle(&NSString::from_str(&format!("自定义 ({custom})")));
+        }
+
+        self.ivars()
+            .preview_submenu
+            .update_sample_items(&enabled_items);
+        self.ivars()
+            .preview_flat
+            .update_sample_items(&enabled_items);
+    }
+
+    fn rebuild_file_type_rows(&self, reset_scroll: bool) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        self.update_counts_and_previews();
+
+        let prev_scroll = self.ivars().list_scroll.contentView().bounds().origin;
+        let doc = &self.ivars().list_doc_view;
+        let existing_subviews = doc.subviews();
+        for sub in existing_subviews.iter() {
+            sub.removeFromSuperview();
+        }
+
+        let cfg = self.ivars().config.borrow();
+        let filter = self.ivars().type_filter.get();
+        let query = self.ivars().search_query.borrow().clone();
+
+        let visible_indices: Vec<usize> = cfg
+            .file_types
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| match filter {
+                TypeFilter::All => true,
+                TypeFilter::Enabled => e.enabled,
+                TypeFilter::Custom => e.source == EntrySource::Custom,
+            })
+            .filter(|(_, e)| {
+                if query.is_empty() {
+                    return true;
+                }
+                e.display_name.to_ascii_lowercase().contains(&query)
+                    || e.extension.to_ascii_lowercase().contains(&query)
+                    || e.app_name
+                        .as_deref()
+                        .is_some_and(|a| a.to_ascii_lowercase().contains(&query))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let row_h = 46.0;
+        let doc_w = self.ivars().list_scroll.contentSize().width;
+        let content_h = self.ivars().list_scroll.contentSize().height;
+        let total_h = ((visible_indices.len() as f64) * row_h).max(content_h);
+        doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(doc_w, total_h)));
+
+        if visible_indices.is_empty() {
+            let empty_lbl = make_label(
+                if filter == TypeFilter::Custom {
+                    "暂无自定义类型，点击右上角「+」即可添加"
+                } else {
+                    "未找到匹配的文件类型"
+                },
+                12.5,
+                false,
+                true,
+                mtm,
+            );
+            empty_lbl.setAlignment(NSTextAlignment::Center);
+            empty_lbl.setFrame(CGRect::new(
+                CGPoint::new(20.0, (content_h - 18.0) * 0.45),
+                CGSize::new(doc_w - 40.0, 18.0),
+            ));
+            doc.addSubview(&empty_lbl);
+            doc.scrollPoint(CGPoint::ZERO);
+            return;
+        }
+
+        let target: &AnyObject = self;
+        let reorder_enabled =
+            query.is_empty() && matches!(filter, TypeFilter::All | TypeFilter::Enabled);
+        let visible_count = visible_indices.len();
+
+        for (visual_pos, &idx) in visible_indices.iter().enumerate() {
+            let entry = &cfg.file_types[idx];
+            let y = (visual_pos as f64) * row_h;
+
+            let row = MenoHoverRowView::new(
+                CGRect::new(CGPoint::new(0.0, y), CGSize::new(doc_w, row_h)),
+                mtm,
+            );
+
+            if visual_pos + 1 < visible_count {
+                row.addSubview(&make_inset_separator(row_h - 0.5, doc_w, mtm));
+            }
+
+            let icon = icon_for_extension(&entry.extension, 24.0);
+            let icon_view = NSImageView::imageViewWithImage(&icon, mtm);
+            icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            icon_view.setFrame(CGRect::new(
+                CGPoint::new(14.0, 11.0),
+                CGSize::new(24.0, 24.0),
+            ));
+            row.addSubview(&icon_view);
+
+            let name_lbl = make_file_type_title_label(&entry.display_name, &entry.extension, mtm);
+            row.addSubview(&name_lbl);
+
+            let subtitle = format_entry_subtitle(entry);
+            let sub_lbl = make_label(&subtitle, 11.0, false, true, mtm);
+            row.addSubview(&sub_lbl);
+
+            let toggle = NSSwitch::initWithFrame(
+                NSSwitch::alloc(mtm),
+                CGRect::new(CGPoint::ZERO, CGSize::new(38.0, 22.0)),
+            );
+            toggle.setControlSize(NSControlSize::Small);
+            toggle.sizeToFit();
+            let sw_sz = toggle.frame().size;
+            let toggle_x = doc_w - sw_sz.width - 16.0;
+            toggle.setFrame(CGRect::new(
+                CGPoint::new(toggle_x, (row_h - sw_sz.height) * 0.5),
+                sw_sz,
+            ));
+            toggle.setState(if entry.enabled {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            toggle.setTag(idx as isize);
+            unsafe {
+                toggle.setTarget(Some(target));
+                toggle.setAction(Some(objc2::sel!(menoToggleTypeSwitch:)));
+            }
+            row.addSubview(&toggle);
+
+            let mut action_w = 0.0;
+            if reorder_enabled {
+                action_w += 46.0;
+            }
+            if entry.source == EntrySource::Custom {
+                action_w += 24.0;
+            }
+
+            let mut text_right_edge = toggle_x - 10.0;
+            if action_w > 0.0 {
+                let actions_x = toggle_x - 8.0 - action_w;
+                text_right_edge = actions_x - 8.0;
+                let action_box = MenoFlippedView::new(
+                    CGRect::new(CGPoint::new(actions_x, 12.0), CGSize::new(action_w, 22.0)),
+                    mtm,
+                );
+
+                let mut cursor = action_w;
+                if reorder_enabled {
+                    cursor -= 23.0;
+                    let down_btn = make_symbol_icon_button(
+                        "chevron.down",
+                        "下移顺序",
+                        CGRect::new(CGPoint::new(cursor, 0.0), CGSize::new(21.0, 22.0)),
+                        idx as isize,
+                        target,
+                        objc2::sel!(menoMoveDown:),
+                        mtm,
+                    );
+                    down_btn.setEnabled(visual_pos + 1 < visible_count);
+                    action_box.addSubview(&down_btn);
+
+                    cursor -= 23.0;
+                    let up_btn = make_symbol_icon_button(
+                        "chevron.up",
+                        "上移顺序",
+                        CGRect::new(CGPoint::new(cursor, 0.0), CGSize::new(21.0, 22.0)),
+                        idx as isize,
+                        target,
+                        objc2::sel!(menoMoveUp:),
+                        mtm,
+                    );
+                    up_btn.setEnabled(visual_pos > 0);
+                    action_box.addSubview(&up_btn);
+                }
+
+                if entry.source == EntrySource::Custom {
+                    cursor -= 24.0;
+                    let del_btn = make_symbol_icon_button(
+                        "trash",
+                        "删除自定义类型",
+                        CGRect::new(CGPoint::new(cursor, 0.0), CGSize::new(21.0, 22.0)),
+                        idx as isize,
+                        target,
+                        objc2::sel!(menoDeleteCustom:),
+                        mtm,
+                    );
+                    action_box.addSubview(&del_btn);
+                }
+
+                row.addSubview(&action_box);
+                row.set_hover_reveal_view(action_box.into_super());
+            }
+
+            let text_max_w = (text_right_edge - 46.0).max(140.0);
+            name_lbl.setFrame(CGRect::new(
+                CGPoint::new(46.0, 6.0),
+                CGSize::new(text_max_w, 17.0),
+            ));
+            sub_lbl.setFrame(CGRect::new(
+                CGPoint::new(46.0, 24.5),
+                CGSize::new(text_max_w, 15.0),
+            ));
+
+            doc.addSubview(&row);
+        }
+
+        if reset_scroll {
+            doc.scrollPoint(CGPoint::ZERO);
+        } else {
+            let max_y = (total_h - content_h).max(0.0);
+            doc.scrollPoint(CGPoint::new(0.0, prev_scroll.y.clamp(0.0, max_y)));
+        }
+    }
+}
+
+fn format_entry_subtitle(entry: &FileTypeEntry) -> String {
+    let mut parts = Vec::new();
+    match entry.source {
+        EntrySource::Custom => parts.push("自定义类型".to_string()),
+        EntrySource::Builtin | EntrySource::Discovered => {
+            if let Some(ref app) = entry.app_name {
+                let nice = friendly_app_name(app, entry.app_bundle_id.as_deref());
+                parts.push(nice);
+            }
+        }
+    }
+    if entry.template_kind == TemplateKind::CustomFile {
+        parts.push("自定义模板".to_string());
+    } else if entry.template_kind.has_structured_template() {
+        parts.push("内置合法模板".to_string());
+    } else {
+        parts.push("空白文本".to_string());
+    }
+    parts.join("  ·  ")
+}
+
+fn install_origin_label(bundle_path: &std::path::Path) -> &'static str {
+    match detect_install_origin(bundle_path) {
+        InstallOrigin::Homebrew => "Homebrew Cask",
+        InstallOrigin::StandaloneWritable => "独立安装包",
+        InstallOrigin::ReadOnly => "只读目录",
+        InstallOrigin::Development => "开发构建",
+    }
+}
