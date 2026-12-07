@@ -527,6 +527,22 @@ pub fn remote_icon_cache_path(app_id: &str) -> Option<PathBuf> {
     )
 }
 
+pub fn remote_screenshot_cache_path(app_id: &str, idx: usize) -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let safe_id: String = app_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe_id.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join("Library/Caches/dev.misthub.app/screenshots")
+            .join(format!("{safe_id}_{idx}.img")),
+    )
+}
+
 fn dir_or_file_size(path: &Path) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;

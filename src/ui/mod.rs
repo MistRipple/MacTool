@@ -14,12 +14,14 @@ use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSData, NSString};
 
 use crate::platform::github_auth::avatar_cache_path;
-use crate::platform::remote_icon_cache_path;
+use crate::platform::{remote_icon_cache_path, remote_screenshot_cache_path};
 
 thread_local! {
     static APP_ICON_CACHE: RefCell<HashMap<String, Retained<NSImage>>> =
         RefCell::new(HashMap::new());
     static AVATAR_CACHE: RefCell<HashMap<String, Retained<NSImage>>> =
+        RefCell::new(HashMap::new());
+    static SCREENSHOT_CACHE: RefCell<HashMap<String, Retained<NSImage>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -39,6 +41,26 @@ pub fn invalidate_github_avatar_cache(login: &str) {
 /// icons render immediately without restarting MistHub.
 pub fn clear_app_icon_cache() {
     APP_ICON_CACHE.with(|c| c.borrow_mut().clear());
+    SCREENSHOT_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// Returns a cached README screenshot `NSImage` for an app's Detail view if already downloaded.
+pub fn cached_screenshot_image(app_id: &str, idx: usize) -> Option<Retained<NSImage>> {
+    let key = format!("{app_id}:{idx}");
+    if let Some(cached) = SCREENSHOT_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(cached);
+    }
+    let path = remote_screenshot_cache_path(app_id, idx)?;
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let data = NSData::with_bytes(&bytes);
+    let img = NSImage::initWithData(NSImage::alloc(), &data)?;
+    SCREENSHOT_CACHE.with(|c| {
+        c.borrow_mut().insert(key, img.clone());
+    });
+    Some(img)
 }
 
 /// Returns the cached circular-ready GitHub avatar image if already downloaded.

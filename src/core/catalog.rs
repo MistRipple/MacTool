@@ -141,6 +141,8 @@ pub struct ManagedAppSpec {
     pub rust_stack: String,
     pub bundle_id: String,
     pub app_bundle_name: String,
+    pub min_macos: String,
+    pub arch: String,
     pub category_zh: String,
     pub category_en: String,
     pub tagline_zh: String,
@@ -151,6 +153,9 @@ pub struct ManagedAppSpec {
     pub residency_en: String,
     pub accent_rgb: (f64, f64, f64),
     pub icon_url: String,
+    pub screenshots: Vec<String>,
+    pub github_stars: Option<u64>,
+    pub github_downloads: Option<u64>,
     pub repo_url: String,
     pub releases_url: String,
     pub website_url: String,
@@ -176,6 +181,8 @@ pub fn builtin_managed_apps() -> Vec<ManagedAppSpec> {
             rust_stack: "Rust · objc2 · CoreAnimation".to_string(),
             bundle_id: "dev.pano.launcher".to_string(),
             app_bundle_name: "Pano.app".to_string(),
+            min_macos: "13.0".to_string(),
+            arch: "arm64".to_string(),
             category_zh: "经典启动台 · 液态玻璃".to_string(),
             category_en: "Classic Launchpad · Liquid Glass".to_string(),
             tagline_zh: "把优雅的经典启动台，用纯 Rust 带回 macOS".to_string(),
@@ -186,6 +193,9 @@ pub fn builtin_managed_apps() -> Vec<ManagedAppSpec> {
             residency_en: "Single-process resident (~11 MB cold)".to_string(),
             accent_rgb: (0.145, 0.388, 0.922),
             icon_url: "https://qulangya.com/icons/pano.png".to_string(),
+            screenshots: Vec::new(),
+            github_stars: None,
+            github_downloads: None,
             repo_url: "https://github.com/MistRipple/pano-releases".to_string(),
             releases_url: "https://github.com/MistRipple/pano-releases/releases/latest".to_string(),
             website_url: "https://qulangya.com/pano".to_string(),
@@ -222,6 +232,8 @@ pub fn builtin_managed_apps() -> Vec<ManagedAppSpec> {
             rust_stack: "Rust · ImageIO · AVFoundation".to_string(),
             bundle_id: "dev.velo.viewer".to_string(),
             app_bundle_name: "Velo.app".to_string(),
+            min_macos: "13.0".to_string(),
+            arch: "arm64".to_string(),
             category_zh: "极速看图 · 常规视频".to_string(),
             category_en: "Photo & Video Viewer".to_string(),
             tagline_zh: "双击一张图，方向键丝滑翻阅整目录".to_string(),
@@ -232,6 +244,9 @@ pub fn builtin_managed_apps() -> Vec<ManagedAppSpec> {
             residency_en: "On-demand launch, zero idle footprint".to_string(),
             accent_rgb: (0.918, 0.345, 0.047),
             icon_url: "https://qulangya.com/icons/velo.png".to_string(),
+            screenshots: Vec::new(),
+            github_stars: None,
+            github_downloads: None,
             repo_url: "https://github.com/MistRipple/velo-releases".to_string(),
             releases_url: "https://github.com/MistRipple/velo-releases/releases/latest".to_string(),
             website_url: "https://qulangya.com/velo".to_string(),
@@ -267,6 +282,8 @@ pub fn builtin_managed_apps() -> Vec<ManagedAppSpec> {
             rust_stack: "Rust · FinderSync · OOXML".to_string(),
             bundle_id: "dev.meno.app".to_string(),
             app_bundle_name: "Meno.app".to_string(),
+            min_macos: "13.0".to_string(),
+            arch: "arm64".to_string(),
             category_zh: "右键新建 · 零常驻".to_string(),
             category_en: "Finder New File · Zero Resident".to_string(),
             tagline_zh: "在访达右键一键新建任意文件，主程序零常驻".to_string(),
@@ -277,6 +294,9 @@ pub fn builtin_managed_apps() -> Vec<ManagedAppSpec> {
             residency_en: "Zero resident main app (quits on close)".to_string(),
             accent_rgb: (0.051, 0.580, 0.533),
             icon_url: "https://qulangya.com/icons/meno.png".to_string(),
+            screenshots: Vec::new(),
+            github_stars: None,
+            github_downloads: None,
             repo_url: "https://github.com/MistRipple/meno-releases".to_string(),
             releases_url: "https://github.com/MistRipple/meno-releases/releases/latest".to_string(),
             website_url: "https://qulangya.com/meno".to_string(),
@@ -573,6 +593,28 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
 
         let audited_scripts = parse_audited_scripts(&id, obj.get("auditedScripts"));
 
+        let screenshots: Vec<String> = obj
+            .get("screenshots")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("https://"))
+                    .take(4)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let github_stars = obj
+            .get("githubStats")
+            .and_then(|g| g.get("stars"))
+            .and_then(Value::as_u64);
+        let github_downloads = obj
+            .get("githubStats")
+            .and_then(|g| g.get("downloads"))
+            .and_then(Value::as_u64);
+
         out.push(ManagedAppSpec {
             id: id.clone(),
             name,
@@ -584,6 +626,8 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
             rust_stack: get_str("rustStack").unwrap_or_else(|| "Rust · macOS Native".to_string()),
             bundle_id,
             app_bundle_name,
+            min_macos: get_str("minMacOS").unwrap_or_else(|| "13.0".to_string()),
+            arch: get_str("arch").unwrap_or_else(|| "arm64".to_string()),
             category_zh: get_str("categoryZh")
                 .unwrap_or_else(|| category.title(Lang::Zh).to_string()),
             category_en: get_str("categoryEn")
@@ -597,6 +641,9 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
                 .unwrap_or_else(|| "Standalone native .app".to_string()),
             accent_rgb: parse_hex_color(&get_str("accentHex").unwrap_or_default()),
             icon_url: get_str("iconUrl").unwrap_or_default(),
+            screenshots,
+            github_stars,
+            github_downloads,
             repo_url: get_str("repoUrl").unwrap_or_else(|| REGISTRY_REPO_URL.to_string()),
             releases_url: get_str("releasesUrl").unwrap_or_else(|| REGISTRY_REPO_URL.to_string()),
             website_url: get_str("homepageUrl").unwrap_or_else(|| WEBSITE_HOME_URL.to_string()),
@@ -914,6 +961,8 @@ pub struct SubmissionDraft {
     pub github_handle: String,
     pub category: AppCategory,
     pub bundle_id: String,
+    pub app_bundle_name: String,
+    pub icon_url: String,
     pub rust_stack: String,
     pub repo_url: String,
     pub asset_regex: String,
@@ -954,6 +1003,14 @@ impl SubmissionDraft {
     }
 
     pub fn app_bundle_name(&self) -> String {
+        let explicit = self.app_bundle_name.trim();
+        if !explicit.is_empty() {
+            return if explicit.ends_with(".app") {
+                explicit.to_string()
+            } else {
+                format!("{explicit}.app")
+            };
+        }
         let n = self.name.trim();
         if n.is_empty() {
             String::new()
@@ -1224,6 +1281,20 @@ impl SubmissionDraft {
         };
 
         let maintainer = self.effective_maintainer_handle();
+        let bundle_name = {
+            let b = self.app_bundle_name();
+            if b.is_empty() {
+                format!("{name}.app")
+            } else {
+                b
+            }
+        };
+        let icon_url = self.icon_url.trim();
+        let icon_url = if icon_url.starts_with("https://") {
+            icon_url
+        } else {
+            ""
+        };
         let payload = json!({
             "id": id,
             "name": name,
@@ -1234,7 +1305,7 @@ impl SubmissionDraft {
             "license": "MIT",
             "rustStack": rust_stack,
             "bundleId": bundle_id,
-            "appBundleName": format!("{name}.app"),
+            "appBundleName": bundle_name,
             "minMacOS": "13.0",
             "arch": "arm64",
             "categoryZh": self.category.title(Lang::Zh),
@@ -1246,7 +1317,7 @@ impl SubmissionDraft {
             "residencyZh": "独立原生 .app",
             "residencyEn": "Standalone native .app",
             "accentHex": "#2563EB",
-            "iconUrl": "",
+            "iconUrl": icon_url,
             "homepageUrl": repo,
             "repoUrl": repo,
             "releasesUrl": format!("{repo}/releases/latest"),
@@ -1447,6 +1518,8 @@ mod tests {
             github_handle: "alice".to_string(),
             category: AppCategory::Developer,
             bundle_id: "dev.alice.ferroterm".to_string(),
+            app_bundle_name: "FerroTerm.app".to_string(),
+            icon_url: "https://example.com/ferro.png".to_string(),
             rust_stack: "Rust · Metal".to_string(),
             repo_url: "https://github.com/alice/ferro-term".to_string(),
             asset_regex: DEFAULT_GITHUB_ASSET_REGEX.to_string(),
@@ -1480,6 +1553,8 @@ mod tests {
             github_handle: String::new(),
             category: AppCategory::Developer,
             bundle_id: "dev.alice.ferroterm".to_string(),
+            app_bundle_name: "FerroTerm.app".to_string(),
+            icon_url: "https://example.com/ferro.png".to_string(),
             rust_stack: "Rust · Metal".to_string(),
             repo_url: "https://github.com/alice/ferro-term.git/".to_string(),
             asset_regex: String::new(),
@@ -1559,6 +1634,8 @@ mod tests {
             github_handle: "carol".to_string(),
             category: AppCategory::System,
             bundle_id: "dev.carol.novaclip".to_string(),
+            app_bundle_name: String::new(),
+            icon_url: String::new(),
             rust_stack: "Rust · objc2".to_string(),
             repo_url: "https://github.com/carol/novaclip".to_string(),
             asset_regex: String::new(),
@@ -1627,6 +1704,13 @@ mod tests {
               "trustTier": "community",
               "bundleId": "dev.bob.democli",
               "appBundleName": "DemoCLI.app",
+              "arch": "universal",
+              "minMacOS": "14.0",
+              "screenshots": [
+                "https://raw.githubusercontent.com/bob/demo-cli/main/docs/shot1.png",
+                "http://insecure.example.com/ignored.png"
+              ],
+              "githubStats": { "stars": 128, "downloads": 420 },
               "auditedScripts": [
                 {
                   "id": "link-cli",
@@ -1658,6 +1742,11 @@ mod tests {
         // Only the registry-hosted SHA-256-pinned script passes; external URL is rejected!
         assert_eq!(apps[0].audited_scripts.len(), 1);
         assert_eq!(apps[0].audited_scripts[0].id, "link-cli");
+        assert_eq!(apps[0].arch, "universal");
+        assert_eq!(apps[0].min_macos, "14.0");
+        assert_eq!(apps[0].screenshots.len(), 1);
+        assert_eq!(apps[0].github_stars, Some(128));
+        assert_eq!(apps[0].github_downloads, Some(420));
     }
 
     #[test]

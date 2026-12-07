@@ -29,7 +29,10 @@ use misthub::core::updater::{
     verify_archive_bytes, verify_manifest_with_pubkey,
 };
 
-use crate::platform::{actions, read_app_plist_info, remote_icon_cache_path, terminate_running_app};
+use crate::platform::{
+    actions, read_app_plist_info, remote_icon_cache_path, remote_screenshot_cache_path,
+    terminate_running_app,
+};
 
 const NSURL_ERROR_CANCELLED: isize = -999;
 
@@ -195,6 +198,33 @@ fn cache_remote_icon_if_needed(spec: &ManagedAppSpec) {
     }
 }
 
+/// On-demand downloads and caches a README screenshot for an app's Detail view (24h freshness, <= 8 MiB).
+pub fn fetch_screenshot_to_cache(app_id: &str, idx: usize, url: &str) -> Option<PathBuf> {
+    if !url.starts_with("https://") {
+        return None;
+    }
+    let cache_path = remote_screenshot_cache_path(app_id, idx)?;
+    let is_fresh = fs::metadata(&cache_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+        .is_some_and(|age| age < std::time::Duration::from_secs(24 * 3600));
+    if is_fresh {
+        return Some(cache_path);
+    }
+    let bytes = fetch_url_bytes_blocking(url, 12.0).ok()?;
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = cache_path.with_extension("tmp");
+    fs::write(&tmp, &bytes).ok()?;
+    fs::rename(&tmp, &cache_path).ok()?;
+    Some(cache_path)
+}
+
 /// Concurrently fetches `MistRipple/misthub-registry` `registry.json`, `qulangya.com/api/releases`,
 /// every listed app's signed `latest.json` (or verified archive info), remote icons, and MistHub's own update status.
 pub fn fetch_all_updates_concurrent(misthub_ver: String, misthub_build: u32) -> SyncSnapshot {
@@ -337,6 +367,16 @@ pub fn fetch_all_updates_concurrent(misthub_ver: String, misthub_build: u32) -> 
                     entry.notes = notes;
                 }
             }
+        }
+    }
+
+    // Backfill GitHub Release download counts from registry `githubStats` for community & official apps
+    for spec in &catalog {
+        if let Some(gh_dl) = spec.github_downloads
+            && gh_dl > 0
+            && let Some(entry) = remote_map.get_mut(&spec.id)
+        {
+            entry.downloads = Some(entry.downloads.unwrap_or(0).max(gh_dl));
         }
     }
 

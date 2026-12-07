@@ -40,19 +40,20 @@ use crate::platform::github_auth::{
 };
 use crate::platform::installer::{
     InstallStage, SelfUpdateCheckResult, check_misthub_self_update_blocking,
-    fetch_all_updates_concurrent, install_or_upgrade_app, stage_and_spawn_misthub_self_update,
+    fetch_all_updates_concurrent, fetch_screenshot_to_cache, install_or_upgrade_app,
+    stage_and_spawn_misthub_self_update,
 };
 use crate::platform::{
     AppHealthReport, UninstallMode, clear_quarantine_flag, clear_store_cache,
     copy_text_to_pasteboard, current_bundle_info, diagnose_all_installed_apps, has_quarantine_flag,
     inspect_app_bundle_for_submission, launch_app, load_language_pref, open_external_url,
-    open_privacy_security_settings, quarantine_fix_command, reveal_in_finder, save_language_pref,
-    scan_app_residuals, scan_local_apps, store_cache_size_bytes, uninstall_app_to_trash,
-    verify_codesign_integrity,
+    open_privacy_security_settings, quarantine_fix_command, remote_screenshot_cache_path,
+    reveal_in_finder, save_language_pref, scan_app_residuals, scan_local_apps,
+    store_cache_size_bytes, uninstall_app_to_trash, verify_codesign_integrity,
 };
 use crate::ui::{
-    cached_github_avatar_image, clear_app_icon_cache, invalidate_github_avatar_cache,
-    resolve_app_icon,
+    cached_github_avatar_image, cached_screenshot_image, clear_app_icon_cache,
+    invalidate_github_avatar_cache, resolve_app_icon,
 };
 use crate::ui::widgets::{
     CapsuleTone, DotTone, HubCapsuleButton, HubCardView, HubFlippedView, HubHeroView, SurfaceStyle,
@@ -132,6 +133,7 @@ struct SubmitFormRefs {
     name: Retained<NSTextField>,
     author: Retained<NSTextField>,
     bundle_id: Retained<NSTextField>,
+    icon_url: Retained<NSTextField>,
     repo_url: Retained<NSTextField>,
     download_url: Retained<NSTextField>,
     sha256: Option<Retained<NSTextField>>,
@@ -178,6 +180,8 @@ pub struct HubWindowIvars {
     last_release_probe: RefCell<Option<String>>,
     health_reports: RefCell<Vec<AppHealthReport>>,
     is_scanning_health: Cell<bool>,
+    selected_detail_app_id: RefCell<Option<String>>,
+    loading_screenshots: RefCell<HashSet<String>>,
     toast: RefCell<Option<ToastState>>,
     toast_gen: Cell<u64>,
 }
@@ -606,161 +610,81 @@ define_class!(
                 .retain(|id| id != &spec.id);
         }
 
-        // --- Audited Helper Script Execution (SHA-256 Verified + Risk Warning + Source Preview) ---
-        #[unsafe(method(hubMenuRunAuditedScript:))]
-        fn act_menu_run_audited_script(&self, sender: &NSMenuItem) {
+        // --- App Detail Navigation & Quick Links ---
+        #[unsafe(method(hubOpenAppDetail:))]
+        fn act_open_app_detail(&self, sender: &NSButton) {
+            let Some(spec) = self.app_by_tag(sender.tag()) else {
+                return;
+            };
+            *self.ivars().selected_detail_app_id.borrow_mut() = Some(spec.id.clone());
+            self.prefetch_detail_screenshots_async(&spec);
+            self.rebuild_ui();
+        }
+
+        #[unsafe(method(hubCloseAppDetail:))]
+        fn act_close_app_detail(&self, _sender: Option<&AnyObject>) {
+            *self.ivars().selected_detail_app_id.borrow_mut() = None;
+            self.rebuild_ui();
+        }
+
+        #[unsafe(method(hubOpenScreenshot:))]
+        fn act_open_screenshot(&self, sender: &NSButton) {
             let encoded = sender.tag();
             let app_tag = encoded >> 16;
-            let script_idx = (encoded & 0xFFFF) as usize;
+            let shot_idx = (encoded & 0xFFFF) as usize;
             let Some(spec) = self.app_by_tag(app_tag) else {
                 return;
             };
-            let Some(script) = spec.audited_scripts.get(script_idx).cloned() else {
-                return;
-            };
-            let Some(local) = self.ivars().local_apps.borrow().get(&spec.id).cloned() else {
-                return;
-            };
-            let lang = self.ivars().lang.get();
-            if !self.mark_quick_action_busy(&spec.id) {
+            if let Some(cache_path) = remote_screenshot_cache_path(&spec.id, shot_idx)
+                && cache_path.is_file()
+            {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg(&cache_path)
+                    .spawn();
                 return;
             }
-            self.show_toast(
-                lang.pick(
-                    "正在拉取并校验已审核脚本的 SHA-256…",
-                    "Fetching & verifying SHA-256 of audited script…",
-                ),
-                ToastTone::Info,
-            );
+            if let Some(url) = spec.screenshots.get(shot_idx) {
+                let _ = open_external_url(url);
+            }
+        }
 
-            let app_id = spec.id.clone();
-            let app_name = spec.name.clone();
-            let app_path = local.path;
-            std::thread::spawn(move || {
-                let verified = fetch_and_verify_audited_script(&script);
-                DispatchQueue::main().exec_async(move || {
-                    ACTIVE_CONTROLLER.with(|cell| {
-                        if let Some(ref ctrl) = *cell.borrow() {
-                            ctrl.clear_quick_action_busy(&app_id);
-                            ctrl.rebuild_ui();
-                            let lang = ctrl.ivars().lang.get();
-                            let Some(mtm) = MainThreadMarker::new() else {
-                                return;
-                            };
-                            match verified {
-                                Ok(source) => {
-                                    let preview = if source.chars().count() > 900 {
-                                        let cut: String = source.chars().take(900).collect();
-                                        format!("{cut}\n…（内容过长，可点击「复制完整脚本」查看全文）")
-                                    } else {
-                                        source.clone()
-                                    };
-                                    let sha_short = &script.sha256[..16.min(script.sha256.len())];
-                                    let body = match lang {
-                                        Lang::Zh => format!(
-                                            "⚠️ 安全风险提示：即将执行开发者提交并经 MistHub 特别审核的辅助脚本。\n脚本在你的用户权限下运行，请在确认前仔细核对下方完整源码。\n\n用途：{}\n文件：{}\nSHA-256：{sha_short}…（已通过完整性校验）\n\n----- 脚本源码预览 -----\n{preview}",
-                                            script.description(lang),
-                                            script.script_path,
-                                        ),
-                                        Lang::En => format!(
-                                            "⚠️ Security Warning: You are about to run an audited helper script submitted by the developer and reviewed by MistHub.\nIt runs with your user permissions — inspect the full source below before continuing.\n\nPurpose: {}\nFile: {}\nSHA-256: {sha_short}… (verified)\n\n----- Script Source -----\n{preview}",
-                                            script.description(lang),
-                                            script.script_path,
-                                        ),
-                                    };
-                                    match three_way_alert(
-                                        &match lang {
-                                            Lang::Zh => format!(
-                                                "确认执行「{app_name}」辅助脚本：{}？",
-                                                script.title(lang)
-                                            ),
-                                            Lang::En => format!(
-                                                "Run Helper Script for {app_name}: {}?",
-                                                script.title(lang)
-                                            ),
-                                        },
-                                        &body,
-                                        lang.pick("确认执行脚本", "Run Script"),
-                                        lang.pick("复制完整脚本", "Copy Full Script"),
-                                        lang.pick("取消", "Cancel"),
-                                        NSAlertStyle::Critical,
-                                        mtm,
-                                    ) {
-                                        ThreeWayChoice::First => {
-                                            if !ctrl.mark_quick_action_busy(&app_id) {
-                                                return;
-                                            }
-                                            let run_id = app_id.clone();
-                                            let run_title = script.title(lang).to_string();
-                                            std::thread::spawn(move || {
-                                                let exec_res = execute_audited_script(
-                                                    &source, &app_path, &run_id,
-                                                );
-                                                DispatchQueue::main().exec_async(move || {
-                                                    ACTIVE_CONTROLLER.with(|cell| {
-                                                        if let Some(ref c) = *cell.borrow() {
-                                                            c.clear_quick_action_busy(&run_id);
-                                                            c.rescan_local_state();
-                                                            c.rebuild_ui();
-                                                            let l = c.ivars().lang.get();
-                                                            match exec_res {
-                                                                Ok(msg) => {
-                                                                    c.show_toast(
-                                                                        &format!(
-                                                                            "✓ {run_title}：{msg}"
-                                                                        ),
-                                                                        ToastTone::Success,
-                                                                    );
-                                                                }
-                                                                Err(err) => {
-                                                                    if let Some(m) =
-                                                                        MainThreadMarker::new()
-                                                                    {
-                                                                        show_alert(
-                                                                            l.pick(
-                                                                                "脚本执行失败",
-                                                                                "Script Failed",
-                                                                            ),
-                                                                            &err,
-                                                                            NSAlertStyle::Warning,
-                                                                            l.pick("好", "OK"),
-                                                                            m,
-                                                                        );
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    });
-                                                });
-                                            });
-                                        }
-                                        ThreeWayChoice::Second => {
-                                            let _ = copy_text_to_pasteboard(&source);
-                                            ctrl.show_toast(
-                                                lang.pick(
-                                                    "已复制完整脚本源码到剪贴板，可自行审阅",
-                                                    "Copied full script source to clipboard",
-                                                ),
-                                                ToastTone::Info,
-                                            );
-                                        }
-                                        ThreeWayChoice::Cancel => {}
-                                    }
-                                }
-                                Err(err) => {
-                                    show_alert(
-                                        lang.pick("脚本校验失败（已拦截）", "Script Blocked"),
-                                        &err,
-                                        NSAlertStyle::Warning,
-                                        lang.pick("好", "OK"),
-                                        mtm,
-                                    );
-                                }
-                            }
-                        }
-                    });
-                });
-            });
+        #[unsafe(method(hubOpenAppRepo:))]
+        fn act_open_app_repo(&self, sender: &NSButton) {
+            if let Some(spec) = self.app_by_tag(sender.tag()) {
+                let _ = open_external_url(&spec.repo_url);
+            }
+        }
+
+        #[unsafe(method(hubOpenAppIssues:))]
+        fn act_open_app_issues(&self, sender: &NSButton) {
+            if let Some(spec) = self.app_by_tag(sender.tag()) {
+                let _ = open_external_url(&spec.issues_url);
+            }
+        }
+
+        #[unsafe(method(hubOpenAppWebsiteBtn:))]
+        fn act_open_app_website_btn(&self, sender: &NSButton) {
+            if let Some(spec) = self.app_by_tag(sender.tag()) {
+                let _ = open_external_url(&spec.website_url);
+            }
+        }
+
+        #[unsafe(method(hubOpenAppNotesBtn:))]
+        fn act_open_app_notes_btn(&self, sender: &NSButton) {
+            if let Some(spec) = self.app_by_tag(sender.tag()) {
+                self.show_release_notes_for(&spec);
+            }
+        }
+
+        #[unsafe(method(hubRunDetailAuditedScript:))]
+        fn act_run_detail_audited_script(&self, sender: &NSButton) {
+            self.trigger_audited_script(sender.tag());
+        }
+
+        // --- Audited Helper Script Execution (SHA-256 Verified + Risk Warning + Source Preview) ---
+        #[unsafe(method(hubMenuRunAuditedScript:))]
+        fn act_menu_run_audited_script(&self, sender: &NSMenuItem) {
+            self.trigger_audited_script(sender.tag());
         }
 
         // --- Sidebar Bottom-Left Click & Developer Sub-Tabs ---
@@ -1848,6 +1772,8 @@ impl HubWindowController {
                 github_handle: saved_login,
                 category: AppCategory::Developer,
                 bundle_id: String::new(),
+                app_bundle_name: String::new(),
+                icon_url: String::new(),
                 rust_stack: "Rust · objc2 · AppKit".to_string(),
                 repo_url: String::new(),
                 asset_regex: DEFAULT_GITHUB_ASSET_REGEX.to_string(),
@@ -1866,6 +1792,8 @@ impl HubWindowController {
             last_release_probe: RefCell::new(None),
             health_reports: RefCell::new(Vec::new()),
             is_scanning_health: Cell::new(false),
+            selected_detail_app_id: RefCell::new(None),
+            loading_screenshots: RefCell::new(HashSet::new()),
             toast: RefCell::new(None),
             toast_gen: Cell::new(0),
         });
@@ -1963,6 +1891,7 @@ impl HubWindowController {
         if self.ivars().active_tab.get() == NavTab::Submit {
             let _ = self.capture_submit_draft();
         }
+        *self.ivars().selected_detail_app_id.borrow_mut() = None;
         self.ivars().active_tab.set(tab);
         self.rebuild_ui();
         if tab == NavTab::Settings && self.ivars().health_reports.borrow().is_empty() {
@@ -1990,6 +1919,7 @@ impl HubWindowController {
 
         let mut draft = self.capture_submit_draft();
         draft.bundle_id = info.bundle_id.clone();
+        draft.app_bundle_name = info.bundle_name.clone();
         if draft.name.trim().is_empty() || self.ivars().selected_repo_idx.get().is_none() {
             draft.name = info.display_name.clone();
         }
@@ -2139,6 +2069,8 @@ impl HubWindowController {
                 github_handle,
                 category: cat,
                 bundle_id: refs.bundle_id.stringValue().to_string(),
+                app_bundle_name: prev.app_bundle_name.clone(),
+                icon_url: refs.icon_url.stringValue().to_string(),
                 rust_stack: refs.rust_stack.stringValue().to_string(),
                 repo_url: refs.repo_url.stringValue().to_string(),
                 asset_regex,
@@ -2481,6 +2413,7 @@ impl HubWindowController {
         if !changed {
             return;
         }
+        *self.ivars().selected_detail_app_id.borrow_mut() = None;
         if !self.ivars().search_query.borrow().trim().is_empty()
             && matches!(
                 self.ivars().active_tab.get(),
@@ -3731,6 +3664,14 @@ impl HubWindowController {
         let host = &self.ivars().content_host;
         clear_subviews(host);
 
+        if let Some(detail_id) = self.ivars().selected_detail_app_id.borrow().clone() {
+            if self.ivars().catalog.borrow().iter().any(|s| s.id == detail_id) {
+                self.build_app_detail_pane(host, &detail_id, mtm);
+                return;
+            }
+            *self.ivars().selected_detail_app_id.borrow_mut() = None;
+        }
+
         match self.ivars().active_tab.get() {
             NavTab::Featured => self.build_store_pane(host, StoreFilter::All, mtm),
             NavTab::System => {
@@ -3747,6 +3688,863 @@ impl HubWindowController {
             NavTab::Submit => self.build_submit_pane(host, mtm),
             NavTab::Settings => self.build_settings_pane(host, mtm),
         }
+    }
+
+    fn trigger_audited_script(&self, encoded: isize) {
+        let app_tag = encoded >> 16;
+        let script_idx = (encoded & 0xFFFF) as usize;
+        let Some(spec) = self.app_by_tag(app_tag) else {
+            return;
+        };
+        let Some(script) = spec.audited_scripts.get(script_idx).cloned() else {
+            return;
+        };
+        let lang = self.ivars().lang.get();
+        let Some(local) = self.ivars().local_apps.borrow().get(&spec.id).cloned() else {
+            self.show_toast(
+                lang.pick(
+                    "请先安装该应用，再运行其辅助脚本",
+                    "Install the app first before running its helper script",
+                ),
+                ToastTone::Warning,
+            );
+            return;
+        };
+        if !self.mark_quick_action_busy(&spec.id) {
+            return;
+        }
+        self.show_toast(
+            lang.pick(
+                "正在拉取并校验已审核脚本的 SHA-256…",
+                "Fetching & verifying SHA-256 of audited script…",
+            ),
+            ToastTone::Info,
+        );
+
+        let app_id = spec.id.clone();
+        let app_name = spec.name.clone();
+        let app_path = local.path;
+        std::thread::spawn(move || {
+            let verified = fetch_and_verify_audited_script(&script);
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        ctrl.clear_quick_action_busy(&app_id);
+                        ctrl.rebuild_ui();
+                        let lang = ctrl.ivars().lang.get();
+                        let Some(mtm) = MainThreadMarker::new() else {
+                            return;
+                        };
+                        match verified {
+                            Ok(source) => {
+                                let preview = if source.chars().count() > 900 {
+                                    let cut: String = source.chars().take(900).collect();
+                                    format!("{cut}\n…（内容过长，可点击「复制完整脚本」查看全文）")
+                                } else {
+                                    source.clone()
+                                };
+                                let sha_short = &script.sha256[..16.min(script.sha256.len())];
+                                let body = match lang {
+                                    Lang::Zh => format!(
+                                        "⚠️ 安全风险提示：即将执行开发者提交并经 MistHub 特别审核的辅助脚本。\n脚本在你的用户权限下运行，请在确认前仔细核对下方完整源码。\n\n用途：{}\n文件：{}\nSHA-256：{sha_short}…（已通过完整性校验）\n\n----- 脚本源码预览 -----\n{preview}",
+                                        script.description(lang),
+                                        script.script_path,
+                                    ),
+                                    Lang::En => format!(
+                                        "⚠️ Security Warning: You are about to run an audited helper script submitted by the developer and reviewed by MistHub.\nIt runs with your user permissions — inspect the full source below before continuing.\n\nPurpose: {}\nFile: {}\nSHA-256: {sha_short}… (verified)\n\n----- Script Source -----\n{preview}",
+                                        script.description(lang),
+                                        script.script_path,
+                                    ),
+                                };
+                                match three_way_alert(
+                                    &match lang {
+                                        Lang::Zh => format!(
+                                            "确认执行「{app_name}」辅助脚本：{}？",
+                                            script.title(lang)
+                                        ),
+                                        Lang::En => format!(
+                                            "Run Helper Script for {app_name}: {}?",
+                                            script.title(lang)
+                                        ),
+                                    },
+                                    &body,
+                                    lang.pick("确认执行脚本", "Run Script"),
+                                    lang.pick("复制完整脚本", "Copy Full Script"),
+                                    lang.pick("取消", "Cancel"),
+                                    NSAlertStyle::Critical,
+                                    mtm,
+                                ) {
+                                    ThreeWayChoice::First => {
+                                        if !ctrl.mark_quick_action_busy(&app_id) {
+                                            return;
+                                        }
+                                        let run_id = app_id.clone();
+                                        let run_title = script.title(lang).to_string();
+                                        std::thread::spawn(move || {
+                                            let exec_res = execute_audited_script(
+                                                &source, &app_path, &run_id,
+                                            );
+                                            DispatchQueue::main().exec_async(move || {
+                                                ACTIVE_CONTROLLER.with(|cell| {
+                                                    if let Some(ref c) = *cell.borrow() {
+                                                        c.clear_quick_action_busy(&run_id);
+                                                        c.rescan_local_state();
+                                                        c.rebuild_ui();
+                                                        let l = c.ivars().lang.get();
+                                                        match exec_res {
+                                                            Ok(msg) => {
+                                                                if msg.contains('\n')
+                                                                    || msg.chars().count() > 64
+                                                                {
+                                                                    if let Some(m) =
+                                                                        MainThreadMarker::new()
+                                                                    {
+                                                                        let copied = confirm_alert(
+                                                                            &format!(
+                                                                                "{}：{run_title}",
+                                                                                l.pick(
+                                                                                    "脚本执行完成",
+                                                                                    "Script Completed"
+                                                                                )
+                                                                            ),
+                                                                            &msg,
+                                                                            l.pick(
+                                                                                "复制输出",
+                                                                                "Copy Output",
+                                                                            ),
+                                                                            l.pick("好", "OK"),
+                                                                            NSAlertStyle::Informational,
+                                                                            m,
+                                                                        );
+                                                                        if copied {
+                                                                            let _ =
+                                                                                copy_text_to_pasteboard(
+                                                                                    &msg,
+                                                                                );
+                                                                            c.show_toast(
+                                                                                l.pick(
+                                                                                    "已复制脚本输出",
+                                                                                    "Copied script output",
+                                                                                ),
+                                                                                ToastTone::Info,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    c.show_toast(
+                                                                        &format!(
+                                                                            "✓ {run_title}：{msg}"
+                                                                        ),
+                                                                        ToastTone::Success,
+                                                                    );
+                                                                }
+                                                            }
+                                                            Err(err) => {
+                                                                if let Some(m) =
+                                                                    MainThreadMarker::new()
+                                                                {
+                                                                    show_alert(
+                                                                        l.pick(
+                                                                            "脚本执行失败",
+                                                                            "Script Failed",
+                                                                        ),
+                                                                        &err,
+                                                                        NSAlertStyle::Warning,
+                                                                        l.pick("好", "OK"),
+                                                                        m,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    }
+                                    ThreeWayChoice::Second => {
+                                        let _ = copy_text_to_pasteboard(&source);
+                                        ctrl.show_toast(
+                                            lang.pick(
+                                                "已复制完整脚本源码到剪贴板，可自行审阅",
+                                                "Copied full script source to clipboard",
+                                            ),
+                                            ToastTone::Info,
+                                        );
+                                    }
+                                    ThreeWayChoice::Cancel => {}
+                                }
+                            }
+                            Err(err) => {
+                                show_alert(
+                                    lang.pick("脚本校验失败（已拦截）", "Script Blocked"),
+                                    &err,
+                                    NSAlertStyle::Warning,
+                                    lang.pick("好", "OK"),
+                                    mtm,
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn prefetch_detail_screenshots_async(&self, spec: &ManagedAppSpec) {
+        if spec.screenshots.is_empty() {
+            return;
+        }
+        let app_id = spec.id.clone();
+        if !self
+            .ivars()
+            .loading_screenshots
+            .borrow_mut()
+            .insert(app_id.clone())
+        {
+            return;
+        }
+        let urls = spec.screenshots.clone();
+        std::thread::spawn(move || {
+            let mut any_new = false;
+            for (idx, url) in urls.iter().enumerate() {
+                if fetch_screenshot_to_cache(&app_id, idx, url).is_some() {
+                    any_new = true;
+                }
+            }
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        ctrl.ivars().loading_screenshots.borrow_mut().remove(&app_id);
+                        if any_new
+                            && ctrl
+                                .ivars()
+                                .selected_detail_app_id
+                                .borrow()
+                                .as_deref()
+                                == Some(app_id.as_str())
+                        {
+                            ctrl.rebuild_ui();
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn build_app_detail_pane(&self, host: &HubFlippedView, app_id: &str, mtm: MainThreadMarker) {
+        let Some((cat_idx, spec)) = self
+            .ivars()
+            .catalog
+            .borrow()
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.id == app_id)
+            .map(|(i, s)| (i, s.clone()))
+        else {
+            return;
+        };
+
+        let tag = cat_idx as isize;
+        let lang = self.ivars().lang.get();
+        let target: &AnyObject = self;
+        let (pane_w, win_h, pad_x, card_w) = self.content_metrics();
+        let local = self.ivars().local_apps.borrow().get(&spec.id).cloned();
+        let remote = self.ivars().remote_apps.borrow().get(&spec.id).cloned();
+        let active_task = self.ivars().active_tasks.borrow().get(&spec.id).cloned();
+        let is_busy = self.ivars().busy_quick_actions.borrow().contains(&spec.id);
+        let status = evaluate_app_status(local.as_ref(), remote.as_ref(), &spec.fallback_version);
+
+        // Top Back Bar
+        let back_btn = HubCapsuleButton::new(
+            lang.pick("← 返回列表", "← Back"),
+            CGRect::new(CGPoint::new(pad_x, 22.0), CGSize::new(96.0, 28.0)),
+            CapsuleTone::SoftNeutral,
+            12.0,
+            0,
+            target,
+            objc2::sel!(hubCloseAppDetail:),
+            mtm,
+        );
+        host.addSubview(&back_btn);
+
+        let web_btn = HubCapsuleButton::new(
+            lang.pick("访问官网 ↗", "Website ↗"),
+            CGRect::new(
+                CGPoint::new(pane_w - pad_x - 98.0, 22.0),
+                CGSize::new(98.0, 28.0),
+            ),
+            CapsuleTone::SoftNeutral,
+            12.0,
+            tag,
+            target,
+            objc2::sel!(hubOpenAppWebsiteBtn:),
+            mtm,
+        );
+        host.addSubview(&web_btn);
+
+        let scroll_y = 62.0;
+        let scroll_h = win_h - scroll_y;
+        let scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            CGRect::new(CGPoint::new(0.0, scroll_y), CGSize::new(pane_w, scroll_h)),
+        );
+        scroll.setDrawsBackground(false);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        let doc = HubFlippedView::new(
+            CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, scroll_h)),
+            mtm,
+        );
+        let mut y = 8.0;
+
+        // -------------------------------------------------------------------
+        // 1. App Header Card (80×80 icon, title, tagline, primary action + •••)
+        // -------------------------------------------------------------------
+        let has_progress = active_task.is_some();
+        let hdr_h = if has_progress { 166.0 } else { 116.0 };
+        let hdr_card = HubCardView::new(
+            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, hdr_h)),
+            SurfaceStyle::ElevatedCard,
+            false,
+            mtm,
+        );
+
+        let icon_v = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            CGRect::new(CGPoint::new(20.0, 18.0), CGSize::new(80.0, 80.0)),
+        );
+        icon_v.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        if let Some(img) = resolve_app_icon(&spec.id, local.as_ref().map(|l| l.path.as_path())) {
+            icon_v.setImage(Some(&img));
+        } else if let Some(sym) = sf_symbol("app.fill", 42.0, false) {
+            icon_v.setImage(Some(&sym));
+        }
+        hdr_card.addSubview(&icon_v);
+
+        let text_x = 118.0;
+        let name_lbl = make_bold_title(&spec.name, 22.0, mtm);
+        name_lbl.sizeToFit();
+        let name_w = name_lbl.frame().size.width;
+        name_lbl.setFrame(CGRect::new(
+            CGPoint::new(text_x, 20.0),
+            CGSize::new(name_w + 6.0, 26.0),
+        ));
+        hdr_card.addSubview(&name_lbl);
+
+        let (tier_pill, _) = make_pill(
+            spec.trust_tier.badge_label(lang),
+            SurfaceStyle::Pill {
+                r: 0.0,
+                g: 0.478,
+                b: 1.0,
+                alpha: 0.13,
+            },
+            &NSColor::controlAccentColor(),
+            CGPoint::new(text_x + name_w + 12.0, 23.0),
+            mtm,
+        );
+        hdr_card.addSubview(&tier_pill);
+
+        // Right-side controls
+        let mut rx = card_w - 20.0;
+        if let Some(ref task) = active_task {
+            let cancel_w = 64.0;
+            rx -= cancel_w;
+            let cancel_btn = HubCapsuleButton::new(
+                lang.pick("取消", "Cancel"),
+                CGRect::new(CGPoint::new(rx, 42.0), CGSize::new(cancel_w, 28.0)),
+                CapsuleTone::SoftNeutral,
+                12.0,
+                tag,
+                target,
+                objc2::sel!(hubCancelInstall:),
+                mtm,
+            );
+            let can_cancel = matches!(
+                task.stage,
+                InstallStage::FetchingManifest | InstallStage::Downloading { .. }
+            );
+            cancel_btn.set_enabled(can_cancel);
+            hdr_card.addSubview(&cancel_btn);
+        } else {
+            rx -= 28.0;
+            let more_btn = make_symbol_button(
+                "ellipsis.circle",
+                lang.pick("更多操作", "More actions"),
+                CGRect::new(CGPoint::new(rx, 43.0), CGSize::new(26.0, 26.0)),
+                tag,
+                None,
+                target,
+                objc2::sel!(hubOpenAppMenu:),
+                mtm,
+            );
+            more_btn.setEnabled(!is_busy);
+            hdr_card.addSubview(&more_btn);
+
+            rx -= 10.0;
+            let (primary_title, tone, primary_w) = match status {
+                AppStatus::NotInstalled if !spec.supports_verified_direct_install() => (
+                    lang.pick("官网下载", "Website"),
+                    CapsuleTone::PrimaryAccent,
+                    92.0,
+                ),
+                AppStatus::NotInstalled => {
+                    (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 78.0)
+                }
+                AppStatus::UpdateAvailable { .. } => {
+                    (lang.pick("更新", "Update"), CapsuleTone::PrimaryAccent, 78.0)
+                }
+                AppStatus::UpToDate => (lang.pick("打开", "Open"), CapsuleTone::SoftAccent, 78.0),
+            };
+            rx -= primary_w;
+            let primary_btn = HubCapsuleButton::new(
+                primary_title,
+                CGRect::new(CGPoint::new(rx, 42.0), CGSize::new(primary_w, 30.0)),
+                tone,
+                13.0,
+                tag,
+                target,
+                objc2::sel!(hubPrimaryAppAction:),
+                mtm,
+            );
+            primary_btn.set_enabled(!is_busy);
+            hdr_card.addSubview(&primary_btn);
+        }
+
+        let tagline = make_label(
+            lang.pick(&spec.tagline_zh, &spec.tagline_en),
+            13.5,
+            false,
+            false,
+            mtm,
+        );
+        tagline.setFrame(CGRect::new(
+            CGPoint::new(text_x, 51.0),
+            CGSize::new((rx - text_x - 16.0).max(160.0), 19.0),
+        ));
+        hdr_card.addSubview(&tagline);
+
+        let sub_meta = format!(
+            "{} · {} · {}",
+            spec.author,
+            lang.pick(&spec.category_zh, &spec.category_en),
+            spec.rust_stack
+        );
+        let sub_lbl = make_colored_label(&sub_meta, 12.0, false, &NSColor::secondaryLabelColor(), mtm);
+        sub_lbl.setFrame(CGRect::new(
+            CGPoint::new(text_x, 74.0),
+            CGSize::new((rx - text_x - 16.0).max(160.0), 17.0),
+        ));
+        hdr_card.addSubview(&sub_lbl);
+
+        if let Some(task) = active_task {
+            let inset = HubCardView::new(
+                CGRect::new(CGPoint::new(18.0, 108.0), CGSize::new(card_w - 36.0, 44.0)),
+                SurfaceStyle::CardFooterInset,
+                false,
+                mtm,
+            );
+            let bar = NSProgressIndicator::initWithFrame(
+                NSProgressIndicator::alloc(mtm),
+                CGRect::new(CGPoint::new(12.0, 10.0), CGSize::new(card_w - 60.0, 12.0)),
+            );
+            bar.setStyle(NSProgressIndicatorStyle::Bar);
+            bar.setMinValue(0.0);
+            bar.setMaxValue(100.0);
+            match &task.stage {
+                InstallStage::Downloading {
+                    received, total, ..
+                } if *total > 0 => {
+                    bar.setIndeterminate(false);
+                    bar.setDoubleValue((*received as f64 / *total as f64) * 100.0);
+                }
+                _ => {
+                    bar.setIndeterminate(true);
+                    unsafe { bar.startAnimation(None) };
+                }
+            }
+            inset.addSubview(&bar);
+            let p_lbl = make_label(&stage_label(&task.stage, lang), 11.0, false, true, mtm);
+            p_lbl.setFrame(CGRect::new(
+                CGPoint::new(12.0, 24.0),
+                CGSize::new(card_w - 60.0, 16.0),
+            ));
+            inset.addSubview(&p_lbl);
+            hdr_card.addSubview(&inset);
+            self.ivars().live_progress_views.borrow_mut().insert(
+                spec.id.clone(),
+                LiveProgressRefs { bar, label: p_lbl },
+            );
+        }
+
+        doc.addSubview(&hdr_card);
+        y += hdr_h + 14.0;
+
+        // -------------------------------------------------------------------
+        // 2. Mac App Store Spec Strip (5 crisp columns)
+        // -------------------------------------------------------------------
+        let spec_h = 62.0;
+        let spec_card = HubCardView::new(
+            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, spec_h)),
+            SurfaceStyle::ElevatedCard,
+            false,
+            mtm,
+        );
+        let latest_ver = remote
+            .as_ref()
+            .map(|r| r.version.as_str())
+            .unwrap_or(&spec.fallback_version);
+        let size_str = remote
+            .as_ref()
+            .and_then(|r| r.size_bytes)
+            .map(format_file_size)
+            .unwrap_or_else(|| spec.fallback_size_label.clone());
+        let arch_display = match spec.arch.as_str() {
+            "universal" => "Universal",
+            "x86_64" => "Intel x86_64",
+            _ => "Apple Silicon",
+        };
+        let heat_val = if let Some(d) = remote.as_ref().and_then(|r| r.downloads).filter(|&d| d > 0)
+        {
+            format_downloads(d, lang)
+        } else if let Some(s) = spec.github_stars.filter(|&s| s > 0) {
+            format!("★ {s}")
+        } else {
+            size_str.clone()
+        };
+        let cols = [
+            (lang.pick("最新版本", "VERSION"), format!("v{latest_ver}")),
+            (lang.pick("系统要求", "MACOS"), format!("macOS {}+", spec.min_macos)),
+            (lang.pick("运行架构", "ARCH"), arch_display.to_string()),
+            (lang.pick("下载 / 体积", "INSTALLS"), heat_val),
+            (lang.pick("许可协议", "LICENSE"), spec.license.clone()),
+        ];
+        let col_w = card_w / (cols.len() as f64);
+        for (i, (k, v)) in cols.iter().enumerate() {
+            let cx = col_w * (i as f64);
+            if i > 0 {
+                let div = HubCardView::new(
+                    CGRect::new(CGPoint::new(cx, 14.0), CGSize::new(1.0, spec_h - 28.0)),
+                    SurfaceStyle::Hairline,
+                    false,
+                    mtm,
+                );
+                spec_card.addSubview(&div);
+            }
+            let kl = make_colored_label(k, 10.5, true, &NSColor::tertiaryLabelColor(), mtm);
+            kl.setAlignment(NSTextAlignment::Center);
+            kl.setFrame(CGRect::new(
+                CGPoint::new(cx + 6.0, 12.0),
+                CGSize::new(col_w - 12.0, 14.0),
+            ));
+            spec_card.addSubview(&kl);
+
+            let vl = make_bold_title(v, 13.0, mtm);
+            vl.setAlignment(NSTextAlignment::Center);
+            vl.setFrame(CGRect::new(
+                CGPoint::new(cx + 6.0, 31.0),
+                CGSize::new(col_w - 12.0, 18.0),
+            ));
+            spec_card.addSubview(&vl);
+        }
+        doc.addSubview(&spec_card);
+        y += spec_h + 22.0;
+
+        // -------------------------------------------------------------------
+        // 3. Preview Screenshots (auto-extracted from repo README.md!)
+        // -------------------------------------------------------------------
+        if !spec.screenshots.is_empty() {
+            let sec_shot = make_colored_label(
+                lang.pick("应用预览（自动读取自仓库 README）", "PREVIEW (FROM REPO README)"),
+                12.0,
+                true,
+                &NSColor::secondaryLabelColor(),
+                mtm,
+            );
+            sec_shot.setFrame(CGRect::new(
+                CGPoint::new(pad_x + 12.0, y),
+                CGSize::new(card_w - 24.0, 16.0),
+            ));
+            doc.addSubview(&sec_shot);
+            y += 22.0;
+
+            let gap = 14.0;
+            let cols_n = if spec.screenshots.len() == 1 { 1 } else { 2 };
+            let tile_w = if cols_n == 1 {
+                card_w
+            } else {
+                (card_w - gap) * 0.5
+            };
+            let tile_h = (tile_w * 0.625).clamp(160.0, 250.0);
+            let is_loading = self.ivars().loading_screenshots.borrow().contains(&spec.id);
+
+            for (idx, _) in spec.screenshots.iter().enumerate() {
+                let col = idx % cols_n;
+                let row = idx / cols_n;
+                let tx = pad_x + (col as f64) * (tile_w + gap);
+                let ty = y + (row as f64) * (tile_h + gap);
+
+                let tile = HubCardView::new(
+                    CGRect::new(CGPoint::new(tx, ty), CGSize::new(tile_w, tile_h)),
+                    SurfaceStyle::ElevatedCard,
+                    false,
+                    mtm,
+                );
+                if let Some(img) = cached_screenshot_image(&spec.id, idx) {
+                    let iv = NSImageView::initWithFrame(
+                        NSImageView::alloc(mtm),
+                        CGRect::new(
+                            CGPoint::new(6.0, 6.0),
+                            CGSize::new(tile_w - 12.0, tile_h - 12.0),
+                        ),
+                    );
+                    iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+                    iv.setImage(Some(&img));
+                    tile.addSubview(&iv);
+                } else {
+                    let ph = make_colored_label(
+                        if is_loading {
+                            lang.pick("正在加载仓库预览图…", "Loading screenshot…")
+                        } else {
+                            lang.pick("点击在浏览器查看原图 ↗", "Click to view full image ↗")
+                        },
+                        12.0,
+                        false,
+                        &NSColor::tertiaryLabelColor(),
+                        mtm,
+                    );
+                    ph.setAlignment(NSTextAlignment::Center);
+                    ph.setFrame(CGRect::new(
+                        CGPoint::new(12.0, tile_h * 0.5 - 9.0),
+                        CGSize::new(tile_w - 24.0, 18.0),
+                    ));
+                    tile.addSubview(&ph);
+                }
+
+                let shot_tag = (tag << 16) | (idx as isize);
+                let hit = make_transparent_hit_button(
+                    CGRect::new(CGPoint::ZERO, CGSize::new(tile_w, tile_h)),
+                    shot_tag,
+                    mtm,
+                );
+                unsafe {
+                    hit.setTarget(Some(target));
+                    hit.setAction(Some(objc2::sel!(hubOpenScreenshot:)));
+                }
+                tile.addSubview(&hit);
+                doc.addSubview(&tile);
+            }
+
+            let rows_n = spec.screenshots.len().div_ceil(cols_n);
+            y += (rows_n as f64) * (tile_h + gap) + 8.0;
+        }
+
+        // -------------------------------------------------------------------
+        // 4. About & Technical Details Card
+        // -------------------------------------------------------------------
+        let sec_about = make_colored_label(
+            lang.pick("应用介绍与技术规格", "ABOUT & SPECIFICATIONS"),
+            12.0,
+            true,
+            &NSColor::secondaryLabelColor(),
+            mtm,
+        );
+        sec_about.setFrame(CGRect::new(
+            CGPoint::new(pad_x + 12.0, y),
+            CGSize::new(card_w - 24.0, 16.0),
+        ));
+        doc.addSubview(&sec_about);
+        y += 22.0;
+
+        let summary_text = lang.pick(&spec.summary_zh, &spec.summary_en);
+        let about_h = 204.0;
+        let about_card = HubCardView::new(
+            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, about_h)),
+            SurfaceStyle::ElevatedCard,
+            false,
+            mtm,
+        );
+        let sum_lbl = make_wrapped_label(
+            summary_text,
+            13.0,
+            false,
+            CGRect::new(CGPoint::new(20.0, 16.0), CGSize::new(card_w - 40.0, 42.0)),
+            mtm,
+        );
+        about_card.addSubview(&sum_lbl);
+
+        let d1 = HubCardView::new(
+            CGRect::new(CGPoint::new(20.0, 66.0), CGSize::new(card_w - 40.0, 1.0)),
+            SurfaceStyle::Hairline,
+            false,
+            mtm,
+        );
+        about_card.addSubview(&d1);
+
+        let info_lines = [
+            (
+                lang.pick("运行方式", "Residency"),
+                lang.pick(&spec.residency_zh, &spec.residency_en),
+            ),
+            (lang.pick("Bundle ID", "Bundle ID"), spec.bundle_id.as_str()),
+            (lang.pick("应用包名", "App Bundle"), spec.app_bundle_name.as_str()),
+        ];
+        for (i, (k, v)) in info_lines.iter().enumerate() {
+            let ry = 76.0 + (i as f64) * 24.0;
+            let kl = make_colored_label(k, 12.5, false, &NSColor::secondaryLabelColor(), mtm);
+            kl.setFrame(CGRect::new(CGPoint::new(20.0, ry), CGSize::new(120.0, 18.0)));
+            about_card.addSubview(&kl);
+
+            let vl = make_label(v, 12.5, false, false, mtm);
+            vl.setAlignment(NSTextAlignment::Right);
+            vl.setFrame(CGRect::new(
+                CGPoint::new(150.0, ry),
+                CGSize::new(card_w - 170.0, 18.0),
+            ));
+            about_card.addSubview(&vl);
+        }
+
+        // Quick link capsules at bottom of About card
+        let link_y = 158.0;
+        let mut lx = 20.0;
+        for (lbl, sel, w) in [
+            (
+                lang.pick("GitHub 仓库 ↗", "GitHub Repo ↗"),
+                objc2::sel!(hubOpenAppRepo:),
+                114.0,
+            ),
+            (
+                lang.pick("问题反馈 ↗", "Issues ↗"),
+                objc2::sel!(hubOpenAppIssues:),
+                96.0,
+            ),
+            (
+                lang.pick("更新日志…", "Release Notes…"),
+                objc2::sel!(hubOpenAppNotesBtn:),
+                104.0,
+            ),
+        ] {
+            let btn = HubCapsuleButton::new(
+                lbl,
+                CGRect::new(CGPoint::new(lx, link_y), CGSize::new(w, 28.0)),
+                CapsuleTone::SoftNeutral,
+                12.0,
+                tag,
+                target,
+                sel,
+                mtm,
+            );
+            about_card.addSubview(&btn);
+            lx += w + 10.0;
+        }
+        doc.addSubview(&about_card);
+        y += about_h + 22.0;
+
+        // -------------------------------------------------------------------
+        // 5. Audited Helper Scripts (100% Registry-Driven, SHA-256 Pinned)
+        // -------------------------------------------------------------------
+        if !spec.audited_scripts.is_empty() {
+            let sec_sc = make_colored_label(
+                lang.pick("已审核辅助脚本（SHA-256 校验）", "AUDITED HELPER SCRIPTS"),
+                12.0,
+                true,
+                &NSColor::secondaryLabelColor(),
+                mtm,
+            );
+            sec_sc.setFrame(CGRect::new(
+                CGPoint::new(pad_x + 12.0, y),
+                CGSize::new(card_w - 24.0, 16.0),
+            ));
+            doc.addSubview(&sec_sc);
+            y += 22.0;
+
+            let row_h = 62.0;
+            let sc_h = row_h * (spec.audited_scripts.len() as f64);
+            let sc_card = HubCardView::new(
+                CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, sc_h)),
+                SurfaceStyle::ElevatedCard,
+                false,
+                mtm,
+            );
+            for (s_idx, script) in spec.audited_scripts.iter().enumerate() {
+                let ry = row_h * (s_idx as f64);
+                if s_idx > 0 {
+                    let div = HubCardView::new(
+                        CGRect::new(CGPoint::new(18.0, ry), CGSize::new(card_w - 36.0, 1.0)),
+                        SurfaceStyle::Hairline,
+                        false,
+                        mtm,
+                    );
+                    sc_card.addSubview(&div);
+                }
+
+                let sha_short = &script.sha256[..10.min(script.sha256.len())];
+                let t_str = format!("{}  ·  sha256:{sha_short}…", script.title(lang));
+                let tl = make_bold_title(&t_str, 13.0, mtm);
+                tl.setFrame(CGRect::new(
+                    CGPoint::new(18.0, ry + 11.0),
+                    CGSize::new(card_w - 130.0, 18.0),
+                ));
+                sc_card.addSubview(&tl);
+
+                let dl = make_colored_label(
+                    script.description(lang),
+                    11.5,
+                    false,
+                    &NSColor::secondaryLabelColor(),
+                    mtm,
+                );
+                dl.setFrame(CGRect::new(
+                    CGPoint::new(18.0, ry + 32.0),
+                    CGSize::new(card_w - 130.0, 16.0),
+                ));
+                sc_card.addSubview(&dl);
+
+                let run_w = 78.0;
+                let encoded_tag = (tag << 16) | (s_idx as isize);
+                let run_btn = HubCapsuleButton::new(
+                    lang.pick("运行…", "Run…"),
+                    CGRect::new(
+                        CGPoint::new(card_w - 18.0 - run_w, ry + 17.0),
+                        CGSize::new(run_w, 28.0),
+                    ),
+                    CapsuleTone::SoftNeutral,
+                    12.0,
+                    encoded_tag,
+                    target,
+                    objc2::sel!(hubRunDetailAuditedScript:),
+                    mtm,
+                );
+                run_btn.set_enabled(local.is_some() && !is_busy);
+                sc_card.addSubview(&run_btn);
+            }
+            doc.addSubview(&sc_card);
+            y += sc_h + 8.0;
+
+            let sc_foot = make_label(
+                lang.pick(
+                    "所有脚本均托管于 MistRipple/misthub-registry 公开仓库并经审核锁定 SHA-256；点击「运行…」前会先完整展示源码与风险警告。",
+                    "All scripts live in MistRipple/misthub-registry with pinned SHA-256; full source and a security warning are always shown before running.",
+                ),
+                11.5,
+                false,
+                true,
+                mtm,
+            );
+            sc_foot.setFrame(CGRect::new(
+                CGPoint::new(pad_x + 12.0, y),
+                CGSize::new(card_w - 24.0, 16.0),
+            ));
+            doc.addSubview(&sc_foot);
+            y += 26.0;
+        }
+
+        doc.setFrame(CGRect::new(
+            CGPoint::ZERO,
+            CGSize::new(pane_w, (y + 24.0).max(scroll_h)),
+        ));
+        scroll.setDocumentView(Some(&doc));
+        host.addSubview(&scroll);
     }
 
     fn build_store_pane(&self, host: &HubFlippedView, filter: StoreFilter, mtm: MainThreadMarker) {
@@ -4377,6 +5175,19 @@ impl HubWindowController {
             CGSize::new(rx - text_x - 16.0, 16.0),
         ));
         card.addSubview(&meta_lbl);
+
+        // Transparent hit zone on the left info area to open the native App Store Detail View
+        let hit_w = (rx - 10.0).max(200.0);
+        let detail_hit = make_transparent_hit_button(
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(hit_w, 96.0)),
+            tag,
+            mtm,
+        );
+        unsafe {
+            detail_hit.setTarget(Some(target));
+            detail_hit.setAction(Some(objc2::sel!(hubOpenAppDetail:)));
+        }
+        card.addSubview(&detail_hit);
 
         // Bottom Inset Strip (Download Progress OR Installed Quick Controls)
         if let Some(task) = active_task {
@@ -5535,7 +6346,7 @@ impl HubWindowController {
         doc.addSubview(&sec2);
         y += 22.0;
 
-        let info_h = row_h * 7.0;
+        let info_h = row_h * 8.0;
         let info_card = HubCardView::new(
             CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, info_h)),
             SurfaceStyle::ElevatedCard,
@@ -5638,6 +6449,18 @@ impl HubWindowController {
             mtm,
         );
         info_card.addSubview(&f_tag);
+
+        // Row 7: Optional Icon URL
+        let r7 = row_h * 7.0;
+        add_row_divider(&info_card, r7);
+        add_row_label(&info_card, r7, lang.pick("图标链接（可选）", "Icon URL (Optional)"));
+        let f_icon = make_inline_form_field(
+            &draft.icon_url,
+            "https://raw.githubusercontent.com/.../icon.png",
+            CGRect::new(CGPoint::new(field_x, r7 + 11.0), CGSize::new(field_w, 20.0)),
+            mtm,
+        );
+        info_card.addSubview(&f_icon);
 
         doc.addSubview(&info_card);
         y += info_h + 24.0;
@@ -5822,6 +6645,7 @@ impl HubWindowController {
             name: f_name,
             author: f_author,
             bundle_id: f_bid,
+            icon_url: f_icon,
             repo_url: f_repo,
             download_url: f_dl,
             sha256: f_sha_opt,

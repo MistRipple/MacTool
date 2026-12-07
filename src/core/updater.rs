@@ -219,7 +219,8 @@ pub fn verify_manifest_with_pubkey(
     if parse_semver(&manifest.version).is_none() {
         return Err(format!("无效的版本号: {}", manifest.version));
     }
-    if manifest.arch.trim() != expected_arch {
+    let m_arch = manifest.arch.trim();
+    if m_arch != expected_arch && !m_arch.eq_ignore_ascii_case("universal") {
         return Err(format!(
             "安装包架构不匹配（本机 {expected_arch}，清单为 {}）",
             manifest.arch
