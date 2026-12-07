@@ -601,7 +601,7 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
                     .filter_map(Value::as_str)
                     .map(str::trim)
                     .filter(|s| s.starts_with("https://"))
-                    .take(4)
+                    .take(5)
                     .map(ToString::to_string)
                     .collect()
             })

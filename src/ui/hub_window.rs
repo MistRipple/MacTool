@@ -11,13 +11,14 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlertStyle, NSApplication, NSBackingStoreType, NSButton, NSColor, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSFocusRingType, NSFont, NSFontWeightBold, NSImageScaling,
-    NSImageView, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle, NSSearchField,
-    NSSearchFieldDelegate, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAlertStyle, NSAnimatablePropertyContainer, NSAnimationContext, NSApplication,
+    NSBackingStoreType, NSButton, NSColor, NSControlStateValueOn, NSControlTextEditingDelegate,
+    NSFocusRingType, NSFont, NSFontWeightBold, NSImageScaling, NSImageView, NSLineBreakMode,
+    NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle, NSSearchField, NSSearchFieldDelegate,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
@@ -29,7 +30,9 @@ use misthub::core::catalog::{
     normalize_repo_identity,
 };
 use misthub::core::updater::{MISTHUB_RELEASES_PAGE_URL, UpdateManifest};
-use misthub::core::{Lang, format_downloads, format_file_size, format_speed};
+use misthub::core::{
+    Lang, format_downloads, format_downloads_compact, format_file_size, format_speed,
+};
 
 use crate::platform::actions::{execute_audited_script, fetch_and_verify_audited_script};
 use crate::platform::github_auth::{
@@ -47,9 +50,9 @@ use crate::platform::{
     AppHealthReport, UninstallMode, clear_quarantine_flag, clear_store_cache,
     copy_text_to_pasteboard, current_bundle_info, diagnose_all_installed_apps, has_quarantine_flag,
     inspect_app_bundle_for_submission, launch_app, load_language_pref, open_external_url,
-    open_privacy_security_settings, quarantine_fix_command, remote_screenshot_cache_path,
-    reveal_in_finder, save_language_pref, scan_app_residuals, scan_local_apps,
-    store_cache_size_bytes, uninstall_app_to_trash, verify_codesign_integrity,
+    open_privacy_security_settings, quarantine_fix_command, reveal_in_finder, save_language_pref,
+    scan_app_residuals, scan_local_apps, store_cache_size_bytes, uninstall_app_to_trash,
+    verify_codesign_integrity,
 };
 use crate::ui::{
     cached_github_avatar_image, cached_screenshot_image, clear_app_icon_cache,
@@ -182,6 +185,8 @@ pub struct HubWindowIvars {
     is_scanning_health: Cell<bool>,
     selected_detail_app_id: RefCell<Option<String>>,
     lightbox_screenshot: RefCell<Option<(String, usize)>>,
+    detail_carousel_scroll: RefCell<Option<Retained<NSScrollView>>>,
+    detail_carousel_step: Cell<f64>,
     loading_screenshots: RefCell<HashSet<String>>,
     toast: RefCell<Option<ToastState>>,
     toast_gen: Cell<u64>,
@@ -645,6 +650,16 @@ define_class!(
             self.rebuild_ui();
         }
 
+        #[unsafe(method(hubCarouselPrev:))]
+        fn act_carousel_prev(&self, _sender: Option<&AnyObject>) {
+            self.animate_carousel_by(-1.0);
+        }
+
+        #[unsafe(method(hubCarouselNext:))]
+        fn act_carousel_next(&self, _sender: Option<&AnyObject>) {
+            self.animate_carousel_by(1.0);
+        }
+
         #[unsafe(method(hubLightboxClose:))]
         fn act_lightbox_close(&self, _sender: Option<&AnyObject>) {
             *self.ivars().lightbox_screenshot.borrow_mut() = None;
@@ -653,67 +668,12 @@ define_class!(
 
         #[unsafe(method(hubLightboxPrev:))]
         fn act_lightbox_prev(&self, _sender: Option<&AnyObject>) {
-            let cur = self.ivars().lightbox_screenshot.borrow().clone();
-            if let Some((app_id, idx)) = cur {
-                let len = self
-                    .ivars()
-                    .catalog
-                    .borrow()
-                    .iter()
-                    .find(|s| s.id == app_id)
-                    .map(|s| s.screenshots.len())
-                    .unwrap_or(0);
-                if len > 0 {
-                    let prev = if idx == 0 { len - 1 } else { idx - 1 };
-                    *self.ivars().lightbox_screenshot.borrow_mut() = Some((app_id, prev));
-                    self.rebuild_ui();
-                }
-            }
+            self.animate_gallery_by(-1);
         }
 
         #[unsafe(method(hubLightboxNext:))]
         fn act_lightbox_next(&self, _sender: Option<&AnyObject>) {
-            let cur = self.ivars().lightbox_screenshot.borrow().clone();
-            if let Some((app_id, idx)) = cur {
-                let len = self
-                    .ivars()
-                    .catalog
-                    .borrow()
-                    .iter()
-                    .find(|s| s.id == app_id)
-                    .map(|s| s.screenshots.len())
-                    .unwrap_or(0);
-                if len > 0 {
-                    let next = (idx + 1) % len;
-                    *self.ivars().lightbox_screenshot.borrow_mut() = Some((app_id, next));
-                    self.rebuild_ui();
-                }
-            }
-        }
-
-        #[unsafe(method(hubLightboxOpenExternal:))]
-        fn act_lightbox_open_external(&self, _sender: Option<&AnyObject>) {
-            let cur = self.ivars().lightbox_screenshot.borrow().clone();
-            if let Some((app_id, idx)) = cur
-                && let Some(url) = self
-                    .ivars()
-                    .catalog
-                    .borrow()
-                    .iter()
-                    .find(|s| s.id == app_id)
-                    .and_then(|s| s.screenshots.get(idx))
-                    .cloned()
-            {
-                if let Some(cache_path) = remote_screenshot_cache_path(&app_id, idx, &url)
-                    && cache_path.is_file()
-                {
-                    let _ = std::process::Command::new("/usr/bin/open")
-                        .arg(&cache_path)
-                        .spawn();
-                    return;
-                }
-                let _ = open_external_url(&url);
-            }
+            self.animate_gallery_by(1);
         }
 
         #[unsafe(method(hubOpenAppRepo:))]
@@ -1862,6 +1822,8 @@ impl HubWindowController {
             is_scanning_health: Cell::new(false),
             selected_detail_app_id: RefCell::new(None),
             lightbox_screenshot: RefCell::new(None),
+            detail_carousel_scroll: RefCell::new(None),
+            detail_carousel_step: Cell::new(400.0),
             loading_screenshots: RefCell::new(HashSet::new()),
             toast: RefCell::new(None),
             toast_gen: Cell::new(0),
@@ -3410,6 +3372,7 @@ impl HubWindowController {
             return;
         };
         self.ivars().live_progress_views.borrow_mut().clear();
+        *self.ivars().detail_carousel_scroll.borrow_mut() = None;
         *self.ivars().submit_form_refs.borrow_mut() = None;
         self.build_sidebar_nav(mtm);
         self.build_content(mtm);
@@ -3973,7 +3936,7 @@ impl HubWindowController {
         {
             return;
         }
-        let urls = spec.screenshots.clone();
+        let urls: Vec<String> = spec.screenshots.iter().take(5).cloned().collect();
         std::thread::spawn(move || {
             let mut any_new = false;
             for (idx, url) in urls.iter().enumerate() {
@@ -4001,6 +3964,339 @@ impl HubWindowController {
         });
     }
 
+    fn animate_carousel_by(&self, dir: f64) {
+        let Some(scroll) = self.ivars().detail_carousel_scroll.borrow().clone() else {
+            return;
+        };
+        let clip = scroll.contentView();
+        let cur = clip.bounds().origin;
+        let vis_w = clip.bounds().size.width;
+        let doc_w = scroll
+            .documentView()
+            .map(|d| d.frame().size.width)
+            .unwrap_or(vis_w);
+        let max_x = (doc_w - vis_w).max(0.0);
+        let step = self.ivars().detail_carousel_step.get().max(260.0);
+        let target_x = (cur.x + dir * step).clamp(0.0, max_x);
+        if (target_x - cur.x).abs() < 1.0 {
+            return;
+        }
+        NSAnimationContext::beginGrouping();
+        let ctx = NSAnimationContext::currentContext();
+        ctx.setDuration(0.28);
+        ctx.setAllowsImplicitAnimation(true);
+        let anim_clip = clip.animator();
+        anim_clip.setBoundsOrigin(CGPoint::new(target_x, cur.y));
+        NSAnimationContext::endGrouping();
+    }
+
+    fn animate_gallery_by(&self, delta: isize) {
+        let Some((app_id, cur_idx)) = self.ivars().lightbox_screenshot.borrow().clone() else {
+            return;
+        };
+        let total = self
+            .ivars()
+            .catalog
+            .borrow()
+            .iter()
+            .find(|s| s.id == app_id)
+            .map(|s| s.screenshots.len().min(5))
+            .unwrap_or(0);
+        if total <= 1 {
+            return;
+        }
+        let step = self.ivars().detail_carousel_step.get().max(300.0);
+        let synced_idx = self
+            .ivars()
+            .detail_carousel_scroll
+            .borrow()
+            .as_ref()
+            .map(|scroll| {
+                let x = scroll.contentView().bounds().origin.x;
+                ((x / step).round() as isize).clamp(0, (total as isize) - 1) as usize
+            })
+            .unwrap_or(cur_idx);
+        let next_idx = if delta < 0 {
+            synced_idx.saturating_sub(1)
+        } else {
+            (synced_idx + 1).min(total - 1)
+        };
+        *self.ivars().lightbox_screenshot.borrow_mut() = Some((app_id, next_idx));
+
+        if let Some(scroll) = self.ivars().detail_carousel_scroll.borrow().clone() {
+            let clip = scroll.contentView();
+            let cur = clip.bounds().origin;
+            let vis_w = clip.bounds().size.width;
+            let doc_w = scroll
+                .documentView()
+                .map(|d| d.frame().size.width)
+                .unwrap_or(vis_w);
+            let max_x = (doc_w - vis_w).max(0.0);
+            let target_x = ((next_idx as f64) * step).clamp(0.0, max_x);
+            if (target_x - cur.x).abs() < 0.5 {
+                return;
+            }
+
+            NSAnimationContext::beginGrouping();
+            let ctx = NSAnimationContext::currentContext();
+            ctx.setDuration(0.30);
+            ctx.setAllowsImplicitAnimation(true);
+            clip.animator().setBoundsOrigin(CGPoint::new(target_x, cur.y));
+            NSAnimationContext::endGrouping();
+        }
+    }
+
+    fn build_screenshot_gallery_pane(
+        &self,
+        host: &HubFlippedView,
+        spec: &ManagedAppSpec,
+        cat_idx: usize,
+        active_idx: usize,
+        mtm: MainThreadMarker,
+    ) {
+        let tag = cat_idx as isize;
+        let lang = self.ivars().lang.get();
+        let target: &AnyObject = self;
+        let (pane_w, win_h, _, _) = self.content_metrics();
+        let local = self.ivars().local_apps.borrow().get(&spec.id).cloned();
+        let remote = self.ivars().remote_apps.borrow().get(&spec.id).cloned();
+        let is_busy = self.ivars().busy_quick_actions.borrow().contains(&spec.id);
+        let status = evaluate_app_status(local.as_ref(), remote.as_ref(), &spec.fallback_version);
+
+        let shots: Vec<&String> = spec.screenshots.iter().take(5).collect();
+        if shots.is_empty() {
+            *self.ivars().lightbox_screenshot.borrow_mut() = None;
+            return;
+        }
+        let active_idx = active_idx.min(shots.len() - 1);
+
+        // -------------------------------------------------------------------
+        // Top Mac App Store Gallery Toolbar: (<) Back | [icon] App Name | [Get/Open]
+        // -------------------------------------------------------------------
+        let top_h = 58.0;
+
+        let back_bg = HubCardView::new(
+            CGRect::new(CGPoint::new(18.0, 14.0), CGSize::new(30.0, 30.0)),
+            SurfaceStyle::Pill {
+                r: 0.5,
+                g: 0.5,
+                b: 0.55,
+                alpha: 0.22,
+            },
+            false,
+            mtm,
+        );
+        let back_btn = make_symbol_button(
+            "chevron.left",
+            lang.pick("返回应用详情", "Back to App"),
+            CGRect::new(CGPoint::ZERO, CGSize::new(30.0, 30.0)),
+            0,
+            Some(&NSColor::labelColor()),
+            target,
+            objc2::sel!(hubLightboxClose:),
+            mtm,
+        );
+        back_bg.addSubview(&back_btn);
+        host.addSubview(&back_bg);
+
+        // Center: tiny 20×20 app icon + bold app name (exact Mac App Store header)
+        let title_lbl = make_bold_title(&spec.name, 14.0, mtm);
+        title_lbl.sizeToFit();
+        let tw = title_lbl.frame().size.width.min(pane_w - 260.0);
+        let center_w = 20.0 + 8.0 + tw;
+        let center_x = ((pane_w - center_w) * 0.5).max(64.0);
+
+        let mini_icon = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            CGRect::new(CGPoint::new(center_x, 19.0), CGSize::new(20.0, 20.0)),
+        );
+        mini_icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        if let Some(img) = resolve_app_icon(&spec.id, local.as_ref().map(|l| l.path.as_path())) {
+            mini_icon.setImage(Some(&img));
+        }
+        host.addSubview(&mini_icon);
+
+        title_lbl.setFrame(CGRect::new(
+            CGPoint::new(center_x + 28.0, 20.0),
+            CGSize::new(tw + 4.0, 19.0),
+        ));
+        host.addSubview(&title_lbl);
+
+        // Right: primary action capsule (Get / Update / Open)
+        let (primary_title, primary_w) = match status {
+            AppStatus::NotInstalled if !spec.supports_verified_direct_install() => {
+                (lang.pick("官网下载", "Website"), 88.0)
+            }
+            AppStatus::NotInstalled => (lang.pick("获取", "Get"), 72.0),
+            AppStatus::UpdateAvailable { .. } => (lang.pick("更新", "Update"), 72.0),
+            AppStatus::UpToDate => (lang.pick("打开", "Open"), 72.0),
+        };
+        let primary_btn = HubCapsuleButton::new(
+            primary_title,
+            CGRect::new(
+                CGPoint::new(pane_w - 18.0 - primary_w, 15.0),
+                CGSize::new(primary_w, 28.0),
+            ),
+            CapsuleTone::PrimaryAccent,
+            13.0,
+            tag,
+            target,
+            objc2::sel!(hubPrimaryAppAction:),
+            mtm,
+        );
+        primary_btn.set_enabled(!is_busy);
+        host.addSubview(&primary_btn);
+
+        // -------------------------------------------------------------------
+        // Full-Pane Horizontal Gallery with Prev/Next Peeking on Left & Right Edges
+        // -------------------------------------------------------------------
+        let stage_y = top_h + 6.0;
+        let stage_h = (win_h - stage_y - 24.0).max(260.0);
+        let edge_pad = 34.0;
+        let slide_gap = 18.0;
+        let slide_w = (pane_w - edge_pad * 2.0).max(360.0);
+        let step = slide_w + slide_gap;
+        self.ivars().detail_carousel_step.set(step);
+
+        let doc_w = edge_pad * 2.0
+            + (shots.len() as f64) * slide_w
+            + (shots.len().saturating_sub(1) as f64) * slide_gap;
+
+        let g_scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            CGRect::new(CGPoint::new(0.0, stage_y), CGSize::new(pane_w, stage_h)),
+        );
+        g_scroll.setDrawsBackground(false);
+        g_scroll.setHasVerticalScroller(false);
+        g_scroll.setHasHorizontalScroller(shots.len() > 1);
+        g_scroll.setAutohidesScrollers(true);
+        g_scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+
+        let g_doc = HubFlippedView::new(
+            CGRect::new(CGPoint::ZERO, CGSize::new(doc_w.max(pane_w), stage_h)),
+            mtm,
+        );
+
+        let is_loading = self.ivars().loading_screenshots.borrow().contains(&spec.id);
+        for (idx, shot_url) in shots.iter().enumerate() {
+            let sx = edge_pad + (idx as f64) * step;
+            if let Some(img) = cached_screenshot_image(&spec.id, idx, shot_url) {
+                let isz = img.size();
+                let ratio = if isz.width > 1.0 && isz.height > 1.0 {
+                    isz.width / isz.height
+                } else {
+                    16.0 / 10.0
+                };
+                let (fit_w, fit_h) = if slide_w / stage_h > ratio {
+                    (stage_h * ratio, stage_h)
+                } else {
+                    (slide_w, slide_w / ratio)
+                };
+                // Tight edge-to-edge frame around the exact screenshot aspect ratio (zero dead bars)
+                let slide = HubCardView::new(
+                    CGRect::new(
+                        CGPoint::new(sx + (slide_w - fit_w) * 0.5, (stage_h - fit_h) * 0.5),
+                        CGSize::new(fit_w, fit_h),
+                    ),
+                    SurfaceStyle::ScreenshotFrame,
+                    true,
+                    mtm,
+                );
+                let iv = NSImageView::initWithFrame(
+                    NSImageView::alloc(mtm),
+                    CGRect::new(CGPoint::ZERO, CGSize::new(fit_w, fit_h)),
+                );
+                iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+                iv.setImage(Some(&img));
+                slide.addSubview(&iv);
+                g_doc.addSubview(&slide);
+            } else {
+                let slide = HubCardView::new(
+                    CGRect::new(CGPoint::new(sx, 0.0), CGSize::new(slide_w, stage_h)),
+                    SurfaceStyle::ScreenshotFrame,
+                    true,
+                    mtm,
+                );
+                let loading_lbl = make_colored_label(
+                    if is_loading {
+                        lang.pick("正在加载高清原图…", "Loading screenshot…")
+                    } else {
+                        lang.pick("图片加载中", "Screenshot")
+                    },
+                    13.0,
+                    false,
+                    &NSColor::secondaryLabelColor(),
+                    mtm,
+                );
+                loading_lbl.setAlignment(NSTextAlignment::Center);
+                loading_lbl.setFrame(CGRect::new(
+                    CGPoint::new(20.0, stage_h * 0.5 - 10.0),
+                    CGSize::new(slide_w - 40.0, 20.0),
+                ));
+                slide.addSubview(&loading_lbl);
+                g_doc.addSubview(&slide);
+            }
+        }
+
+        g_scroll.setDocumentView(Some(&g_doc));
+        // Immediately center the clicked screenshot (leaving prev/next peeking naturally on both sides!)
+        let max_x = (doc_w - pane_w).max(0.0);
+        let init_x = ((active_idx as f64) * step).clamp(0.0, max_x);
+        g_scroll.contentView().scrollToPoint(CGPoint::new(init_x, 0.0));
+        g_scroll.reflectScrolledClipView(&g_scroll.contentView());
+
+        *self.ivars().detail_carousel_scroll.borrow_mut() = Some(g_scroll.clone());
+        host.addSubview(&g_scroll);
+
+        // Clean frosted vertical ‹ / › buttons overlaid on left & right edges (exact Mac App Store!)
+        if shots.len() > 1 {
+            let chev_w = 28.0;
+            let chev_h = 54.0;
+            let chev_y = stage_y + (stage_h - chev_h) * 0.5;
+
+            let l_bg = HubCardView::new(
+                CGRect::new(CGPoint::new(12.0, chev_y), CGSize::new(chev_w, chev_h)),
+                SurfaceStyle::CarouselChevron,
+                false,
+                mtm,
+            );
+            let l_btn = make_symbol_button(
+                "chevron.left",
+                lang.pick("上一张", "Previous"),
+                CGRect::new(CGPoint::ZERO, CGSize::new(chev_w, chev_h)),
+                0,
+                Some(&NSColor::whiteColor()),
+                target,
+                objc2::sel!(hubLightboxPrev:),
+                mtm,
+            );
+            l_bg.addSubview(&l_btn);
+            host.addSubview(&l_bg);
+
+            let r_bg = HubCardView::new(
+                CGRect::new(
+                    CGPoint::new(pane_w - 12.0 - chev_w, chev_y),
+                    CGSize::new(chev_w, chev_h),
+                ),
+                SurfaceStyle::CarouselChevron,
+                false,
+                mtm,
+            );
+            let r_btn = make_symbol_button(
+                "chevron.right",
+                lang.pick("下一张", "Next"),
+                CGRect::new(CGPoint::ZERO, CGSize::new(chev_w, chev_h)),
+                0,
+                Some(&NSColor::whiteColor()),
+                target,
+                objc2::sel!(hubLightboxNext:),
+                mtm,
+            );
+            r_bg.addSubview(&r_btn);
+            host.addSubview(&r_bg);
+        }
+    }
+
     fn build_app_detail_pane(&self, host: &HubFlippedView, app_id: &str, mtm: MainThreadMarker) {
         let Some((cat_idx, spec)) = self
             .ivars()
@@ -4014,6 +4310,15 @@ impl HubWindowController {
             return;
         };
 
+        // If a screenshot is zoomed, transition cleanly to the Mac App Store Full-Pane Gallery Page!
+        if let Some((ref lb_id, lb_idx)) = self.ivars().lightbox_screenshot.borrow().clone()
+            && lb_id == &spec.id
+            && !spec.screenshots.is_empty()
+        {
+            self.build_screenshot_gallery_pane(host, &spec, cat_idx, lb_idx, mtm);
+            return;
+        }
+
         let tag = cat_idx as isize;
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
@@ -4024,35 +4329,25 @@ impl HubWindowController {
         let is_busy = self.ivars().busy_quick_actions.borrow().contains(&spec.id);
         let status = evaluate_app_status(local.as_ref(), remote.as_ref(), &spec.fallback_version);
 
-        // Top Back Bar
-        let back_btn = HubCapsuleButton::new(
-            lang.pick("← 返回列表", "← Back"),
-            CGRect::new(CGPoint::new(pad_x, 22.0), CGSize::new(96.0, 28.0)),
-            CapsuleTone::SoftNeutral,
-            12.0,
-            0,
-            target,
-            objc2::sel!(hubCloseAppDetail:),
-            mtm,
+        // Clean borderless Mac App Store back button at top-left
+        let back_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            CGRect::new(CGPoint::new(pad_x - 4.0, 20.0), CGSize::new(96.0, 26.0)),
         );
+        back_btn.setBordered(false);
+        back_btn.setTitle(&NSString::from_str(lang.pick("‹ 返回", "‹ Back")));
+        back_btn.setFont(Some(&NSFont::systemFontOfSize_weight(13.5, unsafe {
+            objc2_app_kit::NSFontWeightMedium
+        })));
+        back_btn.setAlignment(NSTextAlignment::Left);
+        back_btn.setContentTintColor(Some(&NSColor::controlAccentColor()));
+        unsafe {
+            back_btn.setTarget(Some(target));
+            back_btn.setAction(Some(objc2::sel!(hubCloseAppDetail:)));
+        }
         host.addSubview(&back_btn);
 
-        let web_btn = HubCapsuleButton::new(
-            lang.pick("访问官网 ↗", "Website ↗"),
-            CGRect::new(
-                CGPoint::new(pane_w - pad_x - 98.0, 22.0),
-                CGSize::new(98.0, 28.0),
-            ),
-            CapsuleTone::SoftNeutral,
-            12.0,
-            tag,
-            target,
-            objc2::sel!(hubOpenAppWebsiteBtn:),
-            mtm,
-        );
-        host.addSubview(&web_btn);
-
-        let scroll_y = 62.0;
+        let scroll_y = 52.0;
         let scroll_h = win_h - scroll_y;
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
@@ -4063,64 +4358,54 @@ impl HubWindowController {
             CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, scroll_h)),
             mtm,
         );
-        let mut y = 8.0;
+        let mut y = 6.0;
 
         // -------------------------------------------------------------------
-        // 1. App Header Card (80×80 icon, title, tagline, primary action + •••)
+        // 1. Clean Apple App Store Header directly on canvas (no boxy card!)
         // -------------------------------------------------------------------
-        let has_progress = active_task.is_some();
-        let hdr_h = if has_progress { 166.0 } else { 116.0 };
-        let hdr_card = HubCardView::new(
-            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, hdr_h)),
-            SurfaceStyle::ElevatedCard,
-            false,
-            mtm,
-        );
-
+        let icon_sz = 96.0;
         let icon_v = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(20.0, 18.0), CGSize::new(80.0, 80.0)),
+            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(icon_sz, icon_sz)),
         );
         icon_v.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         if let Some(img) = resolve_app_icon(&spec.id, local.as_ref().map(|l| l.path.as_path())) {
             icon_v.setImage(Some(&img));
-        } else if let Some(sym) = sf_symbol("app.fill", 42.0, false) {
+        } else if let Some(sym) = sf_symbol("app.fill", 48.0, false) {
             icon_v.setImage(Some(&sym));
         }
-        hdr_card.addSubview(&icon_v);
+        doc.addSubview(&icon_v);
 
-        let text_x = 118.0;
-        let name_lbl = make_bold_title(&spec.name, 22.0, mtm);
-        name_lbl.sizeToFit();
-        let name_w = name_lbl.frame().size.width;
+        let text_x = pad_x + icon_sz + 20.0;
+        let text_w = (card_w - icon_sz - 20.0).max(240.0);
+
+        let name_lbl = make_bold_title(&spec.name, 23.0, mtm);
         name_lbl.setFrame(CGRect::new(
-            CGPoint::new(text_x, 20.0),
-            CGSize::new(name_w + 6.0, 26.0),
+            CGPoint::new(text_x, y + 2.0),
+            CGSize::new(text_w, 28.0),
         ));
-        hdr_card.addSubview(&name_lbl);
+        doc.addSubview(&name_lbl);
 
-        let (tier_pill, _) = make_pill(
-            spec.trust_tier.badge_label(lang),
-            SurfaceStyle::Pill {
-                r: 0.0,
-                g: 0.478,
-                b: 1.0,
-                alpha: 0.13,
-            },
-            &NSColor::controlAccentColor(),
-            CGPoint::new(text_x + name_w + 12.0, 23.0),
+        let tagline = make_colored_label(
+            lang.pick(&spec.tagline_zh, &spec.tagline_en),
+            13.5,
+            false,
+            &NSColor::secondaryLabelColor(),
             mtm,
         );
-        hdr_card.addSubview(&tier_pill);
+        tagline.setFrame(CGRect::new(
+            CGPoint::new(text_x, y + 32.0),
+            CGSize::new(text_w, 19.0),
+        ));
+        doc.addSubview(&tagline);
 
-        // Right-side controls
-        let mut rx = card_w - 20.0;
+        // Action row directly below tagline (exact Mac App Store alignment)
+        let act_y = y + 62.0;
         if let Some(ref task) = active_task {
             let cancel_w = 64.0;
-            rx -= cancel_w;
             let cancel_btn = HubCapsuleButton::new(
                 lang.pick("取消", "Cancel"),
-                CGRect::new(CGPoint::new(rx, 42.0), CGSize::new(cancel_w, 28.0)),
+                CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(cancel_w, 28.0)),
                 CapsuleTone::SoftNeutral,
                 12.0,
                 tag,
@@ -4133,88 +4418,13 @@ impl HubWindowController {
                 InstallStage::FetchingManifest | InstallStage::Downloading { .. }
             );
             cancel_btn.set_enabled(can_cancel);
-            hdr_card.addSubview(&cancel_btn);
-        } else {
-            rx -= 28.0;
-            let more_btn = make_symbol_button(
-                "ellipsis.circle",
-                lang.pick("更多操作", "More actions"),
-                CGRect::new(CGPoint::new(rx, 43.0), CGSize::new(26.0, 26.0)),
-                tag,
-                None,
-                target,
-                objc2::sel!(hubOpenAppMenu:),
-                mtm,
-            );
-            more_btn.setEnabled(!is_busy);
-            hdr_card.addSubview(&more_btn);
+            doc.addSubview(&cancel_btn);
 
-            rx -= 10.0;
-            let (primary_title, tone, primary_w) = match status {
-                AppStatus::NotInstalled if !spec.supports_verified_direct_install() => (
-                    lang.pick("官网下载", "Website"),
-                    CapsuleTone::PrimaryAccent,
-                    92.0,
-                ),
-                AppStatus::NotInstalled => {
-                    (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 78.0)
-                }
-                AppStatus::UpdateAvailable { .. } => {
-                    (lang.pick("更新", "Update"), CapsuleTone::PrimaryAccent, 78.0)
-                }
-                AppStatus::UpToDate => (lang.pick("打开", "Open"), CapsuleTone::SoftAccent, 78.0),
-            };
-            rx -= primary_w;
-            let primary_btn = HubCapsuleButton::new(
-                primary_title,
-                CGRect::new(CGPoint::new(rx, 42.0), CGSize::new(primary_w, 30.0)),
-                tone,
-                13.0,
-                tag,
-                target,
-                objc2::sel!(hubPrimaryAppAction:),
-                mtm,
-            );
-            primary_btn.set_enabled(!is_busy);
-            hdr_card.addSubview(&primary_btn);
-        }
-
-        let tagline = make_label(
-            lang.pick(&spec.tagline_zh, &spec.tagline_en),
-            13.5,
-            false,
-            false,
-            mtm,
-        );
-        tagline.setFrame(CGRect::new(
-            CGPoint::new(text_x, 51.0),
-            CGSize::new((rx - text_x - 16.0).max(160.0), 19.0),
-        ));
-        hdr_card.addSubview(&tagline);
-
-        let sub_meta = format!(
-            "{} · {} · {}",
-            spec.author,
-            lang.pick(&spec.category_zh, &spec.category_en),
-            spec.rust_stack
-        );
-        let sub_lbl = make_colored_label(&sub_meta, 12.0, false, &NSColor::secondaryLabelColor(), mtm);
-        sub_lbl.setFrame(CGRect::new(
-            CGPoint::new(text_x, 74.0),
-            CGSize::new((rx - text_x - 16.0).max(160.0), 17.0),
-        ));
-        hdr_card.addSubview(&sub_lbl);
-
-        if let Some(task) = active_task {
-            let inset = HubCardView::new(
-                CGRect::new(CGPoint::new(18.0, 108.0), CGSize::new(card_w - 36.0, 44.0)),
-                SurfaceStyle::CardFooterInset,
-                false,
-                mtm,
-            );
+            let bar_x = text_x + cancel_w + 14.0;
+            let bar_w = (pad_x + card_w - bar_x).max(160.0);
             let bar = NSProgressIndicator::initWithFrame(
                 NSProgressIndicator::alloc(mtm),
-                CGRect::new(CGPoint::new(12.0, 10.0), CGSize::new(card_w - 60.0, 12.0)),
+                CGRect::new(CGPoint::new(bar_x, act_y + 2.0), CGSize::new(bar_w, 12.0)),
             );
             bar.setStyle(NSProgressIndicatorStyle::Bar);
             bar.setMinValue(0.0);
@@ -4231,33 +4441,87 @@ impl HubWindowController {
                     unsafe { bar.startAnimation(None) };
                 }
             }
-            inset.addSubview(&bar);
+            doc.addSubview(&bar);
             let p_lbl = make_label(&stage_label(&task.stage, lang), 11.0, false, true, mtm);
             p_lbl.setFrame(CGRect::new(
-                CGPoint::new(12.0, 24.0),
-                CGSize::new(card_w - 60.0, 16.0),
+                CGPoint::new(bar_x, act_y + 16.0),
+                CGSize::new(bar_w, 15.0),
             ));
-            inset.addSubview(&p_lbl);
-            hdr_card.addSubview(&inset);
+            doc.addSubview(&p_lbl);
             self.ivars().live_progress_views.borrow_mut().insert(
                 spec.id.clone(),
                 LiveProgressRefs { bar, label: p_lbl },
             );
+        } else {
+            let (primary_title, tone, primary_w) = match status {
+                AppStatus::NotInstalled if !spec.supports_verified_direct_install() => (
+                    lang.pick("官网下载", "Website"),
+                    CapsuleTone::PrimaryAccent,
+                    92.0,
+                ),
+                AppStatus::NotInstalled => {
+                    (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 76.0)
+                }
+                AppStatus::UpdateAvailable { .. } => {
+                    (lang.pick("更新", "Update"), CapsuleTone::PrimaryAccent, 76.0)
+                }
+                AppStatus::UpToDate => (lang.pick("打开", "Open"), CapsuleTone::PrimaryAccent, 76.0),
+            };
+            let primary_btn = HubCapsuleButton::new(
+                primary_title,
+                CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(primary_w, 28.0)),
+                tone,
+                13.0,
+                tag,
+                target,
+                objc2::sel!(hubPrimaryAppAction:),
+                mtm,
+            );
+            primary_btn.set_enabled(!is_busy);
+            doc.addSubview(&primary_btn);
+
+            let more_x = text_x + primary_w + 10.0;
+            let more_btn = make_symbol_button(
+                "ellipsis.circle",
+                lang.pick("更多操作", "More actions"),
+                CGRect::new(CGPoint::new(more_x, act_y + 1.0), CGSize::new(26.0, 26.0)),
+                tag,
+                None,
+                target,
+                objc2::sel!(hubOpenAppMenu:),
+                mtm,
+            );
+            more_btn.setEnabled(!is_busy);
+            doc.addSubview(&more_btn);
+
+            let trust_lbl = make_colored_label(
+                &format!("{} · {}", spec.trust_tier.badge_label(lang), spec.license),
+                11.5,
+                false,
+                &NSColor::tertiaryLabelColor(),
+                mtm,
+            );
+            trust_lbl.setFrame(CGRect::new(
+                CGPoint::new(more_x + 34.0, act_y + 6.0),
+                CGSize::new((pad_x + card_w - (more_x + 34.0)).max(120.0), 16.0),
+            ));
+            doc.addSubview(&trust_lbl);
         }
 
-        doc.addSubview(&hdr_card);
-        y += hdr_h + 14.0;
+        y += icon_sz + 18.0;
 
         // -------------------------------------------------------------------
-        // 2. Mac App Store Spec Strip (5 crisp columns)
+        // 2. Hairline-Framed 5-Column Apple App Store Spec Bar (directly on canvas)
         // -------------------------------------------------------------------
-        let spec_h = 62.0;
-        let spec_card = HubCardView::new(
-            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, spec_h)),
-            SurfaceStyle::ElevatedCard,
+        let top_line = HubCardView::new(
+            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, 1.0)),
+            SurfaceStyle::Hairline,
             false,
             mtm,
         );
+        doc.addSubview(&top_line);
+        y += 12.0;
+
         let latest_ver = remote
             .as_ref()
             .map(|r| r.version.as_str())
@@ -4269,102 +4533,142 @@ impl HubWindowController {
             .unwrap_or_else(|| spec.fallback_size_label.clone());
         let arch_display = match spec.arch.as_str() {
             "universal" => "Universal",
-            "x86_64" => "Intel x86_64",
-            _ => "Apple Silicon",
+            "x86_64" => "Intel",
+            _ => "arm64",
         };
-        let heat_val = if let Some(d) = remote.as_ref().and_then(|r| r.downloads).filter(|&d| d > 0)
-        {
-            format_downloads(d, lang)
-        } else if let Some(s) = spec.github_stars.filter(|&s| s > 0) {
-            format!("★ {s}")
-        } else {
-            size_str.clone()
-        };
+        let (heat_val, heat_sub) =
+            if let Some(d) = remote.as_ref().and_then(|r| r.downloads).filter(|&d| d > 0) {
+                (
+                    format_downloads_compact(d, lang),
+                    lang.pick("累计下载", "Installs"),
+                )
+            } else if let Some(s) = spec.github_stars.filter(|&s| s > 0) {
+                (format!("★ {s}"), "GitHub Stars")
+            } else {
+                ("—".to_string(), lang.pick("累计下载", "Installs"))
+            };
         let cols = [
-            (lang.pick("最新版本", "VERSION"), format!("v{latest_ver}")),
-            (lang.pick("系统要求", "MACOS"), format!("macOS {}+", spec.min_macos)),
-            (lang.pick("运行架构", "ARCH"), arch_display.to_string()),
-            (lang.pick("下载 / 体积", "INSTALLS"), heat_val),
-            (lang.pick("许可协议", "LICENSE"), spec.license.clone()),
+            (
+                lang.pick("版本", "VERSION"),
+                format!("v{latest_ver}"),
+                lang.pick("当前最新", "Latest"),
+            ),
+            (
+                lang.pick("系统要求", "MACOS"),
+                format!("{}+", spec.min_macos),
+                "macOS",
+            ),
+            (
+                lang.pick("架构", "ARCH"),
+                arch_display.to_string(),
+                lang.pick("原生编译", "Native"),
+            ),
+            (lang.pick("热度", "DOWNLOADS"), heat_val, heat_sub),
+            (
+                lang.pick("体积", "SIZE"),
+                size_str,
+                lang.pick("纯 Rust", "Pure Rust"),
+            ),
         ];
+        let spec_bar_h = 54.0;
         let col_w = card_w / (cols.len() as f64);
-        for (i, (k, v)) in cols.iter().enumerate() {
-            let cx = col_w * (i as f64);
+        for (i, (k, v, sub)) in cols.iter().enumerate() {
+            let cx = pad_x + col_w * (i as f64);
             if i > 0 {
                 let div = HubCardView::new(
-                    CGRect::new(CGPoint::new(cx, 14.0), CGSize::new(1.0, spec_h - 28.0)),
+                    CGRect::new(CGPoint::new(cx, y + 6.0), CGSize::new(1.0, spec_bar_h - 12.0)),
                     SurfaceStyle::Hairline,
                     false,
                     mtm,
                 );
-                spec_card.addSubview(&div);
+                doc.addSubview(&div);
             }
-            let kl = make_colored_label(k, 10.5, true, &NSColor::tertiaryLabelColor(), mtm);
+            let kl = make_colored_label(k, 10.0, true, &NSColor::tertiaryLabelColor(), mtm);
             kl.setAlignment(NSTextAlignment::Center);
             kl.setFrame(CGRect::new(
-                CGPoint::new(cx + 6.0, 12.0),
-                CGSize::new(col_w - 12.0, 14.0),
+                CGPoint::new(cx + 4.0, y),
+                CGSize::new(col_w - 8.0, 14.0),
             ));
-            spec_card.addSubview(&kl);
+            doc.addSubview(&kl);
 
-            let vl = make_bold_title(v, 13.0, mtm);
+            let vl = make_bold_title(v, 16.5, mtm);
             vl.setAlignment(NSTextAlignment::Center);
             vl.setFrame(CGRect::new(
-                CGPoint::new(cx + 6.0, 31.0),
-                CGSize::new(col_w - 12.0, 18.0),
+                CGPoint::new(cx + 4.0, y + 17.0),
+                CGSize::new(col_w - 8.0, 21.0),
             ));
-            spec_card.addSubview(&vl);
+            doc.addSubview(&vl);
+
+            let sl = make_colored_label(sub, 10.5, false, &NSColor::tertiaryLabelColor(), mtm);
+            sl.setAlignment(NSTextAlignment::Center);
+            sl.setFrame(CGRect::new(
+                CGPoint::new(cx + 4.0, y + 39.0),
+                CGSize::new(col_w - 8.0, 14.0),
+            ));
+            doc.addSubview(&sl);
         }
-        doc.addSubview(&spec_card);
-        y += spec_h + 22.0;
+        y += spec_bar_h + 12.0;
+
+        let bot_line = HubCardView::new(
+            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, 1.0)),
+            SurfaceStyle::Hairline,
+            false,
+            mtm,
+        );
+        doc.addSubview(&bot_line);
+        y += 20.0;
 
         // -------------------------------------------------------------------
-        // 3. Preview Screenshots (auto-extracted from repo README.md!)
+        // 3. Edge-to-Edge Mac App Store Horizontal Screenshot Carousel (max 5)
         // -------------------------------------------------------------------
-        if !spec.screenshots.is_empty() {
-            let sec_shot = make_colored_label(
-                lang.pick("应用预览（自动读取自仓库 README）", "PREVIEW (FROM REPO README)"),
-                12.0,
-                true,
-                &NSColor::secondaryLabelColor(),
+        let shots: Vec<&String> = spec.screenshots.iter().take(5).collect();
+        if !shots.is_empty() {
+            let tile_w = ((card_w - 20.0) * 0.56).clamp(340.0, 440.0).round();
+            let tile_h = (tile_w * 0.625).round();
+            let gap = 14.0;
+            self.ivars().detail_carousel_step.set(tile_w + gap);
+
+            let content_w = (shots.len() as f64) * tile_w
+                + (shots.len().saturating_sub(1) as f64) * gap;
+            let needs_h_scroll = content_w > card_w + 1.0;
+
+            let carousel_wrap = HubFlippedView::new(
+                CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, tile_h)),
                 mtm,
             );
-            sec_shot.setFrame(CGRect::new(
-                CGPoint::new(pad_x + 12.0, y),
-                CGSize::new(card_w - 24.0, 16.0),
-            ));
-            doc.addSubview(&sec_shot);
-            y += 22.0;
 
-            let gap = 14.0;
-            let cols_n = if spec.screenshots.len() == 1 { 1 } else { 2 };
-            let tile_w = if cols_n == 1 {
-                card_w
-            } else {
-                (card_w - gap) * 0.5
-            };
-            let tile_h = (tile_w * 0.625).clamp(160.0, 250.0);
+            let h_scroll = NSScrollView::initWithFrame(
+                NSScrollView::alloc(mtm),
+                CGRect::new(CGPoint::ZERO, CGSize::new(card_w, tile_h)),
+            );
+            h_scroll.setDrawsBackground(false);
+            h_scroll.setHasVerticalScroller(false);
+            h_scroll.setHasHorizontalScroller(needs_h_scroll);
+            h_scroll.setAutohidesScrollers(true);
+            h_scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+
+            let h_doc = HubFlippedView::new(
+                CGRect::new(
+                    CGPoint::ZERO,
+                    CGSize::new(content_w.max(card_w), tile_h),
+                ),
+                mtm,
+            );
+
             let is_loading = self.ivars().loading_screenshots.borrow().contains(&spec.id);
-
-            for (idx, shot_url) in spec.screenshots.iter().enumerate() {
-                let col = idx % cols_n;
-                let row = idx / cols_n;
-                let tx = pad_x + (col as f64) * (tile_w + gap);
-                let ty = y + (row as f64) * (tile_h + gap);
-
+            for (idx, shot_url) in shots.iter().enumerate() {
+                let tx = (idx as f64) * (tile_w + gap);
+                // Edge-to-edge 10pt rounded screenshot frame — zero white padding!
                 let tile = HubCardView::new(
-                    CGRect::new(CGPoint::new(tx, ty), CGSize::new(tile_w, tile_h)),
-                    SurfaceStyle::ElevatedCard,
-                    false,
+                    CGRect::new(CGPoint::new(tx, 0.0), CGSize::new(tile_w, tile_h)),
+                    SurfaceStyle::ScreenshotFrame,
+                    true,
                     mtm,
                 );
                 if let Some(img) = cached_screenshot_image(&spec.id, idx, shot_url) {
                     let iv = NSImageView::initWithFrame(
                         NSImageView::alloc(mtm),
-                        CGRect::new(
-                            CGPoint::new(6.0, 6.0),
-                            CGSize::new(tile_w - 12.0, tile_h - 12.0),
-                        ),
+                        CGRect::new(CGPoint::ZERO, CGSize::new(tile_w, tile_h)),
                     );
                     iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
                     iv.setImage(Some(&img));
@@ -4372,9 +4676,9 @@ impl HubWindowController {
                 } else {
                     let ph = make_colored_label(
                         if is_loading {
-                            lang.pick("正在加载仓库预览图…", "Loading screenshot…")
+                            lang.pick("正在加载预览图…", "Loading screenshot…")
                         } else {
-                            lang.pick("点击在浏览器查看原图 ↗", "Click to view full image ↗")
+                            lang.pick("点击查看大图", "Click to view")
                         },
                         12.0,
                         false,
@@ -4400,133 +4704,396 @@ impl HubWindowController {
                     hit.setAction(Some(objc2::sel!(hubOpenScreenshot:)));
                 }
                 tile.addSubview(&hit);
-                doc.addSubview(&tile);
+                h_doc.addSubview(&tile);
             }
 
-            let rows_n = spec.screenshots.len().div_ceil(cols_n);
-            y += (rows_n as f64) * (tile_h + gap) + 8.0;
+            h_scroll.setDocumentView(Some(&h_doc));
+            *self.ivars().detail_carousel_scroll.borrow_mut() = Some(h_scroll.clone());
+            carousel_wrap.addSubview(&h_scroll);
+
+            // Frosted vertical chevron buttons on left/right edges (just like Mac App Store!)
+            if needs_h_scroll {
+                let chev_w = 28.0;
+                let chev_h = 54.0;
+                let chev_y = (tile_h - chev_h) * 0.5;
+
+                let left_bg = HubCardView::new(
+                    CGRect::new(CGPoint::new(8.0, chev_y), CGSize::new(chev_w, chev_h)),
+                    SurfaceStyle::CarouselChevron,
+                    false,
+                    mtm,
+                );
+                let left_btn = make_symbol_button(
+                    "chevron.left",
+                    lang.pick("上一张", "Previous"),
+                    CGRect::new(CGPoint::ZERO, CGSize::new(chev_w, chev_h)),
+                    0,
+                    Some(&NSColor::whiteColor()),
+                    target,
+                    objc2::sel!(hubCarouselPrev:),
+                    mtm,
+                );
+                left_bg.addSubview(&left_btn);
+                carousel_wrap.addSubview(&left_bg);
+
+                let right_bg = HubCardView::new(
+                    CGRect::new(
+                        CGPoint::new(card_w - chev_w - 8.0, chev_y),
+                        CGSize::new(chev_w, chev_h),
+                    ),
+                    SurfaceStyle::CarouselChevron,
+                    false,
+                    mtm,
+                );
+                let right_btn = make_symbol_button(
+                    "chevron.right",
+                    lang.pick("下一张", "Next"),
+                    CGRect::new(CGPoint::ZERO, CGSize::new(chev_w, chev_h)),
+                    0,
+                    Some(&NSColor::whiteColor()),
+                    target,
+                    objc2::sel!(hubCarouselNext:),
+                    mtm,
+                );
+                right_bg.addSubview(&right_btn);
+                carousel_wrap.addSubview(&right_bg);
+            }
+
+            doc.addSubview(&carousel_wrap);
+            y += tile_h + 12.0;
+
+            // Quiet "Mac" platform caption row below carousel (matching Mac App Store)
+            let mac_iv = NSImageView::initWithFrame(
+                NSImageView::alloc(mtm),
+                CGRect::new(CGPoint::new(pad_x, y + 1.0), CGSize::new(15.0, 14.0)),
+            );
+            if let Some(sym) = sf_symbol("laptopcomputer", 12.0, false) {
+                mac_iv.setImage(Some(&sym));
+                mac_iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            }
+            doc.addSubview(&mac_iv);
+
+            let mac_lbl = make_colored_label(
+                &format!(
+                    "Mac · {} ({})",
+                    lang.pick(&spec.residency_zh, &spec.residency_en),
+                    spec.rust_stack
+                ),
+                11.5,
+                false,
+                &NSColor::secondaryLabelColor(),
+                mtm,
+            );
+            mac_lbl.setFrame(CGRect::new(
+                CGPoint::new(pad_x + 21.0, y),
+                CGSize::new(card_w - 21.0, 16.0),
+            ));
+            doc.addSubview(&mac_lbl);
+            y += 28.0;
         }
 
         // -------------------------------------------------------------------
-        // 4. About & Technical Details Card
+        // 4. Clean Full-Width Description & Single-Row Horizontal Quick Links
         // -------------------------------------------------------------------
-        let sec_about = make_colored_label(
-            lang.pick("应用介绍与技术规格", "ABOUT & SPECIFICATIONS"),
-            12.0,
-            true,
-            &NSColor::secondaryLabelColor(),
-            mtm,
-        );
-        sec_about.setFrame(CGRect::new(
-            CGPoint::new(pad_x + 12.0, y),
-            CGSize::new(card_w - 24.0, 16.0),
-        ));
-        doc.addSubview(&sec_about);
-        y += 22.0;
-
-        let summary_text = lang.pick(&spec.summary_zh, &spec.summary_en);
-        let about_h = 204.0;
-        let about_card = HubCardView::new(
-            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, about_h)),
-            SurfaceStyle::ElevatedCard,
-            false,
-            mtm,
-        );
-        let sum_lbl = make_wrapped_label(
-            summary_text,
-            13.0,
-            false,
-            CGRect::new(CGPoint::new(20.0, 16.0), CGSize::new(card_w - 40.0, 42.0)),
-            mtm,
-        );
-        about_card.addSubview(&sum_lbl);
-
-        let d1 = HubCardView::new(
-            CGRect::new(CGPoint::new(20.0, 66.0), CGSize::new(card_w - 40.0, 1.0)),
+        let desc_div = HubCardView::new(
+            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, 1.0)),
             SurfaceStyle::Hairline,
             false,
             mtm,
         );
-        about_card.addSubview(&d1);
+        doc.addSubview(&desc_div);
+        y += 20.0;
 
-        let info_lines = [
+        let summary_text = lang.pick(&spec.summary_zh, &spec.summary_en);
+        let sum_lbl = make_wrapped_label(
+            summary_text,
+            13.5,
+            false,
+            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, 200.0)),
+            mtm,
+        );
+        let sum_h = sum_lbl
+            .sizeThatFits(CGSize::new(card_w, 240.0))
+            .height
+            .ceil()
+            .max(20.0);
+        sum_lbl.setFrame(CGRect::new(
+            CGPoint::new(pad_x, y),
+            CGSize::new(card_w, sum_h),
+        ));
+        doc.addSubview(&sum_lbl);
+
+        let highlight_text = format!(
+            "{}  ·  {}  ·  {}",
+            lang.pick(&spec.residency_zh, &spec.residency_en),
+            spec.trust_tier.badge_label(lang),
+            spec.license,
+        );
+        let hi_y = y + sum_h + 10.0;
+
+        let quick_links = [
+            (
+                lang.pick("访问官网", "Website"),
+                "safari",
+                objc2::sel!(hubOpenAppWebsiteBtn:),
+            ),
+            (
+                lang.pick("开源仓库", "GitHub"),
+                "chevron.left.forwardslash.chevron.right",
+                objc2::sel!(hubOpenAppRepo:),
+            ),
+            (
+                lang.pick("问题反馈", "Support"),
+                "questionmark.circle",
+                objc2::sel!(hubOpenAppIssues:),
+            ),
+        ];
+        let link_gap = 18.0;
+        let mut link_btns = Vec::with_capacity(quick_links.len());
+        let mut links_total_w = 0.0;
+        for (i, (title, sym, sel)) in quick_links.iter().enumerate() {
+            let btn = make_inline_row_button(
+                title,
+                sym,
+                true,
+                CGRect::new(CGPoint::ZERO, CGSize::new(120.0, 20.0)),
+                target,
+                *sel,
+                mtm,
+            );
+            btn.setTag(tag);
+            btn.sizeToFit();
+            let bw = btn.frame().size.width.ceil() + 4.0;
+            if i > 0 {
+                links_total_w += link_gap;
+            }
+            links_total_w += bw;
+            link_btns.push((btn, bw));
+        }
+
+        let hi_probe = make_colored_label(
+            &highlight_text,
+            12.0,
+            false,
+            &NSColor::secondaryLabelColor(),
+            mtm,
+        );
+        hi_probe.sizeToFit();
+        let hi_natural_w = hi_probe.frame().size.width.ceil();
+
+        if hi_natural_w + 24.0 + links_total_w <= card_w {
+            // Same horizontal row: highlight on left, links lined up cleanly on right
+            hi_probe.setFrame(CGRect::new(
+                CGPoint::new(pad_x, hi_y + 1.0),
+                CGSize::new(hi_natural_w + 4.0, 18.0),
+            ));
+            doc.addSubview(&hi_probe);
+
+            let mut lx = pad_x + card_w - links_total_w;
+            for (btn, bw) in link_btns {
+                btn.setFrame(CGRect::new(
+                    CGPoint::new(lx, hi_y),
+                    CGSize::new(bw, 20.0),
+                ));
+                doc.addSubview(&btn);
+                lx += bw + link_gap;
+            }
+            y = hi_y + 22.0 + 20.0;
+        } else {
+            // Narrow window fallback: highlight full-width, links on one clean row below
+            let hi_lbl = make_wrapped_label(
+                &highlight_text,
+                12.0,
+                true,
+                CGRect::new(CGPoint::new(pad_x, hi_y), CGSize::new(card_w, 60.0)),
+                mtm,
+            );
+            let hi_h = hi_lbl
+                .sizeThatFits(CGSize::new(card_w, 80.0))
+                .height
+                .ceil()
+                .max(18.0);
+            hi_lbl.setFrame(CGRect::new(
+                CGPoint::new(pad_x, hi_y),
+                CGSize::new(card_w, hi_h),
+            ));
+            doc.addSubview(&hi_lbl);
+
+            let links_y = hi_y + hi_h + 10.0;
+            let mut lx = pad_x;
+            for (btn, bw) in link_btns {
+                btn.setFrame(CGRect::new(
+                    CGPoint::new(lx, links_y),
+                    CGSize::new(bw, 20.0),
+                ));
+                doc.addSubview(&btn);
+                lx += bw + link_gap;
+            }
+            y = links_y + 22.0 + 20.0;
+        }
+
+        // -------------------------------------------------------------------
+        // 5. Mac App Store "Information" 2-Column Structured Spec Table
+        // -------------------------------------------------------------------
+        let info_div = HubCardView::new(
+            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, 1.0)),
+            SurfaceStyle::Hairline,
+            false,
+            mtm,
+        );
+        doc.addSubview(&info_div);
+        y += 18.0;
+
+        let info_title = make_bold_title(lang.pick("信息", "Information"), 17.0, mtm);
+        info_title.setFrame(CGRect::new(
+            CGPoint::new(pad_x, y),
+            CGSize::new(card_w, 22.0),
+        ));
+        doc.addSubview(&info_title);
+        y += 30.0;
+
+        let info_gutter = 36.0;
+        let info_col_w = ((card_w - info_gutter) * 0.5).max(200.0);
+        let info_row_h = 34.0;
+        let left_info_rows = [
+            (lang.pick("开发者", "Developer"), spec.author.as_str()),
+            ("Bundle ID", spec.bundle_id.as_str()),
+            (lang.pick("技术栈", "Tech Stack"), spec.rust_stack.as_str()),
+            (lang.pick("开源协议", "License"), spec.license.as_str()),
+        ];
+        let right_info_rows = [
+            (lang.pick("分类", "Category"), spec.category.title(lang)),
+            (
+                lang.pick("应用包名", "Bundle"),
+                spec.app_bundle_name.as_str(),
+            ),
             (
                 lang.pick("运行方式", "Residency"),
                 lang.pick(&spec.residency_zh, &spec.residency_en),
             ),
-            (lang.pick("Bundle ID", "Bundle ID"), spec.bundle_id.as_str()),
-            (lang.pick("应用包名", "App Bundle"), spec.app_bundle_name.as_str()),
         ];
-        for (i, (k, v)) in info_lines.iter().enumerate() {
-            let ry = 76.0 + (i as f64) * 24.0;
-            let kl = make_colored_label(k, 12.5, false, &NSColor::secondaryLabelColor(), mtm);
-            kl.setFrame(CGRect::new(CGPoint::new(20.0, ry), CGSize::new(120.0, 18.0)));
-            about_card.addSubview(&kl);
 
-            let vl = make_label(v, 12.5, false, false, mtm);
-            vl.setAlignment(NSTextAlignment::Right);
-            vl.setFrame(CGRect::new(
-                CGPoint::new(150.0, ry),
-                CGSize::new(card_w - 170.0, 18.0),
+        for (i, (k, v)) in left_info_rows.iter().enumerate() {
+            let ry = y + (i as f64) * info_row_h;
+            let kl = make_colored_label(k, 12.0, false, &NSColor::secondaryLabelColor(), mtm);
+            kl.setFrame(CGRect::new(
+                CGPoint::new(pad_x, ry + 8.0),
+                CGSize::new(82.0, 17.0),
             ));
-            about_card.addSubview(&vl);
+            doc.addSubview(&kl);
+
+            let vl = make_colored_label(v, 12.0, false, &NSColor::labelColor(), mtm);
+            vl.setAlignment(NSTextAlignment::Right);
+            vl.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+            vl.setFrame(CGRect::new(
+                CGPoint::new(pad_x + 86.0, ry + 8.0),
+                CGSize::new((info_col_w - 86.0).max(80.0), 17.0),
+            ));
+            doc.addSubview(&vl);
+
+            if i + 1 < left_info_rows.len() {
+                let row_line = HubCardView::new(
+                    CGRect::new(
+                        CGPoint::new(pad_x, ry + info_row_h - 1.0),
+                        CGSize::new(info_col_w, 1.0),
+                    ),
+                    SurfaceStyle::Hairline,
+                    false,
+                    mtm,
+                );
+                doc.addSubview(&row_line);
+            }
         }
 
-        // Quick link capsules at bottom of About card
-        let link_y = 158.0;
-        let mut lx = 20.0;
-        for (lbl, sel, w) in [
-            (
-                lang.pick("GitHub 仓库 ↗", "GitHub Repo ↗"),
-                objc2::sel!(hubOpenAppRepo:),
-                114.0,
-            ),
-            (
-                lang.pick("问题反馈 ↗", "Issues ↗"),
-                objc2::sel!(hubOpenAppIssues:),
-                96.0,
-            ),
-            (
-                lang.pick("更新日志…", "Release Notes…"),
-                objc2::sel!(hubOpenAppNotesBtn:),
-                104.0,
-            ),
-        ] {
-            let btn = HubCapsuleButton::new(
-                lbl,
-                CGRect::new(CGPoint::new(lx, link_y), CGSize::new(w, 28.0)),
-                CapsuleTone::SoftNeutral,
-                12.0,
-                tag,
-                target,
-                sel,
+        let right_col_x = pad_x + info_col_w + info_gutter;
+        for (i, (k, v)) in right_info_rows.iter().enumerate() {
+            let ry = y + (i as f64) * info_row_h;
+            let kl = make_colored_label(k, 12.0, false, &NSColor::secondaryLabelColor(), mtm);
+            kl.setFrame(CGRect::new(
+                CGPoint::new(right_col_x, ry + 8.0),
+                CGSize::new(82.0, 17.0),
+            ));
+            doc.addSubview(&kl);
+
+            let vl = make_colored_label(v, 12.0, false, &NSColor::labelColor(), mtm);
+            vl.setAlignment(NSTextAlignment::Right);
+            vl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            vl.setFrame(CGRect::new(
+                CGPoint::new(right_col_x + 86.0, ry + 8.0),
+                CGSize::new((info_col_w - 86.0).max(80.0), 17.0),
+            ));
+            doc.addSubview(&vl);
+
+            let row_line = HubCardView::new(
+                CGRect::new(
+                    CGPoint::new(right_col_x, ry + info_row_h - 1.0),
+                    CGSize::new(info_col_w, 1.0),
+                ),
+                SurfaceStyle::Hairline,
+                false,
                 mtm,
             );
-            about_card.addSubview(&btn);
-            lx += w + 10.0;
+            doc.addSubview(&row_line);
         }
-        doc.addSubview(&about_card);
-        y += about_h + 22.0;
+
+        // Row 4 on right column: clickable Release Notes link
+        let notes_ry = y + 3.0 * info_row_h;
+        let notes_k = make_colored_label(
+            lang.pick("更新日志", "Release Notes"),
+            12.0,
+            false,
+            &NSColor::secondaryLabelColor(),
+            mtm,
+        );
+        notes_k.setFrame(CGRect::new(
+            CGPoint::new(right_col_x, notes_ry + 8.0),
+            CGSize::new(88.0, 17.0),
+        ));
+        doc.addSubview(&notes_k);
+
+        let notes_btn = make_inline_row_button(
+            &format!("v{latest_ver}"),
+            "arrow.up.right",
+            true,
+            CGRect::new(
+                CGPoint::new(right_col_x + 92.0, notes_ry + 6.0),
+                CGSize::new((info_col_w - 92.0).max(80.0), 21.0),
+            ),
+            target,
+            objc2::sel!(hubOpenAppNotesBtn:),
+            mtm,
+        );
+        notes_btn.setTag(tag);
+        doc.addSubview(&notes_btn);
+
+        y += 4.0 * info_row_h + 22.0;
 
         // -------------------------------------------------------------------
-        // 5. Audited Helper Scripts (100% Registry-Driven, SHA-256 Pinned)
+        // 6. Audited Helper Scripts (100% Registry-Driven, SHA-256 Pinned)
         // -------------------------------------------------------------------
         if !spec.audited_scripts.is_empty() {
-            let sec_sc = make_colored_label(
-                lang.pick("已审核辅助脚本（SHA-256 校验）", "AUDITED HELPER SCRIPTS"),
-                12.0,
-                true,
-                &NSColor::secondaryLabelColor(),
+            let sc_div = HubCardView::new(
+                CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, 1.0)),
+                SurfaceStyle::Hairline,
+                false,
+                mtm,
+            );
+            doc.addSubview(&sc_div);
+            y += 18.0;
+
+            let sec_sc = make_bold_title(
+                lang.pick("已审核辅助脚本", "Audited Helper Scripts"),
+                17.0,
                 mtm,
             );
             sec_sc.setFrame(CGRect::new(
-                CGPoint::new(pad_x + 12.0, y),
-                CGSize::new(card_w - 24.0, 16.0),
+                CGPoint::new(pad_x, y),
+                CGSize::new(card_w, 22.0),
             ));
             doc.addSubview(&sec_sc);
-            y += 22.0;
+            y += 28.0;
 
-            let row_h = 62.0;
+            let row_h = 60.0;
             let sc_h = row_h * (spec.audited_scripts.len() as f64);
             let sc_card = HubCardView::new(
                 CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, sc_h)),
@@ -4550,7 +5117,7 @@ impl HubWindowController {
                 let t_str = format!("{}  ·  sha256:{sha_short}…", script.title(lang));
                 let tl = make_bold_title(&t_str, 13.0, mtm);
                 tl.setFrame(CGRect::new(
-                    CGPoint::new(18.0, ry + 11.0),
+                    CGPoint::new(18.0, ry + 10.0),
                     CGSize::new(card_w - 130.0, 18.0),
                 ));
                 sc_card.addSubview(&tl);
@@ -4563,7 +5130,7 @@ impl HubWindowController {
                     mtm,
                 );
                 dl.setFrame(CGRect::new(
-                    CGPoint::new(18.0, ry + 32.0),
+                    CGPoint::new(18.0, ry + 31.0),
                     CGSize::new(card_w - 130.0, 16.0),
                 ));
                 sc_card.addSubview(&dl);
@@ -4573,7 +5140,7 @@ impl HubWindowController {
                 let run_btn = HubCapsuleButton::new(
                     lang.pick("运行…", "Run…"),
                     CGRect::new(
-                        CGPoint::new(card_w - 18.0 - run_w, ry + 17.0),
+                        CGPoint::new(card_w - 18.0 - run_w, ry + 16.0),
                         CGSize::new(run_w, 28.0),
                     ),
                     CapsuleTone::SoftNeutral,
@@ -4587,180 +5154,34 @@ impl HubWindowController {
                 sc_card.addSubview(&run_btn);
             }
             doc.addSubview(&sc_card);
-            y += sc_h + 8.0;
+            y += sc_h + 10.0;
 
-            let sc_foot = make_label(
-                lang.pick(
-                    "所有脚本均托管于 MistRipple/misthub-registry 公开仓库并经审核锁定 SHA-256；点击「运行…」前会先完整展示源码与风险警告。",
-                    "All scripts live in MistRipple/misthub-registry with pinned SHA-256; full source and a security warning are always shown before running.",
-                ),
+            let sc_foot_text = lang.pick(
+                "所有脚本均托管于 MistRipple/misthub-registry 公开仓库并经审核锁定 SHA-256；点击「运行…」前会先完整展示源码与风险警告。",
+                "All scripts live in MistRipple/misthub-registry with pinned SHA-256; full source and a security warning are always shown before running.",
+            );
+            let sc_foot = make_wrapped_label(
+                sc_foot_text,
                 11.5,
-                false,
                 true,
+                CGRect::new(CGPoint::new(pad_x + 2.0, y), CGSize::new(card_w - 4.0, 44.0)),
                 mtm,
             );
+            let sc_foot_h = sc_foot
+                .sizeThatFits(CGSize::new(card_w - 4.0, 60.0))
+                .height
+                .ceil()
+                .max(16.0);
             sc_foot.setFrame(CGRect::new(
-                CGPoint::new(pad_x + 12.0, y),
-                CGSize::new(card_w - 24.0, 16.0),
+                CGPoint::new(pad_x + 2.0, y),
+                CGSize::new(card_w - 4.0, sc_foot_h),
             ));
             doc.addSubview(&sc_foot);
-            y += 26.0;
+            y += sc_foot_h + 8.0;
         }
 
-        Self::finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, y + 12.0);
+        Self::finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, y + 24.0);
         host.addSubview(&scroll);
-
-        // In-app Screenshot Lightbox overlay (strictly inside content pane, zero external DiskImageMounter!)
-        if let Some((ref lb_id, lb_idx)) = self.ivars().lightbox_screenshot.borrow().clone()
-            && lb_id == &spec.id
-            && let Some(shot_url) = spec.screenshots.get(lb_idx)
-        {
-            let backdrop = HubCardView::new(
-                CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, win_h)),
-                SurfaceStyle::Pill {
-                    r: 0.04,
-                    g: 0.04,
-                    b: 0.05,
-                    alpha: 0.84,
-                },
-                false,
-                mtm,
-            );
-            backdrop.setWantsLayer(true);
-            if let Some(layer) = backdrop.layer() {
-                layer.setCornerRadius(0.0);
-            }
-
-            // Clicking anywhere on the dark backdrop closes the lightbox
-            let bg_hit = make_transparent_hit_button(
-                CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, win_h)),
-                0,
-                mtm,
-            );
-            unsafe {
-                bg_hit.setTarget(Some(target));
-                bg_hit.setAction(Some(objc2::sel!(hubLightboxClose:)));
-            }
-            backdrop.addSubview(&bg_hit);
-
-            // Top bar inside lightbox: counter, Open Externally, Close
-            let counter_str = format!("{}  ({} / {})", spec.name, lb_idx + 1, spec.screenshots.len());
-            let counter_lbl = make_colored_label(
-                &counter_str,
-                13.5,
-                true,
-                &NSColor::whiteColor(),
-                mtm,
-            );
-            counter_lbl.setFrame(CGRect::new(
-                CGPoint::new(24.0, 22.0),
-                CGSize::new(320.0, 20.0),
-            ));
-            backdrop.addSubview(&counter_lbl);
-
-            let close_btn = HubCapsuleButton::new(
-                lang.pick("关闭", "Close"),
-                CGRect::new(
-                    CGPoint::new(pane_w - 24.0 - 68.0, 18.0),
-                    CGSize::new(68.0, 28.0),
-                ),
-                CapsuleTone::HeroSolidWhite,
-                12.0,
-                0,
-                target,
-                objc2::sel!(hubLightboxClose:),
-                mtm,
-            );
-            backdrop.addSubview(&close_btn);
-
-            let ext_btn = HubCapsuleButton::new(
-                lang.pick("外部打开 ↗", "Open ↗"),
-                CGRect::new(
-                    CGPoint::new(pane_w - 24.0 - 68.0 - 10.0 - 94.0, 18.0),
-                    CGSize::new(94.0, 28.0),
-                ),
-                CapsuleTone::HeroGlass,
-                12.0,
-                0,
-                target,
-                objc2::sel!(hubLightboxOpenExternal:),
-                mtm,
-            );
-            backdrop.addSubview(&ext_btn);
-
-            // Centered zoomed image canvas strictly within the window
-            let img_pad_x = 64.0;
-            let img_top = 60.0;
-            let img_bottom = 28.0;
-            let img_w = (pane_w - img_pad_x * 2.0).max(240.0);
-            let img_h = (win_h - img_top - img_bottom).max(200.0);
-            let frame_card = HubCardView::new(
-                CGRect::new(CGPoint::new(img_pad_x, img_top), CGSize::new(img_w, img_h)),
-                SurfaceStyle::ElevatedCard,
-                false,
-                mtm,
-            );
-            if let Some(img) = cached_screenshot_image(&spec.id, lb_idx, shot_url) {
-                let iv = NSImageView::initWithFrame(
-                    NSImageView::alloc(mtm),
-                    CGRect::new(
-                        CGPoint::new(8.0, 8.0),
-                        CGSize::new(img_w - 16.0, img_h - 16.0),
-                    ),
-                );
-                iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-                iv.setImage(Some(&img));
-                frame_card.addSubview(&iv);
-            } else {
-                let loading_lbl = make_colored_label(
-                    lang.pick("正在加载高清原图…", "Loading full screenshot…"),
-                    13.0,
-                    false,
-                    &NSColor::secondaryLabelColor(),
-                    mtm,
-                );
-                loading_lbl.setAlignment(NSTextAlignment::Center);
-                loading_lbl.setFrame(CGRect::new(
-                    CGPoint::new(20.0, img_h * 0.5 - 10.0),
-                    CGSize::new(img_w - 40.0, 20.0),
-                ));
-                frame_card.addSubview(&loading_lbl);
-            }
-            backdrop.addSubview(&frame_card);
-
-            // Left / Right navigation arrows if multiple screenshots exist
-            if spec.screenshots.len() > 1 {
-                let nav_y = img_top + img_h * 0.5 - 18.0;
-                let prev_btn = HubCapsuleButton::new(
-                    "‹",
-                    CGRect::new(CGPoint::new(16.0, nav_y), CGSize::new(36.0, 36.0)),
-                    CapsuleTone::HeroGlass,
-                    20.0,
-                    0,
-                    target,
-                    objc2::sel!(hubLightboxPrev:),
-                    mtm,
-                );
-                backdrop.addSubview(&prev_btn);
-
-                let next_btn = HubCapsuleButton::new(
-                    "›",
-                    CGRect::new(
-                        CGPoint::new(pane_w - 52.0, nav_y),
-                        CGSize::new(36.0, 36.0),
-                    ),
-                    CapsuleTone::HeroGlass,
-                    20.0,
-                    0,
-                    target,
-                    objc2::sel!(hubLightboxNext:),
-                    mtm,
-                );
-                backdrop.addSubview(&next_btn);
-            }
-
-            host.addSubview(&backdrop);
-        }
     }
 
     fn finalize_scroll_pane(

@@ -60,22 +60,30 @@ pub fn format_speed(bytes_per_sec: f64) -> String {
     }
 }
 
-pub fn format_downloads(count: u64, lang: Lang) -> String {
+pub fn format_downloads_compact(count: u64, lang: Lang) -> String {
     match lang {
         Lang::Zh => {
             if count >= 10_000 {
-                format!("{:.1}万+ 次下载", count as f64 / 10_000.0)
+                format!("{:.1}万+", count as f64 / 10_000.0)
             } else {
-                format!("{count}+ 次下载")
+                format!("{count}+")
             }
         }
         Lang::En => {
             if count >= 1_000 {
-                format!("{:.1}k+ downloads", count as f64 / 1_000.0)
+                format!("{:.1}k+", count as f64 / 1_000.0)
             } else {
-                format!("{count}+ downloads")
+                format!("{count}+")
             }
         }
+    }
+}
+
+pub fn format_downloads(count: u64, lang: Lang) -> String {
+    let num = format_downloads_compact(count, lang);
+    match lang {
+        Lang::Zh => format!("{num} 次下载"),
+        Lang::En => format!("{num} downloads"),
     }
 }
 

@@ -95,6 +95,10 @@ pub enum SurfaceStyle {
     SegmentedTrack,
     /// Apple macOS Sequoia crisp elevated white active segment thumb.
     SegmentedThumb,
+    /// Edge-to-edge 10pt-rounded clipped screenshot frame with subtle 0.5pt border (zero white padding).
+    ScreenshotFrame,
+    /// Subtle frosted vertical chevron pill on the edge of the App Store screenshot carousel.
+    CarouselChevron,
 }
 
 pub struct SurfaceIvars {
@@ -337,6 +341,34 @@ impl HubCardView {
                 }
                 layer.setShadowRadius(2.5);
                 layer.setShadowOffset(CGSize::new(0.0, -1.0));
+            }
+            SurfaceStyle::ScreenshotFrame => {
+                layer.setCornerRadius(10.0);
+                layer.setBorderWidth(0.5);
+                layer.setMasksToBounds(true);
+                if dark {
+                    let fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.085, 0.095, 1.0);
+                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.12);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                } else {
+                    let fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.94, 0.945, 0.955, 1.0);
+                    let border = NSColor::blackColor().colorWithAlphaComponent(0.09);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                }
+            }
+            SurfaceStyle::CarouselChevron => {
+                layer.setCornerRadius(8.0);
+                layer.setBorderWidth(0.5);
+                let fill = NSColor::blackColor().colorWithAlphaComponent(if dark {
+                    0.56
+                } else {
+                    0.46
+                });
+                let border = NSColor::whiteColor().colorWithAlphaComponent(0.18);
+                layer.setBackgroundColor(Some(&fill.CGColor()));
+                layer.setBorderColor(Some(&border.CGColor()));
             }
         }
     }
