@@ -1,0 +1,1179 @@
+use std::cell::{Cell, RefCell};
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
+    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBezelStyle, NSButton, NSButtonType,
+    NSCellImagePosition, NSColor, NSControlSize, NSEvent, NSFont, NSImage, NSImageScaling,
+    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSMenu, NSTextAlignment,
+    NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSArray, NSObjectProtocol, NSString};
+use objc2_quartz_core::CAGradientLayer;
+
+/// Detects whether a view is currently rendering in macOS Dark Mode.
+pub fn is_dark_appearance(view: &NSView) -> bool {
+    let appearance: Retained<NSAppearance> = view.effectiveAppearance();
+    let name = appearance.name();
+    let is_dark_aqua = unsafe { name.isEqualToString(NSAppearanceNameDarkAqua) };
+    is_dark_aqua || name.to_string().to_ascii_lowercase().contains("dark")
+}
+
+// ---------------------------------------------------------------------------
+// Flipped NSView for clean top-down coordinates
+// ---------------------------------------------------------------------------
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    pub struct HubFlippedView;
+
+    unsafe impl NSObjectProtocol for HubFlippedView {}
+
+    impl HubFlippedView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl HubFlippedView {
+    pub fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(());
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Appearance-reactive macOS Apple HIG Surfaces (`HubSurfaceView`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DotTone {
+    Green,
+    Amber,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastTone {
+    Success,
+    Info,
+    Warning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SurfaceStyle {
+    /// Subtle off-white (#F5F5F7) / deep obsidian (#161618) content canvas behind elevated cards.
+    ContentCanvas,
+    /// Elevated pure-white (#FFFFFF) / dark-elevated (#232326) App Store card with crisp hairline & soft shadow.
+    ElevatedCard,
+    /// Soft inset strip inside an elevated card (e.g. quick-action bar or code well).
+    CardFooterInset,
+    /// Monospace code container with refined subtle contrast.
+    CodeWell,
+    /// Subtle Apple-blue update banner.
+    UpdateBanner,
+    /// Floating bottom toast pill with crisp shadow.
+    Toast(ToastTone),
+    /// Translucent App Store sidebar row highlight.
+    NavRow { selected: bool },
+    /// Subtle small tag pill.
+    Pill { r: f64, g: f64, b: f64, alpha: f64 },
+    /// Colored status dot.
+    StatusDot(DotTone),
+    /// Crisp 0.5pt Retina hairline divider.
+    Hairline,
+    /// Soft decorative orb on Hero banner.
+    GlowOrb { r: f64, g: f64, b: f64, alpha: f64 },
+    /// Floating icon pedestal on Hero banner.
+    HeroIconPedestal,
+    /// Apple macOS Sequoia soft-gray segmented control track.
+    SegmentedTrack,
+    /// Apple macOS Sequoia crisp elevated white active segment thumb.
+    SegmentedThumb,
+}
+
+pub struct SurfaceIvars {
+    style: Cell<SurfaceStyle>,
+    clips: bool,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SurfaceIvars]
+    pub struct HubCardView;
+
+    unsafe impl NSObjectProtocol for HubCardView {}
+
+    impl HubCardView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            self.apply_style();
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            self.setNeedsDisplay(true);
+            self.apply_style();
+        }
+    }
+);
+
+impl HubCardView {
+    pub fn new(
+        frame: CGRect,
+        style: SurfaceStyle,
+        clips: bool,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(SurfaceIvars {
+            style: Cell::new(style),
+            clips,
+        });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.setWantsLayer(true);
+        view.apply_style();
+        view
+    }
+
+    fn apply_style(&self) {
+        let Some(layer) = self.layer() else {
+            return;
+        };
+        let dark = is_dark_appearance(self);
+        layer.setMasksToBounds(self.ivars().clips);
+        layer.setShadowOpacity(0.0);
+
+        match self.ivars().style.get() {
+            SurfaceStyle::ContentCanvas => {
+                layer.setCornerRadius(0.0);
+                layer.setBorderWidth(0.0);
+                let col = if dark {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.095, 0.098, 0.110, 1.0)
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.961, 0.965, 0.973, 1.0)
+                };
+                layer.setBackgroundColor(Some(&col.CGColor()));
+            }
+            SurfaceStyle::ElevatedCard => {
+                layer.setCornerRadius(10.0);
+                layer.setBorderWidth(0.5);
+                if dark {
+                    let fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.138, 0.141, 0.154, 1.0);
+                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.095);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                    layer.setShadowOpacity(0.14);
+                    layer.setShadowRadius(3.0);
+                    layer.setShadowOffset(CGSize::new(0.0, -1.0));
+                } else {
+                    let fill = NSColor::whiteColor();
+                    let border = NSColor::blackColor().colorWithAlphaComponent(0.08);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                    layer.setShadowOpacity(0.025);
+                    layer.setShadowRadius(2.0);
+                    layer.setShadowOffset(CGSize::new(0.0, -0.5));
+                }
+            }
+            SurfaceStyle::CardFooterInset => {
+                layer.setCornerRadius(10.0);
+                layer.setBorderWidth(0.0);
+                let fill = if dark {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.045)
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.965, 0.969, 0.978, 1.0)
+                };
+                layer.setBackgroundColor(Some(&fill.CGColor()));
+            }
+            SurfaceStyle::CodeWell => {
+                layer.setCornerRadius(10.0);
+                layer.setBorderWidth(0.5);
+                let (fill, border) = if dark {
+                    (
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.085, 0.090, 0.105, 1.0),
+                        NSColor::whiteColor().colorWithAlphaComponent(0.08),
+                    )
+                } else {
+                    (
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.955, 0.960, 0.972, 1.0),
+                        NSColor::blackColor().colorWithAlphaComponent(0.06),
+                    )
+                };
+                layer.setBackgroundColor(Some(&fill.CGColor()));
+                layer.setBorderColor(Some(&border.CGColor()));
+            }
+            SurfaceStyle::UpdateBanner => {
+                layer.setCornerRadius(12.0);
+                layer.setBorderWidth(0.5);
+                let fill = NSColor::controlAccentColor().colorWithAlphaComponent(if dark {
+                    0.16
+                } else {
+                    0.09
+                });
+                let border = NSColor::controlAccentColor().colorWithAlphaComponent(0.28);
+                layer.setBackgroundColor(Some(&fill.CGColor()));
+                layer.setBorderColor(Some(&border.CGColor()));
+            }
+            SurfaceStyle::Toast(tone) => {
+                layer.setCornerRadius(18.0);
+                layer.setBorderWidth(0.5);
+                let bg = if dark {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.18, 0.19, 0.21, 0.97)
+                } else {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.97)
+                };
+                let border = match tone {
+                    ToastTone::Success => NSColor::systemGreenColor().colorWithAlphaComponent(0.45),
+                    ToastTone::Info => NSColor::controlAccentColor().colorWithAlphaComponent(0.40),
+                    ToastTone::Warning => {
+                        NSColor::systemOrangeColor().colorWithAlphaComponent(0.50)
+                    }
+                };
+                layer.setBackgroundColor(Some(&bg.CGColor()));
+                layer.setBorderColor(Some(&border.CGColor()));
+                layer.setShadowOpacity(if dark { 0.35 } else { 0.14 });
+                layer.setShadowRadius(14.0);
+                layer.setShadowOffset(CGSize::new(0.0, -4.0));
+            }
+            SurfaceStyle::NavRow { selected } => {
+                layer.setCornerRadius(8.0);
+                layer.setBorderWidth(0.0);
+                let bg = if selected {
+                    if dark {
+                        NSColor::whiteColor().colorWithAlphaComponent(0.11)
+                    } else {
+                        NSColor::blackColor().colorWithAlphaComponent(0.075)
+                    }
+                } else {
+                    NSColor::clearColor()
+                };
+                layer.setBackgroundColor(Some(&bg.CGColor()));
+            }
+            SurfaceStyle::Pill { r, g, b, alpha } => {
+                layer.setCornerRadius(self.frame().size.height * 0.5);
+                layer.setBorderWidth(0.0);
+                let col = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha);
+                layer.setBackgroundColor(Some(&col.CGColor()));
+            }
+            SurfaceStyle::StatusDot(tone) => {
+                layer.setCornerRadius(self.frame().size.height * 0.5);
+                layer.setBorderWidth(0.0);
+                let col = match tone {
+                    DotTone::Green => NSColor::systemGreenColor(),
+                    DotTone::Amber => NSColor::systemOrangeColor(),
+                };
+                layer.setBackgroundColor(Some(&col.CGColor()));
+            }
+            SurfaceStyle::Hairline => {
+                layer.setCornerRadius(0.0);
+                layer.setBorderWidth(0.0);
+                let col = NSColor::labelColor().colorWithAlphaComponent(if dark {
+                    0.09
+                } else {
+                    0.075
+                });
+                layer.setBackgroundColor(Some(&col.CGColor()));
+            }
+            SurfaceStyle::GlowOrb { r, g, b, alpha } => {
+                layer.setCornerRadius(self.frame().size.height * 0.5);
+                layer.setBorderWidth(0.0);
+                let col = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha);
+                layer.setBackgroundColor(Some(&col.CGColor()));
+            }
+            SurfaceStyle::HeroIconPedestal => {
+                layer.setCornerRadius(16.0);
+                layer.setBorderWidth(0.75);
+                let fill = NSColor::whiteColor().colorWithAlphaComponent(0.14);
+                let border = NSColor::whiteColor().colorWithAlphaComponent(0.24);
+                layer.setBackgroundColor(Some(&fill.CGColor()));
+                layer.setBorderColor(Some(&border.CGColor()));
+            }
+            SurfaceStyle::SegmentedTrack => {
+                layer.setCornerRadius(8.0);
+                layer.setBorderWidth(0.5);
+                if dark {
+                    let fill = NSColor::whiteColor().colorWithAlphaComponent(0.08);
+                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.06);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                } else {
+                    let fill = NSColor::blackColor().colorWithAlphaComponent(0.055);
+                    let border = NSColor::blackColor().colorWithAlphaComponent(0.045);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                }
+            }
+            SurfaceStyle::SegmentedThumb => {
+                layer.setCornerRadius(6.5);
+                layer.setBorderWidth(0.5);
+                if dark {
+                    let fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.25, 0.255, 0.275, 1.0);
+                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.12);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                    layer.setShadowOpacity(0.22);
+                } else {
+                    let fill = NSColor::whiteColor();
+                    let border = NSColor::blackColor().colorWithAlphaComponent(0.06);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                    layer.setShadowOpacity(0.08);
+                }
+                layer.setShadowRadius(2.5);
+                layer.setShadowOffset(CGSize::new(0.0, -1.0));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apple App Store Editorial Gradient Hero Card (`HubHeroView`)
+// ---------------------------------------------------------------------------
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    pub struct HubHeroView;
+
+    unsafe impl NSObjectProtocol for HubHeroView {}
+
+    impl HubHeroView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl HubHeroView {
+    pub fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(());
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.setWantsLayer(true);
+
+        if let Some(layer) = view.layer() {
+            layer.setCornerRadius(16.0);
+            layer.setMasksToBounds(true);
+
+            let grad = CAGradientLayer::layer();
+            grad.setFrame(CGRect::new(CGPoint::ZERO, frame.size));
+            let c1 = NSColor::colorWithSRGBRed_green_blue_alpha(0.086, 0.137, 0.286, 1.0).CGColor();
+            let c2 = NSColor::colorWithSRGBRed_green_blue_alpha(0.118, 0.251, 0.525, 1.0).CGColor();
+            let c3 = NSColor::colorWithSRGBRed_green_blue_alpha(0.067, 0.325, 0.445, 1.0).CGColor();
+            let colors: Retained<NSArray<AnyObject>> = unsafe {
+                let ptrs: [&AnyObject; 3] = [
+                    &*(c1.as_ref() as *const _),
+                    &*(c2.as_ref() as *const _),
+                    &*(c3.as_ref() as *const _),
+                ];
+                NSArray::from_slice(&ptrs)
+            };
+            unsafe {
+                grad.setColors(Some(&colors));
+            }
+            grad.setStartPoint(CGPoint::new(0.0, 0.0));
+            grad.setEndPoint(CGPoint::new(1.0, 1.0));
+            layer.addSublayer(&grad);
+        }
+
+        // Subtle luminous atmospheric orbs on right side
+        let orb1 = HubCardView::new(
+            CGRect::new(
+                CGPoint::new(frame.size.width - 210.0, -40.0),
+                CGSize::new(220.0, 220.0),
+            ),
+            SurfaceStyle::GlowOrb {
+                r: 0.30,
+                g: 0.62,
+                b: 1.0,
+                alpha: 0.16,
+            },
+            false,
+            mtm,
+        );
+        view.addSubview(&orb1);
+
+        let orb2 = HubCardView::new(
+            CGRect::new(
+                CGPoint::new(frame.size.width - 130.0, 62.0),
+                CGSize::new(140.0, 140.0),
+            ),
+            SurfaceStyle::GlowOrb {
+                r: 0.10,
+                g: 0.85,
+                b: 0.78,
+                alpha: 0.14,
+            },
+            false,
+            mtm,
+        );
+        view.addSubview(&orb2);
+
+        view
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authentic Apple App Store Capsule Button (`HubCapsuleButton`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapsuleTone {
+    /// Vivid Apple Blue fill + crisp white semibold text (Get / Update / Primary CTA).
+    PrimaryAccent,
+    /// Soft translucent Apple Blue tint + blue semibold text (Open / Secondary action).
+    SoftAccent,
+    /// Soft neutral tinted pill + label text (Compact actions like Refresh / Restart / Copy).
+    SoftNeutral,
+    /// Frosted white glass pill for dark Hero banners.
+    HeroGlass,
+    /// Solid crisp white pill with dark-indigo text for primary Hero CTA.
+    HeroSolidWhite,
+}
+
+pub struct CapsuleIvars {
+    tone: Cell<CapsuleTone>,
+    hovered: Cell<bool>,
+    enabled: Cell<bool>,
+    hit_button: Retained<NSButton>,
+    label: Retained<NSTextField>,
+    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CapsuleIvars]
+    pub struct HubCapsuleButton;
+
+    unsafe impl NSObjectProtocol for HubCapsuleButton {}
+
+    impl HubCapsuleButton {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            self.apply_capsule_style();
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            self.apply_capsule_style();
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
+                self.removeTrackingArea(&old);
+            }
+            let opts = NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::ActiveInKeyWindow
+                | NSTrackingAreaOptions::InVisibleRect;
+            let owner: &AnyObject = self;
+            let area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(
+                    NSTrackingArea::alloc(),
+                    self.bounds(),
+                    opts,
+                    Some(owner),
+                    None,
+                )
+            };
+            self.addTrackingArea(&area);
+            *self.ivars().tracking_area.borrow_mut() = Some(area);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            if self.ivars().enabled.get() {
+                self.ivars().hovered.set(true);
+                self.apply_capsule_style();
+            }
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(false);
+            self.apply_capsule_style();
+        }
+    }
+);
+
+impl HubCapsuleButton {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        title: &str,
+        frame: CGRect,
+        tone: CapsuleTone,
+        font_size: f64,
+        tag: isize,
+        target: &AnyObject,
+        action: objc2::runtime::Sel,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let label = make_label(title, font_size, true, false, mtm);
+        label.setAlignment(NSTextAlignment::Center);
+        let text_h = (font_size + 4.0).ceil();
+        let text_y = ((frame.size.height - text_h) * 0.5).max(0.0);
+        label.setFrame(CGRect::new(
+            CGPoint::new(8.0, text_y),
+            CGSize::new((frame.size.width - 16.0).max(12.0), text_h),
+        ));
+
+        let hit_button = make_transparent_hit_button(
+            CGRect::new(CGPoint::ZERO, frame.size),
+            tag,
+            mtm,
+        );
+        unsafe {
+            hit_button.setTarget(Some(target));
+            hit_button.setAction(Some(action));
+        }
+
+        let this = mtm.alloc::<Self>().set_ivars(CapsuleIvars {
+            tone: Cell::new(tone),
+            hovered: Cell::new(false),
+            enabled: Cell::new(true),
+            hit_button: hit_button.clone(),
+            label: label.clone(),
+            tracking_area: RefCell::new(None),
+        });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.setWantsLayer(true);
+        view.addSubview(&label);
+        view.addSubview(&hit_button);
+        view.apply_capsule_style();
+        view
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.ivars().enabled.set(enabled);
+        self.ivars().hit_button.setEnabled(enabled);
+        if !enabled {
+            self.ivars().hovered.set(false);
+        }
+        self.apply_capsule_style();
+    }
+
+    fn apply_capsule_style(&self) {
+        let Some(layer) = self.layer() else {
+            return;
+        };
+        let dark = is_dark_appearance(self);
+        let hovered = self.ivars().hovered.get();
+        let enabled = self.ivars().enabled.get();
+        let h = self.frame().size.height;
+        layer.setCornerRadius(h * 0.5);
+        layer.setBorderWidth(0.0);
+
+        let apple_blue = NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.478, 1.0, 1.0);
+        let apple_blue_hover = NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.420, 0.920, 1.0);
+
+        let (bg, fg, border_opt) = match self.ivars().tone.get() {
+            CapsuleTone::PrimaryAccent => (
+                if !enabled {
+                    apple_blue.colorWithAlphaComponent(0.45)
+                } else if hovered {
+                    apple_blue_hover
+                } else {
+                    apple_blue
+                },
+                NSColor::whiteColor().colorWithAlphaComponent(if enabled { 1.0 } else { 0.85 }),
+                None,
+            ),
+            CapsuleTone::SoftAccent => (
+                apple_blue.colorWithAlphaComponent(if !enabled {
+                    0.07
+                } else if hovered {
+                    if dark { 0.28 } else { 0.19 }
+                } else if dark {
+                    0.20
+                } else {
+                    0.12
+                }),
+                if dark {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.32, 0.67, 1.0, 1.0)
+                } else {
+                    apple_blue
+                }
+                .colorWithAlphaComponent(if enabled { 1.0 } else { 0.45 }),
+                None,
+            ),
+            CapsuleTone::SoftNeutral => (
+                NSColor::labelColor().colorWithAlphaComponent(if !enabled {
+                    0.04
+                } else if hovered {
+                    if dark { 0.14 } else { 0.11 }
+                } else if dark {
+                    0.09
+                } else {
+                    0.065
+                }),
+                NSColor::labelColor().colorWithAlphaComponent(if enabled { 0.88 } else { 0.40 }),
+                None,
+            ),
+            CapsuleTone::HeroGlass => (
+                NSColor::whiteColor().colorWithAlphaComponent(if hovered { 0.26 } else { 0.16 }),
+                NSColor::whiteColor(),
+                Some(NSColor::whiteColor().colorWithAlphaComponent(0.28)),
+            ),
+            CapsuleTone::HeroSolidWhite => (
+                NSColor::whiteColor().colorWithAlphaComponent(if hovered { 0.92 } else { 1.0 }),
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.15, 0.34, 1.0),
+                None,
+            ),
+        };
+
+        layer.setBackgroundColor(Some(&bg.CGColor()));
+        if let Some(border) = border_opt {
+            layer.setBorderWidth(0.75);
+            layer.setBorderColor(Some(&border.CGColor()));
+        }
+        self.ivars().label.setTextColor(Some(&fg));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native AppKit Typography & Widget Helpers
+// ---------------------------------------------------------------------------
+
+pub fn sf_symbol(name: &str, point_size: f64, semibold: bool) -> Option<Retained<NSImage>> {
+    let sym = NSString::from_str(name);
+    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)?;
+    let weight = unsafe {
+        if semibold {
+            objc2_app_kit::NSFontWeightSemibold
+        } else {
+            objc2_app_kit::NSFontWeightMedium
+        }
+    };
+    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, weight);
+    img.imageWithSymbolConfiguration(&cfg).or(Some(img))
+}
+
+pub fn make_label(
+    text: &str,
+    size: f64,
+    semibold: bool,
+    secondary: bool,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
+    let lbl = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    let weight = unsafe {
+        if semibold {
+            objc2_app_kit::NSFontWeightSemibold
+        } else {
+            objc2_app_kit::NSFontWeightRegular
+        }
+    };
+    let font = NSFont::systemFontOfSize_weight(size, weight);
+    lbl.setFont(Some(&font));
+    lbl.setAlignment(NSTextAlignment::Left);
+    let color = if secondary {
+        NSColor::secondaryLabelColor()
+    } else {
+        NSColor::labelColor()
+    };
+    lbl.setTextColor(Some(&color));
+    lbl
+}
+
+pub fn make_bold_title(text: &str, size: f64, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let lbl = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    let font = NSFont::systemFontOfSize_weight(size, unsafe { objc2_app_kit::NSFontWeightBold });
+    lbl.setFont(Some(&font));
+    lbl.setAlignment(NSTextAlignment::Left);
+    lbl.setTextColor(Some(&NSColor::labelColor()));
+    lbl
+}
+
+pub fn make_colored_label(
+    text: &str,
+    size: f64,
+    semibold: bool,
+    color: &NSColor,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
+    let lbl = make_label(text, size, semibold, false, mtm);
+    lbl.setTextColor(Some(color));
+    lbl
+}
+
+pub fn make_wrapped_label(
+    text: &str,
+    size: f64,
+    secondary: bool,
+    frame: CGRect,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
+    let lbl = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    let font = NSFont::systemFontOfSize_weight(size, unsafe { objc2_app_kit::NSFontWeightRegular });
+    lbl.setFont(Some(&font));
+    lbl.setFrame(frame);
+    let color = if secondary {
+        NSColor::secondaryLabelColor()
+    } else {
+        NSColor::labelColor()
+    };
+    lbl.setTextColor(Some(&color));
+    lbl
+}
+
+pub fn make_mono_wrapped_label(
+    text: &str,
+    size: f64,
+    frame: CGRect,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
+    let lbl = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    let font = NSFont::monospacedSystemFontOfSize_weight(size, unsafe {
+        objc2_app_kit::NSFontWeightRegular
+    });
+    lbl.setFont(Some(&font));
+    lbl.setFrame(frame);
+    lbl.setSelectable(true);
+    lbl.setTextColor(Some(&NSColor::labelColor()));
+    lbl
+}
+
+/// Authentic macOS System Settings borderless right-aligned inline row text field.
+pub fn make_inline_form_field(
+    value: &str,
+    placeholder: &str,
+    frame: CGRect,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
+    let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), frame);
+    field.setEditable(true);
+    field.setSelectable(true);
+    field.setBezeled(false);
+    field.setBordered(false);
+    field.setDrawsBackground(false);
+    field.setUsesSingleLineMode(true);
+    field.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
+    field.setAlignment(NSTextAlignment::Right);
+    let font = NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightRegular });
+    field.setFont(Some(&font));
+    field.setTextColor(Some(&NSColor::labelColor()));
+    field.setStringValue(&NSString::from_str(value));
+    field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
+    field
+}
+
+/// Authentic macOS Sequoia soft-gray-track + crisp-white-thumb segmented switcher.
+pub fn make_apple_segmented_tabs(
+    labels: &[&str],
+    selected_idx: usize,
+    frame: CGRect,
+    target: &AnyObject,
+    action: objc2::runtime::Sel,
+    mtm: MainThreadMarker,
+) -> Retained<HubCardView> {
+    let track = HubCardView::new(frame, SurfaceStyle::SegmentedTrack, false, mtm);
+    let count = labels.len().max(1);
+    let pad = 2.0;
+    let inner_w = (frame.size.width - pad * 2.0).max(1.0);
+    let seg_w = inner_w / count as f64;
+    let seg_h = (frame.size.height - pad * 2.0).max(1.0);
+
+    for (idx, text) in labels.iter().enumerate() {
+        let sx = pad + idx as f64 * seg_w;
+        let active = idx == selected_idx;
+        if active {
+            let thumb = HubCardView::new(
+                CGRect::new(CGPoint::new(sx, pad), CGSize::new(seg_w, seg_h)),
+                SurfaceStyle::SegmentedThumb,
+                false,
+                mtm,
+            );
+            track.addSubview(&thumb);
+        }
+
+        let lbl = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+        let weight = unsafe {
+            if active {
+                objc2_app_kit::NSFontWeightSemibold
+            } else {
+                objc2_app_kit::NSFontWeightMedium
+            }
+        };
+        lbl.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, weight)));
+        lbl.setAlignment(NSTextAlignment::Center);
+        let fg = if active {
+            NSColor::labelColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+        lbl.setTextColor(Some(&fg));
+        lbl.setFrame(CGRect::new(
+            CGPoint::new(sx + 2.0, pad + ((seg_h - 16.0) * 0.5).floor()),
+            CGSize::new(seg_w - 4.0, 16.0),
+        ));
+        track.addSubview(&lbl);
+
+        let hit = make_transparent_hit_button(
+            CGRect::new(CGPoint::new(sx, pad), CGSize::new(seg_w, seg_h)),
+            idx as isize,
+            mtm,
+        );
+        unsafe {
+            hit.setTarget(Some(target));
+            hit.setAction(Some(action));
+        }
+        track.addSubview(&hit);
+    }
+
+    track
+}
+
+#[allow(dead_code)]
+pub fn make_push_button(
+    title: &str,
+    frame: CGRect,
+    small: bool,
+    accent: bool,
+    mtm: MainThreadMarker,
+) -> Retained<NSButton> {
+    unsafe {
+        let btn = NSButton::buttonWithTitle_target_action(
+            &NSString::from_str(title),
+            None,
+            None,
+            mtm,
+        );
+        btn.setBezelStyle(NSBezelStyle::Push);
+        btn.setControlSize(if small {
+            NSControlSize::Small
+        } else {
+            NSControlSize::Regular
+        });
+        if accent {
+            btn.setBezelColor(Some(&NSColor::controlAccentColor()));
+        }
+        btn.setFrame(frame);
+        btn
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn make_symbol_button(
+    symbol: &str,
+    tooltip: &str,
+    frame: CGRect,
+    tag: isize,
+    tint: Option<&NSColor>,
+    target: &AnyObject,
+    action: objc2::runtime::Sel,
+    mtm: MainThreadMarker,
+) -> Retained<NSButton> {
+    let btn = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
+    btn.setTitle(&NSString::from_str(""));
+    btn.setBordered(false);
+    btn.setButtonType(NSButtonType::MomentaryPushIn);
+    btn.setToolTip(Some(&NSString::from_str(tooltip)));
+    if let Some(img) = sf_symbol(symbol, 15.0, false) {
+        btn.setImage(Some(&img));
+        if let Some(c) = tint {
+            btn.setContentTintColor(Some(c));
+        } else {
+            btn.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        }
+    }
+    btn.setTag(tag);
+    unsafe {
+        btn.setTarget(Some(target));
+        btn.setAction(Some(action));
+    }
+    btn
+}
+
+pub fn make_transparent_hit_button(
+    frame: CGRect,
+    tag: isize,
+    mtm: MainThreadMarker,
+) -> Retained<NSButton> {
+    let btn = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
+    btn.setTitle(&NSString::from_str(""));
+    btn.setBordered(false);
+    btn.setTransparent(true);
+    btn.setButtonType(NSButtonType::MomentaryChange);
+    btn.setTag(tag);
+    btn
+}
+
+pub fn make_pill(
+    text: &str,
+    style: SurfaceStyle,
+    text_color: &NSColor,
+    origin: CGPoint,
+    mtm: MainThreadMarker,
+) -> (Retained<HubCardView>, f64) {
+    let lbl = make_colored_label(text, 10.5, true, text_color, mtm);
+    lbl.sizeToFit();
+    let tw = lbl.frame().size.width;
+    let pw = (tw + 14.0).ceil();
+    let ph = 19.0;
+    let pill = HubCardView::new(CGRect::new(origin, CGSize::new(pw, ph)), style, false, mtm);
+    lbl.setFrame(CGRect::new(
+        CGPoint::new(7.0, 2.5),
+        CGSize::new(tw + 2.0, 14.0),
+    ));
+    pill.addSubview(&lbl);
+    (pill, pw)
+}
+
+pub fn make_floating_toast(
+    text: &str,
+    tone: ToastTone,
+    pane_width: f64,
+    bottom_y: f64,
+    mtm: MainThreadMarker,
+) -> Retained<HubCardView> {
+    let lbl = make_label(text, 12.0, true, false, mtm);
+    lbl.sizeToFit();
+    let max_text_w = pane_width - 96.0;
+    let tw = lbl.frame().size.width.min(max_text_w);
+    let toast_w = (tw + 48.0).clamp(180.0, pane_width - 40.0);
+    let toast_h = 36.0;
+    let x = ((pane_width - toast_w) * 0.5).max(20.0);
+
+    let toast = HubCardView::new(
+        CGRect::new(CGPoint::new(x, bottom_y), CGSize::new(toast_w, toast_h)),
+        SurfaceStyle::Toast(tone),
+        false,
+        mtm,
+    );
+
+    let (sym, tint) = match tone {
+        ToastTone::Success => ("checkmark.circle.fill", NSColor::systemGreenColor()),
+        ToastTone::Info => ("info.circle.fill", NSColor::controlAccentColor()),
+        ToastTone::Warning => ("exclamationmark.triangle.fill", NSColor::systemOrangeColor()),
+    };
+    let iv = NSImageView::initWithFrame(
+        NSImageView::alloc(mtm),
+        CGRect::new(CGPoint::new(13.0, 10.0), CGSize::new(16.0, 16.0)),
+    );
+    iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    if let Some(img) = sf_symbol(sym, 14.0, true) {
+        iv.setImage(Some(&img));
+        iv.setContentTintColor(Some(&tint));
+    }
+    toast.addSubview(&iv);
+
+    lbl.setFrame(CGRect::new(
+        CGPoint::new(35.0, 9.5),
+        CGSize::new(toast_w - 48.0, 17.0),
+    ));
+    toast.addSubview(&lbl);
+    toast
+}
+
+pub fn show_alert(
+    title: &str,
+    body: &str,
+    style: NSAlertStyle,
+    ok_label: &str,
+    mtm: MainThreadMarker,
+) {
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(style);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(body));
+    alert.addButtonWithTitle(&NSString::from_str(ok_label));
+    let _ = alert.runModal();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreeWayChoice {
+    First,
+    Second,
+    Cancel,
+}
+
+pub fn three_way_alert(
+    title: &str,
+    body: &str,
+    first_label: &str,
+    second_label: &str,
+    cancel_label: &str,
+    style: NSAlertStyle,
+    mtm: MainThreadMarker,
+) -> ThreeWayChoice {
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(style);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(body));
+    alert.addButtonWithTitle(&NSString::from_str(first_label));
+    alert.addButtonWithTitle(&NSString::from_str(second_label));
+    alert.addButtonWithTitle(&NSString::from_str(cancel_label));
+    let resp = alert.runModal();
+    if resp == NSAlertFirstButtonReturn {
+        ThreeWayChoice::First
+    } else if resp == NSAlertSecondButtonReturn {
+        ThreeWayChoice::Second
+    } else {
+        ThreeWayChoice::Cancel
+    }
+}
+
+pub fn confirm_alert(
+    title: &str,
+    body: &str,
+    confirm_label: &str,
+    cancel_label: &str,
+    style: NSAlertStyle,
+    mtm: MainThreadMarker,
+) -> bool {
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(style);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(body));
+    alert.addButtonWithTitle(&NSString::from_str(confirm_label));
+    alert.addButtonWithTitle(&NSString::from_str(cancel_label));
+    alert.runModal() == NSAlertFirstButtonReturn
+}
+
+/// Native macOS System Settings style borderless inline picker button (right-aligned text
+/// with trailing up/down chevron). Opens a window-clamped `NSMenu` on click instead of
+/// `NSPopUpButton`'s default left-anchored menu that can overflow past the right window edge.
+pub fn make_inline_picker_button(
+    title: &str,
+    is_placeholder: bool,
+    frame: CGRect,
+    target: &AnyObject,
+    action: objc2::runtime::Sel,
+    mtm: MainThreadMarker,
+) -> Retained<NSButton> {
+    let btn = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
+    btn.setBordered(false);
+    btn.setButtonType(NSButtonType::MomentaryChange);
+    btn.setTitle(&NSString::from_str(&format!("{title} ")));
+    btn.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
+        objc2_app_kit::NSFontWeightRegular
+    })));
+    btn.setAlignment(NSTextAlignment::Right);
+    btn.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    btn.setImagePosition(NSCellImagePosition::ImageTrailing);
+    if let Some(img) = sf_symbol("chevron.up.chevron.down", 10.5, false) {
+        btn.setImage(Some(&img));
+    }
+    let tint = if is_placeholder {
+        NSColor::secondaryLabelColor()
+    } else {
+        NSColor::labelColor()
+    };
+    btn.setContentTintColor(Some(&tint));
+    unsafe {
+        btn.setTarget(Some(target));
+        btn.setAction(Some(action));
+    }
+    btn
+}
+
+/// Native macOS System Settings style borderless right-aligned row action button
+/// (e.g., "Choose .app…" with a subtle trailing SF Symbol).
+pub fn make_inline_row_button(
+    title: &str,
+    symbol: &str,
+    accent: bool,
+    frame: CGRect,
+    target: &AnyObject,
+    action: objc2::runtime::Sel,
+    mtm: MainThreadMarker,
+) -> Retained<NSButton> {
+    let btn = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
+    btn.setBordered(false);
+    btn.setButtonType(NSButtonType::MomentaryChange);
+    btn.setTitle(&NSString::from_str(&format!("{title} ")));
+    btn.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
+        objc2_app_kit::NSFontWeightRegular
+    })));
+    btn.setAlignment(NSTextAlignment::Right);
+    btn.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    btn.setImagePosition(NSCellImagePosition::ImageTrailing);
+    if let Some(img) = sf_symbol(symbol, 12.0, false) {
+        btn.setImage(Some(&img));
+    }
+    let tint = if accent {
+        NSColor::controlAccentColor()
+    } else {
+        NSColor::labelColor()
+    };
+    btn.setContentTintColor(Some(&tint));
+    unsafe {
+        btn.setTarget(Some(target));
+        btn.setAction(Some(action));
+    }
+    btn
+}
+
+/// Pops up a native `NSMenu` guaranteed to stay strictly within `window`'s content bounds
+/// horizontally (right-aligned inward from `anchor`'s right edge) and vertically
+/// (opening below `anchor`, flipping above if near the bottom edge, and never crossing
+/// the titlebar or bottom margin).
+pub fn popup_menu_inside_window(menu: &NSMenu, anchor: &NSView, window: &NSWindow) {
+    menu.update();
+    let sz = menu.size();
+    let menu_w = if sz.width > 10.0 { sz.width } else { 260.0 };
+    let menu_h = if sz.height > 10.0 { sz.height } else { 200.0 };
+
+    let win_size = window
+        .contentView()
+        .map(|v| v.bounds().size)
+        .unwrap_or_else(|| window.frame().size);
+    let win_w = win_size.width;
+    let win_h = win_size.height;
+
+    // Anchor rect in window coordinates (bottom-left origin, y increases upward).
+    let anchor_in_win = anchor.convertRect_toView(anchor.bounds(), None);
+    let anchor_right = anchor_in_win.origin.x + anchor_in_win.size.width;
+    let anchor_bottom = anchor_in_win.origin.y;
+    let anchor_top = anchor_in_win.origin.y + anchor_in_win.size.height;
+
+    let margin = 12.0;
+    let top_inset = 40.0;
+
+    // Right-align menu flush with anchor's right edge, strictly clamped inside window.
+    let max_left = (win_w - margin - menu_w).max(margin);
+    let target_left = (anchor_right - menu_w).clamp(margin, max_left);
+
+    // `popUpMenuPositioningItem(None, origin, inView)` places the menu's TOP-LEFT at `origin`.
+    // Prefer opening below anchor; flip upward if below would overflow the window bottom.
+    let below_top = anchor_bottom - 4.0;
+    let target_top = if below_top - menu_h >= margin {
+        below_top
+    } else {
+        let above_top = anchor_top + 4.0 + menu_h;
+        let max_top = (win_h - top_inset).max(margin + menu_h);
+        let min_top = (margin + menu_h).min(max_top);
+        above_top.clamp(min_top, max_top)
+    };
+
+    // Convert back into anchor's local coordinate system (handles flipped & non-flipped views).
+    let origin = anchor.convertPoint_fromView(CGPoint::new(target_left, target_top), None);
+    let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, origin, Some(anchor));
+}

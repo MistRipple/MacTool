@@ -1,0 +1,682 @@
+pub mod actions;
+pub mod github_auth;
+pub mod installer;
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSRunningApplication, NSWorkspace};
+use objc2_foundation::{NSBundle, NSFileManager, NSString, NSURL, NSUserDefaults};
+use serde_json::Value;
+
+use misthub::core::Lang;
+use misthub::core::catalog::{LocalAppInfo, ManagedAppSpec};
+
+const PREF_LANGUAGE: &str = "misthubLanguage";
+
+pub fn load_language_pref() -> Lang {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = NSString::from_str(PREF_LANGUAGE);
+    if let Some(val) = defaults.stringForKey(&key) {
+        return Lang::from_code(&val.to_string());
+    }
+    Lang::Zh
+}
+
+pub fn save_language_pref(lang: Lang) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = NSString::from_str(PREF_LANGUAGE);
+    let val = NSString::from_str(lang.as_code());
+    unsafe {
+        defaults.setObject_forKey(Some(&val), &key);
+    }
+}
+
+/// Reads MistHub's own `(CFBundleShortVersionString, CFBundleVersion, bundlePath)`.
+pub fn current_bundle_info() -> (String, u32, PathBuf) {
+    let bundle = NSBundle::mainBundle();
+    let bundle_path = PathBuf::from(bundle.bundlePath().to_string());
+    let short_ver = read_ns_bundle_string(&bundle, "CFBundleShortVersionString")
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let build_num = read_ns_bundle_string(&bundle, "CFBundleVersion")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    (short_ver, build_num, bundle_path)
+}
+
+fn read_ns_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
+    let ns_key = NSString::from_str(key);
+    let val = bundle.objectForInfoDictionaryKey(&ns_key)?;
+    val.downcast::<NSString>().ok().map(|s| s.to_string())
+}
+
+/// Freshly reads `Contents/Info.plist` via `plutil` so upgrades made while MistHub is open
+/// are never obscured by `NSBundle`'s in-process cache.
+pub fn read_app_plist_info(app_path: &Path) -> Option<(String, String, u32)> {
+    let plist_path = app_path.join("Contents/Info.plist");
+    if !plist_path.is_file() {
+        return None;
+    }
+    let out = Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(&plist_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let bundle_id = val.get("CFBundleIdentifier")?.as_str()?.to_string();
+    let short_ver = val
+        .get("CFBundleShortVersionString")
+        .and_then(Value::as_str)
+        .unwrap_or("0.0.0")
+        .to_string();
+    let build = val
+        .get("CFBundleVersion")
+        .and_then(Value::as_str)
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .or_else(|| {
+            val.get("CFBundleVersion")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+        })
+        .unwrap_or(1);
+    Some((bundle_id, short_ver, build))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedAppBundle {
+    pub bundle_name: String,
+    pub display_name: String,
+    pub bundle_id: String,
+    pub version: String,
+    pub min_macos: Option<String>,
+    pub is_signed: bool,
+    pub finder_sync_ext_id: Option<String>,
+}
+
+/// Inspects a user-selected local `.app` bundle via `plutil` so developers can auto-fill
+/// the exact `CFBundleIdentifier` and display name when submitting an app to MistHub.
+pub fn inspect_app_bundle_for_submission(app_path: &Path) -> Result<InspectedAppBundle, String> {
+    let ext = app_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if !ext.eq_ignore_ascii_case("app") || !app_path.is_dir() {
+        return Err("请选择扩展名为 .app 的 macOS 应用包。".to_string());
+    }
+    let plist_path = app_path.join("Contents/Info.plist");
+    if !plist_path.is_file() {
+        return Err("所选 .app 缺少 Contents/Info.plist，无法读取 Bundle ID。".to_string());
+    }
+
+    let out = Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(&plist_path)
+        .output()
+        .map_err(|e| format!("无法执行 plutil：{e}"))?;
+    if !out.status.success() {
+        return Err("无法解析该应用的 Contents/Info.plist。".to_string());
+    }
+    let val: Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("Info.plist JSON 解析失败：{e}"))?;
+
+    let bundle_id = val
+        .get("CFBundleIdentifier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Contents/Info.plist 中未找到 CFBundleIdentifier。".to_string())?
+        .to_string();
+
+    let bundle_name = app_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("App.app")
+        .to_string();
+    let stem = app_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("App")
+        .to_string();
+
+    let display_name = val
+        .get("CFBundleDisplayName")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("CFBundleName").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(stem);
+
+    let version = val
+        .get("CFBundleShortVersionString")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0.1.0")
+        .to_string();
+
+    let min_macos = val
+        .get("LSMinimumSystemVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let is_signed = verify_codesign_integrity(app_path);
+
+    // Optional check: detect embedded Finder Sync extension in Contents/PlugIns/*.appex
+    let mut finder_sync_ext_id = None;
+    let plugins_dir = app_path.join("Contents/PlugIns");
+    if let Ok(entries) = fs::read_dir(&plugins_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("appex") {
+                let ext_plist = p.join("Contents/Info.plist");
+                if let Ok(ext_out) = Command::new("/usr/bin/plutil")
+                    .args(["-convert", "json", "-o", "-"])
+                    .arg(&ext_plist)
+                    .output()
+                    && ext_out.status.success()
+                    && let Ok(ext_val) = serde_json::from_slice::<Value>(&ext_out.stdout)
+                {
+                    let point = ext_val
+                        .get("NSExtension")
+                        .and_then(|n| n.get("NSExtensionPointIdentifier"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if point == "com.apple.FinderSync"
+                        && let Some(eid) = ext_val
+                            .get("CFBundleIdentifier")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        finder_sync_ext_id = Some(eid.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(InspectedAppBundle {
+        bundle_name,
+        display_name,
+        bundle_id,
+        version,
+        min_macos,
+        is_signed,
+        finder_sync_ext_id,
+    })
+}
+
+pub fn is_installed_via_homebrew(cask_name: &str) -> bool {
+    let arm_path = Path::new("/opt/homebrew/Caskroom").join(cask_name);
+    let intel_path = Path::new("/usr/local/Caskroom").join(cask_name);
+    arm_path.is_dir() || intel_path.is_dir()
+}
+
+pub fn is_app_running(bundle_id: &str) -> bool {
+    let ns_id = NSString::from_str(bundle_id);
+    let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&ns_id);
+    !apps.is_empty()
+}
+
+pub fn terminate_running_app(bundle_id: &str) {
+    let ns_id = NSString::from_str(bundle_id);
+    let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&ns_id);
+    for i in 0..apps.count() {
+        let app = apps.objectAtIndex(i);
+        let _ = app.terminate();
+    }
+}
+
+pub fn candidate_app_paths(bundle_name: &str) -> Vec<PathBuf> {
+    let mut paths = vec![PathBuf::from("/Applications").join(bundle_name)];
+    if let Ok(home) = std::env::var("HOME") {
+        paths.push(PathBuf::from(home).join("Applications").join(bundle_name));
+    }
+    paths
+}
+
+pub fn inspect_local_app(spec: &ManagedAppSpec) -> Option<LocalAppInfo> {
+    for path in candidate_app_paths(&spec.app_bundle_name) {
+        if !path.is_dir() {
+            continue;
+        }
+        if let Some((bid, version, build)) = read_app_plist_info(&path)
+            && (bid.eq_ignore_ascii_case(&spec.bundle_id) || spec.bundle_id.is_empty())
+        {
+            let has_quarantine = has_quarantine_flag(&path);
+            return Some(LocalAppInfo {
+                path,
+                version,
+                build,
+                via_homebrew: is_installed_via_homebrew(&spec.cask_name),
+                is_running: is_app_running(&bid),
+                has_quarantine,
+            });
+        }
+    }
+    None
+}
+
+pub fn scan_local_apps(specs: &[ManagedAppSpec]) -> HashMap<String, LocalAppInfo> {
+    let mut map = HashMap::new();
+    for spec in specs {
+        if let Some(info) = inspect_local_app(spec) {
+            map.insert(spec.id.clone(), info);
+        }
+    }
+    map
+}
+
+pub fn launch_app(app_path: &Path) -> Result<(), String> {
+    let out = Command::new("/usr/bin/open")
+        .arg(app_path)
+        .output()
+        .map_err(|e| format!("无法启动应用: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("启动应用失败: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+pub fn reveal_in_finder(path: &Path) -> bool {
+    Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn open_external_url(url_str: &str) -> bool {
+    let ns_str = NSString::from_str(url_str);
+    let Some(url) = NSURL::URLWithString(&ns_str) else {
+        return false;
+    };
+    NSWorkspace::sharedWorkspace().openURL(&url)
+}
+
+pub fn copy_text_to_pasteboard(text: &str) -> bool {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let ns_str = NSString::from_str(text);
+    unsafe { pb.setString_forType(&ns_str, NSPasteboardTypeString) }
+}
+
+// ---------------------------------------------------------------------------
+// App Launch Health Diagnostics, Quarantine Repair & Store Cache Management
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppHealthReport {
+    pub app_id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub has_quarantine: bool,
+    pub signature_ok: bool,
+}
+
+impl AppHealthReport {
+    pub fn is_healthy(&self) -> bool {
+        !self.has_quarantine && self.signature_ok
+    }
+}
+
+/// Checks whether a `.app` bundle carries `com.apple.quarantine` (fast ~1ms xattr lookup).
+pub fn has_quarantine_flag(path: &Path) -> bool {
+    Command::new("/usr/bin/xattr")
+        .args(["-p", "com.apple.quarantine"])
+        .arg(path)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Verifies strict Mach-O code signature integrity (`codesign --verify --deep --strict`).
+pub fn verify_codesign_integrity(path: &Path) -> bool {
+    Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(path)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Builds a copy-ready Terminal command to clear `com.apple.quarantine` on an app bundle.
+pub fn quarantine_fix_command(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
+    {
+        format!("xattr -dr com.apple.quarantine {s}")
+    } else {
+        let escaped = s.replace('\'', "'\\''");
+        format!("xattr -dr com.apple.quarantine '{escaped}'")
+    }
+}
+
+/// User-initiated removal of `com.apple.quarantine` on a specific `.app` bundle.
+pub fn clear_quarantine_flag(path: &Path) -> Result<(), String> {
+    let out = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("无法执行 xattr：{e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = stderr.trim();
+        if !msg.is_empty() {
+            return Err(format!("解除隔离标记失败：{msg}"));
+        }
+    }
+    if has_quarantine_flag(path) {
+        return Err("隔离标记仍存在（可能需要管理员权限，请复制命令在终端运行）".to_string());
+    }
+    Ok(())
+}
+
+/// Opens macOS System Settings -> Privacy & Security so users can click "Open Anyway".
+pub fn open_privacy_security_settings() -> bool {
+    for url in [
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy",
+        "x-apple.systempreferences:com.apple.preference.security",
+    ] {
+        if open_external_url(url) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scans MistHub itself plus every installed catalog app for quarantine flags & signature integrity.
+pub fn diagnose_all_installed_apps(
+    specs: &[ManagedAppSpec],
+    local_map: &HashMap<String, LocalAppInfo>,
+) -> Vec<AppHealthReport> {
+    let mut reports = Vec::new();
+
+    // 1. MistHub itself (prefer /Applications/MistHub.app if installed, else running bundle)
+    let (_, _, running_bundle) = current_bundle_info();
+    let self_path = if Path::new("/Applications/MistHub.app").is_dir() {
+        PathBuf::from("/Applications/MistHub.app")
+    } else {
+        running_bundle
+    };
+    if self_path.is_dir() && self_path.extension().is_some_and(|e| e == "app") {
+        reports.push(AppHealthReport {
+            app_id: "misthub".to_string(),
+            name: "MistHub".to_string(),
+            has_quarantine: has_quarantine_flag(&self_path),
+            signature_ok: verify_codesign_integrity(&self_path),
+            path: self_path,
+        });
+    }
+
+    // 2. All installed catalog apps
+    for spec in specs {
+        if let Some(local) = local_map.get(&spec.id) {
+            reports.push(AppHealthReport {
+                app_id: spec.id.clone(),
+                name: spec.name.clone(),
+                has_quarantine: has_quarantine_flag(&local.path),
+                signature_ok: verify_codesign_integrity(&local.path),
+                path: local.path.clone(),
+            });
+        }
+    }
+
+    reports
+}
+
+pub fn store_cache_dir() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join("Library/Caches/dev.misthub.app"))
+}
+
+pub fn store_cache_size_bytes() -> u64 {
+    store_cache_dir()
+        .map(|p| dir_or_file_size(&p))
+        .unwrap_or(0)
+}
+
+pub fn clear_store_cache() -> Result<u64, String> {
+    let Some(dir) = store_cache_dir() else {
+        return Ok(0);
+    };
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let before = dir_or_file_size(&dir);
+    let entries = fs::read_dir(&dir).map_err(|e| format!("读取缓存目录失败：{e}"))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(&p);
+        } else {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    Ok(before)
+}
+
+#[derive(Debug, Clone)]
+pub struct ResidualItem {
+    pub path: PathBuf,
+    pub display_path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResidualScan {
+    pub items: Vec<ResidualItem>,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UninstallMode {
+    AppOnly,
+    AppAndData,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UninstallReport {
+    pub trashed_residuals: usize,
+}
+
+/// Exact, allowlisted per-app residual paths inside `~/Library` (never fuzzy-matched).
+fn exact_residual_candidates(spec: &ManagedAppSpec, home: &Path) -> Vec<PathBuf> {
+    if !spec.residual_paths.is_empty() {
+        return spec
+            .residual_paths
+            .iter()
+            .filter(|p| p.starts_with("Library/") && !p.contains("..") && !p.starts_with('/'))
+            .map(|p| home.join(p))
+            .collect();
+    }
+    let lib = home.join("Library");
+    vec![
+        lib.join("Application Support").join(&spec.name),
+        lib.join("Preferences")
+            .join(format!("{}.plist", spec.bundle_id)),
+        lib.join("Caches").join(&spec.bundle_id),
+        lib.join("Saved Application State")
+            .join(format!("{}.savedState", spec.bundle_id)),
+    ]
+}
+
+pub fn remote_icon_cache_path(app_id: &str) -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let safe_id: String = app_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe_id.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join("Library/Caches/dev.misthub.app/icons")
+            .join(format!("{safe_id}.png")),
+    )
+}
+
+fn dir_or_file_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return meta.len();
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        if visited > 10_000 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            let p = entry.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if m.file_type().is_symlink() || m.is_file() {
+                total = total.saturating_add(m.len());
+            } else if m.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    total
+}
+
+pub fn scan_app_residuals(spec: &ManagedAppSpec) -> ResidualScan {
+    let Ok(home_str) = std::env::var("HOME") else {
+        return ResidualScan {
+            items: Vec::new(),
+            total_bytes: 0,
+        };
+    };
+    let home = PathBuf::from(&home_str);
+    let mut items = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for candidate in exact_residual_candidates(spec, &home) {
+        if fs::symlink_metadata(&candidate).is_err() {
+            continue;
+        }
+        let size_bytes = dir_or_file_size(&candidate);
+        total_bytes = total_bytes.saturating_add(size_bytes);
+        let display_path = candidate
+            .strip_prefix(&home)
+            .map(|rel| format!("~/{}", rel.display()))
+            .unwrap_or_else(|_| candidate.display().to_string());
+        items.push(ResidualItem {
+            path: candidate,
+            display_path,
+            size_bytes,
+        });
+    }
+
+    ResidualScan { items, total_bytes }
+}
+
+fn trash_path(path: &Path) -> Result<(), String> {
+    let path_str = path.to_string_lossy();
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path_str));
+    let fm = NSFileManager::defaultManager();
+    fm.trashItemAtURL_resultingItemURL_error(&url, None)
+        .map_err(|e| format!("移入废纸篓失败（{}）：{}", path.display(), e.localizedDescription()))
+}
+
+/// Gracefully terminates the running app and safely moves the `.app` (and optionally
+/// its exact scanned residuals) into Trash.
+pub fn uninstall_app_to_trash(
+    spec: &ManagedAppSpec,
+    app_path: &Path,
+    mode: UninstallMode,
+    residuals: &[PathBuf],
+) -> Result<UninstallReport, String> {
+    terminate_running_app(&spec.bundle_id);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    trash_path(app_path)?;
+
+    let mut trashed_residuals = 0usize;
+    if mode == UninstallMode::AppAndData {
+        for res_path in residuals {
+            if fs::symlink_metadata(res_path).is_ok() && trash_path(res_path).is_ok() {
+                trashed_residuals += 1;
+            }
+        }
+    }
+
+    Ok(UninstallReport { trashed_residuals })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_quarantine_fix_command_quoting() {
+        assert_eq!(
+            quarantine_fix_command(Path::new("/Applications/MistHub.app")),
+            "xattr -dr com.apple.quarantine /Applications/MistHub.app"
+        );
+        assert_eq!(
+            quarantine_fix_command(Path::new("/Applications/My Rust App.app")),
+            "xattr -dr com.apple.quarantine '/Applications/My Rust App.app'"
+        );
+    }
+
+    #[test]
+    fn test_inspect_app_bundle_for_submission() {
+        let tmp = std::env::temp_dir().join(format!(
+            "misthub_inspect_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let app_dir = tmp.join("DemoRust.app");
+        let contents = app_dir.join("Contents");
+        fs::create_dir_all(&contents).unwrap();
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>dev.mistripple.demorust</string>
+  <key>CFBundleDisplayName</key><string>DemoRust</string>
+  <key>CFBundleShortVersionString</key><string>1.2.3</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+</dict>
+</plist>"#;
+        fs::write(contents.join("Info.plist"), plist).unwrap();
+
+        let info = inspect_app_bundle_for_submission(&app_dir).unwrap();
+        assert_eq!(info.bundle_name, "DemoRust.app");
+        assert_eq!(info.display_name, "DemoRust");
+        assert_eq!(info.bundle_id, "dev.mistripple.demorust");
+        assert_eq!(info.version, "1.2.3");
+        assert_eq!(info.min_macos.as_deref(), Some("13.0"));
+        assert!(info.finder_sync_ext_id.is_none());
+
+        assert!(inspect_app_bundle_for_submission(&tmp).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
