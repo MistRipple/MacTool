@@ -45,12 +45,12 @@ pub fn clear_app_icon_cache() {
 }
 
 /// Returns a cached README screenshot `NSImage` for an app's Detail view if already downloaded.
-pub fn cached_screenshot_image(app_id: &str, idx: usize) -> Option<Retained<NSImage>> {
+pub fn cached_screenshot_image(app_id: &str, idx: usize, url: &str) -> Option<Retained<NSImage>> {
     let key = format!("{app_id}:{idx}");
     if let Some(cached) = SCREENSHOT_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return Some(cached);
     }
-    let path = remote_screenshot_cache_path(app_id, idx)?;
+    let path = remote_screenshot_cache_path(app_id, idx, url)?;
     let bytes = fs::read(path).ok()?;
     if bytes.is_empty() {
         return None;

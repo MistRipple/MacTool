@@ -203,7 +203,7 @@ pub fn fetch_screenshot_to_cache(app_id: &str, idx: usize, url: &str) -> Option<
     if !url.starts_with("https://") {
         return None;
     }
-    let cache_path = remote_screenshot_cache_path(app_id, idx)?;
+    let cache_path = remote_screenshot_cache_path(app_id, idx, url)?;
     let is_fresh = fs::metadata(&cache_path)
         .and_then(|m| m.modified())
         .ok()

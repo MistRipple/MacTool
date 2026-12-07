@@ -527,7 +527,20 @@ pub fn remote_icon_cache_path(app_id: &str) -> Option<PathBuf> {
     )
 }
 
-pub fn remote_screenshot_cache_path(app_id: &str, idx: usize) -> Option<PathBuf> {
+pub fn screenshot_ext_from_url(url: &str) -> &'static str {
+    let clean = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    if clean.ends_with(".png") {
+        "png"
+    } else if clean.ends_with(".webp") {
+        "webp"
+    } else if clean.ends_with(".gif") {
+        "gif"
+    } else {
+        "jpg"
+    }
+}
+
+pub fn remote_screenshot_cache_path(app_id: &str, idx: usize, url: &str) -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
     let safe_id: String = app_id
         .chars()
@@ -536,10 +549,11 @@ pub fn remote_screenshot_cache_path(app_id: &str, idx: usize) -> Option<PathBuf>
     if safe_id.is_empty() {
         return None;
     }
+    let ext = screenshot_ext_from_url(url);
     Some(
         PathBuf::from(home)
             .join("Library/Caches/dev.misthub.app/screenshots")
-            .join(format!("{safe_id}_{idx}.img")),
+            .join(format!("{safe_id}_{idx}.{ext}")),
     )
 }
 

@@ -14,7 +14,7 @@ use objc2_app_kit::{
     NSAlertStyle, NSApplication, NSBackingStoreType, NSButton, NSColor, NSControlStateValueOn,
     NSControlTextEditingDelegate, NSFocusRingType, NSFont, NSFontWeightBold, NSImageScaling,
     NSImageView, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSSearchField,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle, NSSearchField,
     NSSearchFieldDelegate, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
@@ -181,6 +181,7 @@ pub struct HubWindowIvars {
     health_reports: RefCell<Vec<AppHealthReport>>,
     is_scanning_health: Cell<bool>,
     selected_detail_app_id: RefCell<Option<String>>,
+    lightbox_screenshot: RefCell<Option<(String, usize)>>,
     loading_screenshots: RefCell<HashSet<String>>,
     toast: RefCell<Option<ToastState>>,
     toast_gen: Cell<u64>,
@@ -623,6 +624,7 @@ define_class!(
 
         #[unsafe(method(hubCloseAppDetail:))]
         fn act_close_app_detail(&self, _sender: Option<&AnyObject>) {
+            *self.ivars().lightbox_screenshot.borrow_mut() = None;
             *self.ivars().selected_detail_app_id.borrow_mut() = None;
             self.rebuild_ui();
         }
@@ -635,16 +637,82 @@ define_class!(
             let Some(spec) = self.app_by_tag(app_tag) else {
                 return;
             };
-            if let Some(cache_path) = remote_screenshot_cache_path(&spec.id, shot_idx)
-                && cache_path.is_file()
-            {
-                let _ = std::process::Command::new("/usr/bin/open")
-                    .arg(&cache_path)
-                    .spawn();
+            if shot_idx >= spec.screenshots.len() {
                 return;
             }
-            if let Some(url) = spec.screenshots.get(shot_idx) {
-                let _ = open_external_url(url);
+            *self.ivars().lightbox_screenshot.borrow_mut() = Some((spec.id.clone(), shot_idx));
+            self.prefetch_detail_screenshots_async(&spec);
+            self.rebuild_ui();
+        }
+
+        #[unsafe(method(hubLightboxClose:))]
+        fn act_lightbox_close(&self, _sender: Option<&AnyObject>) {
+            *self.ivars().lightbox_screenshot.borrow_mut() = None;
+            self.rebuild_ui();
+        }
+
+        #[unsafe(method(hubLightboxPrev:))]
+        fn act_lightbox_prev(&self, _sender: Option<&AnyObject>) {
+            let cur = self.ivars().lightbox_screenshot.borrow().clone();
+            if let Some((app_id, idx)) = cur {
+                let len = self
+                    .ivars()
+                    .catalog
+                    .borrow()
+                    .iter()
+                    .find(|s| s.id == app_id)
+                    .map(|s| s.screenshots.len())
+                    .unwrap_or(0);
+                if len > 0 {
+                    let prev = if idx == 0 { len - 1 } else { idx - 1 };
+                    *self.ivars().lightbox_screenshot.borrow_mut() = Some((app_id, prev));
+                    self.rebuild_ui();
+                }
+            }
+        }
+
+        #[unsafe(method(hubLightboxNext:))]
+        fn act_lightbox_next(&self, _sender: Option<&AnyObject>) {
+            let cur = self.ivars().lightbox_screenshot.borrow().clone();
+            if let Some((app_id, idx)) = cur {
+                let len = self
+                    .ivars()
+                    .catalog
+                    .borrow()
+                    .iter()
+                    .find(|s| s.id == app_id)
+                    .map(|s| s.screenshots.len())
+                    .unwrap_or(0);
+                if len > 0 {
+                    let next = (idx + 1) % len;
+                    *self.ivars().lightbox_screenshot.borrow_mut() = Some((app_id, next));
+                    self.rebuild_ui();
+                }
+            }
+        }
+
+        #[unsafe(method(hubLightboxOpenExternal:))]
+        fn act_lightbox_open_external(&self, _sender: Option<&AnyObject>) {
+            let cur = self.ivars().lightbox_screenshot.borrow().clone();
+            if let Some((app_id, idx)) = cur
+                && let Some(url) = self
+                    .ivars()
+                    .catalog
+                    .borrow()
+                    .iter()
+                    .find(|s| s.id == app_id)
+                    .and_then(|s| s.screenshots.get(idx))
+                    .cloned()
+            {
+                if let Some(cache_path) = remote_screenshot_cache_path(&app_id, idx, &url)
+                    && cache_path.is_file()
+                {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg(&cache_path)
+                        .spawn();
+                    return;
+                }
+                let _ = open_external_url(&url);
             }
         }
 
@@ -1793,6 +1861,7 @@ impl HubWindowController {
             health_reports: RefCell::new(Vec::new()),
             is_scanning_health: Cell::new(false),
             selected_detail_app_id: RefCell::new(None),
+            lightbox_screenshot: RefCell::new(None),
             loading_screenshots: RefCell::new(HashSet::new()),
             toast: RefCell::new(None),
             toast_gen: Cell::new(0),
@@ -1891,6 +1960,7 @@ impl HubWindowController {
         if self.ivars().active_tab.get() == NavTab::Submit {
             let _ = self.capture_submit_draft();
         }
+        *self.ivars().lightbox_screenshot.borrow_mut() = None;
         *self.ivars().selected_detail_app_id.borrow_mut() = None;
         self.ivars().active_tab.set(tab);
         self.rebuild_ui();
@@ -3989,8 +4059,6 @@ impl HubWindowController {
             CGRect::new(CGPoint::new(0.0, scroll_y), CGSize::new(pane_w, scroll_h)),
         );
         scroll.setDrawsBackground(false);
-        scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
         let doc = HubFlippedView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, scroll_h)),
             mtm,
@@ -4278,7 +4346,7 @@ impl HubWindowController {
             let tile_h = (tile_w * 0.625).clamp(160.0, 250.0);
             let is_loading = self.ivars().loading_screenshots.borrow().contains(&spec.id);
 
-            for (idx, _) in spec.screenshots.iter().enumerate() {
+            for (idx, shot_url) in spec.screenshots.iter().enumerate() {
                 let col = idx % cols_n;
                 let row = idx / cols_n;
                 let tx = pad_x + (col as f64) * (tile_w + gap);
@@ -4290,7 +4358,7 @@ impl HubWindowController {
                     false,
                     mtm,
                 );
-                if let Some(img) = cached_screenshot_image(&spec.id, idx) {
+                if let Some(img) = cached_screenshot_image(&spec.id, idx, shot_url) {
                     let iv = NSImageView::initWithFrame(
                         NSImageView::alloc(mtm),
                         CGRect::new(
@@ -4539,12 +4607,176 @@ impl HubWindowController {
             y += 26.0;
         }
 
-        doc.setFrame(CGRect::new(
-            CGPoint::ZERO,
-            CGSize::new(pane_w, (y + 24.0).max(scroll_h)),
-        ));
-        scroll.setDocumentView(Some(&doc));
+        Self::finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, y + 12.0);
         host.addSubview(&scroll);
+
+        // In-app Screenshot Lightbox overlay (strictly inside content pane, zero external DiskImageMounter!)
+        if let Some((ref lb_id, lb_idx)) = self.ivars().lightbox_screenshot.borrow().clone()
+            && lb_id == &spec.id
+            && let Some(shot_url) = spec.screenshots.get(lb_idx)
+        {
+            let backdrop = HubCardView::new(
+                CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, win_h)),
+                SurfaceStyle::Pill {
+                    r: 0.04,
+                    g: 0.04,
+                    b: 0.05,
+                    alpha: 0.84,
+                },
+                false,
+                mtm,
+            );
+            backdrop.setWantsLayer(true);
+            if let Some(layer) = backdrop.layer() {
+                layer.setCornerRadius(0.0);
+            }
+
+            // Clicking anywhere on the dark backdrop closes the lightbox
+            let bg_hit = make_transparent_hit_button(
+                CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, win_h)),
+                0,
+                mtm,
+            );
+            unsafe {
+                bg_hit.setTarget(Some(target));
+                bg_hit.setAction(Some(objc2::sel!(hubLightboxClose:)));
+            }
+            backdrop.addSubview(&bg_hit);
+
+            // Top bar inside lightbox: counter, Open Externally, Close
+            let counter_str = format!("{}  ({} / {})", spec.name, lb_idx + 1, spec.screenshots.len());
+            let counter_lbl = make_colored_label(
+                &counter_str,
+                13.5,
+                true,
+                &NSColor::whiteColor(),
+                mtm,
+            );
+            counter_lbl.setFrame(CGRect::new(
+                CGPoint::new(24.0, 22.0),
+                CGSize::new(320.0, 20.0),
+            ));
+            backdrop.addSubview(&counter_lbl);
+
+            let close_btn = HubCapsuleButton::new(
+                lang.pick("关闭", "Close"),
+                CGRect::new(
+                    CGPoint::new(pane_w - 24.0 - 68.0, 18.0),
+                    CGSize::new(68.0, 28.0),
+                ),
+                CapsuleTone::HeroSolidWhite,
+                12.0,
+                0,
+                target,
+                objc2::sel!(hubLightboxClose:),
+                mtm,
+            );
+            backdrop.addSubview(&close_btn);
+
+            let ext_btn = HubCapsuleButton::new(
+                lang.pick("外部打开 ↗", "Open ↗"),
+                CGRect::new(
+                    CGPoint::new(pane_w - 24.0 - 68.0 - 10.0 - 94.0, 18.0),
+                    CGSize::new(94.0, 28.0),
+                ),
+                CapsuleTone::HeroGlass,
+                12.0,
+                0,
+                target,
+                objc2::sel!(hubLightboxOpenExternal:),
+                mtm,
+            );
+            backdrop.addSubview(&ext_btn);
+
+            // Centered zoomed image canvas strictly within the window
+            let img_pad_x = 64.0;
+            let img_top = 60.0;
+            let img_bottom = 28.0;
+            let img_w = (pane_w - img_pad_x * 2.0).max(240.0);
+            let img_h = (win_h - img_top - img_bottom).max(200.0);
+            let frame_card = HubCardView::new(
+                CGRect::new(CGPoint::new(img_pad_x, img_top), CGSize::new(img_w, img_h)),
+                SurfaceStyle::ElevatedCard,
+                false,
+                mtm,
+            );
+            if let Some(img) = cached_screenshot_image(&spec.id, lb_idx, shot_url) {
+                let iv = NSImageView::initWithFrame(
+                    NSImageView::alloc(mtm),
+                    CGRect::new(
+                        CGPoint::new(8.0, 8.0),
+                        CGSize::new(img_w - 16.0, img_h - 16.0),
+                    ),
+                );
+                iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+                iv.setImage(Some(&img));
+                frame_card.addSubview(&iv);
+            } else {
+                let loading_lbl = make_colored_label(
+                    lang.pick("正在加载高清原图…", "Loading full screenshot…"),
+                    13.0,
+                    false,
+                    &NSColor::secondaryLabelColor(),
+                    mtm,
+                );
+                loading_lbl.setAlignment(NSTextAlignment::Center);
+                loading_lbl.setFrame(CGRect::new(
+                    CGPoint::new(20.0, img_h * 0.5 - 10.0),
+                    CGSize::new(img_w - 40.0, 20.0),
+                ));
+                frame_card.addSubview(&loading_lbl);
+            }
+            backdrop.addSubview(&frame_card);
+
+            // Left / Right navigation arrows if multiple screenshots exist
+            if spec.screenshots.len() > 1 {
+                let nav_y = img_top + img_h * 0.5 - 18.0;
+                let prev_btn = HubCapsuleButton::new(
+                    "‹",
+                    CGRect::new(CGPoint::new(16.0, nav_y), CGSize::new(36.0, 36.0)),
+                    CapsuleTone::HeroGlass,
+                    20.0,
+                    0,
+                    target,
+                    objc2::sel!(hubLightboxPrev:),
+                    mtm,
+                );
+                backdrop.addSubview(&prev_btn);
+
+                let next_btn = HubCapsuleButton::new(
+                    "›",
+                    CGRect::new(
+                        CGPoint::new(pane_w - 52.0, nav_y),
+                        CGSize::new(36.0, 36.0),
+                    ),
+                    CapsuleTone::HeroGlass,
+                    20.0,
+                    0,
+                    target,
+                    objc2::sel!(hubLightboxNext:),
+                    mtm,
+                );
+                backdrop.addSubview(&next_btn);
+            }
+
+            host.addSubview(&backdrop);
+        }
+    }
+
+    fn finalize_scroll_pane(
+        scroll: &NSScrollView,
+        doc: &HubFlippedView,
+        pane_w: f64,
+        scroll_h: f64,
+        content_h: f64,
+    ) {
+        let needs_scroll = content_h > scroll_h + 1.0;
+        let total_h = if needs_scroll { content_h } else { scroll_h };
+        doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, total_h)));
+        scroll.setHasVerticalScroller(needs_scroll);
+        scroll.setAutohidesScrollers(true);
+        scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        scroll.setDocumentView(Some(doc));
     }
 
     fn build_store_pane(&self, host: &HubFlippedView, filter: StoreFilter, mtm: MainThreadMarker) {
@@ -4635,8 +4867,6 @@ impl HubWindowController {
             CGRect::new(CGPoint::new(0.0, scroll_y), CGSize::new(pane_w, scroll_h)),
         );
         scroll.setDrawsBackground(false);
-        scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
 
         let catalog = self.ivars().catalog.borrow();
         let local_map = self.ivars().local_apps.borrow();
@@ -4810,6 +5040,7 @@ impl HubWindowController {
             );
             empty_card.addSubview(&go_btn);
             doc.addSubview(&empty_card);
+            cur_y += 180.0;
         } else {
             for (idx, spec) in filtered {
                 let local = local_map.get(&spec.id);
@@ -4832,11 +5063,9 @@ impl HubWindowController {
                 doc.addSubview(&card);
                 cur_y += ch + 16.0;
             }
-            let total_h = (cur_y + 62.0).max(scroll_h);
-            doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, total_h)));
         }
 
-        scroll.setDocumentView(Some(&doc));
+        Self::finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, cur_y + 4.0);
         host.addSubview(&scroll);
     }
 
@@ -5295,8 +5524,6 @@ impl HubWindowController {
             CGRect::new(CGPoint::new(0.0, scroll_y), CGSize::new(pane_w, scroll_h)),
         );
         scroll.setDrawsBackground(false);
-        scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
 
         let doc = HubFlippedView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, scroll_h)),
@@ -5499,9 +5726,7 @@ impl HubWindowController {
             }
         }
 
-        let total_h = (cur_y + 62.0).max(scroll_h);
-        doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, total_h)));
-        scroll.setDocumentView(Some(&doc));
+        Self::finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, cur_y + 12.0);
         host.addSubview(&scroll);
     }
 
@@ -5582,8 +5807,6 @@ impl HubWindowController {
             CGRect::new(CGPoint::new(0.0, scroll_y), CGSize::new(pane_w, scroll_h)),
         );
         scroll.setDrawsBackground(false);
-        scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
 
         let doc = HubFlippedView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, scroll_h)),
@@ -5596,9 +5819,7 @@ impl HubWindowController {
             DevSubTab::Guidelines => self.build_dev_guidelines_view(&doc, pad_x, card_w, mtm),
         };
 
-        let total_h = (end_y + 52.0).max(scroll_h);
-        doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, total_h)));
-        scroll.setDocumentView(Some(&doc));
+        Self::finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, end_y + 16.0);
         host.addSubview(&scroll);
     }
 
@@ -6919,8 +7140,6 @@ impl HubWindowController {
             CGRect::new(CGPoint::new(0.0, scroll_y), CGSize::new(pane_w, scroll_h)),
         );
         scroll.setDrawsBackground(false);
-        scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
 
         let doc = HubFlippedView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, scroll_h)),
@@ -7539,9 +7758,7 @@ impl HubWindowController {
         doc.addSubview(&card4);
         y += about_h + 24.0;
 
-        let total_h = (y + 44.0).max(scroll_h);
-        doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, total_h)));
-        scroll.setDocumentView(Some(&doc));
+        Self::finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, y + 12.0);
         host.addSubview(&scroll);
     }
 
