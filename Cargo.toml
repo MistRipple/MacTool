@@ -1,9 +1,9 @@
 [package]
 name = "misthub"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 default-run = "misthub"
-description = "MistHub — Lightweight pure-Rust macOS store & app manager for the MistRipple suite"
+description = "MistHub — Pure-Rust native macOS App Store & manager for pure-Rust utilities"
 
 [lib]
 name = "misthub"

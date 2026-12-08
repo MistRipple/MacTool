@@ -5,7 +5,7 @@ impl HubWindowController {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
         let (pane_w, win_h, pad_x, card_w) = self.content_metrics();
-        let (_, updatable_count, missing_count) = self.count_summary();
+        let (_, updatable_count) = self.count_summary();
         let query = self.ivars().search_query.borrow().trim().to_string();
 
         // Clean Apple Page Header
@@ -66,20 +66,6 @@ impl HubWindowController {
                 mtm,
             );
             host.addSubview(&upd_btn);
-        } else if matches!(filter, StoreFilter::All) && missing_count > 0 {
-            let inst_w = 96.0;
-            rx -= inst_w + 8.0;
-            let inst_btn = HubCapsuleButton::new(
-                lang.pick("一键装齐", "Install All"),
-                CGRect::new(CGPoint::new(rx, 26.0), CGSize::new(inst_w, 28.0)),
-                CapsuleTone::PrimaryAccent,
-                12.0,
-                0,
-                target,
-                objc2::sel!(hubInstallAll:),
-                mtm,
-            );
-            host.addSubview(&inst_btn);
         }
 
         let scroll_y = 66.0;
@@ -183,7 +169,8 @@ impl HubWindowController {
                 false,
                 mtm,
             );
-            let (sym, e_title, e_sub, btn_title, btn_tag) = if !query.is_empty() {
+            let is_refreshing = self.ivars().is_refreshing.get();
+            let (sym, e_title, e_sub, btn_title, btn_tag, btn_sel) = if !query.is_empty() {
                 (
                     "magnifyingglass",
                     lang.pick("未找到匹配的 Rust 工具", "No Matching Rust Tools"),
@@ -191,8 +178,33 @@ impl HubWindowController {
                         "试试换一个关键词，或者点击下方浏览全部精选应用。",
                         "Try another keyword, or browse all curated Rust apps.",
                     ),
-                    lang.pick("浏览精选探索", "Browse Discover"),
+                    Some(lang.pick("浏览精选探索", "Browse Discover")),
                     0isize,
+                    objc2::sel!(hubSelectNav:),
+                )
+            } else if catalog.is_empty() && is_refreshing {
+                (
+                    "arrow.triangle.2.circlepath",
+                    lang.pick("正在同步公开软件注册表…", "Syncing Public App Registry…"),
+                    lang.pick(
+                        "正在从 MistRipple/misthub-registry 拉取最新纯 Rust 应用目录，请稍候片刻。",
+                        "Fetching the latest pure-Rust macOS catalog from MistRipple/misthub-registry…",
+                    ),
+                    None,
+                    0isize,
+                    objc2::sel!(hubRefreshAll:),
+                )
+            } else if catalog.is_empty() {
+                (
+                    "wifi.exclamationmark",
+                    lang.pick("暂时无法连接公开注册表", "Unable to Reach Public Registry"),
+                    lang.pick(
+                        "MistHub 完全由 MistRipple/misthub-registry 驱动，当前离线且暂无本地缓存。请检查网络后重新同步。",
+                        "MistHub is 100% driven by MistRipple/misthub-registry. No local cache yet — check your connection and retry.",
+                    ),
+                    Some(lang.pick("重新同步目录", "Retry Sync")),
+                    0isize,
+                    objc2::sel!(hubRefreshAll:),
                 )
             } else if matches!(filter, StoreFilter::Category(AppCategory::Developer)) {
                 (
@@ -202,19 +214,21 @@ impl HubWindowController {
                         "MistHub 只收录纯 Rust 打造的 macOS 原生应用（已完整打通 .zip 与 .dmg 静默校验安装）。欢迎开发者提交编辑器、终端与开发效率神器！",
                         "MistHub exclusively curates pure-Rust native macOS apps (.zip & .dmg verified). Built a Rust dev tool? Submit it to be featured!",
                     ),
-                    lang.pick("查看开发者上架指南", "Open Submission Guide"),
+                    Some(lang.pick("查看开发者上架指南", "Open Submission Guide")),
                     6isize,
+                    objc2::sel!(hubSelectNav:),
                 )
             } else {
                 (
                     "square.grid.2x2",
                     lang.pick("还没有安装任何已收录工具", "No Listed Tools Installed Yet"),
                     lang.pick(
-                        "前往「精选探索」即可一键安装经过 Ed25519 签名校验的纯 Rust macOS 原生工具。",
-                        "Open Discover to install Ed25519-verified pure-Rust macOS utilities.",
+                        "前往「精选探索」即可一键安装经过校验的纯 Rust macOS 原生工具。",
+                        "Open Discover to install verified pure-Rust macOS utilities.",
                     ),
-                    lang.pick("前往精选探索", "Browse Discover"),
+                    Some(lang.pick("前往精选探索", "Browse Discover")),
                     0isize,
+                    objc2::sel!(hubSelectNav:),
                 )
             };
 
@@ -247,20 +261,22 @@ impl HubWindowController {
             sub_lbl.setAlignment(NSTextAlignment::Center);
             empty_card.addSubview(&sub_lbl);
 
-            let go_btn = HubCapsuleButton::new(
-                btn_title,
-                CGRect::new(
-                    CGPoint::new((card_w - 166.0) * 0.5, 132.0),
-                    CGSize::new(166.0, 30.0),
-                ),
-                CapsuleTone::PrimaryAccent,
-                12.5,
-                btn_tag,
-                target,
-                objc2::sel!(hubSelectNav:),
-                mtm,
-            );
-            empty_card.addSubview(&go_btn);
+            if let Some(action_title) = btn_title {
+                let go_btn = HubCapsuleButton::new(
+                    action_title,
+                    CGRect::new(
+                        CGPoint::new((card_w - 166.0) * 0.5, 132.0),
+                        CGSize::new(166.0, 30.0),
+                    ),
+                    CapsuleTone::PrimaryAccent,
+                    12.5,
+                    btn_tag,
+                    target,
+                    btn_sel,
+                    mtm,
+                );
+                empty_card.addSubview(&go_btn);
+            }
             doc.addSubview(&empty_card);
             cur_y += 180.0;
         } else {
@@ -612,6 +628,8 @@ impl HubWindowController {
             .unwrap_or_else(|| spec.fallback_size_label.clone());
         let dl_part = remote
             .and_then(|r| r.downloads)
+            .or(spec.github_downloads)
+            .filter(|&d| d > 0)
             .map(|d| format!(" · {}", format_downloads(d, lang)))
             .unwrap_or_default();
         let meta = format!(
@@ -693,7 +711,7 @@ impl HubWindowController {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
         let (pane_w, win_h, pad_x, card_w) = self.content_metrics();
-        let (_, updatable_count, _) = self.count_summary();
+        let (_, updatable_count) = self.count_summary();
         let (self_ver, self_build, _) = current_bundle_info();
 
         let title = make_bold_title(lang.pick("软件更新", "Updates"), 24.0, mtm);

@@ -2,11 +2,11 @@
 
 ## Project Scope & Architecture
 
-- **What MistHub is**: A 100% pure Rust, zero-residency macOS native App Store exclusively for pure-Rust macOS utilities (`Pano`, `Velo`, `Meno`, and community-submitted Rust apps). Follows the JetBrains Toolbox / Mac App Store model: installs and manages independent, standalone `.app` bundles in `/Applications/`.
+- **What MistHub is**: A 100% pure Rust, zero-residency macOS native App Store exclusively for pure-Rust macOS utilities. Follows the JetBrains Toolbox / Mac App Store model: installs and manages independent, standalone `.app` bundles in `/Applications/` with zero built-in per-app hardcoding.
 - **Tech Stack**:
   - Pure Rust (`edition = "2024"`) + `objc2` / `objc2-app-kit` / `objc2-foundation` / `objc2-quartz-core` (`CAGradientLayer`) + `ed25519-dalek` + `sha2` + `serde_json` (no `serde_derive`, zero WebView/Electron/Swift runtime).
   - Zero-residency lifecycle: `applicationShouldTerminateAfterLastWindowClosed:` returns `!has_active_tasks()`.
-  - Live Open Registry: syncs directly with public `MistRipple/misthub-registry` (`registry.json`) + `qulangya.com/api/releases` + per-app Ed25519 `latest.json`.
+  - Live Open Registry: syncs directly with public `MistRipple/misthub-registry` (`registry.json`, with local disk cache `~/Library/Caches/dev.misthub.app/registry_cache.json` for offline fallback) + per-app Ed25519 `latest.json`.
   - Dual Verified Install Engine: supports both `ed25519-manifest` and `verified-archive` (SHA-256 pinned `.zip` and `.dmg` with silent `hdiutil` RAII mount/detach), verifying `CFBundleIdentifier` + `codesign --verify --deep --strict` before APFS atomic swap with automatic rollback.
   - Dual-Option Safe Uninstall: exact allowlisted `~/Library` residual scan (`residualPaths`) moving `.app` (and optionally user configs/caches) safely to macOS Trash. Zero per-app hardcoding in MistHub; app-specific maintenance helpers live in `MistRipple/misthub-registry/app-scripts/<id>/*.sh` with pinned SHA-256.
   - Built-in Interactive Submission Builder: lets developers fill app metadata inside MistHub to generate compliant `apps/<id>.json` and jump directly to pre-filled GitHub Issue Forms or PR file creation on `MistRipple/misthub-registry`.

@@ -113,7 +113,7 @@ impl UpdateManifest {
     }
 }
 
-/// Canonical payload signed by Ed25519 (shared format across Pano, Velo, Meno, and MistHub).
+/// Canonical payload signed by Ed25519 for MistHub and compatible pure-Rust apps.
 pub fn canonical_signing_payload(prefix: &str, manifest: &UpdateManifest) -> String {
     format!(
         "{prefix}\nversion={}\nbuild={}\narch={}\nurl={}\nsha256={}\nsize={}\n",
@@ -301,7 +301,7 @@ mod tests {
             build: 5,
             min_macos: "13.0".to_string(),
             arch: "arm64".to_string(),
-            url: "https://github.com/MistRipple/pano-releases/releases/download/v0.2.0/Pano-v0.2.0-arm64.zip"
+            url: "https://github.com/example/demo-releases/releases/download/v0.2.0/Demo-v0.2.0-arm64.zip"
                 .to_string(),
             sha256: sha256_hex(archive),
             size: archive.len() as u64,
@@ -319,7 +319,7 @@ mod tests {
         let sk = SigningKey::from_bytes(&[7u8; 32]);
         let pk_hex = bytes_to_hex(sk.verifying_key().as_bytes());
         let archive = b"PK\x03\x04fake-zip-archive-bytes";
-        let manifest = make_signed_manifest("pano-update-v1", &sk, archive);
+        let manifest = make_signed_manifest("demo-update-v1", &sk, archive);
 
         let json = manifest.to_pretty_json();
         let parsed = UpdateManifest::from_json_bytes(json.as_bytes()).unwrap();
@@ -327,9 +327,9 @@ mod tests {
 
         verify_manifest_with_pubkey(
             &parsed,
-            "pano-update-v1",
+            "demo-update-v1",
             &pk_hex,
-            &["https://github.com/MistRipple/pano-releases/releases/download/"],
+            &["https://github.com/example/demo-releases/releases/download/"],
             "arm64",
         )
         .unwrap();
@@ -342,9 +342,9 @@ mod tests {
         assert!(
             verify_manifest_with_pubkey(
                 &tampered,
-                "pano-update-v1",
+                "demo-update-v1",
                 &pk_hex,
-                &["https://github.com/MistRipple/pano-releases/releases/download/"],
+                &["https://github.com/example/demo-releases/releases/download/"],
                 "arm64",
             )
             .is_err()
@@ -354,9 +354,9 @@ mod tests {
         assert!(
             verify_manifest_with_pubkey(
                 &parsed,
-                "velo-update-v1",
+                "other-update-v1",
                 &pk_hex,
-                &["https://github.com/MistRipple/pano-releases/releases/download/"],
+                &["https://github.com/example/demo-releases/releases/download/"],
                 "arm64",
             )
             .is_err()
@@ -383,21 +383,21 @@ mod tests {
             build: 12,
             min_macos: "13.0".to_string(),
             arch: "arm64".to_string(),
-            url: "https://github.com/MistRipple/pano-releases/releases/download/v0.3.0/Pano-v0.3.0-arm64.dmg"
+            url: "https://github.com/example/demo-releases/releases/download/v0.3.0/Demo-v0.3.0-arm64.dmg"
                 .to_string(),
             sha256: sha256_hex(dmg_bytes),
             size: dmg_bytes.len() as u64,
             notes: "DMG release".to_string(),
             ed25519_sig: String::new(),
         };
-        let payload = canonical_signing_payload("pano-update-v1", &m);
+        let payload = canonical_signing_payload("demo-update-v1", &m);
         m.ed25519_sig = bytes_to_hex(&sk.sign(payload.as_bytes()).to_bytes());
 
         verify_manifest_with_pubkey(
             &m,
-            "pano-update-v1",
+            "demo-update-v1",
             &pk_hex,
-            &["https://github.com/MistRipple/pano-releases/releases/download/"],
+            &["https://github.com/example/demo-releases/releases/download/"],
             "arm64",
         )
         .unwrap();

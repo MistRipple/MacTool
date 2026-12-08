@@ -585,6 +585,8 @@ impl HubWindowController {
                     .unwrap_or(&spec.fallback_version);
                 let dl_suffix = remote
                     .and_then(|r| r.downloads)
+                    .or(spec.github_downloads)
+                    .filter(|&d| d > 0)
                     .map(|d| format!(" · {}", format_downloads(d, lang)))
                     .unwrap_or_default();
 

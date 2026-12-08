@@ -18,9 +18,7 @@ use objc2_foundation::{
 };
 
 use misthub::core::catalog::{
-    InstallSource, ManagedAppSpec, REGISTRY_RAW_JSON_URL, RemoteReleaseInfo,
-    WEBSITE_RELEASES_API_URL, builtin_managed_apps, parse_qulangya_releases_json,
-    parse_registry_json,
+    InstallSource, ManagedAppSpec, REGISTRY_RAW_JSON_URL, RemoteReleaseInfo, parse_registry_json,
 };
 use misthub::core::updater::{
     ArchiveFormat, MAX_ARCHIVE_BYTES, MISTHUB_ALLOWED_PREFIXES, MISTHUB_BUNDLE_ID,
@@ -30,8 +28,8 @@ use misthub::core::updater::{
 };
 
 use crate::platform::{
-    actions, read_app_plist_info, remote_icon_cache_path, remote_screenshot_cache_path,
-    terminate_running_app,
+    actions, load_cached_registry, read_app_plist_info, remote_icon_cache_path,
+    remote_screenshot_cache_path, save_cached_registry, terminate_running_app,
 };
 
 const NSURL_ERROR_CANCELLED: isize = -999;
@@ -68,7 +66,6 @@ pub struct SyncSnapshot {
     pub catalog: Vec<ManagedAppSpec>,
     pub remote_apps: HashMap<String, RemoteReleaseInfo>,
     pub synced_registry: bool,
-    pub synced_website: bool,
     pub verified_manifests: usize,
     pub self_update: SelfUpdateCheckResult,
 }
@@ -229,30 +226,28 @@ pub fn fetch_screenshot_to_cache(app_id: &str, idx: usize, url: &str) -> Option<
     Some(cache_path)
 }
 
-/// Concurrently fetches `MistRipple/misthub-registry` `registry.json`, `qulangya.com/api/releases`,
-/// every listed app's signed `latest.json` (or verified archive info), remote icons, and MistHub's own update status.
+/// Concurrently fetches `MistRipple/misthub-registry` `registry.json` (persisting a local disk
+/// cache for offline fallback), every listed app's signed `latest.json` (or verified archive info),
+/// remote icons, and MistHub's own update status.
 pub fn fetch_all_updates_concurrent(misthub_ver: String, misthub_build: u32) -> SyncSnapshot {
     let arch = current_release_arch();
 
-    // 1. Fetch live public registry, website download stats, and MistHub self-update in parallel
+    // 1. Fetch live public registry and MistHub self-update in parallel
     let registry_handle = std::thread::spawn(|| {
-        fetch_url_bytes_blocking(REGISTRY_RAW_JSON_URL, 9.0)
-            .ok()
-            .and_then(|raw| parse_registry_json(&raw).ok())
-    });
-
-    let web_handle = std::thread::spawn(|| {
-        fetch_url_bytes_blocking(WEBSITE_RELEASES_API_URL, 8.0)
-            .ok()
-            .and_then(|raw| parse_qulangya_releases_json(&raw).ok())
+        let raw = fetch_url_bytes_blocking(REGISTRY_RAW_JSON_URL, 9.0).ok()?;
+        let parsed = parse_registry_json(&raw).ok()?;
+        Some((raw, parsed))
     });
 
     let self_handle =
         std::thread::spawn(move || check_misthub_self_update_blocking(&misthub_ver, misthub_build));
 
     let (catalog, synced_registry) = match registry_handle.join().ok().flatten() {
-        Some(remote_specs) if !remote_specs.is_empty() => (remote_specs, true),
-        _ => (builtin_managed_apps(), false),
+        Some((raw, remote_specs)) if !remote_specs.is_empty() => {
+            save_cached_registry(&raw);
+            (remote_specs, true)
+        }
+        _ => (load_cached_registry().unwrap_or_default(), false),
     };
 
     // 2. Concurrently verify each app's latest.json & cache community icons
@@ -313,8 +308,7 @@ pub fn fetch_all_updates_concurrent(misthub_ver: String, misthub_build: u32) -> 
         }));
     }
 
-    let mut remote_map = web_handle.join().ok().flatten().unwrap_or_default();
-    let synced_website = !remote_map.is_empty();
+    let mut remote_map: HashMap<String, RemoteReleaseInfo> = HashMap::new();
 
     let mut verified_manifests = 0usize;
     for handle in app_handles {
@@ -392,7 +386,6 @@ pub fn fetch_all_updates_concurrent(misthub_ver: String, misthub_build: u32) -> 
         catalog,
         remote_apps: remote_map,
         synced_registry,
-        synced_website,
         verified_manifests,
         self_update,
     }

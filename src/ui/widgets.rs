@@ -130,6 +130,11 @@ define_class!(
             self.apply_style();
         }
 
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn moved_to_window(&self) {
+            self.apply_style();
+        }
+
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             self.setNeedsDisplay(true);
@@ -287,11 +292,11 @@ impl HubCardView {
             SurfaceStyle::Hairline => {
                 layer.setCornerRadius(0.0);
                 layer.setBorderWidth(0.0);
-                let col = NSColor::labelColor().colorWithAlphaComponent(if dark {
-                    0.09
+                let col = if dark {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.10)
                 } else {
-                    0.075
-                });
+                    NSColor::blackColor().colorWithAlphaComponent(0.085)
+                };
                 layer.setBackgroundColor(Some(&col.CGColor()));
             }
             SurfaceStyle::GlowOrb { r, g, b, alpha } => {
@@ -512,6 +517,11 @@ define_class!(
             self.apply_capsule_style();
         }
 
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn moved_to_window(&self) {
+            self.apply_capsule_style();
+        }
+
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             self.apply_capsule_style();
@@ -639,7 +649,7 @@ impl HubCapsuleButton {
             ),
             CapsuleTone::SoftAccent => (
                 apple_blue.colorWithAlphaComponent(if !enabled {
-                    0.07
+                    if dark { 0.14 } else { 0.10 }
                 } else if hovered {
                     if dark { 0.28 } else { 0.19 }
                 } else if dark {
@@ -652,22 +662,44 @@ impl HubCapsuleButton {
                 } else {
                     apple_blue
                 }
-                .colorWithAlphaComponent(if enabled { 1.0 } else { 0.45 }),
+                .colorWithAlphaComponent(if enabled { 1.0 } else { 0.56 }),
                 None,
             ),
-            CapsuleTone::SoftNeutral => (
-                NSColor::labelColor().colorWithAlphaComponent(if !enabled {
-                    0.04
-                } else if hovered {
-                    if dark { 0.14 } else { 0.11 }
-                } else if dark {
-                    0.09
+            CapsuleTone::SoftNeutral => {
+                let ink = if dark {
+                    NSColor::whiteColor()
                 } else {
-                    0.065
-                }),
-                NSColor::labelColor().colorWithAlphaComponent(if enabled { 0.88 } else { 0.40 }),
-                None,
-            ),
+                    NSColor::blackColor()
+                };
+                let bg_alpha = if !enabled {
+                    if dark { 0.065 } else { 0.055 }
+                } else if hovered {
+                    if dark { 0.16 } else { 0.115 }
+                } else if dark {
+                    0.10
+                } else {
+                    0.075
+                };
+                let fg_alpha = if enabled {
+                    if dark { 0.90 } else { 0.85 }
+                } else if dark {
+                    0.48
+                } else {
+                    0.46
+                };
+                let border_alpha = if dark {
+                    if hovered { 0.14 } else { 0.09 }
+                } else if hovered {
+                    0.12
+                } else {
+                    0.08
+                };
+                (
+                    ink.colorWithAlphaComponent(bg_alpha),
+                    ink.colorWithAlphaComponent(fg_alpha),
+                    Some(ink.colorWithAlphaComponent(border_alpha)),
+                )
+            }
             CapsuleTone::HeroGlass => (
                 NSColor::whiteColor().colorWithAlphaComponent(if hovered { 0.26 } else { 0.16 }),
                 NSColor::whiteColor(),

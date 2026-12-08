@@ -449,6 +449,29 @@ pub fn store_cache_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Library/Caches/dev.misthub.app"))
 }
 
+pub fn registry_cache_path() -> Option<PathBuf> {
+    store_cache_dir().map(|d| d.join("registry_cache.json"))
+}
+
+pub fn load_cached_registry() -> Option<Vec<ManagedAppSpec>> {
+    let path = registry_cache_path()?;
+    let bytes = fs::read(path).ok()?;
+    misthub::core::catalog::parse_registry_json(&bytes).ok()
+}
+
+pub fn save_cached_registry(raw: &[u8]) {
+    let Some(path) = registry_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, raw).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
 pub fn store_cache_size_bytes() -> u64 {
     store_cache_dir()
         .map(|p| dir_or_file_size(&p))

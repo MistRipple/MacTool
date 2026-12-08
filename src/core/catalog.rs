@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
@@ -9,7 +8,6 @@ use crate::core::updater::{
 };
 
 pub const WEBSITE_HOME_URL: &str = "https://qulangya.com";
-pub const WEBSITE_RELEASES_API_URL: &str = "https://qulangya.com/api/releases";
 pub const GITHUB_ORG_URL: &str = "https://github.com/MistRipple";
 
 /// Real live public registry repository & endpoints for MistHub community submissions.
@@ -161,160 +159,6 @@ pub struct ManagedAppSpec {
     pub install_source: InstallSource,
     pub residual_paths: Vec<String>,
     pub audited_scripts: Vec<AuditedScriptSpec>,
-}
-
-pub fn builtin_managed_apps() -> Vec<ManagedAppSpec> {
-    vec![
-        ManagedAppSpec {
-            id: "pano".to_string(),
-            name: "Pano".to_string(),
-            author: "MistRipple".to_string(),
-            maintainers: vec!["MistRipple".to_string()],
-            category: AppCategory::System,
-            trust_tier: AppTrustTier::Official,
-            license: "Free · Pure Rust".to_string(),
-            rust_stack: "Rust · objc2 · CoreAnimation".to_string(),
-            bundle_id: "dev.pano.launcher".to_string(),
-            app_bundle_name: "Pano.app".to_string(),
-            min_macos: "13.0".to_string(),
-            arch: "arm64".to_string(),
-            category_zh: "经典启动台 · 液态玻璃".to_string(),
-            category_en: "Classic Launchpad · Liquid Glass".to_string(),
-            tagline_zh: "把优雅的经典启动台，用纯 Rust 带回 macOS".to_string(),
-            tagline_en: "The classic macOS Launchpad, reborn in pure Rust".to_string(),
-            summary_zh: "120Hz 触控板翻页、自适应液态玻璃二级分组、智能排版与残留精确清理卸载。".to_string(),
-            summary_en: "120Hz trackpad paging, adaptive Liquid Glass folders, smart organize, and safe uninstall.".to_string(),
-            residency_zh: "单进程轻量常驻（~11 MB 冷待机）".to_string(),
-            residency_en: "Single-process resident (~11 MB cold)".to_string(),
-            icon_url: "https://qulangya.com/icons/pano.png".to_string(),
-            screenshots: Vec::new(),
-            github_stars: None,
-            github_downloads: None,
-            repo_url: "https://github.com/MistRipple/pano-releases".to_string(),
-            releases_url: "https://github.com/MistRipple/pano-releases/releases/latest".to_string(),
-            website_url: "https://qulangya.com/pano".to_string(),
-            issues_url: "https://github.com/MistRipple/pano-releases/issues".to_string(),
-            cask_name: "pano".to_string(),
-            fallback_version: "0.1.7".to_string(),
-            fallback_size_label: "2.8 MB".to_string(),
-            install_source: InstallSource::Ed25519Manifest {
-                manifest_url: "https://github.com/MistRipple/pano-releases/releases/latest/download/latest.json".to_string(),
-                signing_prefix: "pano-update-v1".to_string(),
-                public_key_hex: "d84223bcc28431385fad1c1f972be048f150e8a2033591b09515a7b9fcdada92".to_string(),
-                allowed_download_prefixes: vec![
-                    "https://github.com/MistRipple/pano-releases/releases/download/".to_string(),
-                    "https://dl.qulangya.com/pano/".to_string(),
-                ],
-            },
-            residual_paths: vec![
-                "Library/Application Support/Pano".to_string(),
-                "Library/LaunchAgents/dev.pano.launcher.plist".to_string(),
-                "Library/Preferences/dev.pano.launcher.plist".to_string(),
-                "Library/Caches/dev.pano.launcher".to_string(),
-                "Library/Saved Application State/dev.pano.launcher.savedState".to_string(),
-            ],
-            audited_scripts: Vec::new(),
-        },
-        ManagedAppSpec {
-            id: "velo".to_string(),
-            name: "Velo".to_string(),
-            author: "MistRipple".to_string(),
-            maintainers: vec!["MistRipple".to_string()],
-            category: AppCategory::Media,
-            trust_tier: AppTrustTier::Official,
-            license: "Free · Pure Rust".to_string(),
-            rust_stack: "Rust · ImageIO · AVFoundation".to_string(),
-            bundle_id: "dev.velo.viewer".to_string(),
-            app_bundle_name: "Velo.app".to_string(),
-            min_macos: "13.0".to_string(),
-            arch: "arm64".to_string(),
-            category_zh: "极速看图 · 常规视频".to_string(),
-            category_en: "Photo & Video Viewer".to_string(),
-            tagline_zh: "双击一张图，方向键丝滑翻阅整目录".to_string(),
-            tagline_en: "Double-click one photo, glide through the entire folder".to_string(),
-            summary_zh: "自然排序连贯翻图、±2 后台预解码、Display P3 广色域与 MP4/MOV 硬件解码。".to_string(),
-            summary_en: "Natural-sorted browsing, ±2 background pre-decoding, Display P3, and hardware video.".to_string(),
-            residency_zh: "按需启动，关闭窗口即释放".to_string(),
-            residency_en: "On-demand launch, zero idle footprint".to_string(),
-            icon_url: "https://qulangya.com/icons/velo.png".to_string(),
-            screenshots: Vec::new(),
-            github_stars: None,
-            github_downloads: None,
-            repo_url: "https://github.com/MistRipple/velo-releases".to_string(),
-            releases_url: "https://github.com/MistRipple/velo-releases/releases/latest".to_string(),
-            website_url: "https://qulangya.com/velo".to_string(),
-            issues_url: "https://github.com/MistRipple/velo-releases/issues/new/choose".to_string(),
-            cask_name: "velo".to_string(),
-            fallback_version: "0.1.4".to_string(),
-            fallback_size_label: "2.4 MB".to_string(),
-            install_source: InstallSource::Ed25519Manifest {
-                manifest_url: "https://github.com/MistRipple/velo-releases/releases/latest/download/latest.json".to_string(),
-                signing_prefix: "velo-update-v1".to_string(),
-                public_key_hex: "b1686d7d4e141115fc9670b5276a2d751e71f2829a80cdf1a1b381ba7d59e272".to_string(),
-                allowed_download_prefixes: vec![
-                    "https://github.com/MistRipple/velo-releases/releases/download/".to_string(),
-                    "https://dl.qulangya.com/velo/".to_string(),
-                ],
-            },
-            residual_paths: vec![
-                "Library/Preferences/dev.velo.viewer.plist".to_string(),
-                "Library/Application Support/Velo".to_string(),
-                "Library/Caches/dev.velo.viewer".to_string(),
-                "Library/Saved Application State/dev.velo.viewer.savedState".to_string(),
-            ],
-            audited_scripts: Vec::new(),
-        },
-        ManagedAppSpec {
-            id: "meno".to_string(),
-            name: "Meno".to_string(),
-            author: "MistRipple".to_string(),
-            maintainers: vec!["MistRipple".to_string()],
-            category: AppCategory::System,
-            trust_tier: AppTrustTier::Official,
-            license: "Free · Pure Rust".to_string(),
-            rust_stack: "Rust · FinderSync · OOXML".to_string(),
-            bundle_id: "dev.meno.app".to_string(),
-            app_bundle_name: "Meno.app".to_string(),
-            min_macos: "13.0".to_string(),
-            arch: "arm64".to_string(),
-            category_zh: "右键新建 · 零常驻".to_string(),
-            category_en: "Finder New File · Zero Resident".to_string(),
-            tagline_zh: "在访达右键一键新建任意文件，主程序零常驻".to_string(),
-            tagline_en: "Right-click New File in Finder, with zero background daemon".to_string(),
-            summary_zh: "内置真 OOXML (.docx/.xlsx/.pptx) 与丰富开发模板，沙盒访达扩展按需唤起。".to_string(),
-            summary_en: "Spec-compliant Office OOXML & dev templates via sandboxed FinderSync extension.".to_string(),
-            residency_zh: "主程序零常驻（关窗即退）".to_string(),
-            residency_en: "Zero resident main app (quits on close)".to_string(),
-            icon_url: "https://qulangya.com/icons/meno.png".to_string(),
-            screenshots: Vec::new(),
-            github_stars: None,
-            github_downloads: None,
-            repo_url: "https://github.com/MistRipple/meno-releases".to_string(),
-            releases_url: "https://github.com/MistRipple/meno-releases/releases/latest".to_string(),
-            website_url: "https://qulangya.com/meno".to_string(),
-            issues_url: "https://github.com/MistRipple/meno-releases/issues/new/choose".to_string(),
-            cask_name: "meno".to_string(),
-            fallback_version: "0.1.1".to_string(),
-            fallback_size_label: "1.8 MB".to_string(),
-            install_source: InstallSource::Ed25519Manifest {
-                manifest_url: "https://github.com/MistRipple/meno-releases/releases/latest/download/latest.json".to_string(),
-                signing_prefix: "meno-update-v1".to_string(),
-                public_key_hex: "346d532255134971cfeb029dff5635aa0b4bd296fff818027d9f0bb21cd1fdd6".to_string(),
-                allowed_download_prefixes: vec![
-                    "https://github.com/MistRipple/meno-releases/releases/download/".to_string(),
-                    "https://dl.qulangya.com/meno/".to_string(),
-                ],
-            },
-            residual_paths: vec![
-                "Library/Application Support/Meno".to_string(),
-                "Library/Preferences/dev.meno.app.plist".to_string(),
-                "Library/Caches/dev.meno.app".to_string(),
-                "Library/Containers/dev.meno.app.finder-sync".to_string(),
-                "Library/Saved Application State/dev.meno.app.savedState".to_string(),
-            ],
-            audited_scripts: Vec::new(),
-        },
-    ]
 }
 
 impl ManagedAppSpec {
@@ -788,81 +632,6 @@ fn parse_install_source(val: Option<&Value>) -> InstallSource {
         }
         _ => InstallSource::ExternalOnly,
     }
-}
-
-/// Parses `https://qulangya.com/api/releases` for live download counts & fallback metadata.
-pub fn parse_qulangya_releases_json(raw: &[u8]) -> Result<HashMap<String, RemoteReleaseInfo>, String> {
-    let v: Value = serde_json::from_slice(raw).map_err(|e| format!("解析官网目录失败: {e}"))?;
-    let apps = v
-        .get("apps")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "官网目录缺少 apps 字段".to_string())?;
-
-    let mut out = HashMap::new();
-    for (id, item) in apps {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(version) = obj.get("version").and_then(Value::as_str) else {
-            continue;
-        };
-        let lower_id = id.to_ascii_lowercase();
-        let name = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| lower_id.clone());
-        let dmg_url = obj
-            .get("dmgUrl")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let zip_url = obj
-            .get("zipUrl")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let releases_url = obj
-            .get("releasesUrl")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                format!("https://github.com/MistRipple/{lower_id}-releases/releases/latest")
-            });
-        let size_bytes = obj.get("sizeBytes").and_then(Value::as_u64);
-        let min_macos = obj
-            .get("minMacOS")
-            .and_then(Value::as_str)
-            .unwrap_or("13.0")
-            .to_string();
-        let notes = obj
-            .get("notes")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let downloads = obj.get("downloads").and_then(Value::as_u64);
-
-        out.insert(
-            lower_id.clone(),
-            RemoteReleaseInfo {
-                id: lower_id,
-                name,
-                version: version.trim().trim_start_matches(['v', 'V']).to_string(),
-                build: None,
-                dmg_url,
-                zip_url,
-                releases_url,
-                size_bytes,
-                min_macos,
-                notes,
-                downloads,
-                verified_manifest: None,
-            },
-        );
-    }
-
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,40 +1172,39 @@ pub fn url_encode(input: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_registry_json_both_install_modes() {
+    fn sample_registry_catalog() -> Vec<ManagedAppSpec> {
         let sample = r##"{
           "schemaVersion": 1,
           "apps": [
             {
-              "id": "pano",
-              "name": "Pano",
-              "author": "MistRipple",
+              "id": "demo-dock",
+              "name": "DemoDock",
+              "author": "AcmeOrg",
+              "maintainers": ["AcmeOrg"],
               "category": "system",
               "trustTier": "official",
               "license": "Free",
               "rustStack": "Rust · objc2",
-              "bundleId": "dev.pano.launcher",
-              "appBundleName": "Pano.app",
-              "taglineZh": "启动台",
-              "taglineEn": "Launchpad",
+              "bundleId": "dev.acme.demodock",
+              "appBundleName": "DemoDock.app",
+              "taglineZh": "演示启动器",
+              "taglineEn": "Demo Launcher",
               "summaryZh": "简介",
               "summaryEn": "Summary",
               "residencyZh": "轻量",
               "residencyEn": "Light",
-              "accentHex": "#2563EB",
-              "homepageUrl": "https://qulangya.com/pano",
-              "repoUrl": "https://github.com/MistRipple/pano-releases",
-              "releasesUrl": "https://github.com/MistRipple/pano-releases/releases/latest",
+              "homepageUrl": "https://example.com/demodock",
+              "repoUrl": "https://github.com/AcmeOrg/demo-dock",
+              "releasesUrl": "https://github.com/AcmeOrg/demo-dock/releases/latest",
               "fallbackVersion": "0.1.7",
               "install": {
                 "mode": "ed25519-manifest",
-                "manifestUrl": "https://github.com/MistRipple/pano-releases/releases/latest/download/latest.json",
-                "signingPrefix": "pano-update-v1",
-                "ed25519PublicKey": "d84223bcc28431385fad1c1f972be048f150e8a2033591b09515a7b9fcdada92",
-                "allowedDownloadPrefixes": ["https://github.com/MistRipple/pano-releases/releases/download/"]
+                "manifestUrl": "https://github.com/AcmeOrg/demo-dock/releases/latest/download/latest.json",
+                "signingPrefix": "demodock-update-v1",
+                "ed25519PublicKey": "1111111111111111111111111111111111111111111111111111111111111111",
+                "allowedDownloadPrefixes": ["https://github.com/AcmeOrg/demo-dock/releases/download/"]
               },
-              "residualPaths": ["Library/Application Support/Pano", "../escape-ignored"]
+              "residualPaths": ["Library/Application Support/DemoDock", "../escape-ignored"]
             },
             {
               "id": "ferro-term",
@@ -1454,7 +1222,6 @@ mod tests {
               "summaryEn": "GPU terminal in Rust",
               "residencyZh": "按需启动",
               "residencyEn": "On-demand",
-              "accentHex": "#7C3AED",
               "homepageUrl": "https://github.com/alice/ferro-term",
               "repoUrl": "https://github.com/alice/ferro-term",
               "releasesUrl": "https://github.com/alice/ferro-term/releases/latest",
@@ -1468,13 +1235,40 @@ mod tests {
                 "notes": "First DMG release"
               },
               "residualPaths": ["Library/Preferences/dev.alice.ferroterm.plist"]
+            },
+            {
+              "id": "swift-note",
+              "name": "SwiftNote",
+              "author": "Bob",
+              "category": "media",
+              "trustTier": "community",
+              "license": "MIT",
+              "rustStack": "Rust · ImageIO",
+              "bundleId": "dev.bob.swiftnote",
+              "appBundleName": "SwiftNote.app",
+              "repoUrl": "https://github.com/bob/swift-note",
+              "releasesUrl": "https://github.com/bob/swift-note/releases/latest",
+              "fallbackVersion": "0.2.0",
+              "install": {
+                "mode": "verified-archive",
+                "version": "0.2.0",
+                "downloadUrl": "https://github.com/bob/swift-note/releases/download/v0.2.0/SwiftNote-arm64.zip",
+                "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              }
             }
           ]
         }"##;
+        parse_registry_json(sample.as_bytes()).unwrap()
+    }
 
-        let apps = parse_registry_json(sample.as_bytes()).unwrap();
-        assert_eq!(apps.len(), 2);
-        assert_eq!(apps[0].residual_paths, vec!["Library/Application Support/Pano"]);
+    #[test]
+    fn test_parse_registry_json_both_install_modes() {
+        let apps = sample_registry_catalog();
+        assert_eq!(apps.len(), 3);
+        assert_eq!(
+            apps[0].residual_paths,
+            vec!["Library/Application Support/DemoDock"]
+        );
         assert!(apps[1].supports_verified_direct_install());
         assert_eq!(apps[1].category, AppCategory::Developer);
         assert!(matches!(
@@ -1600,7 +1394,7 @@ mod tests {
 
     #[test]
     fn test_submission_5way_duplicate_detection() {
-        let catalog = builtin_managed_apps();
+        let catalog = sample_registry_catalog();
         let base = SubmissionDraft {
             mode: SubmissionMode::GithubReleases,
             name: "NovaClip".to_string(),
@@ -1622,47 +1416,47 @@ mod tests {
 
         // 1. ID collision
         let mut d1 = base.clone();
-        d1.id = "pano".to_string();
+        d1.id = "demo-dock".to_string();
         assert!(d1.check_duplicates(&catalog, Lang::Zh).is_err());
 
         // 2. Case-insensitive Bundle ID collision
         let mut d2 = base.clone();
-        d2.bundle_id = "DEV.VELO.VIEWER".to_string();
+        d2.bundle_id = "DEV.ALICE.FERROTERM".to_string();
         assert!(d2.check_duplicates(&catalog, Lang::Zh).is_err());
 
         // 3. Normalized repoUrl collision (.git + trailing slash + www.)
         let mut d3 = base.clone();
-        d3.repo_url = "https://www.github.com/MistRipple/meno-releases.git/".to_string();
+        d3.repo_url = "https://www.github.com/bob/swift-note.git/".to_string();
         assert!(d3.check_duplicates(&catalog, Lang::Zh).is_err());
 
         // 4. Case-insensitive .app bundle name collision
         let mut d4 = base.clone();
-        d4.name = "VELO".to_string();
-        d4.id = "velo-alt".to_string();
+        d4.name = "FERROTERM".to_string();
+        d4.id = "ferroterm-alt".to_string();
         assert!(d4.check_duplicates(&catalog, Lang::Zh).is_err());
 
         // 5. Normalized name spoofing collision (spaces / hyphens / underscores)
         let mut d5 = base.clone();
-        d5.name = "P a-n_o".to_string();
+        d5.name = "D e-m_o D o c k".to_string();
         d5.id = "totally-different".to_string();
         assert!(d5.check_duplicates(&catalog, Lang::Zh).is_err());
     }
 
     #[test]
     fn test_maintainers_ownership_matching_and_management_urls() {
-        let apps = builtin_managed_apps();
-        assert!(apps[0].is_maintained_by("MistRipple"));
-        assert!(apps[0].is_maintained_by("@mistripple"));
+        let apps = sample_registry_catalog();
+        assert!(apps[0].is_maintained_by("AcmeOrg"));
+        assert!(apps[0].is_maintained_by("@acmeorg"));
         assert!(!apps[0].is_maintained_by("random-user"));
         assert!(!apps[0].is_maintained_by(""));
 
         assert_eq!(
             apps[0].github_edit_manifest_url(),
-            "https://github.com/MistRipple/misthub-registry/edit/main/apps/pano.json"
+            "https://github.com/MistRipple/misthub-registry/edit/main/apps/demo-dock.json"
         );
         let delist = apps[0].github_delist_issue_url();
         assert!(delist.starts_with(REGISTRY_DELIST_ISSUE_URL));
-        assert!(delist.contains("app-id=pano"));
+        assert!(delist.contains("app-id=demo-dock"));
     }
 
     #[test]
@@ -1722,19 +1516,5 @@ mod tests {
         assert_eq!(apps[0].screenshots.len(), 1);
         assert_eq!(apps[0].github_stars, Some(128));
         assert_eq!(apps[0].github_downloads, Some(420));
-    }
-
-    #[test]
-    fn test_all_builtin_apps_have_valid_ed25519_pubkeys() {
-        for spec in builtin_managed_apps() {
-            match &spec.install_source {
-                InstallSource::Ed25519Manifest { public_key_hex, .. } => {
-                    let bytes = hex_to_bytes(public_key_hex).unwrap();
-                    assert_eq!(bytes.len(), 32);
-                    assert!(!bytes.iter().all(|&b| b == 0));
-                }
-                _ => panic!("builtin app {} must use Ed25519Manifest", spec.name),
-            }
-        }
     }
 }

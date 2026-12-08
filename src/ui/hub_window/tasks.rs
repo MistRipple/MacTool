@@ -955,7 +955,6 @@ impl HubWindowController {
                         *ctrl.ivars().remote_apps.borrow_mut() = snap.remote_apps;
                         *ctrl.ivars().local_apps.borrow_mut() = scanned_local;
                         ctrl.ivars().synced_registry.set(snap.synced_registry);
-                        ctrl.ivars().synced_website.set(snap.synced_website);
                         ctrl.ivars()
                             .verified_manifests
                             .set(snap.verified_manifests);
@@ -973,7 +972,7 @@ impl HubWindowController {
 
                         if interactive {
                             let lang = ctrl.ivars().lang.get();
-                            let (installed, updatable, _) = ctrl.count_summary();
+                            let (installed, updatable) = ctrl.count_summary();
                             let has_self = ctrl.ivars().self_update.borrow().is_some();
                             let total_updates = updatable + usize::from(has_self);
                             if total_updates > 0 {
@@ -988,7 +987,7 @@ impl HubWindowController {
                                     },
                                     ToastTone::Info,
                                 );
-                            } else if snap.synced_website || snap.verified_manifests > 0 {
+                            } else if snap.synced_registry || snap.verified_manifests > 0 {
                                 ctrl.show_toast(
                                     &match lang {
                                         Lang::Zh => format!(
@@ -1036,20 +1035,19 @@ impl HubWindowController {
             .cloned()
     }
 
-    pub(super) fn count_summary(&self) -> (usize, usize, usize) {
+    pub(super) fn count_summary(&self) -> (usize, usize) {
         let specs = self.ivars().catalog.borrow();
         let local = self.ivars().local_apps.borrow();
         let remote = self.ivars().remote_apps.borrow();
         let mut installed = 0usize;
         let mut updatable = 0usize;
-        let mut missing = 0usize;
         for spec in specs.iter() {
             match evaluate_app_status(
                 local.get(&spec.id),
                 remote.get(&spec.id),
                 &spec.fallback_version,
             ) {
-                AppStatus::NotInstalled => missing += 1,
+                AppStatus::NotInstalled => {}
                 AppStatus::UpToDate => installed += 1,
                 AppStatus::UpdateAvailable { .. } => {
                     installed += 1;
@@ -1057,7 +1055,7 @@ impl HubWindowController {
                 }
             }
         }
-        (installed, updatable, missing)
+        (installed, updatable)
     }
 
     pub(super) fn enqueue_all_updatable(&self) {
@@ -1077,21 +1075,6 @@ impl HubWindowController {
                             ),
                             AppStatus::UpdateAvailable { .. }
                         )
-                })
-                .map(|s| s.id.clone())
-                .collect()
-        };
-        self.enqueue_batch(ids);
-    }
-
-    pub(super) fn enqueue_all_missing(&self) {
-        let ids: Vec<String> = {
-            let specs = self.ivars().catalog.borrow();
-            let local = self.ivars().local_apps.borrow();
-            specs
-                .iter()
-                .filter(|spec| {
-                    spec.supports_verified_direct_install() && !local.contains_key(&spec.id)
                 })
                 .map(|s| s.id.clone())
                 .collect()

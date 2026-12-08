@@ -32,8 +32,7 @@ use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, NSU
 use misthub::core::catalog::{
     AppCategory, AppStatus, DEFAULT_GITHUB_ASSET_REGEX, GITHUB_ORG_URL, InstallSource,
     LocalAppInfo, ManagedAppSpec, REGISTRY_REPO_URL, RemoteReleaseInfo, SubmissionDraft,
-    SubmissionMode, WEBSITE_HOME_URL, builtin_managed_apps, evaluate_app_status,
-    normalize_repo_identity,
+    SubmissionMode, WEBSITE_HOME_URL, evaluate_app_status, normalize_repo_identity,
 };
 use misthub::core::updater::{MISTHUB_RELEASES_PAGE_URL, UpdateManifest};
 use misthub::core::{
@@ -55,10 +54,10 @@ use crate::platform::installer::{
 use crate::platform::{
     AppHealthReport, UninstallMode, clear_quarantine_flag, clear_store_cache,
     copy_text_to_pasteboard, current_bundle_info, diagnose_all_installed_apps, has_quarantine_flag,
-    inspect_app_bundle_for_submission, launch_app, load_language_pref, open_external_url,
-    open_privacy_security_settings, quarantine_fix_command, reveal_in_finder, save_language_pref,
-    scan_app_residuals, scan_local_apps, store_cache_size_bytes, uninstall_app_to_trash,
-    verify_codesign_integrity,
+    inspect_app_bundle_for_submission, launch_app, load_cached_registry, load_language_pref,
+    open_external_url, open_privacy_security_settings, quarantine_fix_command, reveal_in_finder,
+    save_language_pref, scan_app_residuals, scan_local_apps, store_cache_size_bytes,
+    uninstall_app_to_trash, verify_codesign_integrity,
 };
 use crate::ui::{
     cached_github_avatar_image, cached_screenshot_image, clear_app_icon_cache,
@@ -167,7 +166,6 @@ pub struct HubWindowIvars {
     is_checking_self_update: Cell<bool>,
     is_applying_self_update: Cell<bool>,
     synced_registry: Cell<bool>,
-    synced_website: Cell<bool>,
     verified_manifests: Cell<usize>,
     catalog: RefCell<Vec<ManagedAppSpec>>,
     local_apps: RefCell<HashMap<String, LocalAppInfo>>,
@@ -287,11 +285,6 @@ define_class!(
         #[unsafe(method(hubUpdateAll:))]
         fn act_update_all(&self, _sender: Option<&AnyObject>) {
             self.enqueue_all_updatable();
-        }
-
-        #[unsafe(method(hubInstallAll:))]
-        fn act_install_all(&self, _sender: Option<&AnyObject>) {
-            self.enqueue_all_missing();
         }
 
         #[unsafe(method(hubPrimaryAppAction:))]
@@ -1820,9 +1813,8 @@ impl HubWindowController {
             is_checking_self_update: Cell::new(false),
             is_applying_self_update: Cell::new(false),
             synced_registry: Cell::new(false),
-            synced_website: Cell::new(false),
             verified_manifests: Cell::new(0),
-            catalog: RefCell::new(builtin_managed_apps()),
+            catalog: RefCell::new(load_cached_registry().unwrap_or_default()),
             local_apps: RefCell::new(HashMap::new()),
             remote_apps: RefCell::new(HashMap::new()),
             self_update: RefCell::new(None),
@@ -2019,7 +2011,7 @@ impl HubWindowController {
         let lang = self.ivars().lang.get();
         let active_tab = self.ivars().active_tab.get();
         let target: &AnyObject = self;
-        let (installed_count, updatable_count, _) = self.count_summary();
+        let (installed_count, updatable_count) = self.count_summary();
         let has_self_update = self.ivars().self_update.borrow().is_some();
         let total_updates = updatable_count + usize::from(has_self_update);
 

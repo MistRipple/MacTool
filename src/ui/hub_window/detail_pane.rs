@@ -614,8 +614,12 @@ impl HubWindowController {
             "x86_64" => "Intel",
             _ => "arm64",
         };
-        let (heat_val, heat_sub) =
-            if let Some(d) = remote.as_ref().and_then(|r| r.downloads).filter(|&d| d > 0) {
+        let (heat_val, heat_sub) = if let Some(d) = remote
+            .as_ref()
+            .and_then(|r| r.downloads)
+            .or(spec.github_downloads)
+            .filter(|&d| d > 0)
+        {
                 (
                     format_downloads_compact(d, lang),
                     lang.pick("累计下载", "Installs"),
