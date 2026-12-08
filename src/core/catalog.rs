@@ -83,6 +83,7 @@ pub struct AuditedScriptSpec {
     pub script_path: String,
     pub raw_url: String,
     pub sha256: String,
+    pub post_install_prompt: bool,
 }
 
 impl AuditedScriptSpec {
@@ -329,6 +330,10 @@ fn parse_audited_scripts(app_id: &str, val: Option<&Value>) -> Vec<AuditedScript
             script_path,
             raw_url,
             sha256: sha,
+            post_install_prompt: obj
+                .get("postInstallPrompt")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         });
     }
     out
@@ -1489,7 +1494,8 @@ mod tests {
                   "descriptionEn": "Create CLI symlink",
                   "scriptPath": "app-scripts/demo-cli/link-cli.sh",
                   "rawUrl": "https://raw.githubusercontent.com/MistRipple/misthub-registry/main/app-scripts/demo-cli/link-cli.sh",
-                  "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                  "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                  "postInstallPrompt": true
                 },
                 {
                   "id": "evil-external",
@@ -1511,6 +1517,7 @@ mod tests {
         // Only the registry-hosted SHA-256-pinned script passes; external URL is rejected!
         assert_eq!(apps[0].audited_scripts.len(), 1);
         assert_eq!(apps[0].audited_scripts[0].id, "link-cli");
+        assert!(apps[0].audited_scripts[0].post_install_prompt);
         assert_eq!(apps[0].arch, "universal");
         assert_eq!(apps[0].min_macos, "14.0");
         assert_eq!(apps[0].screenshots.len(), 1);

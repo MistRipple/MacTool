@@ -106,6 +106,7 @@ pub enum NavTab {
 struct ActiveTaskState {
     stage: InstallStage,
     cancelled: Arc<AtomicBool>,
+    is_fresh_install: bool,
 }
 
 struct LiveProgressRefs {
@@ -388,12 +389,12 @@ define_class!(
                     objc2::sel!(hubMenuRevealApp:),
                 );
                 add_item(
-                    lang.pick("检测并修复无法打开…", "Diagnose & Fix Launch Issues…"),
+                    lang.pick("检查启动状态与隔离…", "Check Launch & Quarantine…"),
                     "stethoscope",
                     objc2::sel!(hubMenuDiagnoseApp:),
                 );
                 add_item(
-                    lang.pick("重新下载并修复安装…", "Reinstall & Repair…"),
+                    lang.pick("重新安装…", "Reinstall App…"),
                     "arrow.clockwise",
                     objc2::sel!(hubMenuReinstallApp:),
                 );
@@ -585,7 +586,7 @@ define_class!(
                             local.path.display()
                         ),
                     },
-                    lang.pick("重新下载并修复安装", "Reinstall & Repair"),
+                    lang.pick("重新安装", "Reinstall"),
                     lang.pick("稍后", "Later"),
                     NSAlertStyle::Warning,
                     mtm,

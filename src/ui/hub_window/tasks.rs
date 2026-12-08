@@ -727,7 +727,7 @@ impl HubWindowController {
 
         let confirmed = confirm_alert(
             &match lang {
-                Lang::Zh => format!("重新下载并修复安装 {} v{latest_ver}？", spec.name),
+                Lang::Zh => format!("重新安装 {} v{latest_ver}？", spec.name),
                 Lang::En => format!("Reinstall & Repair {} v{latest_ver}?", spec.name),
             },
             lang.pick(
@@ -1115,6 +1115,7 @@ impl HubWindowController {
             return;
         }
         let cancelled = Arc::new(AtomicBool::new(false));
+        let is_fresh_install = !self.ivars().local_apps.borrow().contains_key(&spec.id);
         let preverified = self
             .ivars()
             .remote_apps
@@ -1127,6 +1128,7 @@ impl HubWindowController {
             ActiveTaskState {
                 stage: InstallStage::FetchingManifest,
                 cancelled: Arc::clone(&cancelled),
+                is_fresh_install,
             },
         );
         ACTIVE_TASK_COUNT.fetch_add(1, Ordering::SeqCst);
@@ -1201,19 +1203,36 @@ impl HubWindowController {
                 }
             }
             InstallStage::Completed { version } => {
-                self.ivars().active_tasks.borrow_mut().remove(app_id);
+                let is_fresh_install = self
+                    .ivars()
+                    .active_tasks
+                    .borrow_mut()
+                    .remove(app_id)
+                    .is_some_and(|t| t.is_fresh_install);
                 ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
-                let name = self
-                    .find_spec_by_id(app_id)
-                    .map(|s| s.name)
+                let spec_opt = self.find_spec_by_id(app_id);
+                let name = spec_opt
+                    .as_ref()
+                    .map(|s| s.name.clone())
                     .unwrap_or_else(|| app_id.to_string());
                 let msg = match lang {
-                    Lang::Zh => format!("{name} v{version} 已通过 Ed25519 校验并安装就绪"),
-                    Lang::En => format!("{name} v{version} verified via Ed25519 and installed"),
+                    Lang::Zh => format!("{name} v{version} 已校验并安装就绪"),
+                    Lang::En => format!("{name} v{version} verified and installed"),
                 };
                 self.rescan_local_state();
                 self.rebuild_ui();
                 self.show_toast(&msg, ToastTone::Success);
+                if is_fresh_install
+                    && self.ivars().window.isVisible()
+                    && let Some(spec) = spec_opt
+                    && let Some(script) = spec
+                        .audited_scripts
+                        .iter()
+                        .find(|s| s.post_install_prompt)
+                        .cloned()
+                {
+                    self.prompt_post_install_script(&spec, &script);
+                }
                 self.pump_install_queue();
                 self.terminate_if_window_closed_and_idle();
             }
@@ -1432,6 +1451,60 @@ impl HubWindowController {
         let Some(script) = spec.audited_scripts.get(script_idx).cloned() else {
             return;
         };
+        self.run_audited_script_flow(&spec, &script, true);
+    }
+
+    /// Shows a non-intrusive, explicit user confirmation dialog right after a fresh install when
+    /// an app defines a `postInstallPrompt: true` audited setup script (never executes silently).
+    fn prompt_post_install_script(
+        &self,
+        spec: &ManagedAppSpec,
+        script: &misthub::core::catalog::AuditedScriptSpec,
+    ) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let lang = self.ivars().lang.get();
+        let sha_short = &script.sha256[..12.min(script.sha256.len())];
+        let title = match lang {
+            Lang::Zh => format!("「{}」已安装，是否顺手完成初始化？", spec.name),
+            Lang::En => format!("{} Installed — Complete Setup?", spec.name),
+        };
+        let body = match lang {
+            Lang::Zh => format!(
+                "推荐操作：{}\n{}\n\n来源：MistHub 人工审核脚本（{}，SHA-256: {sha_short}…）\n仅在你点击确认后执行；也可以先跳过，随时在应用详情页手动运行。",
+                script.title(lang),
+                script.description(lang),
+                script.script_path,
+            ),
+            Lang::En => format!(
+                "Recommended setup: {}\n{}\n\nSource: MistHub audited script ({}, SHA-256: {sha_short}…)\nRuns only with your confirmation; you can also skip and run it anytime from the app details page.",
+                script.title(lang),
+                script.description(lang),
+                script.script_path,
+            ),
+        };
+        match three_way_alert(
+            &title,
+            &body,
+            lang.pick("立即完成初始化", "Complete Setup"),
+            lang.pick("查看脚本源码", "Inspect Source"),
+            lang.pick("暂不设置", "Skip"),
+            NSAlertStyle::Informational,
+            mtm,
+        ) {
+            ThreeWayChoice::First => self.run_audited_script_flow(spec, script, false),
+            ThreeWayChoice::Second => self.run_audited_script_flow(spec, script, true),
+            ThreeWayChoice::Cancel => {}
+        }
+    }
+
+    fn run_audited_script_flow(
+        &self,
+        spec: &ManagedAppSpec,
+        script: &misthub::core::catalog::AuditedScriptSpec,
+        require_source_preview: bool,
+    ) {
         let lang = self.ivars().lang.get();
         let Some(local) = self.ivars().local_apps.borrow().get(&spec.id).cloned() else {
             self.show_toast(
@@ -1457,6 +1530,7 @@ impl HubWindowController {
         let app_id = spec.id.clone();
         let app_name = spec.name.clone();
         let app_path = local.path;
+        let script = script.clone();
         std::thread::spawn(move || {
             let verified = fetch_and_verify_audited_script(&script);
             DispatchQueue::main().exec_async(move || {
@@ -1470,6 +1544,15 @@ impl HubWindowController {
                         };
                         match verified {
                             Ok(source) => {
+                                if !require_source_preview {
+                                    ctrl.spawn_verified_audited_script(
+                                        app_id,
+                                        app_path,
+                                        script.title(lang).to_string(),
+                                        source,
+                                    );
+                                    return;
+                                }
                                 let preview = if source.chars().count() > 900 {
                                     let cut: String = source.chars().take(900).collect();
                                     format!("{cut}\n…（内容过长，可点击「复制完整脚本」查看全文）")
@@ -1508,91 +1591,12 @@ impl HubWindowController {
                                     mtm,
                                 ) {
                                     ThreeWayChoice::First => {
-                                        if !ctrl.mark_quick_action_busy(&app_id) {
-                                            return;
-                                        }
-                                        let run_id = app_id.clone();
-                                        let run_title = script.title(lang).to_string();
-                                        std::thread::spawn(move || {
-                                            let exec_res = execute_audited_script(
-                                                &source, &app_path, &run_id,
-                                            );
-                                            DispatchQueue::main().exec_async(move || {
-                                                ACTIVE_CONTROLLER.with(|cell| {
-                                                    if let Some(ref c) = *cell.borrow() {
-                                                        c.clear_quick_action_busy(&run_id);
-                                                        c.rescan_local_state();
-                                                        c.rebuild_ui();
-                                                        let l = c.ivars().lang.get();
-                                                        match exec_res {
-                                                            Ok(msg) => {
-                                                                if msg.contains('\n')
-                                                                    || msg.chars().count() > 64
-                                                                {
-                                                                    if let Some(m) =
-                                                                        MainThreadMarker::new()
-                                                                    {
-                                                                        let copied = confirm_alert(
-                                                                            &format!(
-                                                                                "{}：{run_title}",
-                                                                                l.pick(
-                                                                                    "脚本执行完成",
-                                                                                    "Script Completed"
-                                                                                )
-                                                                            ),
-                                                                            &msg,
-                                                                            l.pick(
-                                                                                "复制输出",
-                                                                                "Copy Output",
-                                                                            ),
-                                                                            l.pick("好", "OK"),
-                                                                            NSAlertStyle::Informational,
-                                                                            m,
-                                                                        );
-                                                                        if copied {
-                                                                            let _ =
-                                                                                copy_text_to_pasteboard(
-                                                                                    &msg,
-                                                                                );
-                                                                            c.show_toast(
-                                                                                l.pick(
-                                                                                    "已复制脚本输出",
-                                                                                    "Copied script output",
-                                                                                ),
-                                                                                ToastTone::Info,
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                } else {
-                                                                    c.show_toast(
-                                                                        &format!(
-                                                                            "✓ {run_title}：{msg}"
-                                                                        ),
-                                                                        ToastTone::Success,
-                                                                    );
-                                                                }
-                                                            }
-                                                            Err(err) => {
-                                                                if let Some(m) =
-                                                                    MainThreadMarker::new()
-                                                                {
-                                                                    show_alert(
-                                                                        l.pick(
-                                                                            "脚本执行失败",
-                                                                            "Script Failed",
-                                                                        ),
-                                                                        &err,
-                                                                        NSAlertStyle::Warning,
-                                                                        l.pick("好", "OK"),
-                                                                        m,
-                                                                    );
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                });
-                                            });
-                                        });
+                                        ctrl.spawn_verified_audited_script(
+                                            app_id,
+                                            app_path,
+                                            script.title(lang).to_string(),
+                                            source,
+                                        );
                                     }
                                     ThreeWayChoice::Second => {
                                         let _ = copy_text_to_pasteboard(&source);
@@ -1615,6 +1619,76 @@ impl HubWindowController {
                                     lang.pick("好", "OK"),
                                     mtm,
                                 );
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn spawn_verified_audited_script(
+        &self,
+        app_id: String,
+        app_path: PathBuf,
+        run_title: String,
+        source: String,
+    ) {
+        if !self.mark_quick_action_busy(&app_id) {
+            return;
+        }
+        std::thread::spawn(move || {
+            let exec_res = execute_audited_script(&source, &app_path, &app_id);
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref c) = *cell.borrow() {
+                        c.clear_quick_action_busy(&app_id);
+                        c.rescan_local_state();
+                        c.rebuild_ui();
+                        let l = c.ivars().lang.get();
+                        match exec_res {
+                            Ok(msg) => {
+                                if msg.contains('\n') || msg.chars().count() > 64 {
+                                    if let Some(m) = MainThreadMarker::new() {
+                                        let copied = confirm_alert(
+                                            &format!(
+                                                "{}：{run_title}",
+                                                l.pick("脚本执行完成", "Script Completed")
+                                            ),
+                                            &msg,
+                                            l.pick("复制输出", "Copy Output"),
+                                            l.pick("好", "OK"),
+                                            NSAlertStyle::Informational,
+                                            m,
+                                        );
+                                        if copied {
+                                            let _ = copy_text_to_pasteboard(&msg);
+                                            c.show_toast(
+                                                l.pick(
+                                                    "已复制脚本输出",
+                                                    "Copied script output",
+                                                ),
+                                                ToastTone::Info,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    c.show_toast(
+                                        &format!("✓ {run_title}：{msg}"),
+                                        ToastTone::Success,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(m) = MainThreadMarker::new() {
+                                    show_alert(
+                                        l.pick("脚本执行失败", "Script Failed"),
+                                        &err,
+                                        NSAlertStyle::Warning,
+                                        l.pick("好", "OK"),
+                                        m,
+                                    );
+                                }
                             }
                         }
                     }
