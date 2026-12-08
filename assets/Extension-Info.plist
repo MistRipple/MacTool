@@ -17,13 +17,21 @@
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.1</string>
+	<string>0.1.2</string>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>3</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Meno 访达扩展需要访问桌面目录以在桌面新建文件。</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Meno 访达扩展需要访问文稿目录以在文稿目录新建文件。</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Meno 访达扩展需要访问下载目录以在下载目录新建文件。</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Meno 访达扩展需要访问外接存储设备以在外接磁盘新建文件。</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionAttributes</key>
