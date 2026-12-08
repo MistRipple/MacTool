@@ -19,13 +19,15 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.6</string>
+	<string>0.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>7</string>
+	<string>8</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Meno 在 iCloud 桌面兼容模式下需要读取当前访达窗口目录路径，以便在正确目录新建文件。</string>
 	<key>NSDesktopFolderUsageDescription</key>
 	<string>Meno 需要访问桌面目录以支持右键新建文件功能。</string>
 	<key>NSDocumentsFolderUsageDescription</key>

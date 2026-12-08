@@ -65,6 +65,8 @@ pub enum CardStyle {
     GroupedCard,
     /// Subtle translucent amber warning banner (only shown when extension is inactive).
     WarningBanner,
+    /// Subtle translucent blue info banner (shown only when iCloud Desktop sync is detected).
+    InfoBanner,
     /// Visual option card with gentle accent tint + crisp 1.5pt ring when selected.
     SelectableCard { selected: bool },
     /// Subtle stage inside layout preview cards.
@@ -168,6 +170,14 @@ impl MenoCardView {
                 layer.setBorderWidth(0.5);
                 let fill = NSColor::systemOrangeColor().colorWithAlphaComponent(0.11);
                 let border = NSColor::systemOrangeColor().colorWithAlphaComponent(0.32);
+                layer.setBackgroundColor(Some(&fill.CGColor()));
+                layer.setBorderColor(Some(&border.CGColor()));
+            }
+            CardStyle::InfoBanner => {
+                layer.setCornerRadius(10.0);
+                layer.setBorderWidth(0.5);
+                let fill = NSColor::systemBlueColor().colorWithAlphaComponent(0.09);
+                let border = NSColor::systemBlueColor().colorWithAlphaComponent(0.28);
                 layer.setBackgroundColor(Some(&fill.CGColor()));
                 layer.setBorderColor(Some(&border.CGColor()));
             }

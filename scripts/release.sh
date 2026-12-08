@@ -93,6 +93,7 @@ cask "meno" do
   zap trash: [
     "~/Library/Preferences/dev.meno.app.plist",
     "~/Library/Application Support/Meno",
+    "~/Library/LaunchAgents/dev.meno.app.helper.plist",
   ]
 
   caveats <<~EOS

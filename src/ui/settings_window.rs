@@ -7,18 +7,19 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlertStyle, NSApplication, NSBackingStoreType, NSBorderType, NSButton, NSColor,
-    NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSImageScaling,
-    NSImageView, NSPopUpButton, NSScreen, NSScrollView, NSScrollerStyle, NSSearchField, NSSwitch,
-    NSTextAlignment, NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSBackingStoreType,
+    NSBorderType, NSButton, NSColor, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
+    NSFont, NSImageScaling, NSImageView, NSPopUpButton, NSScreen, NSScrollView, NSScrollerStyle,
+    NSSearchField, NSSwitch, NSTextAlignment, NSTextField, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 
 use meno::core::config::{
     EntrySource, FileTypeEntry, MenoConfig, MenuLayout, NamingStyle, TemplateKind, WatchScope,
-    custom_templates_dir, load_config, save_config,
+    custom_templates_dir, is_icloud_desktop_synced, load_config, save_config,
 };
 use meno::core::scanner::{
     build_file_types_from_apps, friendly_app_name, merge_scanned_types, scan_installed_apps,
@@ -28,6 +29,10 @@ use meno::core::updater::{
 };
 
 use crate::ui::app_delegate::sync_menu_auto_update_checkmark;
+use crate::ui::compat_helper::{
+    is_accessibility_trusted, is_event_tap_running, open_accessibility_settings,
+    request_accessibility_prompt, set_compat_mode, start_event_tap_if_trusted,
+};
 use crate::ui::custom_sheet::present_custom_type_sheet;
 use crate::ui::preview_card::LayoutPreviewCard;
 use crate::ui::updater_ui::{
@@ -47,7 +52,7 @@ use crate::ui::{
 
 // Balanced macOS System Settings geometry with generous Tahoe 20pt corner-safe margins
 const WIN_W: f64 = 684.0;
-const WIN_H: f64 = 468.0;
+const WIN_H: f64 = 528.0;
 const SIDEBAR_W: f64 = 176.0;
 const DETAIL_X: f64 = SIDEBAR_W + 0.5;
 const DETAIL_W: f64 = WIN_W - DETAIL_X;
@@ -102,12 +107,15 @@ pub struct SettingsWindowIvars {
     // General pane dynamic elements
     warning_banner: Retained<MenoCardView>,
     warning_title_lbl: Retained<NSTextField>,
+    icloud_banner: Retained<MenoCardView>,
     general_body: Retained<MenoFlippedView>,
     preview_submenu: LayoutPreviewCard,
     preview_flat: LayoutPreviewCard,
     naming_popup: Retained<NSPopUpButton>,
     naming_example_lbl: Retained<NSTextField>,
     scope_popup: Retained<NSPopUpButton>,
+    icloud_sub_lbl: Retained<NSTextField>,
+    icloud_compat_switch: Retained<NSSwitch>,
     footer_dot: Retained<MenoCardView>,
     footer_status_lbl: Retained<NSTextField>,
 
@@ -208,6 +216,20 @@ define_class!(
         #[unsafe(method(menoOpenSystemSettings:))]
         fn act_open_system_settings(&self, _sender: Option<&AnyObject>) {
             open_system_extensions_settings();
+        }
+
+        #[unsafe(method(menoToggleICloudCompat:))]
+        fn act_toggle_icloud_compat(&self, sender: &NSSwitch) {
+            let enabled = sender.state() == NSControlStateValueOn;
+            self.apply_icloud_compat_toggle(enabled);
+        }
+
+        #[unsafe(method(menoEnableICloudCompatBanner:))]
+        fn act_enable_icloud_compat_banner(&self, _sender: Option<&AnyObject>) {
+            self.ivars()
+                .icloud_compat_switch
+                .setState(NSControlStateValueOn);
+            self.apply_icloud_compat_toggle(true);
         }
 
         #[unsafe(method(menoSearchChanged:))]
@@ -574,6 +596,46 @@ impl MenoSettingsController {
         );
         warning_banner.addSubview(&enable_ext_btn);
 
+        let icloud_banner = MenoCardView::new(
+            CGRect::new(CGPoint::new(PAD, HEADER_H + 2.0), CGSize::new(CARD_W, 44.0)),
+            CardStyle::InfoBanner,
+            false,
+            mtm,
+        );
+        icloud_banner.setHidden(true);
+        pane_general.addSubview(&icloud_banner);
+
+        let icloud_iv = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            CGRect::new(CGPoint::new(12.0, 13.0), CGSize::new(18.0, 18.0)),
+        );
+        icloud_iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        if let Some(img) = sf_symbol("icloud.fill", 14.5, true) {
+            icloud_iv.setImage(Some(&img));
+            icloud_iv.setContentTintColor(Some(&NSColor::systemBlueColor()));
+        }
+        icloud_banner.addSubview(&icloud_iv);
+
+        let icloud_banner_lbl = make_label(
+            "检测到 iCloud 桌面同步，可开启兼容模式（⌥+右键）",
+            12.0,
+            true,
+            false,
+            mtm,
+        );
+        icloud_banner_lbl.setFrame(CGRect::new(
+            CGPoint::new(36.0, 14.0),
+            CGSize::new(CARD_W - 134.0, 16.0),
+        ));
+        icloud_banner.addSubview(&icloud_banner_lbl);
+
+        let enable_icloud_btn = make_push_button(
+            "一键开启",
+            CGRect::new(CGPoint::new(CARD_W - 92.0, 8.0), CGSize::new(80.0, 28.0)),
+            mtm,
+        );
+        icloud_banner.addSubview(&enable_icloud_btn);
+
         let general_body = MenoFlippedView::new(
             CGRect::new(
                 CGPoint::new(0.0, HEADER_H + 4.0),
@@ -618,7 +680,7 @@ impl MenoSettingsController {
         general_body.addSubview(&sec2_lbl);
 
         let prefs_card = MenoCardView::new(
-            CGRect::new(CGPoint::new(PAD, 213.0), CGSize::new(CARD_W, 112.0)),
+            CGRect::new(CGPoint::new(PAD, 213.0), CGSize::new(CARD_W, 168.0)),
             CardStyle::GroupedCard,
             false,
             mtm,
@@ -683,9 +745,51 @@ impl MenoSettingsController {
         });
         prefs_card.addSubview(&scope_popup);
 
+        prefs_card.addSubview(&make_inset_separator(112.0, CARD_W, mtm));
+
+        let icloud_title = make_label("iCloud 桌面兼容模式", 13.0, true, false, mtm);
+        icloud_title.setFrame(CGRect::new(
+            CGPoint::new(14.0, 122.0),
+            CGSize::new(220.0, 18.0),
+        ));
+        prefs_card.addSubview(&icloud_title);
+
+        let icloud_sub_lbl = make_label(
+            "在 iCloud 桌面/云盘按 ⌥ Option + 右键原地新建（默认关闭）",
+            11.0,
+            false,
+            true,
+            mtm,
+        );
+        icloud_sub_lbl.setFrame(CGRect::new(
+            CGPoint::new(14.0, 142.0),
+            CGSize::new(CARD_W - 84.0, 15.0),
+        ));
+        prefs_card.addSubview(&icloud_sub_lbl);
+
+        let icloud_compat_switch = NSSwitch::initWithFrame(
+            NSSwitch::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(38.0, 22.0)),
+        );
+        icloud_compat_switch.sizeToFit();
+        let ic_sw_sz = icloud_compat_switch.frame().size;
+        icloud_compat_switch.setFrame(CGRect::new(
+            CGPoint::new(
+                CARD_W - ic_sw_sz.width - 14.0,
+                112.0 + (56.0 - ic_sw_sz.height) * 0.5,
+            ),
+            ic_sw_sz,
+        ));
+        icloud_compat_switch.setState(if config.icloud_compat_enabled {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        prefs_card.addSubview(&icloud_compat_switch);
+
         // Minimal calm footer
         let footer_dot = MenoCardView::new(
-            CGRect::new(CGPoint::new(PAD + 4.0, 344.0), CGSize::new(7.0, 7.0)),
+            CGRect::new(CGPoint::new(PAD + 4.0, 396.0), CGSize::new(7.0, 7.0)),
             CardStyle::StatusDot(DotTone::Green),
             false,
             mtm,
@@ -700,7 +804,7 @@ impl MenoSettingsController {
             mtm,
         );
         footer_status_lbl.setFrame(CGRect::new(
-            CGPoint::new(PAD + 16.0, 340.0),
+            CGPoint::new(PAD + 16.0, 392.0),
             CGSize::new(340.0, 15.0),
         ));
         general_body.addSubview(&footer_status_lbl);
@@ -708,7 +812,7 @@ impl MenoSettingsController {
         let footer_sys_btn = make_push_button(
             "系统设置…",
             CGRect::new(
-                CGPoint::new(DETAIL_W - PAD - 78.0, 337.0),
+                CGPoint::new(DETAIL_W - PAD - 78.0, 389.0),
                 CGSize::new(78.0, 22.0),
             ),
             mtm,
@@ -1011,12 +1115,15 @@ impl MenoSettingsController {
             pane_updates,
             warning_banner,
             warning_title_lbl,
+            icloud_banner,
             general_body,
             preview_submenu,
             preview_flat,
             naming_popup,
             naming_example_lbl,
             scope_popup,
+            icloud_sub_lbl,
+            icloud_compat_switch,
             footer_dot,
             footer_status_lbl,
             search_field,
@@ -1038,8 +1145,14 @@ impl MenoSettingsController {
             sidebar_status_hit.setAction(Some(objc2::sel!(menoEnableOrRefreshExtension:)));
             enable_ext_btn.setTarget(Some(target));
             enable_ext_btn.setAction(Some(objc2::sel!(menoEnableOrRefreshExtension:)));
+            enable_icloud_btn.setTarget(Some(target));
+            enable_icloud_btn.setAction(Some(objc2::sel!(menoEnableICloudCompatBanner:)));
             footer_sys_btn.setTarget(Some(target));
             footer_sys_btn.setAction(Some(objc2::sel!(menoOpenSystemSettings:)));
+            ctrl.ivars().icloud_compat_switch.setTarget(Some(target));
+            ctrl.ivars()
+                .icloud_compat_switch
+                .setAction(Some(objc2::sel!(menoToggleICloudCompat:)));
 
             ctrl.ivars().preview_submenu.hit.setTarget(Some(target));
             ctrl.ivars()
@@ -1240,14 +1353,72 @@ impl MenoSettingsController {
             .setStringValue(&NSString::from_str(preview));
     }
 
+    fn apply_icloud_compat_toggle(&self, enabled: bool) {
+        self.ivars().config.borrow_mut().icloud_compat_enabled = enabled;
+        self.persist_and_notify();
+
+        let started = set_compat_mode(enabled);
+        if enabled && !started && !is_accessibility_trusted() {
+            let _ = request_accessibility_prompt();
+            if let Some(mtm) = MainThreadMarker::new() {
+                let alert = NSAlert::new(mtm);
+                alert.setAlertStyle(NSAlertStyle::Informational);
+                alert.setMessageText(&NSString::from_str("需要授予「辅助功能」权限"));
+                alert.setInformativeText(&NSString::from_str(
+                    "macOS 14+ 限制访达扩展在 iCloud 同步的桌面/文稿中显示常规右键。\n\n在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Meno 后，在桌面或任意访达窗口按 ⌥ Option + 右键 即可直接新建文件。",
+                ));
+                alert.addButtonWithTitle(&NSString::from_str("打开辅助功能设置"));
+                alert.addButtonWithTitle(&NSString::from_str("稍后"));
+                if alert.runModal() == NSAlertFirstButtonReturn {
+                    open_accessibility_settings();
+                }
+            }
+        }
+        self.refresh_extension_status();
+    }
+
     fn refresh_extension_status(&self) {
+        let compat_enabled = self.ivars().config.borrow().icloud_compat_enabled;
+        if compat_enabled {
+            let _ = start_event_tap_if_trusted();
+        }
+        let icloud_detected = is_icloud_desktop_synced();
+        let tap_active = compat_enabled && is_event_tap_running();
+
+        self.ivars()
+            .icloud_compat_switch
+            .setState(if compat_enabled {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        let icloud_sub_text = if tap_active {
+            "运行中 · 在桌面或任意访达目录按 ⌥ Option + 右键即可新建文件"
+        } else if compat_enabled {
+            "等待「辅助功能」权限 · 授权后按 ⌥ Option + 右键即可生效"
+        } else if icloud_detected {
+            "检测到已开启 iCloud 桌面同步 · 开启后按 ⌥ + 右键即可新建文件"
+        } else {
+            "在 iCloud 桌面/云盘按 ⌥ Option + 右键原地新建（默认关闭，零常驻）"
+        };
+        self.ivars()
+            .icloud_sub_lbl
+            .setStringValue(&NSString::from_str(icloud_sub_text));
+
         let status = check_extension_status();
         match status {
             ExtensionStatus::Enabled => {
                 self.ivars().warning_banner.setHidden(true);
+                let show_icloud_banner = icloud_detected && !compat_enabled;
+                self.ivars().icloud_banner.setHidden(!show_icloud_banner);
+                let body_y = if show_icloud_banner {
+                    HEADER_H + 54.0
+                } else {
+                    HEADER_H + 4.0
+                };
                 self.ivars().general_body.setFrame(CGRect::new(
-                    CGPoint::new(0.0, HEADER_H + 4.0),
-                    CGSize::new(DETAIL_W, WIN_H - HEADER_H - 16.0),
+                    CGPoint::new(0.0, body_y),
+                    CGSize::new(DETAIL_W, WIN_H - body_y - 8.0),
                 ));
                 self.ivars()
                     .footer_dot
@@ -1258,18 +1429,26 @@ impl MenoSettingsController {
                 self.ivars()
                     .sidebar_status_lbl
                     .setStringValue(&NSString::from_str("访达扩展运行中"));
-                self.ivars().footer_status_lbl.setStringValue(&NSString::from_str(
-                    "访达扩展运行中 · 关闭窗口即自动退出主程序",
-                ));
+                let footer_text = if tap_active {
+                    "访达扩展运行中 · iCloud 兼容模式已就绪（⌥+右键）"
+                } else if compat_enabled {
+                    "访达扩展运行中 · 请在隐私与安全性中授予辅助功能权限"
+                } else {
+                    "访达扩展运行中 · 关闭窗口即自动退出主程序"
+                };
+                self.ivars()
+                    .footer_status_lbl
+                    .setStringValue(&NSString::from_str(footer_text));
             }
             ExtensionStatus::Disabled => {
+                self.ivars().icloud_banner.setHidden(true);
                 self.ivars()
                     .warning_title_lbl
                     .setStringValue(&NSString::from_str("访达扩展尚未启用，右键菜单暂不可用"));
                 self.ivars().warning_banner.setHidden(false);
                 self.ivars().general_body.setFrame(CGRect::new(
-                    CGPoint::new(0.0, HEADER_H + 56.0),
-                    CGSize::new(DETAIL_W, WIN_H - HEADER_H - 56.0),
+                    CGPoint::new(0.0, HEADER_H + 54.0),
+                    CGSize::new(DETAIL_W, WIN_H - HEADER_H - 62.0),
                 ));
                 self.ivars()
                     .footer_dot
@@ -1285,13 +1464,14 @@ impl MenoSettingsController {
                 ));
             }
             ExtensionStatus::NotRegistered => {
+                self.ivars().icloud_banner.setHidden(true);
                 self.ivars()
                     .warning_title_lbl
                     .setStringValue(&NSString::from_str("未检测到访达扩展注册，请先安装并启用"));
                 self.ivars().warning_banner.setHidden(false);
                 self.ivars().general_body.setFrame(CGRect::new(
-                    CGPoint::new(0.0, HEADER_H + 56.0),
-                    CGSize::new(DETAIL_W, WIN_H - HEADER_H - 56.0),
+                    CGPoint::new(0.0, HEADER_H + 54.0),
+                    CGSize::new(DETAIL_W, WIN_H - HEADER_H - 62.0),
                 ));
                 self.ivars()
                     .footer_dot

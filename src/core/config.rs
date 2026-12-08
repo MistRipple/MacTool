@@ -186,6 +186,7 @@ pub struct MenoConfig {
     pub naming_style: NamingStyle,
     pub submenu_title: String,
     pub watch_scope: WatchScope,
+    pub icloud_compat_enabled: bool,
     pub custom_watched_paths: Vec<String>,
     pub file_types: Vec<FileTypeEntry>,
 }
@@ -198,6 +199,7 @@ impl Default for MenoConfig {
             naming_style: NamingStyle::MacOS,
             submenu_title: "新建文件".to_string(),
             watch_scope: WatchScope::AllLocal,
+            icloud_compat_enabled: false,
             custom_watched_paths: Vec::new(),
             file_types: Vec::new(),
         }
@@ -278,6 +280,7 @@ impl MenoConfig {
             "naming_style": self.naming_style.as_str(),
             "submenu_title": self.submenu_title,
             "watch_scope": self.watch_scope.as_str(),
+            "icloud_compat_enabled": self.icloud_compat_enabled,
             "custom_watched_paths": self.custom_watched_paths,
             "file_types": items,
         })
@@ -325,6 +328,11 @@ impl MenoConfig {
             .and_then(Value::as_str)
             .map(WatchScope::from_str_lossy)
             .unwrap_or(WatchScope::AllLocal);
+
+        let icloud_compat_enabled = obj
+            .get("icloud_compat_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let custom_watched_paths = obj
             .get("custom_watched_paths")
@@ -408,10 +416,41 @@ impl MenoConfig {
             naming_style,
             submenu_title,
             watch_scope,
+            icloud_compat_enabled,
             custom_watched_paths,
             file_types,
         })
     }
+}
+
+/// Detects whether macOS iCloud Drive "Desktop & Documents Folders" synchronization is enabled.
+/// On macOS 14+, Apple suppresses `FIFinderSync` context menus on iCloud-synced Desktop/Documents.
+pub fn is_icloud_desktop_synced() -> bool {
+    if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "com.apple.finder", "FXICloudDriveDesktop"])
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if raw == "1" || raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("yes") {
+            return true;
+        }
+        if raw == "0" || raw.eq_ignore_ascii_case("false") || raw.eq_ignore_ascii_case("no") {
+            return false;
+        }
+    }
+
+    if let Some(home) = real_home_dir() {
+        let cloud_desktop = home
+            .join("Library")
+            .join("Mobile Documents")
+            .join("com~apple~CloudDocs")
+            .join("Desktop");
+        if cloud_desktop.is_dir() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Resolve the real user home directory even when running inside a macOS App Sandbox container
