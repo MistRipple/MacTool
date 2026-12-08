@@ -1297,6 +1297,8 @@ if mv "$target_app" "$backup"; then
     if mv "$staged_app" "$target_app"; then
         rm -rf "$backup" "$temp_dir"
         if [ -d "$target_app/Contents/PlugIns/MenoFinderSync.appex" ]; then
+            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target_app" 2>/dev/null || true
+            sleep 0.3
             /usr/bin/pluginkit -r "$target_app/Contents/PlugIns/MenoFinderSync.appex" 2>/dev/null || true
             /usr/bin/pluginkit -a "$target_app/Contents/PlugIns/MenoFinderSync.appex" 2>/dev/null || true
             /usr/bin/pkill -x MenoFinderSync 2>/dev/null || true

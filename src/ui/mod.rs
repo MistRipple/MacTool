@@ -102,11 +102,18 @@ fn running_finder_sync_count() -> usize {
 pub fn deduplicate_extension_registrations() {
     let regs = list_extension_registrations();
     let live_procs = running_finder_sync_count();
+    let was_enabled = regs.iter().any(|r| r.enabled);
     if regs.len() <= 1 && live_procs <= 1 {
+        // If macOS suspended/terminated the enabled extension (e.g. after sleep or reboot),
+        // gently re-assert `use` so Finder reconnects immediately without spawning duplicates.
+        if regs.len() == 1 && was_enabled && live_procs == 0 {
+            let _ = Command::new("/usr/bin/pluginkit")
+                .args(["-e", "use", "-i", EXTENSION_BUNDLE_ID])
+                .output();
+        }
         return;
     }
 
-    let was_enabled = regs.iter().any(|r| r.enabled);
     let preferred_path = current_bundled_appex_path()
         .map(|p| p.to_string_lossy().to_string())
         .or_else(|| {
