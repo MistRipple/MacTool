@@ -38,6 +38,7 @@ use meno::core::updater::{
     verify_archive_bytes, verify_manifest_with_pubkey,
 };
 
+use crate::ui::widgets::show_alert;
 use crate::ui::{copy_text_to_pasteboard, open_external_url};
 
 const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
@@ -146,9 +147,10 @@ pub fn start_update_check(interactive: bool) {
                 }
             });
             if !brought_progress {
-                show_info_alert(
+                show_alert(
                     "正在检查或下载更新",
                     "已有更新任务正在进行中，请稍候片刻。",
+                    NSAlertStyle::Informational,
                     mtm,
                 );
             }
@@ -228,9 +230,10 @@ pub fn start_update_check(interactive: bool) {
                                 });
                                 if !morphed {
                                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                                    show_info_alert(
+                                    show_alert(
                                         "当前已是最新版本",
                                         &format!("Meno v{current_version} 已经是最新版本。"),
+                                        NSAlertStyle::Informational,
                                         mtm,
                                     );
                                 }
@@ -314,9 +317,10 @@ fn prompt_for_update(
             if resp == NSAlertFirstButtonReturn {
                 let _ = copy_text_to_pasteboard(HOMEBREW_UPGRADE_CMD);
                 UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                show_info_alert(
+                show_alert(
                     "已复制升级命令",
                     &format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
+                    NSAlertStyle::Informational,
                     mtm,
                 );
             } else if resp == NSAlertSecondButtonReturn {
@@ -345,9 +349,10 @@ fn prompt_for_update(
                 open_external_url(RELEASES_PAGE_URL);
             } else if resp == NSAlertSecondButtonReturn {
                 let _ = copy_text_to_pasteboard(HOMEBREW_UPGRADE_CMD);
-                show_info_alert(
+                show_alert(
                     "已复制升级命令",
                     &format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
+                    NSAlertStyle::Informational,
                     mtm,
                 );
             }
@@ -1389,15 +1394,6 @@ fn fetch_manifest_bytes(
     let task = unsafe { session.dataTaskWithRequest_completionHandler(&request, &block) };
     task.resume();
     Some(task)
-}
-
-fn show_info_alert(title: &str, body: &str, mtm: MainThreadMarker) {
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(NSAlertStyle::Informational);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str("好"));
-    let _ = alert.runModal();
 }
 
 fn show_error_with_releases_button(title: &str, body: &str, mtm: MainThreadMarker) {

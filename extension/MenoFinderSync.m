@@ -603,19 +603,6 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
             typeId = (NSString *)menuItem.representedObject;
         }
 
-        // 3. Fallback to matching title in _lastMenuActions.
-        if (typeId.length == 0 && menuItem.title.length > 0) {
-            for (NSDictionary<NSString *, NSString *> *entry in _lastMenuActions) {
-                if ([entry[@"title"] isEqualToString:menuItem.title]) {
-                    typeId = entry[@"id"];
-                    if (dirPath.length == 0) {
-                        dirPath = entry[@"dir"];
-                    }
-                    break;
-                }
-            }
-        }
-
         if (typeId.length == 0) {
             os_log_error(_log,
                          "Could not resolve file type for menu click (tag=%ld, title=%{public}@, actions=%lu)",

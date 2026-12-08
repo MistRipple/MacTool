@@ -2,12 +2,14 @@ use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{
+    AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlSize, NSEvent,
     NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
     NSImageSymbolConfiguration, NSImageView, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView,
+    NSTrackingAreaOptions, NSView, NSWindow,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -274,6 +276,20 @@ impl MenoCardView {
 // Progressive-Disclosure Hover Row (`MenoHoverRowView`)
 // ---------------------------------------------------------------------------
 
+thread_local! {
+    static ACTIVE_HOVER_ROW: RefCell<Option<Retained<MenoHoverRowView>>> =
+        const { RefCell::new(None) };
+}
+
+/// Clears any currently highlighted hover row (used when rebuilding rows or switching tabs).
+pub fn clear_active_hover_row() {
+    ACTIVE_HOVER_ROW.with(|cell| {
+        if let Some(prev) = cell.borrow_mut().take() {
+            prev.set_hovered(false);
+        }
+    });
+}
+
 pub struct HoverRowIvars {
     hovered: Cell<bool>,
     hover_reveal_view: RefCell<Option<Retained<NSView>>>,
@@ -309,8 +325,21 @@ define_class!(
             self.apply_hover_style();
         }
 
+        #[unsafe(method(viewWillMoveToWindow:))]
+        fn view_will_move_to_window(&self, new_window: Option<&NSWindow>) {
+            if new_window.is_none() {
+                self.deactivate_if_active();
+            }
+            unsafe {
+                let _: () = msg_send![super(self), viewWillMoveToWindow: new_window];
+            }
+        }
+
         #[unsafe(method(updateTrackingAreas))]
         fn update_tracking_areas(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), updateTrackingAreas];
+            }
             if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
                 self.removeTrackingArea(&old);
             }
@@ -329,18 +358,28 @@ define_class!(
             };
             self.addTrackingArea(&area);
             *self.ivars().tracking_area.borrow_mut() = Some(area);
+
+            // Reconcile hover state whenever scroll/layout updates tracking areas so rows
+            // scrolled past the cursor never stay stuck highlighted.
+            if self.is_cursor_inside_visible_rect() {
+                self.activate_as_sole_hover_row();
+            } else if self.ivars().hovered.get() {
+                self.deactivate_if_active();
+            }
         }
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _event: &NSEvent) {
-            self.ivars().hovered.set(true);
-            self.apply_hover_style();
+            if self.is_cursor_inside_visible_rect() {
+                self.activate_as_sole_hover_row();
+            } else {
+                self.deactivate_if_active();
+            }
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
-            self.ivars().hovered.set(false);
-            self.apply_hover_style();
+            self.deactivate_if_active();
         }
     }
 );
@@ -361,6 +400,55 @@ impl MenoHoverRowView {
     pub fn set_hover_reveal_view(&self, child: Retained<NSView>) {
         child.setHidden(!self.ivars().hovered.get());
         *self.ivars().hover_reveal_view.borrow_mut() = Some(child);
+    }
+
+    fn is_cursor_inside_visible_rect(&self) -> bool {
+        let Some(win) = self.window() else {
+            return false;
+        };
+        if !win.isKeyWindow() {
+            return false;
+        }
+        let win_pt = win.mouseLocationOutsideOfEventStream();
+        let local_pt = self.convertPoint_fromView(win_pt, None);
+        let vis = self.visibleRect();
+        vis.size.width > 0.0
+            && vis.size.height > 0.0
+            && local_pt.x >= vis.origin.x
+            && local_pt.x <= vis.origin.x + vis.size.width
+            && local_pt.y >= vis.origin.y
+            && local_pt.y <= vis.origin.y + vis.size.height
+    }
+
+    fn set_hovered(&self, hovered: bool) {
+        if self.ivars().hovered.replace(hovered) != hovered {
+            self.apply_hover_style();
+        }
+    }
+
+    fn activate_as_sole_hover_row(&self) {
+        ACTIVE_HOVER_ROW.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(prev) = slot.as_ref()
+                && !std::ptr::eq(Retained::as_ptr(prev), self)
+            {
+                prev.set_hovered(false);
+            }
+            *slot = Some(self.retain());
+        });
+        self.set_hovered(true);
+    }
+
+    fn deactivate_if_active(&self) {
+        ACTIVE_HOVER_ROW.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(prev) = slot.as_ref()
+                && std::ptr::eq(Retained::as_ptr(prev), self)
+            {
+                slot.take();
+            }
+        });
+        self.set_hovered(false);
     }
 
     fn apply_hover_style(&self) {

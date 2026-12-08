@@ -35,9 +35,9 @@ use crate::ui::updater_ui::{
 };
 use crate::ui::widgets::{
     BadgeTone, CardStyle, DotTone, MenoCardView, MenoFlippedView, MenoHoverRowView,
-    make_file_type_title_label, make_inset_separator, make_label, make_push_button,
-    make_sidebar_icon_badge, make_symbol_icon_button, make_transparent_hit_button, sf_symbol,
-    show_alert,
+    clear_active_hover_row, make_file_type_title_label, make_inset_separator, make_label,
+    make_push_button, make_sidebar_icon_badge, make_symbol_icon_button,
+    make_transparent_hit_button, sf_symbol, show_alert,
 };
 use crate::ui::{
     ExtensionStatus, check_extension_status, copy_text_to_pasteboard,
@@ -1177,6 +1177,7 @@ impl MenoSettingsController {
     }
 
     pub fn switch_tab(&self, tab: ActiveTab) {
+        clear_active_hover_row();
         self.ivars().active_tab.set(tab);
         let idx = tab as usize;
         self.ivars().pane_general.setHidden(tab != ActiveTab::General);
@@ -1419,6 +1420,7 @@ impl MenoSettingsController {
         };
         self.update_counts_and_previews();
 
+        clear_active_hover_row();
         let prev_scroll = self.ivars().list_scroll.contentView().bounds().origin;
         let doc = &self.ivars().list_doc_view;
         let existing_subviews = doc.subviews();
