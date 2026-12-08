@@ -1574,26 +1574,106 @@ echo "检测完成：$MISTHUB_APP_ID ($APP_PATH)"
             }
         }
 
-        #[unsafe(method(hubCopySelfFixCmd:))]
-        fn act_copy_self_fix_cmd(&self, _sender: Option<&AnyObject>) {
+        #[unsafe(method(hubRepairPickedApp:))]
+        fn act_repair_picked_app(&self, _sender: Option<&AnyObject>) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
             let lang = self.ivars().lang.get();
-            let cmd = "xattr -dr com.apple.quarantine /Applications/MistHub.app";
-            let ok = copy_text_to_pasteboard(cmd);
-            self.show_toast(
-                if ok {
-                    lang.pick(
-                        "已复制隔离修复命令，可在「终端」中粘贴运行",
-                        "Copied quarantine fix command for Terminal",
-                    )
-                } else {
-                    lang.pick("写入剪贴板失败", "Failed to copy command")
-                },
-                if ok {
-                    ToastTone::Success
-                } else {
-                    ToastTone::Warning
-                },
-            );
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setCanChooseFiles(true);
+            panel.setCanChooseDirectories(false);
+            panel.setAllowsMultipleSelection(false);
+            panel.setTreatsFilePackagesAsDirectories(false);
+            panel.setPrompt(Some(&NSString::from_str(lang.pick("一键授权", "Authorize"))));
+            panel.setMessage(Some(&NSString::from_str(lang.pick(
+                "选择本机任意 .app 应用，自动解除 macOS 下载隔离标记",
+                "Choose any local .app bundle to clear macOS download quarantine",
+            ))));
+            let apps_dir = NSURL::fileURLWithPath(&NSString::from_str("/Applications"));
+            panel.setDirectoryURL(Some(&apps_dir));
+
+            let panel_for_cb = panel.clone();
+            let handler = RcBlock::new(move |resp: NSModalResponse| {
+                if resp != NSModalResponseOK {
+                    return;
+                }
+                let Some(path) = panel_for_cb
+                    .URL()
+                    .and_then(|u| u.path())
+                    .map(|p| PathBuf::from(p.to_string()))
+                else {
+                    return;
+                };
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        let lang = ctrl.ivars().lang.get();
+                        let is_app = path.is_dir()
+                            && path.extension().and_then(|e| e.to_str()) == Some("app");
+                        if !is_app {
+                            ctrl.show_toast(
+                                lang.pick(
+                                    "请选择有效的 macOS .app 应用包",
+                                    "Please select a valid macOS .app bundle",
+                                ),
+                                ToastTone::Warning,
+                            );
+                            return;
+                        }
+                        let app_name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        if !has_quarantine_flag(&path) {
+                            ctrl.show_toast(
+                                &match lang {
+                                    Lang::Zh => format!("✓ {app_name} 未带隔离标记，可直接正常打开"),
+                                    Lang::En => format!("✓ {app_name} has no quarantine flag"),
+                                },
+                                ToastTone::Success,
+                            );
+                            return;
+                        }
+                        match clear_quarantine_flag(&path) {
+                            Ok(()) => {
+                                ctrl.show_toast(
+                                    &match lang {
+                                        Lang::Zh => format!("已解除 {app_name} 的隔离标记，现在可以直接打开"),
+                                        Lang::En => format!("Cleared quarantine for {app_name}; ready to open"),
+                                    },
+                                    ToastTone::Success,
+                                );
+                                ctrl.rescan_local_state();
+                                ctrl.run_health_scan_async(false);
+                            }
+                            Err(err) => {
+                                if err.contains("取消") {
+                                    ctrl.show_toast(&err, ToastTone::Info);
+                                } else {
+                                    let cmd = quarantine_fix_command(&path);
+                                    let _ = copy_text_to_pasteboard(&cmd);
+                                    if let Some(mtm) = MainThreadMarker::new() {
+                                        show_alert(
+                                            lang.pick("解除隔离失败", "Could Not Clear Quarantine"),
+                                            &format!(
+                                                "{err}\n\n{}\n{cmd}",
+                                                lang.pick(
+                                                    "已将修复命令复制到剪贴板，可在终端运行：",
+                                                    "Fix command copied to clipboard:"
+                                                )
+                                            ),
+                                            NSAlertStyle::Warning,
+                                            lang.pick("好", "OK"),
+                                            mtm,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+            panel.beginSheetModalForWindow_completionHandler(&self.ivars().window, &handler);
         }
 
         #[unsafe(method(hubOpenPrivacySecurity:))]

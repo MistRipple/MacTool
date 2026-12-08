@@ -29,7 +29,14 @@ fi
 cp "$ICON_PATH" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 echo "==> Code signing $APP_DIR (inside-out)..."
-SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+    SIGN_IDENTITY="$CODESIGN_IDENTITY"
+else
+    DETECTED_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
+    SIGN_IDENTITY="${DETECTED_ID:--}"
+fi
+echo "    Identity: $SIGN_IDENTITY"
+
 SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
     SIGN_ARGS+=(--options runtime --timestamp)

@@ -75,6 +75,20 @@ else
 fi
 
 echo "==> Updating Casks/misthub.rb in pure index repo $TAP_REPO..."
+if spctl --assess --type exec "$DIST_DIR/MistHub.app" >/dev/null 2>&1; then
+    CASK_CAVEATS=""
+else
+    CASK_CAVEATS=$(cat <<'CAVEAT_EOF'
+
+  caveats <<~EOS
+    MistHub is currently ad-hoc signed (not Apple-notarized).
+    After installing or upgrading, clear macOS quarantine before first launch:
+      xattr -dr com.apple.quarantine /Applications/MistHub.app
+  EOS
+CAVEAT_EOF
+)
+fi
+
 CASK_CONTENT=$(cat <<EOF
 cask "misthub" do
   version "${VERSION}"
@@ -94,13 +108,7 @@ cask "misthub" do
     "~/Library/Application Support/MistHub",
     "~/Library/Preferences/dev.misthub.app.plist",
     "~/Library/Caches/dev.misthub.app",
-  ]
-
-  caveats <<~EOS
-    MistHub is currently ad-hoc signed (not Apple-notarized).
-    After installing or upgrading, clear macOS quarantine before first launch:
-      xattr -dr com.apple.quarantine /Applications/MistHub.app
-  EOS
+  ]${CASK_CAVEATS}
 end
 EOF
 )

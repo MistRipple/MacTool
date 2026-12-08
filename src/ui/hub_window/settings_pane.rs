@@ -177,7 +177,7 @@ impl HubWindowController {
         let quarantined_cnt = issues.iter().filter(|(_, r)| r.has_quarantine).count();
 
         let issues_h = (issues.len() as f64) * 52.0;
-        let footer_h = 114.0;
+        let footer_h = 76.0;
         let card2_h = 66.0 + issues_h + footer_h;
         let card2 = HubCardView::new(
             CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, card2_h)),
@@ -351,7 +351,7 @@ impl HubWindowController {
             cy += 52.0;
         }
 
-        // Gatekeeper / "Apple 无法验证恶意软件" transparent recovery strip
+        // Gatekeeper / arbitrary local .app one-click authorization footer
         let sep_foot = HubCardView::new(
             CGRect::new(CGPoint::new(20.0, cy), CGSize::new(card_w - 40.0, 0.5)),
             SurfaceStyle::Hairline,
@@ -362,8 +362,8 @@ impl HubWindowController {
 
         let help_lbl = make_label(
             lang.pick(
-                "遇到 macOS 提示「Apple 无法验证恶意软件」无法打开时，可在终端运行修复命令或在系统设置放行：",
-                "If macOS blocks an unsigned/ad-hoc app, run the command below in Terminal or click 'Open Anyway':",
+                "若电脑里有从浏览器下载后提示无法打开的其他应用，可直接点选 .app 一键授权放行：",
+                "Blocked from opening another downloaded macOS app? Pick any .app below to authorize it in one click:",
             ),
             11.5,
             false,
@@ -376,36 +376,25 @@ impl HubWindowController {
         ));
         card2.addSubview(&help_lbl);
 
-        let code_box = HubCardView::new(
-            CGRect::new(CGPoint::new(20.0, cy + 34.0), CGSize::new(card_w - 40.0, 32.0)),
-            SurfaceStyle::CodeWell,
-            false,
-            mtm,
-        );
-        let cmd_lbl = make_mono_wrapped_label(
-            "xattr -dr com.apple.quarantine /Applications/MistHub.app",
-            11.5,
-            CGRect::new(CGPoint::new(12.0, 8.0), CGSize::new(card_w - 64.0, 18.0)),
-            mtm,
-        );
-        code_box.addSubview(&cmd_lbl);
-        card2.addSubview(&code_box);
-
-        let cp_self_btn = HubCapsuleButton::new(
-            lang.pick("复制 MistHub 修复命令", "Copy Fix Command"),
-            CGRect::new(CGPoint::new(20.0, cy + 75.0), CGSize::new(164.0, 26.0)),
+        let pick_btn_w = if lang == Lang::Zh { 178.0 } else { 156.0 };
+        let pick_app_btn = HubCapsuleButton::new(
+            lang.pick("选择本机 .app 一键授权…", "Authorize Any .app…"),
+            CGRect::new(CGPoint::new(20.0, cy + 36.0), CGSize::new(pick_btn_w, 26.0)),
             CapsuleTone::SoftAccent,
             11.5,
             0,
             target,
-            objc2::sel!(hubCopySelfFixCmd:),
+            objc2::sel!(hubRepairPickedApp:),
             mtm,
         );
-        card2.addSubview(&cp_self_btn);
+        card2.addSubview(&pick_app_btn);
 
         let priv_btn = HubCapsuleButton::new(
             lang.pick("打开系统「隐私与安全性」↗", "Open Privacy & Security ↗"),
-            CGRect::new(CGPoint::new(194.0, cy + 75.0), CGSize::new(186.0, 26.0)),
+            CGRect::new(
+                CGPoint::new(20.0 + pick_btn_w + 10.0, cy + 36.0),
+                CGSize::new(186.0, 26.0),
+            ),
             CapsuleTone::SoftNeutral,
             11.5,
             0,
