@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use objc2_foundation::{
     NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, NSUserDefaults, NSURL,
 };
 
+use crate::core::gallery::GalleryBatch;
 use crate::decode::cache::ImageLoader;
 use crate::ui::canvas_view::VeloCanvasView;
 use crate::ui::nsurl_to_path;
@@ -25,6 +27,7 @@ use crate::ui::updater_ui;
 
 const PREF_OPEN_IN_NEW_WINDOW: &str = "openInNewWindow";
 
+#[derive(Clone)]
 struct WindowEntry {
     window: Retained<NSWindow>,
     canvas: Retained<VeloCanvasView>,
@@ -234,97 +237,73 @@ impl VeloAppDelegate {
     }
 
     fn open_paths(&self, paths: &[PathBuf], mtm: MainThreadMarker) {
-        let mut unique_paths: Vec<PathBuf> = Vec::new();
-        for p in paths {
-            let canon = canonicalize_loose(p);
-            if !unique_paths.iter().any(|u| canonicalize_loose(u) == canon) {
-                unique_paths.push(p.clone());
-            }
-        }
-
-        let open_new_pref = self.ivars().open_in_new_window.get();
-        let multi_select = unique_paths.len() > 1;
+        let mut seen = HashSet::new();
+        let unique_paths: Vec<_> = paths
+            .iter()
+            .map(|p| canonicalize_loose(p))
+            .filter(|p| seen.insert(p.clone()))
+            .collect();
         let total = unique_paths.len();
+        let reuse_active = total == 1 && !self.ivars().open_in_new_window.get();
 
-        for (idx, path) in unique_paths.into_iter().enumerate() {
-            // Only the final (frontmost) window in a multi-file batch prefetches neighbors;
-            // background windows decode only their own displayed image to avoid prefetch storms.
-            let should_prefetch = idx + 1 == total;
-            self.open_single_path(&path, open_new_pref || multi_select, should_prefetch, mtm);
-        }
-    }
-
-    fn open_single_path(
-        &self,
-        path: &Path,
-        prefer_new_window: bool,
-        should_prefetch: bool,
-        mtm: MainThreadMarker,
-    ) {
-        let target_canon = canonicalize_loose(path);
-
-        // 1. If an open window is ALREADY displaying this exact file, focus it instead of duplicating.
-        let existing_same = {
-            let windows = self.ivars().windows.borrow();
-            windows.iter().find_map(|entry| {
-                let cur = entry.canvas.current_file_path()?;
-                if canonicalize_loose(&cur) == target_canon {
-                    Some(entry.window.retain())
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some(win) = existing_same {
-            win.makeKeyAndOrderFront(None);
-            return;
-        }
-
-        // 2. If there is an empty welcome window open, reuse it cleanly.
-        let empty_slot = {
-            let windows = self.ivars().windows.borrow();
-            windows.iter().find_map(|entry| {
-                if entry.canvas.is_empty() {
-                    Some((entry.window.retain(), entry.canvas.retain()))
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some((win, canvas)) = empty_slot {
-            canvas.open_path_with_prefetch(path, should_prefetch);
-            win.makeKeyAndOrderFront(None);
-            return;
-        }
-
-        // 3. Respect user preference: open a new cascaded window (default) or reuse the active window.
-        if !prefer_new_window {
-            let reuse_slot = {
-                let windows = self.ivars().windows.borrow();
-                windows
-                    .iter()
-                    .find(|e| e.window.isKeyWindow())
-                    .or_else(|| windows.last())
-                    .map(|e| (e.window.retain(), e.canvas.retain()))
-            };
-            if let Some((win, canvas)) = reuse_slot {
-                canvas.open_path_with_prefetch(path, should_prefetch);
-                win.makeKeyAndOrderFront(None);
-                return;
+        let mut open_files = HashMap::new();
+        let mut empty_windows = VecDeque::new();
+        for entry in self.ivars().windows.borrow().iter() {
+            if let Some(path) = entry.canvas.current_file_path() {
+                open_files.entry(canonicalize_loose(&path))
+                    .or_insert_with(|| entry.window.retain());
+            } else if entry.canvas.is_empty() {
+                empty_windows.push_back(entry.clone());
             }
         }
 
-        // Create a fresh window sharing the process-wide ImageLoader pool
-        let (win, canvas) = self.create_window_entry(mtm);
-        canvas.open_path_with_prefetch(path, should_prefetch);
-        win.makeKeyAndOrderFront(None);
+        let mut galleries = GalleryBatch::default();
+        let last_new_idx = unique_paths
+            .iter()
+            .rposition(|p| !open_files.contains_key(p));
+        for (idx, path) in unique_paths.into_iter().enumerate() {
+            if let Some(win) = open_files.get(&path) {
+                win.makeKeyAndOrderFront(None);
+                continue;
+            }
+            let entry = empty_windows.pop_front()
+                .or_else(|| {
+                    if !reuse_active {
+                        return None;
+                    }
+                    let windows = self.ivars().windows.borrow();
+                    windows.iter()
+                        .find(|e| e.window.isKeyWindow())
+                        .or_else(|| windows.last())
+                        .cloned()
+                })
+                .unwrap_or_else(|| self.create_window_entry(mtm));
+
+            // Only the last newly-opened window in a multi-file request prefetches neighbors.
+            let should_prefetch = Some(idx) == last_new_idx;
+            let last = idx + 1 == total;
+            entry
+                .canvas
+                .open_gallery_with_prefetch(galleries.open_resolved(&path), should_prefetch);
+            entry.window.makeKeyAndOrderFront(None);
+            if !last {
+                // A directory opens its first file, which may also occur later in this request.
+                if let Some(current) = entry.canvas.current_file_path() {
+                    if current != path {
+                        open_files.entry(canonicalize_loose(&current)).or_insert(entry.window);
+                    }
+                } else if entry.canvas.is_empty() {
+                    empty_windows.push_front(entry);
+                }
+            }
+        }
     }
 
     fn create_window(&self, mtm: MainThreadMarker) -> Retained<NSWindow> {
-        self.create_window_entry(mtm).0
+        self.create_window_entry(mtm).window
     }
 
-    fn create_window_entry(&self, mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<VeloCanvasView>) {
+    fn create_window_entry(&self, mtm: MainThreadMarker) -> WindowEntry {
         let open_count = self.ivars().windows.borrow().len();
         let cascade_index = if open_count == 0 {
             self.ivars().cascade_counter.set(0);
@@ -396,12 +375,9 @@ impl VeloAppDelegate {
         window.setContentView(Some(&canvas));
         window.makeFirstResponder(Some(&canvas));
 
-        let ret = (window.retain(), canvas.retain());
-        self.ivars()
-            .windows
-            .borrow_mut()
-            .push(WindowEntry { window, canvas });
-        ret
+        let entry = WindowEntry { window, canvas };
+        self.ivars().windows.borrow_mut().push(entry.clone());
+        entry
     }
 
     fn setup_main_menu(&self, mtm: MainThreadMarker) {

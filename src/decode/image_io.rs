@@ -18,7 +18,7 @@ use objc2_image_io::{
 use crate::core::viewport::ExifOrientation;
 
 const MAX_ANIMATION_FRAMES: usize = 300;
-const MAX_ANIMATION_BYTES: usize = 128 * 1024 * 1024; // Cap per animated image at ~128 MB decoded RGBA
+const MAX_ANIMATION_BYTES: usize = 128 * 1024 * 1024; // Budget for decoded animation frames.
 
 #[derive(Debug)]
 pub struct DecodedFrame {
@@ -100,9 +100,7 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
                     .as_deref()
                     .and_then(extract_frame_delay)
                     .unwrap_or(0.1);
-                let w = CGImage::width(Some(&cg_img));
-                let h = CGImage::height(Some(&cg_img));
-                let frame_bytes = w.saturating_mul(h).saturating_mul(4);
+                let frame_bytes = decoded_frame_bytes(&cg_img);
                 if !frames.is_empty()
                     && estimated_bytes.saturating_add(frame_bytes) > MAX_ANIMATION_BYTES
                 {
@@ -118,9 +116,7 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
     } else if let Some(cg_img) =
         unsafe { source.image_at_index(primary_idx, Some(options.as_opaque())) }
     {
-        let w = CGImage::width(Some(&cg_img));
-        let h = CGImage::height(Some(&cg_img));
-        estimated_bytes = w * h * 4;
+        estimated_bytes = decoded_frame_bytes(&cg_img);
         frames.push(DecodedFrame {
             image: cg_img,
             delay_secs: 0.0,
@@ -143,6 +139,10 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
         file_size,
         estimated_bytes,
     })
+}
+
+fn decoded_frame_bytes(image: &CGImage) -> usize {
+    CGImage::bytes_per_row(Some(image)).saturating_mul(CGImage::height(Some(image)))
 }
 
 fn build_decode_options() -> CFRetained<CFDictionary<CFString, CFBoolean>> {
@@ -281,6 +281,9 @@ mod tests {
         assert_eq!(decoded.raw_width, 1);
         assert_eq!(decoded.raw_height, 1);
         assert_eq!(decoded.frames.len(), 1);
+        let row_bytes = CGImage::bytes_per_row(Some(decoded.first_image()));
+        assert!(row_bytes > 0);
+        assert_eq!(decoded.estimated_bytes, row_bytes * decoded.raw_height);
         assert!(!decoded.is_animated());
         assert_eq!(decoded.exif, ExifOrientation::Up);
 

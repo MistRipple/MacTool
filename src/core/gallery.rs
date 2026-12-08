@@ -1,9 +1,9 @@
 use std::cmp::Ordering;
-use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::core::formats::{is_supported_image_path, is_supported_media_path};
 
@@ -11,68 +11,76 @@ use crate::core::formats::{is_supported_image_path, is_supported_media_path};
 #[derive(Debug, Clone)]
 pub struct Gallery {
     dir: PathBuf,
-    items: Vec<PathBuf>,
+    items: Arc<Vec<PathBuf>>,
+    // A directly opened file excluded by the scan is visible only in its own window.
+    // Store its insertion position so even these windows can share the directory list.
+    explicit_item: Option<(usize, PathBuf)>,
     current: usize,
 }
 
-impl Gallery {
-    /// Opens either an image file (scanning its parent directory and focusing on that file)
-    /// or a directory (scanning all images inside and starting at the first one).
-    pub fn open_path(path: &Path) -> io::Result<Option<Self>> {
-        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if resolved.is_dir() {
-            let items = scan_directory(&resolved, None)?;
+/// Directory snapshots live for one open request. Later requests see fresh disk contents.
+#[derive(Default)]
+pub(crate) struct GalleryBatch {
+    directories: HashMap<PathBuf, io::Result<Arc<Vec<PathBuf>>>>,
+}
+
+impl GalleryBatch {
+    /// The caller resolves symlinks once when deduplicating the requested paths.
+    pub(crate) fn open_resolved(&mut self, path: &Path) -> io::Result<Option<Gallery>> {
+        let metadata = fs::metadata(path);
+        let directory = metadata.as_ref().is_ok_and(fs::Metadata::is_dir);
+        let dir = if directory {
+            path
+        } else if let Some(parent) = path.parent() {
+            parent
+        } else {
+            return Ok(None);
+        };
+        let snapshot = self.directories
+            .entry(dir.to_owned())
+            .or_insert_with(|| scan_directory(dir).map(Arc::new));
+        let items = snapshot.as_ref().map_err(|err| match err.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(err.kind(), err.to_string()),
+        })?;
+        let (current, explicit_item) = if directory {
             if items.is_empty() {
                 return Ok(None);
             }
-            return Ok(Some(Self {
-                dir: resolved,
-                items,
-                current: 0,
-            }));
-        }
-
-        let Some(parent) = resolved.parent().map(Path::to_path_buf) else {
-            return Ok(None);
-        };
-
-        let target_name = resolved.file_name().map(OsStr::to_os_string);
-        let mut items = scan_directory(&parent, target_name.as_deref())?;
-
-        // Even if the opened file has an uncommon extension or was hidden, ensure it's present.
-        let pos = items.iter().position(|p| p == &resolved).or_else(|| {
-            target_name.as_ref().and_then(|name| {
-                items
-                    .iter()
-                    .position(|p| p.file_name() == Some(name.as_os_str()))
-            })
-        });
-
-        let current = match pos {
-            Some(idx) => idx,
-            None => {
-                if resolved.is_file() {
-                    items.push(resolved.clone());
-                    sort_paths_naturally(&mut items);
-                    items
-                        .iter()
-                        .position(|p| p == &resolved)
-                        .unwrap_or(0)
-                } else {
-                    return Ok(None);
-                }
+            (0, None)
+        } else if metadata.is_ok_and(|meta| meta.is_file()) {
+            match items.binary_search_by(|item| compare_paths_naturally(item, path)) {
+                Ok(index) => (index, None),
+                Err(index) => (index, Some((index, path.to_owned()))),
             }
-        };
-
-        if items.is_empty() {
+        } else {
             return Ok(None);
-        }
-
-        Ok(Some(Self {
-            dir: parent,
-            items,
+        };
+        Ok(Some(Gallery {
+            dir: dir.to_owned(),
+            items: Arc::clone(items),
+            explicit_item,
             current,
         }))
+    }
+}
+
+impl Gallery {
+    /// Opens a file or the first media item in a directory.
+    pub fn open_path(path: &Path) -> io::Result<Option<Self>> {
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        GalleryBatch::default().open_resolved(&resolved)
+    }
+
+    fn path_at(&self, mut index: usize) -> Option<&PathBuf> {
+        if let Some((insert_at, path)) = &self.explicit_item {
+            match index.cmp(insert_at) {
+                Ordering::Equal => return Some(path),
+                Ordering::Greater => index -= 1,
+                Ordering::Less => {}
+            }
+        }
+        self.items.get(index)
     }
 
     pub fn dir(&self) -> &Path {
@@ -80,11 +88,11 @@ impl Gallery {
     }
 
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.items.len() + usize::from(self.explicit_item.is_some())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.len() == 0
     }
 
     pub fn current_index(&self) -> usize {
@@ -92,71 +100,73 @@ impl Gallery {
     }
 
     pub fn current_path(&self) -> Option<&PathBuf> {
-        self.items.get(self.current)
+        self.path_at(self.current)
     }
 
     /// Moves to the next image with wrap-around. Returns `Some(path)` if changed.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<&PathBuf> {
-        if self.items.len() <= 1 {
+        if self.len() <= 1 {
             return None;
         }
-        self.current = (self.current + 1) % self.items.len();
-        self.items.get(self.current)
+        self.current = (self.current + 1) % self.len();
+        self.current_path()
     }
 
     /// Moves to the previous image with wrap-around. Returns `Some(path)` if changed.
     pub fn prev(&mut self) -> Option<&PathBuf> {
-        if self.items.len() <= 1 {
+        if self.len() <= 1 {
             return None;
         }
         self.current = if self.current == 0 {
-            self.items.len() - 1
+            self.len() - 1
         } else {
             self.current - 1
         };
-        self.items.get(self.current)
+        self.current_path()
     }
 
     /// Jumps to the first image in the directory.
     pub fn first(&mut self) -> Option<&PathBuf> {
-        if self.items.is_empty() || self.current == 0 {
+        if self.is_empty() || self.current == 0 {
             return None;
         }
         self.current = 0;
-        self.items.get(self.current)
+        self.current_path()
     }
 
     /// Jumps to the last image in the directory.
     pub fn last(&mut self) -> Option<&PathBuf> {
-        if self.items.is_empty() || self.current + 1 == self.items.len() {
+        if self.is_empty() || self.current + 1 == self.len() {
             return None;
         }
-        self.current = self.items.len() - 1;
-        self.items.get(self.current)
+        self.current = self.len() - 1;
+        self.current_path()
     }
 
     /// Removes the current image from the in-memory list (e.g. after trashing it)
     /// and seamlessly advances to the next remaining image (or previous if it was the last).
     pub fn remove_current(&mut self) -> Option<&PathBuf> {
-        if self.items.is_empty() {
+        if self.is_empty() {
             return None;
         }
-        self.items.remove(self.current);
-        if self.items.is_empty() {
-            self.current = 0;
-            return None;
+        if self.explicit_item.as_ref().is_some_and(|(idx, _)| *idx == self.current) {
+            self.explicit_item = None;
+        } else {
+            let items = Arc::make_mut(&mut self.items);
+            if let Some((idx, path)) = self.explicit_item.take() {
+                items.insert(idx, path);
+            }
+            items.remove(self.current);
         }
-        if self.current >= self.items.len() {
-            self.current = self.items.len() - 1;
-        }
-        self.items.get(self.current)
+        self.current = self.current.min(self.len().saturating_sub(1));
+        self.current_path()
     }
 
     /// Returns neighboring image paths to pre-decode in priority order: +1, -1, +2, -2, ...
     /// Videos are excluded because AVPlayer streams them natively on demand.
     pub fn prefetch_paths(&self, radius: usize) -> Vec<PathBuf> {
-        let len = self.items.len();
+        let len = self.len();
         if len <= 1 || radius == 0 {
             return Vec::new();
         }
@@ -166,42 +176,64 @@ impl Gallery {
 
         for step in 1..=radius {
             let next_idx = (self.current + step) % len;
-            if seen.insert(next_idx) && is_supported_image_path(&self.items[next_idx]) {
-                result.push(self.items[next_idx].clone());
-            }
             let prev_idx = (self.current + len - (step % len)) % len;
-            if seen.insert(prev_idx) && is_supported_image_path(&self.items[prev_idx]) {
-                result.push(self.items[prev_idx].clone());
+            for idx in [next_idx, prev_idx] {
+                if seen.insert(idx) && let Some(path) = self.path_at(idx)
+                    && is_supported_image_path(path)
+                {
+                    result.push(path.clone());
+                }
             }
         }
         result
     }
 
     /// Rescans the current directory to pick up externally added/removed files
-    /// while preserving focus on the current file if it still exists.
+    /// while preserving focus on the current file (including an explicitly opened
+    /// hidden or uncommon file if it still exists on disk).
     pub fn refresh(&mut self) -> io::Result<()> {
         let current_file = self.current_path().cloned();
-        let target_name = current_file
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(OsStr::to_os_string);
-        let items = scan_directory(&self.dir, target_name.as_deref())?;
-        if items.is_empty() {
-            self.items.clear();
-            self.current = 0;
-            return Ok(());
-        }
-        let next_idx = current_file
-            .as_ref()
-            .and_then(|cur| items.iter().position(|p| p == cur))
-            .unwrap_or_else(|| self.current.min(items.len() - 1));
-        self.items = items;
-        self.current = next_idx;
+        let prev_explicit = self.explicit_item.as_ref().map(|(_, p)| p.clone());
+        let items = scan_directory(&self.dir)?;
+
+        let explicit_item = prev_explicit.and_then(|path| {
+            if !fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            match items.binary_search_by(|item| compare_paths_naturally(item, &path)) {
+                Ok(_) => None,
+                Err(idx) => Some((idx, path)),
+            }
+        });
+
+        let new_len = items.len() + usize::from(explicit_item.is_some());
+        self.items = Arc::new(items);
+        self.explicit_item = explicit_item;
+        self.current = current_file
+            .as_deref()
+            .and_then(|cur| self.position_of(cur))
+            .unwrap_or_else(|| self.current.min(new_len.saturating_sub(1)));
         Ok(())
+    }
+
+    fn position_of(&self, target: &Path) -> Option<usize> {
+        if let Some((insert_at, explicit)) = &self.explicit_item {
+            if explicit == target {
+                return Some(*insert_at);
+            }
+            let idx = self
+                .items
+                .binary_search_by(|item| compare_paths_naturally(item, target))
+                .ok()?;
+            return Some(if idx >= *insert_at { idx + 1 } else { idx });
+        }
+        self.items
+            .binary_search_by(|item| compare_paths_naturally(item, target))
+            .ok()
     }
 }
 
-fn scan_directory(dir: &Path, allow_hidden_name: Option<&OsStr>) -> io::Result<Vec<PathBuf>> {
+fn scan_directory(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut items = Vec::new();
     for entry in fs::read_dir(dir)? {
         let Ok(entry) = entry else {
@@ -212,9 +244,9 @@ fn scan_directory(dir: &Path, allow_hidden_name: Option<&OsStr>) -> io::Result<V
             continue;
         };
         let name_str = file_name.to_string_lossy();
-        // Skip hidden files and macOS AppleDouble metadata files (._foo.jpg)
-        // unless the user explicitly opened that exact hidden file.
-        if name_str.starts_with('.') && Some(file_name) != allow_hidden_name {
+        // Skip hidden files and macOS AppleDouble metadata files (._foo.jpg).
+        // Directly opened hidden files are tracked per-window via `Gallery::explicit_item`.
+        if name_str.starts_with('.') {
             continue;
         }
         if !is_supported_media_path(&path) {
@@ -262,6 +294,89 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("velo_test_{name}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn batch_shares_a_snapshot_but_navigation_removal_and_refresh_are_local() {
+        let dir = fs::canonicalize(make_temp_dir("shared_batch")).unwrap();
+        let first = dir.join("img2.jpg");
+        let last = dir.join("img10.jpg");
+        fs::write(&first, b"stub").unwrap();
+        fs::write(&last, b"stub").unwrap();
+
+        let mut batch = GalleryBatch::default();
+        let mut folder = batch.open_resolved(&dir).unwrap().unwrap();
+        // Adding a file between opens makes an accidental second scan observable.
+        fs::write(dir.join("img1.jpg"), b"stub").unwrap();
+        let mut a = batch.open_resolved(&first).unwrap().unwrap();
+        let b = batch.open_resolved(&last).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&folder.items, &a.items));
+        assert!(Arc::ptr_eq(&a.items, &b.items));
+        assert_eq!((folder.len(), a.len(), b.len()), (2, 2, 2));
+        assert_eq!(a.next(), Some(&last));
+        assert_eq!(folder.current_path(), Some(&first));
+        assert_eq!(a.remove_current(), Some(&first));
+        assert_eq!(b.current_path(), Some(&last));
+        assert_eq!((folder.len(), a.len(), b.len()), (2, 1, 2));
+
+        folder.refresh().unwrap();
+        assert_eq!(folder.current_path(), Some(&first));
+        assert_eq!(folder.current_index(), 1);
+        assert_eq!((folder.len(), a.len(), b.len()), (3, 1, 2));
+        assert_eq!(Gallery::open_path(&dir).unwrap().unwrap().len(), 3);
+        fs::remove_file(&last).unwrap();
+        assert!(batch.open_resolved(&last).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicitly_opened_hidden_and_uncommon_files_only_appear_in_their_own_window() {
+        let dir = fs::canonicalize(make_temp_dir("batch_exceptions")).unwrap();
+        let hidden = dir.join(".hidden.jpg");
+        let other = dir.join(".other.jpg");
+        let uncommon = dir.join("img5.rare");
+        let first = dir.join("img2.jpg");
+        let last = dir.join("img10.jpg");
+        for path in [&hidden, &other, &uncommon, &first, &last] {
+            fs::write(path, b"stub").unwrap();
+        }
+
+        let mut batch = GalleryBatch::default();
+        let mut a = batch.open_resolved(&hidden).unwrap().unwrap();
+        let mut b = batch.open_resolved(&uncommon).unwrap().unwrap();
+        let regular = batch.open_resolved(&dir).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&a.items, &regular.items));
+        assert!(Arc::ptr_eq(&b.items, &regular.items));
+        assert_eq!((a.len(), b.len(), regular.len()), (3, 3, 2));
+        assert_eq!(a.current_path(), Some(&hidden));
+        assert_eq!(b.current_path(), Some(&uncommon));
+        assert_eq!(b.current_index(), 1);
+        assert_eq!(a.prefetch_paths(2), [&first, &last].map(PathBuf::clone));
+        assert_eq!(b.prefetch_paths(2), [&last, &first].map(PathBuf::clone));
+        assert_eq!(a.remove_current(), Some(&first));
+        assert_eq!(b.first(), Some(&first));
+        assert_eq!(b.remove_current(), Some(&uncommon));
+        assert_eq!(b.last(), Some(&last));
+        assert_eq!(b.prev(), Some(&uncommon));
+        assert_eq!(regular.current_path(), Some(&first));
+
+        // Refreshing preserves an explicitly opened uncommon file while picking up new files,
+        // and drops it cleanly once removed from disk.
+        let added = dir.join("img1.jpg");
+        fs::write(&added, b"stub").unwrap();
+        let mut c = Gallery::open_path(&uncommon).unwrap().unwrap();
+        assert_eq!(c.current_path(), Some(&uncommon));
+        let added2 = dir.join("img20.jpg");
+        fs::write(&added2, b"stub").unwrap();
+        c.refresh().unwrap();
+        assert_eq!(c.current_path(), Some(&uncommon));
+        assert_eq!(c.len(), 5);
+        fs::remove_file(&uncommon).unwrap();
+        c.refresh().unwrap();
+        assert_eq!(c.len(), 4);
+        assert_ne!(c.current_path(), Some(&uncommon));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

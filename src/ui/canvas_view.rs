@@ -41,10 +41,45 @@ use crate::ui::{
 
 const PREFETCH_RADIUS: usize = 2;
 
+enum PresentedMedia {
+    Empty,
+    Image(Arc<DecodedImage>),
+    Video(PathBuf),
+    DecodeError(PathBuf),
+}
+
+impl PresentedMedia {
+    fn image(&self) -> Option<&Arc<DecodedImage>> {
+        match self {
+            Self::Image(image) => Some(image),
+            _ => None,
+        }
+    }
+
+    fn is_video(&self) -> bool {
+        matches!(self, Self::Video(_))
+    }
+
+    fn is_decode_error(&self) -> bool {
+        matches!(self, Self::DecodeError(_))
+    }
+
+    /// An old image may stay on screen while the next selection decodes.
+    /// A file command is available only when the canvas identifies the selected file.
+    fn file_for_action(&self, selected: &Path) -> Option<&Path> {
+        let presented = match self {
+            Self::Empty => return None,
+            Self::Image(image) => image.path.as_path(),
+            Self::Video(path) | Self::DecodeError(path) => path.as_path(),
+        };
+        (presented == selected).then_some(presented)
+    }
+}
+
 pub struct CanvasState {
     gallery: Option<Gallery>,
     viewport: Viewport,
-    current_image: Option<Arc<DecodedImage>>,
+    presented: PresentedMedia,
     loader: Arc<ImageLoader>,
     requester_id: u64,
     cascade_index: usize,
@@ -53,7 +88,6 @@ pub struct CanvasState {
     animation_timer: Option<Retained<NSTimer>>,
 
     // Native AVFoundation video state
-    is_video_mode: bool,
     video_player: Option<Retained<AVPlayer>>,
     video_layer: Option<Retained<AVPlayerLayer>>,
     video_file_size: u64,
@@ -73,11 +107,16 @@ pub struct CanvasState {
     drag_start_pan: (f64, f64),
     needs_window_fit: bool,
     last_window_title: String,
+    last_represented_path: Option<PathBuf>,
 }
 
 impl CanvasState {
     fn has_media(&self) -> bool {
-        self.current_image.is_some() || self.is_video_mode
+        !matches!(self.presented, PresentedMedia::Empty)
+    }
+
+    fn selected_path(&self) -> Option<&Path> {
+        self.gallery.as_ref()?.current_path().map(PathBuf::as_path)
     }
 }
 
@@ -155,7 +194,7 @@ define_class!(
             let cmd = mods.contains(NSEventModifierFlags::Command);
             let shift = mods.contains(NSEventModifierFlags::Shift);
             let key_code = event.keyCode();
-            let is_video = self.ivars().state.borrow().is_video_mode;
+            let is_video = self.ivars().state.borrow().presented.is_video();
 
             // Key codes (macOS virtual keys, layout-independent)
             match key_code {
@@ -270,7 +309,7 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
-            if self.ivars().state.borrow().is_video_mode {
+            if self.ivars().state.borrow().presented.is_video() {
                 return;
             }
             let bounds = self.bounds();
@@ -326,7 +365,7 @@ define_class!(
 
         #[unsafe(method(magnifyWithEvent:))]
         fn magnify_with_event(&self, event: &NSEvent) {
-            if self.ivars().state.borrow().is_video_mode {
+            if self.ivars().state.borrow().presented.is_video() {
                 return;
             }
             let mag = event.magnification();
@@ -337,7 +376,7 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            let is_video = self.ivars().state.borrow().is_video_mode;
+            let is_video = self.ivars().state.borrow().presented.is_video();
             if event.clickCount() == 2 {
                 if is_video {
                     self.toggle_fullscreen();
@@ -452,7 +491,7 @@ define_class!(
                     t.invalidate();
                 }
                 let pinned = st.info_pinned && st.has_media();
-                let is_video = st.is_video_mode;
+                let is_video = st.presented.is_video();
                 if let Some(ref hud) = st.hud {
                     hud.set_chrome_visibility(pinned, false, false, false, is_video);
                 }
@@ -462,14 +501,24 @@ define_class!(
         #[unsafe(method(menuForEvent:))]
         fn menu_for_event(&self, _event: &NSEvent) -> *mut NSMenu {
             let mtm = MainThreadMarker::from(self);
-            let (has_media, is_video) = {
+            let (has_media, is_video, is_error) = {
                 let st = self.ivars().state.borrow();
-                (st.has_media(), st.is_video_mode)
+                (
+                    st.has_media(),
+                    st.presented.is_video(),
+                    st.presented.is_decode_error(),
+                )
             };
             let menu = NSMenu::new(mtm);
 
             if has_media {
-                if is_video {
+                if is_error {
+                    add_menu_item(&menu, "复制文件路径", self, objc2::sel!(veloCopyPath:), mtm);
+                    add_menu_item(&menu, "在访达中显示", self, objc2::sel!(veloRevealInFinder:), mtm);
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                    add_menu_item(&menu, "移到废纸篓 (Delete)", self, objc2::sel!(veloTrashCurrent:), mtm);
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                } else if is_video {
                     add_menu_item(&menu, "播放 / 暂停 (Space)", self, objc2::sel!(veloTogglePlayPause:), mtm);
                     add_menu_item(&menu, "静音 / 取消静音 (M)", self, objc2::sel!(veloToggleMute:), mtm);
                     add_menu_item(&menu, "用系统默认播放器打开", self, objc2::sel!(veloOpenExternal:), mtm);
@@ -653,13 +702,12 @@ impl VeloCanvasView {
             state: RefCell::new(CanvasState {
                 gallery: None,
                 viewport: Viewport::default(),
-                current_image: None,
+                presented: PresentedMedia::Empty,
                 loader,
                 requester_id,
                 cascade_index,
                 animation_frame: 0,
                 animation_timer: None,
-                is_video_mode: false,
                 video_player: None,
                 video_layer: None,
                 video_file_size: 0,
@@ -677,6 +725,7 @@ impl VeloCanvasView {
                 drag_start_pan: (0.0, 0.0),
                 needs_window_fit: true,
                 last_window_title: String::new(),
+                last_represented_path: None,
             }),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
@@ -719,12 +768,20 @@ impl VeloCanvasView {
     }
 
     pub fn current_file_path(&self) -> Option<PathBuf> {
-        self.ivars()
-            .state
-            .borrow()
-            .gallery
-            .as_ref()
-            .and_then(|g| g.current_path().cloned())
+        self.ivars().state.borrow().selected_path().map(Path::to_path_buf)
+    }
+
+    fn file_action_path(&self) -> Option<PathBuf> {
+        let st = self.ivars().state.borrow();
+        let path = st
+            .presented
+            .file_for_action(st.selected_path()?)
+            .map(Path::to_path_buf);
+        drop(st);
+        if path.is_none() {
+            self.show_toast("正在载入，请稍候");
+        }
+        path
     }
 
     pub fn is_empty(&self) -> bool {
@@ -738,7 +795,7 @@ impl VeloCanvasView {
         self.stop_video_player();
         let (hud_timer, toast_timer, loader, req_id) = {
             let mut st = self.ivars().state.borrow_mut();
-            st.current_image = None;
+            st.presented = PresentedMedia::Empty;
             st.gallery = None;
             st.viewport = Viewport::default();
             (
@@ -768,7 +825,15 @@ impl VeloCanvasView {
     }
 
     pub fn open_path_with_prefetch(&self, path: &Path, should_prefetch: bool) {
-        match Gallery::open_path(path) {
+        self.open_gallery_with_prefetch(Gallery::open_path(path), should_prefetch);
+    }
+
+    pub(super) fn open_gallery_with_prefetch(
+        &self,
+        gallery: std::io::Result<Option<Gallery>>,
+        should_prefetch: bool,
+    ) {
+        match gallery {
             Ok(Some(gallery)) => {
                 let first_path = gallery.current_path().cloned();
                 {
@@ -846,7 +911,7 @@ impl VeloCanvasView {
         let bs = self.backing_scale();
         {
             let mut st = self.ivars().state.borrow_mut();
-            if st.is_video_mode || !st.viewport.has_image() {
+            if st.presented.is_video() || !st.viewport.has_image() {
                 return;
             }
             st.viewport
@@ -860,7 +925,7 @@ impl VeloCanvasView {
     pub fn reset_fit(&self) {
         {
             let mut st = self.ivars().state.borrow_mut();
-            if st.is_video_mode || !st.viewport.has_image() {
+            if st.presented.is_video() || !st.viewport.has_image() {
                 return;
             }
             st.viewport.set_fit();
@@ -875,7 +940,7 @@ impl VeloCanvasView {
         let bs = self.backing_scale();
         {
             let mut st = self.ivars().state.borrow_mut();
-            if st.is_video_mode || !st.viewport.has_image() {
+            if st.presented.is_video() || !st.viewport.has_image() {
                 return;
             }
             st.viewport
@@ -891,7 +956,7 @@ impl VeloCanvasView {
         let bs = self.backing_scale();
         {
             let mut st = self.ivars().state.borrow_mut();
-            if st.is_video_mode || !st.viewport.has_image() {
+            if st.presented.is_video() || !st.viewport.has_image() {
                 return;
             }
             st.viewport
@@ -907,7 +972,7 @@ impl VeloCanvasView {
         let bs = self.backing_scale();
         {
             let mut st = self.ivars().state.borrow_mut();
-            if st.is_video_mode || !st.viewport.has_image() {
+            if st.presented.is_video() || !st.viewport.has_image() {
                 return;
             }
             st.viewport
@@ -922,7 +987,7 @@ impl VeloCanvasView {
         let bs = self.backing_scale();
         {
             let mut st = self.ivars().state.borrow_mut();
-            if st.is_video_mode || !st.viewport.has_image() {
+            if st.presented.is_video() || !st.viewport.has_image() {
                 return;
             }
             st.viewport
@@ -973,7 +1038,7 @@ impl VeloCanvasView {
     pub fn toggle_mute(&self) {
         let (muted, player) = {
             let mut st = self.ivars().state.borrow_mut();
-            if !st.is_video_mode {
+            if !st.presented.is_video() {
                 return;
             }
             st.video_is_muted = !st.video_is_muted;
@@ -1009,7 +1074,7 @@ impl VeloCanvasView {
 
     fn is_video_playing(&self) -> bool {
         let st = self.ivars().state.borrow();
-        if !st.is_video_mode {
+        if !st.presented.is_video() {
             return false;
         }
         st.video_player
@@ -1058,18 +1123,13 @@ impl VeloCanvasView {
     }
 
     pub fn trash_current(&self) {
-        let current = {
-            let st = self.ivars().state.borrow();
-            st.gallery
-                .as_ref()
-                .and_then(|g| g.current_path().cloned())
-        };
-        let Some(path) = current else {
+        let Some(path) = self.file_action_path() else {
             return;
         };
 
-        // Release active video player first so file handle isn't held while trashing
-        if self.ivars().state.borrow().is_video_mode {
+        // Release the video's file handle for the move and reopen it if the move fails.
+        let was_video = self.ivars().state.borrow().presented.is_video();
+        if was_video {
             self.stop_video_player();
         }
 
@@ -1090,34 +1150,23 @@ impl VeloCanvasView {
                 }
             }
             Err(err) => {
+                if was_video {
+                    self.load_video(&path);
+                }
                 self.show_toast(&format!("移到废纸篓失败: {err}"));
             }
         }
     }
 
     pub fn reveal_current_in_finder(&self) {
-        let current = self
-            .ivars()
-            .state
-            .borrow()
-            .gallery
-            .as_ref()
-            .and_then(|g| g.current_path().cloned());
-        if let Some(path) = current {
+        if let Some(path) = self.file_action_path() {
             reveal_in_finder(&path);
         }
     }
 
     pub fn open_current_externally(&self) {
-        let current = self
-            .ivars()
-            .state
-            .borrow()
-            .gallery
-            .as_ref()
-            .and_then(|g| g.current_path().cloned());
-        if let Some(path) = current {
-            if self.ivars().state.borrow().is_video_mode
+        if let Some(path) = self.file_action_path() {
+            if self.ivars().state.borrow().presented.is_video()
                 && let Some(player) = self.ivars().state.borrow().video_player.as_ref()
             {
                 unsafe { player.pause() };
@@ -1127,14 +1176,7 @@ impl VeloCanvasView {
     }
 
     pub fn copy_current_image(&self) {
-        let current = self
-            .ivars()
-            .state
-            .borrow()
-            .gallery
-            .as_ref()
-            .and_then(|g| g.current_path().cloned());
-        if let Some(path) = current {
+        if let Some(path) = self.file_action_path() {
             if copy_image_to_pasteboard(&path) {
                 self.show_toast("已复制图片");
             } else {
@@ -1144,14 +1186,7 @@ impl VeloCanvasView {
     }
 
     pub fn copy_current_path(&self) {
-        let current = self
-            .ivars()
-            .state
-            .borrow()
-            .gallery
-            .as_ref()
-            .and_then(|g| g.current_path().cloned());
-        if let Some(path) = current
+        if let Some(path) = self.file_action_path()
             && copy_path_to_pasteboard(&path)
         {
             self.show_toast("已复制文件路径");
@@ -1204,9 +1239,18 @@ impl VeloCanvasView {
             return;
         }
 
-        // Immediately stop any active video so audio never leaks into the next photo
-        if self.ivars().state.borrow().is_video_mode {
+        // Immediately stop any active video so audio never leaks into the next photo,
+        // and dismiss any previous DecodeError card so stale error text never lingers while loading.
+        if self.ivars().state.borrow().presented.is_video() {
             self.stop_video_player();
+        } else {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.presented.is_decode_error() {
+                st.presented = PresentedMedia::Empty;
+                if let Some(ref hud) = st.hud {
+                    hud.set_empty_state(false, None);
+                }
+            }
         }
 
         let mtm = MainThreadMarker::from(self);
@@ -1231,30 +1275,53 @@ impl VeloCanvasView {
                     // Already guaranteed to execute on DispatchQueue::main()
                     let mtm = unsafe { MainThreadMarker::new_unchecked() };
                     let view = bound_view.get(mtm);
-                    match result {
-                        Ok(img) => view.apply_decoded_image(img),
-                        Err(err) => {
-                            let name = loaded_path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            view.show_toast(&format!("无法解码 {name}: {err}"));
-                        }
-                    }
+                    view.finish_image_load(&loaded_path, result);
                 },
             )
         };
 
         if let Some(img) = cached {
-            // Instant 0ms synchronous cache hit!
-            self.apply_decoded_image(img);
+            self.finish_image_load(path, Ok(img));
         } else {
             // Update info bar immediately while worker decodes (keep previous image on screen -> zero white flash!)
             self.refresh_hud_info();
         }
     }
 
+    fn finish_image_load(&self, path: &Path, result: Result<Arc<DecodedImage>, String>) {
+        if self.ivars().state.borrow().selected_path() != Some(path) {
+            return;
+        }
+        match result {
+            Ok(image) => self.apply_decoded_image(image),
+            Err(err) => {
+                self.stop_animation_timer();
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                unsafe { self.ivars().image_layer.setContents(None) };
+                CATransaction::commit();
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let mut st = self.ivars().state.borrow_mut();
+                st.viewport = Viewport::default();
+                st.presented = PresentedMedia::DecodeError(path.to_path_buf());
+                if let Some(hud) = &st.hud {
+                    hud.set_media_mode(false);
+                    hud.set_empty_state(true, Some(&format!("无法显示 {name}")));
+                }
+                drop(st);
+                self.refresh_hud_info();
+                self.show_toast(&format!("无法解码 {name}: {err}"));
+            }
+        }
+    }
+
+    fn cancel_image_requests(&self) {
+        let st = self.ivars().state.borrow();
+        st.loader.unregister_requester(st.requester_id);
+    }
+
     fn load_video(&self, path: &Path) {
+        self.cancel_image_requests();
         let mtm = MainThreadMarker::from(self);
         self.stop_animation_timer();
         self.stop_video_player();
@@ -1320,9 +1387,8 @@ impl VeloCanvasView {
 
         {
             let mut st = self.ivars().state.borrow_mut();
-            st.current_image = None;
+            st.presented = PresentedMedia::Video(path.to_path_buf());
             st.viewport = Viewport::default();
-            st.is_video_mode = true;
             st.video_file_size = file_size;
             st.video_first_frame_primed = false;
             st.video_player = Some(player.retain());
@@ -1346,7 +1412,12 @@ impl VeloCanvasView {
     fn stop_video_player(&self) {
         let (timer, player, layer) = {
             let mut st = self.ivars().state.borrow_mut();
-            st.is_video_mode = false;
+            if st.presented.is_video() {
+                st.presented = PresentedMedia::Empty;
+                if let Some(hud) = &st.hud {
+                    hud.set_media_mode(false);
+                }
+            }
             st.video_file_size = 0;
             st.video_first_frame_primed = false;
             (
@@ -1397,7 +1468,7 @@ impl VeloCanvasView {
     fn tick_video_progress(&self) {
         let (player, is_muted, file_size, needs_fit, needs_prime) = {
             let st = self.ivars().state.borrow();
-            if !st.is_video_mode {
+            if !st.presented.is_video() {
                 return;
             }
             (
@@ -1503,17 +1574,13 @@ impl VeloCanvasView {
     }
 
     fn apply_decoded_image(&self, img: Arc<DecodedImage>) {
-        // Stop any running GIF/WebP animation timer or video player first
         self.stop_animation_timer();
-        if self.ivars().state.borrow().is_video_mode {
-            self.stop_video_player();
-        }
 
         let (should_fit_window, display_px) = {
             let mut st = self.ivars().state.borrow_mut();
             st.viewport = Viewport::new(img.raw_width as f64, img.raw_height as f64, img.exif);
             st.animation_frame = 0;
-            st.current_image = Some(Arc::clone(&img));
+            st.presented = PresentedMedia::Image(Arc::clone(&img));
             if let Some(ref hud) = st.hud {
                 hud.set_empty_state(false, None);
                 hud.set_media_mode(false);
@@ -1547,6 +1614,7 @@ impl VeloCanvasView {
     }
 
     fn clear_media(&self, subtitle: Option<&str>) {
+        self.cancel_image_requests();
         self.stop_animation_timer();
         self.stop_video_player();
         CATransaction::begin();
@@ -1558,7 +1626,7 @@ impl VeloCanvasView {
 
         let mut st = self.ivars().state.borrow_mut();
         st.gallery = None;
-        st.current_image = None;
+        st.presented = PresentedMedia::Empty;
         st.viewport = Viewport::default();
         st.needs_window_fit = true;
         if let Some(ref hud) = st.hud {
@@ -1573,7 +1641,7 @@ impl VeloCanvasView {
         let bs = self.backing_scale();
         let st = self.ivars().state.borrow();
 
-        if st.is_video_mode {
+        if st.presented.is_video() {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
             if let Some(ref vlayer) = st.video_layer {
@@ -1627,7 +1695,7 @@ impl VeloCanvasView {
     }
 
     fn refresh_hud_info(&self) {
-        if self.ivars().state.borrow().is_video_mode {
+        if self.ivars().state.borrow().presented.is_video() {
             self.tick_video_progress();
             return;
         }
@@ -1649,7 +1717,13 @@ impl VeloCanvasView {
         let idx = gallery.current_index() + 1;
         let total = gallery.len();
 
-        let (info_text, zoom_label) = if let Some(ref img) = st.current_image {
+        let presented_path = st.presented.file_for_action(path);
+        let (info_text, zoom_label) = if presented_path.is_none() {
+            (
+                format!("{filename}   |   {idx} / {total}   |   正在载入…"),
+                "…".to_string(),
+            )
+        } else if let Some(img) = st.presented.image() {
             let (dw, dh) = st.viewport.exif_pixel_size();
             let scale = st
                 .viewport
@@ -1661,25 +1735,28 @@ impl VeloCanvasView {
             );
             (info, format!("{pct}%"))
         } else {
-            (format!("{filename}   |   {idx} / {total}"), "...".to_string())
+            (format!("{filename}   |   {idx} / {total}   |   无法显示"), "—".to_string())
         };
 
         if let Some(ref hud) = st.hud {
             hud.set_info_text(&info_text, &zoom_label, bounds);
         }
         let desired_title = format!("{filename} ({idx}/{total})");
-        let file_path = path.clone();
+        let file_path = presented_path.map(Path::to_path_buf);
         drop(st);
-        self.set_window_title_if_changed(&desired_title, Some(&file_path));
+        self.set_window_title_if_changed(&desired_title, file_path.as_deref());
     }
 
     fn set_window_title_if_changed(&self, title: &str, represented_path: Option<&Path>) {
         {
             let mut st = self.ivars().state.borrow_mut();
-            if st.last_window_title == title {
+            if st.last_window_title == title
+                && st.last_represented_path.as_deref() == represented_path
+            {
                 return;
             }
             st.last_window_title = title.to_string();
+            st.last_represented_path = represented_path.map(Path::to_path_buf);
         }
         if let Some(win) = self.window() {
             win.setTitle(&NSString::from_str(title));
@@ -1702,12 +1779,14 @@ impl VeloCanvasView {
                 t.invalidate();
             }
 
-            let is_video = st.is_video_mode;
-            let near_bottom = loc.y <= 115.0
-                || st
-                    .hud
-                    .as_ref()
-                    .is_some_and(|h| h.point_in_bottom_bar(loc, is_video));
+            let is_video = st.presented.is_video();
+            let is_error = st.presented.is_decode_error();
+            let near_bottom = !is_error
+                && (loc.y <= 115.0
+                    || st
+                        .hud
+                        .as_ref()
+                        .is_some_and(|h| h.point_in_bottom_bar(loc, is_video)));
             let near_top = loc.y >= bounds.size.height - 80.0;
             let has_multiple = st.gallery.as_ref().is_some_and(|g| g.len() > 1);
             let near_left = has_multiple
@@ -1734,7 +1813,7 @@ impl VeloCanvasView {
                 let mut st = view_ref.ivars().state.borrow_mut();
                 st.hud_hide_timer = None;
                 let pinned = st.info_pinned && st.has_media();
-                let is_video = st.is_video_mode;
+                let is_video = st.presented.is_video();
                 if let Some(ref hud) = st.hud {
                     hud.set_chrome_visibility(pinned, false, false, false, is_video);
                 }
@@ -1755,8 +1834,10 @@ impl VeloCanvasView {
             if let Some(t) = st.hud_hide_timer.take() {
                 t.invalidate();
             }
-            let is_video = st.is_video_mode;
-            let near_bottom = st.mouse_in_view
+            let is_video = st.presented.is_video();
+            let is_error = st.presented.is_decode_error();
+            let near_bottom = !is_error
+                && st.mouse_in_view
                 && (st.last_mouse_loc.y <= 115.0
                     || st
                         .hud
@@ -1774,7 +1855,7 @@ impl VeloCanvasView {
                 let mut st = view_ref.ivars().state.borrow_mut();
                 st.hud_hide_timer = None;
                 let pinned = st.info_pinned && st.has_media();
-                let is_video = st.is_video_mode;
+                let is_video = st.presented.is_video();
                 if let Some(ref hud) = st.hud {
                     hud.set_chrome_visibility(pinned, false, false, false, is_video);
                 }
@@ -1819,7 +1900,7 @@ impl VeloCanvasView {
     fn schedule_next_animation_frame(&self) {
         let delay = {
             let st = self.ivars().state.borrow();
-            let Some(ref img) = st.current_image else {
+            let Some(img) = st.presented.image() else {
                 return;
             };
             if !img.is_animated() {
@@ -1833,7 +1914,7 @@ impl VeloCanvasView {
             let next_cg = {
                 let mut st = view_ref.ivars().state.borrow_mut();
                 st.animation_timer = None;
-                let Some(img) = st.current_image.as_ref().map(Arc::clone) else {
+                let Some(img) = st.presented.image().cloned() else {
                     return;
                 };
                 if !img.is_animated() {
@@ -1933,4 +2014,31 @@ fn extract_dropped_path(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<P
     let url_str = unsafe { pb.stringForType(NSPasteboardTypeFileURL) }?;
     let url = NSURL::URLWithString(&url_str)?;
     nsurl_to_path(&url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::image_io::decode_image_file;
+
+    #[test]
+    fn file_actions_follow_the_presented_selection_through_media_changes() {
+        let photo = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon_source.jpg");
+        let video = photo.with_extension("mov");
+        let broken = photo.with_extension("png");
+        assert!(PresentedMedia::Empty.file_for_action(&photo).is_none());
+
+        let image = PresentedMedia::Image(Arc::new(decode_image_file(&photo).unwrap()));
+        assert_eq!(image.file_for_action(&photo), Some(photo.as_path()));
+        assert!(image.file_for_action(&video).is_none());
+        assert!(image.file_for_action(&broken).is_none());
+
+        let player = PresentedMedia::Video(video.clone());
+        assert_eq!(player.file_for_action(&video), Some(video.as_path()));
+        assert!(player.file_for_action(&photo).is_none());
+
+        let error = PresentedMedia::DecodeError(broken.clone());
+        assert_eq!(error.file_for_action(&broken), Some(broken.as_path()));
+        assert!(error.file_for_action(&photo).is_none());
+    }
 }
