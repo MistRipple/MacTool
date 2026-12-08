@@ -80,12 +80,29 @@ fn current_bundled_appex_path() -> Option<PathBuf> {
     appex_path.is_dir().then_some(appex_path)
 }
 
-/// Removes duplicate PlugInKit UUID registrations (e.g. when both `dist/Meno.app` and
-/// `/Applications/Meno.app` or repeated `pluginkit -a` calls register the same `.appex`)
+fn running_finder_sync_count() -> usize {
+    let Ok(out) = Command::new("/usr/bin/pgrep")
+        .args(["-x", "MenoFinderSync"])
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count()
+}
+
+/// Removes duplicate PlugInKit UUID registrations AND self-heals duplicate live
+/// `MenoFinderSync` processes (e.g. after an app bundle replacement or Homebrew upgrade)
 /// so Finder never displays duplicate "新建文件" menus.
 pub fn deduplicate_extension_registrations() {
     let regs = list_extension_registrations();
-    if regs.len() <= 1 {
+    let live_procs = running_finder_sync_count();
+    if regs.len() <= 1 && live_procs <= 1 {
         return;
     }
 
@@ -99,30 +116,42 @@ pub fn deduplicate_extension_registrations() {
         })
         .or_else(|| regs.first().map(|r| r.path.clone()));
 
-    let mut unique_paths: Vec<String> = Vec::new();
+    let _ = Command::new("/usr/bin/pluginkit")
+        .args(["-e", "ignore", "-i", EXTENSION_BUNDLE_ID])
+        .output();
     for reg in &regs {
-        if !unique_paths.iter().any(|p| p == &reg.path) {
-            unique_paths.push(reg.path.clone());
-        }
         let _ = Command::new("/usr/bin/pluginkit")
             .args(["-e", "ignore", "-u", &reg.uuid])
             .output();
     }
-    for path in &unique_paths {
-        let _ = Command::new("/usr/bin/pluginkit")
-            .args(["-r", path])
-            .output();
-    }
+    let _ = Command::new("/usr/bin/pkill")
+        .args(["-x", "MenoFinderSync"])
+        .output();
+    std::thread::sleep(std::time::Duration::from_millis(250));
 
-    if let Some(target) = preferred_path {
-        let _ = Command::new("/usr/bin/pluginkit")
-            .args(["-a", &target])
-            .output();
-        if was_enabled {
+    if regs.len() > 1 {
+        let mut unique_paths: Vec<String> = Vec::new();
+        for reg in &regs {
+            if !unique_paths.iter().any(|p| p == &reg.path) {
+                unique_paths.push(reg.path.clone());
+            }
+        }
+        for path in &unique_paths {
             let _ = Command::new("/usr/bin/pluginkit")
-                .args(["-e", "use", "-i", EXTENSION_BUNDLE_ID])
+                .args(["-r", path])
                 .output();
         }
+        if let Some(target) = preferred_path {
+            let _ = Command::new("/usr/bin/pluginkit")
+                .args(["-a", &target])
+                .output();
+        }
+    }
+
+    if was_enabled {
+        let _ = Command::new("/usr/bin/pluginkit")
+            .args(["-e", "use", "-i", EXTENSION_BUNDLE_ID])
+            .output();
     }
 }
 

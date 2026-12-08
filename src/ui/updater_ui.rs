@@ -1287,21 +1287,31 @@ done
 backup="${target_app}.meno-backup.$$"
 rm -rf "$backup"
 
+# Detach Finder's active XPC session cleanly before swapping the bundle so macOS
+# never leaves two live MenoFinderSync processes serving duplicate menus.
+/usr/bin/pluginkit -e ignore -i dev.meno.app.finder-sync 2>/dev/null || true
+/usr/bin/pkill -x MenoFinderSync 2>/dev/null || true
+sleep 0.25
+
 if mv "$target_app" "$backup"; then
     if mv "$staged_app" "$target_app"; then
         rm -rf "$backup" "$temp_dir"
         if [ -d "$target_app/Contents/PlugIns/MenoFinderSync.appex" ]; then
             /usr/bin/pluginkit -r "$target_app/Contents/PlugIns/MenoFinderSync.appex" 2>/dev/null || true
             /usr/bin/pluginkit -a "$target_app/Contents/PlugIns/MenoFinderSync.appex" 2>/dev/null || true
+            /usr/bin/pkill -x MenoFinderSync 2>/dev/null || true
+            sleep 0.25
             /usr/bin/pluginkit -e use -i dev.meno.app.finder-sync 2>/dev/null || true
         fi
         /usr/bin/open -n "$target_app"
     else
         mv "$backup" "$target_app" 2>/dev/null || true
         rm -rf "$staged_app" "$temp_dir"
+        /usr/bin/pluginkit -e use -i dev.meno.app.finder-sync 2>/dev/null || true
     fi
 else
     rm -rf "$staged_app" "$temp_dir"
+    /usr/bin/pluginkit -e use -i dev.meno.app.finder-sync 2>/dev/null || true
 fi
 "#;
 

@@ -36,11 +36,16 @@ python3 scripts/generate_icon.py assets/AppIcon.icns
 # Build release binary + FinderSync extension + assemble & sign dist/Meno.app
 ./scripts/bundle_app.sh
 
-# Install locally and cleanly re-register/enable Finder Sync extension (avoids duplicate PlugInKit UUIDs)
+# Install locally and cleanly re-register/enable Finder Sync extension (avoids duplicate PlugInKit UUIDs & dual processes)
+pluginkit -e ignore -i dev.meno.app.finder-sync 2>/dev/null || true
+pkill -x MenoFinderSync 2>/dev/null || true
+sleep 0.25
 rm -rf /Applications/Meno.app && cp -R dist/Meno.app /Applications/
 pluginkit -r /Applications/Meno.app/Contents/PlugIns/MenoFinderSync.appex 2>/dev/null || true
 pluginkit -r dist/Meno.app/Contents/PlugIns/MenoFinderSync.appex 2>/dev/null || true
 pluginkit -a /Applications/Meno.app/Contents/PlugIns/MenoFinderSync.appex
+pkill -x MenoFinderSync 2>/dev/null || true
+sleep 0.25
 pluginkit -e use -i dev.meno.app.finder-sync
 ```
 
