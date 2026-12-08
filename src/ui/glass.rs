@@ -2,8 +2,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyClass;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBezierPath, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColor, NSGraphicsContext, NSImage,
-    NSView,
+    NSAutoresizingMaskOptions, NSBezierPath, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColor,
+    NSGraphicsContext, NSImage, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSObjectProtocol;
@@ -54,6 +55,49 @@ impl PassThroughView {
         let this = mtm.alloc::<Self>().set_ivars(());
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
+        view
+    }
+}
+
+define_class!(
+    /// Flipped `NSVisualEffectView` (`FullScreenUI` / `BehindWindow`) that renders Pano's
+    /// unified native macOS frosted-glass backdrop across all wallpaper types (static, dynamic,
+    /// animated video, solid color, multi-monitor) without reading any wallpaper files, while
+    /// returning `null` from `hitTest:` so clicks, right-clicks, scrolling, and drags always
+    /// pass straight through to `PanoLaunchpadView` / `MenuBarCoverView`.
+    #[unsafe(super(NSVisualEffectView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    pub struct PassThroughVisualEffectView;
+
+    unsafe impl NSObjectProtocol for PassThroughVisualEffectView {}
+
+    impl PassThroughVisualEffectView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: CGPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+    }
+);
+
+impl PassThroughVisualEffectView {
+    pub fn new_fullscreen_backdrop(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(());
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        view.setMaterial(NSVisualEffectMaterial::FullScreenUI);
+        view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        view.setState(NSVisualEffectState::Active);
+        view.setHidden(true);
+        view.setAlphaValue(0.0);
         view
     }
 }

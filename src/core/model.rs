@@ -864,16 +864,22 @@ impl LayoutData {
         let hidden: HashSet<&str> = self.hidden_apps.iter().map(|s| s.as_str()).collect();
         let custom_names = self.custom_names.clone();
 
-        const BUCKETS: [&str; 9] = [
-            "系统应用",
-            "浏览器",
-            "开发工具",
-            "效率办公",
-            "社交沟通",
-            "创意设计",
-            "影音娱乐",
-            "实用工具",
-            "其他",
+        const BUCKETS: [(&str, &str); 15] = [
+            ("macos-apps", "系统应用"),
+            ("macos-utilities", "系统工具"),
+            ("security-plugins", "安全插件"),
+            ("office-docs", "文档办公"),
+            ("hardware-eda", "硬件 EDA"),
+            ("image-creative", "图像创作"),
+            ("media-entertainment", "影音娱乐"),
+            ("network-remote", "网络与远程"),
+            ("cloud-download", "云盘下载"),
+            ("practical-utilities", "实用工具"),
+            ("browsers", "浏览器"),
+            ("social-comm", "社交沟通"),
+            ("dev-tools", "开发工具"),
+            ("ai-tools", "AI 工具"),
+            ("other", "其他"),
         ];
 
         let mut grouped: Vec<Vec<&AppEntry>> = vec![Vec::new(); BUCKETS.len()];
@@ -900,13 +906,15 @@ impl LayoutData {
                     b.effective_name(&custom_names),
                 )
             });
-            if list.len() == 1 {
-                single_apps.push(list[0]);
+            // Keep uncategorized fallback apps (`other`) and single-app buckets as clean top-level icons.
+            if b_idx == BUCKETS.len() - 1 || list.len() == 1 {
+                single_apps.extend(list);
             } else {
+                let (id, title) = BUCKETS[b_idx];
                 let paths: Vec<String> = list.into_iter().map(|a| a.path.clone()).collect();
                 folder_items.push(GridItem::Folder(FolderItem {
-                    id: format!("smart-folder-{b_idx}"),
-                    name: BUCKETS[b_idx].to_string(),
+                    id: id.to_string(),
+                    name: title.to_string(),
                     apps: paths,
                 }));
             }
@@ -940,44 +948,193 @@ impl LayoutData {
     }
 }
 
-/// Maps an `AppEntry` to a bucket index in:
-/// `0: 系统应用`, `1: 浏览器`, `2: 开发工具`, `3: 效率办公`, `4: 社交沟通`,
-/// `5: 创意设计`, `6: 影音娱乐`, `7: 实用工具`, `8: 其他`.
+/// Maps an `AppEntry` to a bucket index in the curated 14-category Launchpad taxonomy:
+/// - Row 1: `0: 系统应用`, `1: 系统工具`, `2: 安全插件`, `3: 文档办公`, `4: 硬件 EDA`, `5: 图像创作`, `6: 影音娱乐`
+/// - Row 2: `7: 网络与远程`, `8: 云盘下载`, `9: 实用工具`, `10: 浏览器`, `11: 社交沟通`, `12: 开发工具`, `13: AI 工具`
+/// - Fallback: `14: 其他` (placed as standalone top-level icons).
 fn classify_app_bucket(app: &AppEntry) -> usize {
+    const SYS_APPS: usize = 0;
+    const SYS_UTILS: usize = 1;
+    const SECURITY: usize = 2;
+    const OFFICE: usize = 3;
+    const HARDWARE_EDA: usize = 4;
+    const IMAGE_CREATIVE: usize = 5;
+    const MEDIA: usize = 6;
+    const NETWORK_REMOTE: usize = 7;
+    const CLOUD_DOWNLOAD: usize = 8;
+    const PRACTICAL_UTILS: usize = 9;
+    const BROWSERS: usize = 10;
+    const SOCIAL: usize = 11;
+    const DEV_TOOLS: usize = 12;
+    const AI_TOOLS: usize = 13;
+    const OTHER: usize = 14;
+
     let name = format!(
-        "{} {} {}",
+        "{} {} {} {}",
         app.display_name.to_ascii_lowercase(),
         app.english_name.to_ascii_lowercase(),
-        app.bundle_id.to_ascii_lowercase()
+        app.bundle_id.to_ascii_lowercase(),
+        app.path.to_ascii_lowercase(),
     );
     let disp = app.display_name.as_str();
     let cat = app.category.to_ascii_lowercase();
+    let is_system_path = app.path.starts_with("/System/Applications/")
+        || app.path.starts_with("/System/Cryptexes/");
 
-    // 1. Browsers (high-precision override — Chrome/Edge/Arc often omit category)
-    if name.contains("safari")
-        || name.contains("chrome")
+    // 1. Security plugins / banking controls / certificate helpers (checked first so e.g.
+    //    "微信支付商户平台证书工具" never leaks into Social)
+    if name.contains("securekeyboard")
+        || name.contains("abcgotherlinfo")
+        || name.contains("ccbmac")
+        || name.contains("icbc")
+        || name.contains("bocmac")
+        || name.contains("cmbsecurity")
+        || name.contains("alipaysecurity")
+        || name.contains("certtool")
+        || disp.contains("证书")
+        || disp.contains("安全控件")
+        || disp.contains("安全键盘")
+        || disp.contains("网银")
+        || disp.contains("密码控件")
+    {
+        return SECURITY;
+    }
+
+    // 2. Browsers (including Safari from /System/Cryptexes and multi-profile browsers)
+    if name.contains("safari.app")
+        || name.contains("com.apple.safari")
+        || name.contains("google chrome")
+        || name.contains("com.google.chrome")
         || name.contains("msedge")
         || name.contains("microsoft edge")
         || name.contains("firefox")
         || name.contains("browser.arc")
         || name.contains("company.thebrowser")
-        || name.contains("brave")
+        || name.contains("brave browser")
         || name.contains("vivaldi")
         || name.contains("opera")
         || name.contains("orion")
+        || name.contains("zen browser")
+        || name.contains("adspower")
         || disp.contains("浏览器")
     {
-        return 1;
+        return BROWSERS;
     }
 
-    // 2. Developer Tools (IDEs, terminals, API/DB/SSH/remote clients)
-    if cat == "public.app-category.developer-tools"
+    // 3. AI Tools (chatbots, LLM harnesses, agentic IDEs, local model runners)
+    if !is_system_path
+        && (name.contains("antigravity")
+            || name.contains("claude")
+            || name.contains("chatgpt")
+            || name.contains("openai")
+            || name.contains("gemini")
+            || name.contains("deepseek")
+            || name.contains("cursor")
+            || name.contains("windsurf")
+            || name.contains("trae")
+            || name.contains("cherry studio")
+            || name.contains("cherrystudio")
+            || name.contains("chatbox")
+            || name.contains("lm studio")
+            || name.contains("ollama")
+            || name.contains("perplexity")
+            || name.contains("poe.app")
+            || disp.contains("豆包")
+            || disp.contains("通义")
+            || disp.contains("元宝")
+            || disp.contains("智谱")
+            || disp.contains("文心"))
+    {
+        return AI_TOOLS;
+    }
+
+    // 4. Hardware & EDA (PCB design, embedded & electronics tooling)
+    if name.contains("jlc-assistant")
+        || name.contains("lceda")
+        || name.contains("easyeda")
+        || name.contains("kicad")
+        || name.contains("altium")
+        || name.contains("arduino")
+        || name.contains("stm32cube")
+        || name.contains("saleae")
+        || name.contains("logic 2")
+        || name.contains("serial.app")
+        || disp.contains("嘉立创")
+        || disp.contains("立创")
+        || disp.contains("eda")
+        || disp.contains("EDA")
+    {
+        return HARDWARE_EDA;
+    }
+
+    // 5. Network, Proxy & Remote Desktop / File Transfer
+    if name.contains("clash")
+        || name.contains("mihomo")
+        || name.contains("surge")
+        || name.contains("sing-box")
+        || name.contains("shadowrocket")
+        || name.contains("quantumult")
+        || name.contains("v2ray")
+        || name.contains("tailscale")
+        || name.contains("wireguard")
+        || name.contains("zerotier")
+        || name.contains("openvpn")
+        || name.contains("tunnelblick")
+        || name.contains("remote desktop")
+        || name.contains("windows app")
+        || name.contains("todesk")
+        || name.contains("sunlogin")
+        || name.contains("anydesk")
+        || name.contains("teamviewer")
+        || name.contains("rustdesk")
+        || name.contains("parsec")
+        || name.contains("filezilla")
+        || name.contains("cyberduck")
+        || name.contains("transmit")
+        || name.contains("wireshark")
+        || name.contains("egressguard")
+        || disp.contains("向日葵")
+        || disp.contains("远程桌面")
+    {
+        return NETWORK_REMOTE;
+    }
+
+    // 6. Cloud Drives & Download Managers
+    if name.contains("adrive")
+        || name.contains("alidrive")
+        || name.contains("baidunetdisk")
+        || name.contains("quarkclouddrive")
+        || name.contains("clouddrive")
+        || name.contains("netdisk")
+        || name.contains("onedrive")
+        || name.contains("dropbox")
+        || name.contains("googledrive")
+        || name.contains("google drive")
+        || name.contains("motrix")
+        || name.contains("aria2")
+        || name.contains("qbittorrent")
+        || name.contains("transmission")
+        || name.contains("downie")
+        || name.contains("folx")
+        || name.contains("thunder.app")
+        || name.contains("synology")
+        || name.contains("ugreen")
+        || disp.contains("网盘")
+        || disp.contains("云盘")
+        || disp.contains("智能存储")
+        || disp.contains("迅雷")
+        || disp.contains("极空间")
+    {
+        return CLOUD_DOWNLOAD;
+    }
+
+    // 7. Developer Tools (IDEs, Terminal, containers, API/DB/SSH/mini-program tools)
+    if name.contains("terminal.app")
+        || name.contains("com.apple.terminal")
+        || name.contains("wechatwebdevtools")
         || name.contains("xcode")
         || name.contains("vscode")
         || name.contains("visual studio code")
-        || name.contains("cursor")
-        || name.contains("antigravity")
-        || name.contains("windsurf")
         || name.contains("jetbrains")
         || name.contains("intellij")
         || name.contains("pycharm")
@@ -987,35 +1144,45 @@ fn classify_app_bucket(app: &AppEntry) -> usize {
         || name.contains("datagrip")
         || name.contains("rustrover")
         || name.contains("android studio")
-        || name.contains("zed")
-        || name.contains("sublime")
-        || name.contains("notepadnext")
+        || name.contains("zed.app")
+        || name.contains("sublime text")
         || name.contains("iterm")
-        || name.contains("warp")
+        || name.contains("warp.app")
+        || name.contains("ghostty")
+        || name.contains("alacritty")
+        || name.contains("kitty.app")
         || name.contains("termius")
+        || name.contains("finalshell")
+        || name.contains("jumpserver")
         || name.contains("docker")
         || name.contains("orbstack")
+        || name.contains("podman")
         || name.contains("postman")
         || name.contains("apifox")
+        || name.contains("insomnia")
         || name.contains("reqable")
         || name.contains("proxyman")
         || name.contains("charles")
         || name.contains("github desktop")
         || name.contains("tableplus")
         || name.contains("navicat")
-        || name.contains("remote desktop")
-        || name.contains("windows app")
-        || name.contains("fork")
+        || name.contains("dbeaver")
+        || name.contains("tiny rdm")
+        || name.contains("fork.app")
+        || name.contains("sourcetree")
+        || (!is_system_path && cat == "public.app-category.developer-tools")
     {
-        return 2;
+        return DEV_TOOLS;
     }
 
-    // 4. Social & Communication
-    if cat == "public.app-category.social-networking"
+    // 8. Social & Communication (including Mail.app)
+    if name.contains("com.apple.mail")
+        || app.path == "/System/Applications/Mail.app"
         || name.contains("wechat")
         || name.contains("xinwechat")
         || name.contains("wework")
         || name.contains("tencent.qq")
+        || name.contains("/qq.app")
         || name.contains("dingtalk")
         || name.contains("lark")
         || name.contains("feishu")
@@ -1025,19 +1192,22 @@ fn classify_app_bucket(app: &AppEntry) -> usize {
         || name.contains("zoom")
         || name.contains("teams")
         || name.contains("whatsapp")
-        || disp.contains("微信") && !disp.contains("证书")
+        || name.contains("spark")
+        || name.contains("foxmail")
+        || name.contains("thunderbird")
+        || (disp.contains("微信") && !disp.contains("证书") && !disp.contains("开发者"))
         || disp.contains("钉钉")
         || disp.contains("飞书")
         || disp.contains("腾讯会议")
+        || (!is_system_path && cat == "public.app-category.social-networking")
     {
-        return 4;
+        return SOCIAL;
     }
 
-    // 5. Creative & Design
-    if matches!(
-        cat.as_str(),
-        "public.app-category.graphics-design" | "public.app-category.photography"
-    ) || name.contains("blender")
+    // 9. Image & Creative Design (including Velo, Blender, Figma, Adobe, video editors)
+    if name.contains("dev.velo.viewer")
+        || name.contains("/velo.app")
+        || name.contains("blender")
         || name.contains("figma")
         || name.contains("sketch")
         || name.contains("photoshop")
@@ -1050,100 +1220,135 @@ fn classify_app_bucket(app: &AppEntry) -> usize {
         || name.contains("pixelmator")
         || name.contains("affinity")
         || name.contains("capcut")
+        || name.contains("gimp")
+        || name.contains("inkscape")
+        || name.contains("canva")
+        || name.contains("cleanshot")
+        || name.contains("pixpin")
         || disp.contains("剪映")
+        || (!is_system_path
+            && matches!(
+                cat.as_str(),
+                "public.app-category.graphics-design" | "public.app-category.photography"
+            ))
     {
-        return 5;
+        return IMAGE_CREATIVE;
     }
 
-    // 6. Media & Entertainment
-    if matches!(
-        cat.as_str(),
-        "public.app-category.music"
-            | "public.app-category.video"
-            | "public.app-category.entertainment"
-            | "public.app-category.games"
-    ) || cat.ends_with("-games")
-        || name.contains("spotify")
-        || name.contains("neteasemusic")
-        || name.contains("qqmusic")
-        || name.contains("iina")
-        || name.contains("vlc")
-        || name.contains("infuse")
-        || name.contains("bilibili")
-        || name.contains("iqiyi")
-        || name.contains("steam")
-        || disp.contains("音乐")
-        || disp.contains("视频")
-        || disp.contains("哔哩哔哩")
+    // 10. Media & Entertainment (music, video players, streaming, games)
+    if !is_system_path
+        && (matches!(
+            cat.as_str(),
+            "public.app-category.music"
+                | "public.app-category.video"
+                | "public.app-category.entertainment"
+                | "public.app-category.games"
+        ) || cat.ends_with("-games")
+            || name.contains("spotify")
+            || name.contains("neteasemusic")
+            || name.contains("qqmusic")
+            || name.contains("iina")
+            || name.contains("vlc")
+            || name.contains("infuse")
+            || name.contains("bilibili")
+            || name.contains("iqiyi")
+            || name.contains("youku")
+            || name.contains("steam")
+            || disp.contains("音乐")
+            || disp.contains("视频")
+            || disp.contains("一起看")
+            || disp.contains("哔哩哔哩"))
     {
-        return 6;
+        return MEDIA;
     }
 
-    // 7. System Utilities & Security/Driver/Helper Tools
-    if app.is_utility
+    // 11. Office & Document Editing
+    if !is_system_path
+        && (name.contains("wps")
+            || name.contains("notepadnext")
+            || name.contains("microsoft word")
+            || name.contains("microsoft excel")
+            || name.contains("microsoft powerpoint")
+            || name.contains("microsoft onenote")
+            || name.contains("pages.app")
+            || name.contains("numbers.app")
+            || name.contains("keynote.app")
+            || name.contains("notion")
+            || name.contains("obsidian")
+            || name.contains("typora")
+            || name.contains("yuque")
+            || name.contains("xmind")
+            || name.contains("bear.app")
+            || name.contains("craft.app")
+            || name.contains("libreoffice")
+            || disp.contains("语雀")
+            || disp.contains("印象笔记")
+            || disp.contains("有道云笔记")
+            || matches!(
+                cat.as_str(),
+                "public.app-category.productivity"
+                    | "public.app-category.business"
+                    | "public.app-category.finance"
+                    | "public.app-category.education"
+                    | "public.app-category.books"
+                    | "public.app-category.reference"
+                    | "public.app-category.news"
+            ))
+    {
+        return OFFICE;
+    }
+
+    // 12. Practical Utilities (including System Settings & App Store + everyday helper tools)
+    if app.path == "/System/Applications/System Settings.app"
+        || app.path == "/System/Applications/App Store.app"
         || name.contains("adguard")
-        || name.contains("securekeyboard")
         || name.contains("1password")
         || name.contains("bitwarden")
-        || name.contains("clash")
-        || name.contains("surge")
-        || name.contains("tailscale")
+        || name.contains("keepass")
+        || name.contains("raycast")
+        || name.contains("alfred")
         || name.contains("keka")
         || name.contains("unarchiver")
         || name.contains("bartender")
         || name.contains("betterdisplay")
         || name.contains("cleanmymac")
         || name.contains("appcleaner")
-        || name.contains("launchos")
-        || disp.contains("证书")
-        || disp.contains("安全控件")
+        || name.contains("pearcleaner")
+        || name.contains("magpie")
+        || name.contains("vorssaint")
+        || name.contains("switchhosts")
+        || name.contains("rectangle")
+        || name.contains("magnet")
+        || name.contains("karabiner")
+        || name.contains("maccy")
+        || name.contains("istat")
+        || name.contains("bob.app")
+        || name.contains("meno.app")
+        || name.contains("misthub.app")
+        || disp.contains("压缩")
+        || (!is_system_path && cat == "public.app-category.utilities")
     {
-        return 7;
+        return PRACTICAL_UTILS;
     }
 
-    // 0. Built-in macOS System Apps (non-Utility `/System/Applications/*`)
-    if app.path.starts_with("/System/Applications/")
-        || app.path.starts_with("/System/Cryptexes/")
+    // 13. macOS System Utilities (`/System/Applications/Utilities/*` + admin system apps)
+    if is_system_path
+        && (app.is_utility
+            || app.path == "/System/Applications/Time Machine.app"
+            || app.path == "/System/Applications/Mission Control.app"
+            || app.path == "/System/Applications/Automator.app"
+            || app.path == "/System/Applications/Image Capture.app")
     {
-        return 0;
+        // Keep Activity Monitor in System Apps if preferred? Standard macOS puts Utilities in System Tools.
+        return SYS_UTILS;
     }
 
-    // 3. Productivity, Office, Cloud Drives & AI Assistants
-    if matches!(
-        cat.as_str(),
-        "public.app-category.productivity"
-            | "public.app-category.business"
-            | "public.app-category.finance"
-            | "public.app-category.education"
-            | "public.app-category.books"
-            | "public.app-category.reference"
-            | "public.app-category.news"
-    ) || name.contains("clouddrive")
-        || name.contains("netdisk")
-        || name.contains("onedrive")
-        || name.contains("dropbox")
-        || name.contains("notion")
-        || name.contains("obsidian")
-        || name.contains("typora")
-        || name.contains("wps")
-        || name.contains("gemini")
-        || name.contains("chatgpt")
-        || name.contains("claude")
-        || name.contains("raycast")
-        || name.contains("alfred")
-        || disp.contains("网盘")
-        || disp.contains("云盘")
-    {
-        return 3;
+    // 14. Remaining built-in macOS System Apps
+    if is_system_path {
+        return SYS_APPS;
     }
 
-    // 7. Remaining declared utilities
-    if cat == "public.app-category.utilities" {
-        return 7;
-    }
-
-    // 8. Fallback
-    8
+    OTHER
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1351,12 +1556,12 @@ mod tests {
                 category: "public.app-category.developer-tools".into(),
             },
             AppEntry {
-                path: "/Applications/Cursor.app".into(),
-                bundle_id: "com.todesktop.cursor".into(),
-                display_name: "Cursor".into(),
-                english_name: "Cursor".into(),
-                is_utility: false,
-                category: String::new(),
+                path: "/System/Applications/Utilities/Terminal.app".into(),
+                bundle_id: "com.apple.Terminal".into(),
+                display_name: "终端".into(),
+                english_name: "Terminal".into(),
+                is_utility: true,
+                category: "public.app-category.utilities".into(),
             },
             AppEntry {
                 path: "/Applications/Blender.app".into(),
@@ -1384,6 +1589,95 @@ mod tests {
         assert_eq!(compact.total_apps, 5);
         assert_eq!(compact.folder_count, 2);
         assert_eq!(compact.total_pages, 1);
+    }
+
+    #[test]
+    fn smart_auto_organize_curated_categories_order_and_routing() {
+        let mk = |path: &str, bid: &str, disp: &str, eng: &str, util: bool| AppEntry {
+            path: path.into(),
+            bundle_id: bid.into(),
+            display_name: disp.into(),
+            english_name: eng.into(),
+            is_utility: util,
+            category: String::new(),
+        };
+        let apps = vec![
+            // 系统应用
+            mk("/System/Applications/Notes.app", "com.apple.Notes", "备忘录", "Notes", false),
+            mk("/System/Applications/Calendar.app", "com.apple.iCal", "日历", "Calendar", false),
+            // 系统工具
+            mk("/System/Applications/Utilities/Disk Utility.app", "com.apple.DiskUtility", "磁盘工具", "Disk Utility", true),
+            mk("/System/Applications/Time Machine.app", "com.apple.backup.launcher", "时间机器", "Time Machine", false),
+            // 安全插件 (must NOT leak into Social!)
+            mk("/Applications/微信支付商户平台证书工具.app", "com.wxpay.cert", "微信支付商户平台证书工具", "wxpay", false),
+            mk("/Applications/CCBMacSecureKeyboard.app", "com.ccb.sec", "CCBMacSecureKeyboard", "CCBMacSecureKeyboard", false),
+            // 文档办公
+            mk("/Applications/wpsoffice.app", "com.kingsoft.wpsoffice.mac", "WPS Office", "wpsoffice", false),
+            mk("/Applications/Notepadnext.app", "com.notepadnext", "Notepadnext", "Notepadnext", false),
+            // 硬件 EDA
+            mk("/Applications/嘉立创EDA(专业版).app", "com.jlc.eda", "嘉立创EDA(专业版)", "lceda", false),
+            mk("/Applications/jlc-assistant.app", "com.jlc.assistant", "嘉立创下单助手", "jlc-assistant", false),
+            // 图像创作
+            mk("/Applications/Velo.app", "dev.velo.viewer", "Velo", "Velo", false),
+            mk("/Applications/Blender.app", "org.blenderfoundation.blender", "Blender", "Blender", false),
+            // 影音娱乐
+            mk("/Applications/NeteaseMusic.app", "com.netease.163music", "网易云音乐", "NeteaseMusic", false),
+            mk("/Applications/VLC.app", "org.videolan.vlc", "VLC", "VLC", false),
+            // 网络与远程
+            mk("/Applications/Clash Verge.app", "io.github.clash-verge-rev", "Clash Verge", "Clash Verge", false),
+            mk("/Applications/ToDesk.app", "com.youqu.todesk", "ToDesk", "ToDesk", false),
+            // 云盘下载
+            mk("/Applications/BaiduNetdisk.app", "com.baidu.BaiduNetdisk-mac", "百度网盘", "BaiduNetdisk", false),
+            mk("/Applications/Motrix.app", "net.agalwood.Motrix", "Motrix", "Motrix", false),
+            // 实用工具
+            mk("/System/Applications/System Settings.app", "com.apple.systempreferences", "系统设置", "System Settings", false),
+            mk("/System/Applications/App Store.app", "com.apple.AppStore", "App Store", "App Store", false),
+            // 浏览器
+            mk("/Applications/Safari.app", "com.apple.Safari", "Safari 浏览器", "Safari", false),
+            mk("/Applications/Google Chrome.app", "com.google.Chrome", "Google Chrome", "Google Chrome", false),
+            // 社交沟通
+            mk("/Applications/WeChat.app", "com.tencent.xinWeChat", "微信", "WeChat", false),
+            mk("/System/Applications/Mail.app", "com.apple.mail", "邮件", "Mail", false),
+            // 开发工具
+            mk("/Applications/Visual Studio Code.app", "com.microsoft.VSCode", "Visual Studio Code", "Visual Studio Code", false),
+            mk("/System/Applications/Utilities/Terminal.app", "com.apple.Terminal", "终端", "Terminal", true),
+            // AI 工具
+            mk("/Applications/Claude.app", "com.anthropic.claudefordesktop", "Claude", "Claude", false),
+            mk("/Applications/Antigravity.app", "com.google.antigravity", "Antigravity", "Antigravity", false),
+        ];
+        let map: HashMap<String, AppEntry> =
+            apps.iter().map(|a| (a.path.clone(), a.clone())).collect();
+        let mut layout = LayoutData::build_default(&apps, 35);
+        let summary = layout.smart_auto_organize(&map, 35);
+
+        assert_eq!(summary.total_apps, apps.len());
+        assert_eq!(summary.folder_count, 14);
+        let names: Vec<String> = layout.pages[0]
+            .iter()
+            .filter_map(|it| match it {
+                GridItem::Folder(f) => Some(f.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "系统应用",
+                "系统工具",
+                "安全插件",
+                "文档办公",
+                "硬件 EDA",
+                "图像创作",
+                "影音娱乐",
+                "网络与远程",
+                "云盘下载",
+                "实用工具",
+                "浏览器",
+                "社交沟通",
+                "开发工具",
+                "AI 工具",
+            ]
+        );
     }
 
     #[test]

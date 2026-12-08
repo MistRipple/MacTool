@@ -1062,7 +1062,7 @@ impl PanoAppDelegate {
         confirm.setAlertStyle(NSAlertStyle::Informational);
         confirm.setMessageText(&NSString::from_str("一键优化启动台排版"));
         confirm.setInformativeText(&NSString::from_str(
-            "请选择整理方式：\n\n• 仅紧凑整理：保留您现有的所有文件夹名称与分组，消除零散分页与空位，并按名称整齐排列。\n• 智能分类分组：按系统应用、浏览器、开发工具、效率办公、社交沟通、创意设计、影音娱乐、实用工具等自动归类并紧凑铺满。\n\n整理前会自动保存当前布局快照，如不满意可随时一键「撤销整理」恢复原样。",
+            "请选择整理方式：\n\n• 仅紧凑整理：保留您现有的所有文件夹名称与分组，消除零散分页与空位，并按名称整齐排列。\n• 智能分类分组：按系统应用、系统工具、安全插件、文档办公、硬件 EDA、图像创作、影音娱乐、网络与远程、云盘下载、实用工具、浏览器、社交沟通、开发工具、AI 工具等精细归类并紧凑铺满（空类自动跳过，单项保留为独立图标）。\n\n整理前会自动保存当前布局快照，如不满意可随时一键「撤销整理」恢复原样。",
         ));
         let cancel_btn = confirm.addButtonWithTitle(&NSString::from_str("取消"));
         cancel_btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));

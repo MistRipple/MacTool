@@ -1,22 +1,24 @@
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2::Message;
 use objc2_app_kit::{NSScreen, NSWorkspace};
-use objc2_core_foundation::{CFDictionary, CGPoint, CGRect, CGSize, CFURL};
+use objc2_core_foundation::{CFDictionary, CFURL, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
     CGImageAlphaInfo,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use objc2_image_io::{
-    kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
-    kCGImageSourceShouldCache, kCGImageSourceShouldCacheImmediately,
-    kCGImageSourceThumbnailMaxPixelSize, CGImageSource,
+    CGImageSource, kCGImageSourceCreateThumbnailFromImageAlways,
+    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceShouldCache,
+    kCGImageSourceShouldCacheImmediately, kCGImageSourceThumbnailMaxPixelSize,
 };
 
 /// Zero-CoreImage, zero-Metal wallpaper blur cache:
+/// - Resolves static images, built-in `.madesktop` dynamic/solar descriptors, and shuffle folders
 /// - Hardware-decodes the right solar time-of-day frame at ~512px via ImageIO (`~576 KB`)
 /// - Runs an O(1)-per-pixel 3-pass separable box blur (converges cleanly to Gaussian blur in < 1 ms)
 /// - Applies subtle macOS vibrancy & computes exact perceived luminance for adaptive text contrast.
@@ -44,14 +46,27 @@ impl WallpaperCache {
     fn ensure_loaded(&mut self, screen: &NSScreen) {
         let ws = NSWorkspace::sharedWorkspace();
         let Some(url) = ws.desktopImageURLForScreen(screen) else {
+            self.cached_key = None;
+            self.cached_cg = None;
+            self.cached_luminance = 0.35;
             return;
         };
         let Some(path_ns) = url.path() else {
+            self.cached_key = None;
+            self.cached_cg = None;
+            self.cached_luminance = 0.35;
             return;
         };
         let path_str = path_ns.to_string();
         let hour = current_local_hour();
-        let cache_key = format!("{path_str}@{hour}");
+        let raw_path = Path::new(&path_str);
+        let resolved_url = resolve_wallpaper_image_url(&url, raw_path);
+        let file_sig = resolved_url
+            .as_ref()
+            .and_then(|u| u.path())
+            .map(|p| file_mtime_sig(Path::new(&p.to_string())))
+            .unwrap_or_else(|| file_mtime_sig(raw_path));
+        let cache_key = format!("{path_str}@{file_sig}@{hour}");
 
         if self.cached_key.as_deref() == Some(cache_key.as_str()) {
             return;
@@ -60,12 +75,11 @@ impl WallpaperCache {
         self.cached_cg = None;
         self.cached_luminance = 0.35;
 
-        let path = Path::new(&path_str);
-        if !path.is_file() {
+        let Some(resolved_url) = resolved_url else {
             return;
-        }
+        };
 
-        if let Some((cg, lum)) = render_pure_rust_blur(&url, hour) {
+        if let Some((cg, lum)) = render_pure_rust_blur(&resolved_url, hour) {
             self.cached_cg = Some(cg);
             self.cached_luminance = lum;
         }
@@ -75,6 +89,106 @@ impl WallpaperCache {
         self.cached_key = None;
         self.cached_cg = None;
     }
+}
+
+fn file_mtime_sig(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{secs}:{}", m.len())
+        }
+        Err(_) => "missing".to_string(),
+    }
+}
+
+/// Resolves macOS wallpaper URLs that aren't directly decodable by `ImageIO`:
+/// - Built-in `.madesktop` plist descriptors -> reads `thumbnailPath` (or `.thumbnails/<stem>.heic`)
+/// - Wallpaper shuffle folders -> picks the first decodable image file inside the directory
+/// - Standard image files -> returned directly (skipping `.mov`/`.mp4` video aerials cleanly).
+fn resolve_wallpaper_image_url(url: &NSURL, path: &Path) -> Option<Retained<NSURL>> {
+    if path.is_dir() {
+        return first_image_in_dir(path).map(|p| {
+            let ns = NSString::from_str(&p.to_string_lossy());
+            NSURL::fileURLWithPath(&ns)
+        });
+    }
+    if !path.is_file() {
+        return None;
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "madesktop" {
+        if let Some(thumb) = resolve_madesktop_thumbnail(url, path) {
+            let ns = NSString::from_str(&thumb.to_string_lossy());
+            return Some(NSURL::fileURLWithPath(&ns));
+        }
+        return None;
+    }
+
+    // Video aerials (.mov/.mp4) cannot be decoded by ImageIO; fall through to native FullScreenUI blur.
+    if matches!(ext.as_str(), "mov" | "mp4" | "m4v") {
+        return None;
+    }
+
+    Some(url.retain())
+}
+
+fn resolve_madesktop_thumbnail(url: &NSURL, path: &Path) -> Option<PathBuf> {
+    #[allow(deprecated)]
+    let dict = unsafe { NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfURL(url) };
+    if let Some(d) = dict {
+        let key = NSString::from_str("thumbnailPath");
+        if let Some(val) = d.objectForKey(&key)
+            && let Ok(s) = val.downcast::<NSString>()
+        {
+            let p = PathBuf::from(s.to_string());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let parent = path.parent()?;
+    for ext in ["heic", "jpg", "png"] {
+        let candidate = parent.join(".thumbnails").join(format!("{stem}.{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn first_image_in_dir(dir: &Path) -> Option<PathBuf> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let hidden = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'));
+            let is_img = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "heic" | "jpg" | "jpeg" | "png" | "webp" | "tiff" | "tif"
+                )
+            });
+            !hidden && is_img && p.is_file()
+        })
+        .collect();
+    entries.sort();
+    entries.into_iter().next()
 }
 
 /// Decodes a ~512px thumbnail of the active wallpaper solar frame and blurs it in pure Rust (< 1 ms).
@@ -322,4 +436,41 @@ fn current_local_hour() -> u32 {
         }
     }
     14
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_builtin_madesktop_wallpaper_thumbnail_when_present() {
+        let sample = Path::new("/System/Library/Desktop Pictures/Big Sur.madesktop");
+        if sample.is_file() {
+            let ns = NSString::from_str(&sample.to_string_lossy());
+            let url = NSURL::fileURLWithPath(&ns);
+            let resolved = resolve_wallpaper_image_url(&url, sample);
+            assert!(
+                resolved.is_some(),
+                "built-in .madesktop wallpaper must resolve to its thumbnail image"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_first_image_from_wallpaper_shuffle_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "pano-wallpaper-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".hidden.png"), b"x").unwrap();
+        std::fs::write(root.join("notes.txt"), b"x").unwrap();
+        std::fs::write(root.join("01-sunset.heic"), b"x").unwrap();
+
+        let found = first_image_in_dir(&root).expect("should pick visible image");
+        assert_eq!(found.file_name().unwrap(), "01-sunset.heic");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

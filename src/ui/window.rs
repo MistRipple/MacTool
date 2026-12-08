@@ -1,16 +1,17 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, DeclaredClass, MainThreadMarker, MainThreadOnly};
+use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType, NSColor,
+    NSEvent, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::NSObjectProtocol;
 use objc2_quartz_core::{CALayer, CATransaction};
 
+use crate::ui::glass::{PassThroughView, PassThroughVisualEffectView};
 use crate::ui::tile_layer;
 
 /// Shared adaptive contrast veil formula so main Launchpad backdrop and top menu bar cover
@@ -22,6 +23,10 @@ pub fn wallpaper_scrim_alpha(luminance: f64) -> f64 {
         0.04
     }
 }
+
+/// Shared fallback dark scrim painted above `FullScreenUI` live blur ONLY when a wallpaper
+/// file cannot be decoded (e.g. `.mov` aerial video or TCC-protected path).
+pub const FALLBACK_SCRIM_RGBA: (f64, f64, f64, f64) = (0.04, 0.05, 0.09, 0.36);
 
 define_class!(
     /// Borderless fullscreen overlay window that still accepts full keyboard focus and IME input.
@@ -79,16 +84,19 @@ impl PanoWindow {
 }
 
 pub struct MenuBarCoverViewIvars {
+    fallback_blur_view: RefCell<Option<Retained<PassThroughVisualEffectView>>>,
+    layers_host_view: RefCell<Option<Retained<PassThroughView>>>,
     wallpaper_layer: RefCell<Option<Retained<CALayer>>>,
     scrim_layer: RefCell<Option<Retained<CALayer>>>,
     folder_dim_layer: RefCell<Option<Retained<CALayer>>>,
+    using_fallback: Cell<bool>,
     on_click: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 define_class!(
     /// Flipped zero-backing-store view (`wantsUpdateLayer -> true`) that clips the top menu-bar
-    /// slice of the exact same full-screen blurred wallpaper `CGImage` (zero extra texture memory,
-    /// zero seam) and dismisses Pano when clicked.
+    /// slice of the exact same full-screen blurred wallpaper `CGImage` (or falls back seamlessly
+    /// to `FullScreenUI` frosted blur when wallpaper is unreadable) and dismisses Pano when clicked.
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = MenuBarCoverViewIvars]
@@ -124,39 +132,51 @@ define_class!(
 impl MenuBarCoverView {
     fn new<F: Fn() + 'static>(frame: CGRect, on_click: F, mtm: MainThreadMarker) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(MenuBarCoverViewIvars {
+            fallback_blur_view: RefCell::new(None),
+            layers_host_view: RefCell::new(None),
             wallpaper_layer: RefCell::new(None),
             scrim_layer: RefCell::new(None),
             folder_dim_layer: RefCell::new(None),
+            using_fallback: Cell::new(false),
             on_click: RefCell::new(Some(Box::new(on_click))),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
 
-        if let Some(root) = view.layer() {
-            root.setMasksToBounds(true);
+        // Strict 2-subview Z-stack so `wp`/`scrim`/`dim` ALWAYS composite strictly ABOVE `fallback_blur`.
+        let local_rect = CGRect::new(CGPoint::new(0.0, 0.0), frame.size);
+        let fallback_blur = PassThroughVisualEffectView::new_fullscreen_backdrop(local_rect, mtm);
+        view.addSubview(&fallback_blur);
+        *view.ivars().fallback_blur_view.borrow_mut() = Some(fallback_blur);
+
+        let layers_host = PassThroughView::new(local_rect, mtm);
+        if let Some(host_l) = layers_host.layer() {
+            host_l.setMasksToBounds(true);
 
             let wp = CALayer::layer();
             wp.setMasksToBounds(true);
             wp.setOpacity(0.0);
 
             let scrim = CALayer::layer();
-            scrim.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), frame.size));
+            scrim.setFrame(local_rect);
             scrim.setOpacity(0.0);
 
             let dim = CALayer::layer();
-            dim.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), frame.size));
+            dim.setFrame(local_rect);
             dim.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, 0.34)));
             dim.setOpacity(0.0);
             dim.setHidden(true);
 
-            root.addSublayer(&wp);
-            root.addSublayer(&scrim);
-            root.addSublayer(&dim);
+            host_l.addSublayer(&wp);
+            host_l.addSublayer(&scrim);
+            host_l.addSublayer(&dim);
 
             *view.ivars().wallpaper_layer.borrow_mut() = Some(wp);
             *view.ivars().scrim_layer.borrow_mut() = Some(scrim);
             *view.ivars().folder_dim_layer.borrow_mut() = Some(dim);
         }
+        view.addSubview(&layers_host);
+        *view.ivars().layers_host_view.borrow_mut() = Some(layers_host);
         view
     }
 
@@ -167,15 +187,28 @@ impl MenuBarCoverView {
         strip_height: f64,
         luminance: f64,
     ) {
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
         let strip_rect = CGRect::new(
             CGPoint::new(0.0, 0.0),
             CGSize::new(screen_size.width, strip_height),
         );
+        let use_fallback = wallpaper.is_none();
+        self.ivars().using_fallback.set(use_fallback);
+
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        if let Some(ref fb) = *self.ivars().fallback_blur_view.borrow() {
+            fb.setFrame(strip_rect);
+            fb.setHidden(!use_fallback);
+            if !use_fallback {
+                fb.setAlphaValue(0.0);
+            }
+        }
+        if let Some(ref lh) = *self.ivars().layers_host_view.borrow() {
+            lh.setFrame(strip_rect);
+        }
         if let Some(ref wp) = *self.ivars().wallpaper_layer.borrow() {
             // Identical full-screen frame & aspect-fill gravity as PanoLaunchpadView.backdrop_layer,
-            // clipped cleanly by root `masksToBounds = true` to `y = 0..strip_height` (zero seam!).
+            // clipped cleanly by host `masksToBounds = true` to `y = 0..strip_height` (zero seam!).
             wp.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), screen_size));
             if let Some(cg) = wallpaper {
                 tile_layer::set_layer_cgimage(wp, cg, true);
@@ -186,12 +219,13 @@ impl MenuBarCoverView {
         }
         if let Some(ref scrim) = *self.ivars().scrim_layer.borrow() {
             scrim.setFrame(strip_rect);
-            let alpha = if wallpaper.is_some() {
-                wallpaper_scrim_alpha(luminance)
+            if wallpaper.is_some() {
+                let alpha = wallpaper_scrim_alpha(luminance);
+                scrim.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, alpha)));
             } else {
-                0.14
-            };
-            scrim.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, alpha)));
+                let (r, g, b, a) = FALLBACK_SCRIM_RGBA;
+                scrim.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(r, g, b, a)));
+            }
         }
         if let Some(ref dim) = *self.ivars().folder_dim_layer.borrow() {
             dim.setFrame(strip_rect);
@@ -200,6 +234,11 @@ impl MenuBarCoverView {
     }
 
     fn set_visual_opacity(&self, present_ease: f32, folder_anim: f32) {
+        if self.ivars().using_fallback.get()
+            && let Some(ref fb) = *self.ivars().fallback_blur_view.borrow()
+        {
+            fb.setAlphaValue(present_ease as f64);
+        }
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         if let Some(ref wp) = *self.ivars().wallpaper_layer.borrow() {
@@ -267,6 +306,11 @@ impl MenuBarCoverWindow {
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(false);
+        // Match `PanoWindow`'s DarkAqua appearance so fallback `FullScreenUI` matches seamlessly
+        // in both macOS Light Mode and Dark Mode.
+        if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
+            window.setAppearance(Some(&dark));
+        }
         // Level 26 sits cleanly above macOS Menu Bar (24) & Status Items (25), while leaving
         // Pano's Settings modal (28) above everything.
         window.setLevel(26);

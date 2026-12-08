@@ -28,7 +28,7 @@ use objc2_quartz_core::{
 
 use crate::core::model::{AppEntry, AppSettings, GridItem, HotCorner, LayoutData};
 use crate::platform::icons::{self, IconCache};
-use crate::ui::glass::{self, GlassStyle, PassThroughView};
+use crate::ui::glass::{self, GlassStyle, PassThroughView, PassThroughVisualEffectView};
 use crate::ui::tile_layer::{self, LabelWeight, SearchGlyph, TileNode};
 
 #[derive(Debug, Clone)]
@@ -191,10 +191,13 @@ enum FolderRenameTarget {
 }
 
 struct SceneLayers {
+    fallback_blur_view: Retained<PassThroughVisualEffectView>,
+    backdrop_host_view: Retained<PassThroughView>,
     backdrop_layer: Retained<CALayer>,
     scrim_layer: Retained<CALayer>,
     pages_viewport_view: Retained<PassThroughView>,
     pages_strip_view: Retained<PassThroughView>,
+    chrome_layers_view: Retained<PassThroughView>,
     search_results_layer: Retained<CALayer>,
     search_pill_host: Retained<PassThroughView>,
     search_pill_glass: Option<Retained<NSView>>,
@@ -1488,12 +1491,24 @@ impl PanoLaunchpadView {
     }
 
     fn setup_scene_layers(&self, mtm: MainThreadMarker) {
-        let Some(root) = self.layer() else {
+        if self.layer().is_none() {
             return;
-        };
+        }
         let bounds = self.bounds();
         let scale = self.ivars().state.borrow().backing_scale;
 
+        // Pure subview Z-stack (zero mixed addSublayer vs addSubview ambiguity on `self.layer()`):
+        // 1. fallback_blur_view (NSVisualEffectView FullScreenUI, hidden & zero-cost when wallpaper decoded)
+        // 2. backdrop_host_view (blurred desktop wallpaper backdrop_layer + adaptive scrim_layer)
+        // 3. pages_viewport_view (icon grid + Liquid Glass folder bubbles)
+        // 4. search_pill_host (top Liquid Glass search bar)
+        // 5. chrome_layers_view (search_results_layer, page_dots_layer, insertion_bar, folder_dim)
+        // 6. folder_host_view (expanded folder modal)
+        // 7. drag_host_view (topmost drag preview & vanish ghosts)
+        let fallback_blur_view = PassThroughVisualEffectView::new_fullscreen_backdrop(bounds, mtm);
+        self.addSubview(&fallback_blur_view);
+
+        let backdrop_host_view = PassThroughView::new(bounds, mtm);
         let backdrop_layer = CALayer::layer();
         backdrop_layer.setFrame(bounds);
         backdrop_layer.setMasksToBounds(true);
@@ -1501,8 +1516,11 @@ impl PanoLaunchpadView {
         let scrim_layer = CALayer::layer();
         scrim_layer.setFrame(bounds);
 
-        root.addSublayer(&backdrop_layer);
-        root.addSublayer(&scrim_layer);
+        if let Some(bl) = backdrop_host_view.layer() {
+            bl.addSublayer(&backdrop_layer);
+            bl.addSublayer(&scrim_layer);
+        }
+        self.addSubview(&backdrop_host_view);
 
         // GPU view hierarchy for pages (hosts both App CALayers AND native NSGlassEffectView folders!)
         let pages_viewport_view = PassThroughView::new(bounds, mtm);
@@ -1585,10 +1603,14 @@ impl PanoLaunchpadView {
         folder_dim_layer.setOpacity(0.0);
         folder_dim_layer.setHidden(true);
 
-        root.addSublayer(&search_results_layer);
-        root.addSublayer(&page_dots_layer);
-        root.addSublayer(&insertion_bar_layer);
-        root.addSublayer(&folder_dim_layer);
+        let chrome_layers_view = PassThroughView::new(bounds, mtm);
+        if let Some(cl) = chrome_layers_view.layer() {
+            cl.addSublayer(&search_results_layer);
+            cl.addSublayer(&page_dots_layer);
+            cl.addSublayer(&insertion_bar_layer);
+            cl.addSublayer(&folder_dim_layer);
+        }
+        self.addSubview(&chrome_layers_view);
 
         // Expanded folder overlay view with ONE permanently pooled NSGlassEffectView
         // (never torn down or recreated between folder switches -> zero frame hitches!).
@@ -1682,10 +1704,13 @@ impl PanoLaunchpadView {
         }
 
         *self.ivars().layers.borrow_mut() = Some(SceneLayers {
+            fallback_blur_view,
+            backdrop_host_view,
             backdrop_layer,
             scrim_layer,
             pages_viewport_view,
             pages_strip_view,
+            chrome_layers_view,
             search_results_layer,
             search_pill_host,
             search_pill_glass,
@@ -1894,7 +1919,7 @@ impl PanoLaunchpadView {
             st.backing_scale = next_scale;
             !(same_cg && same_lum)
         };
-        if changed {
+        if changed || self.ivars().state.borrow().wallpaper_cg.is_none() {
             self.sync_backdrop_visuals();
         }
     }
@@ -2058,7 +2083,11 @@ impl PanoLaunchpadView {
         let dots_opacity = (grid_reveal * (1.0 - folder_anim)) as f32;
         let dim_level = folder_anim.max(settings_anim * 0.78);
 
+        let has_wallpaper = self.ivars().state.borrow().wallpaper_cg.is_some();
         if let Some(ref layers) = *self.ivars().layers.borrow() {
+            if !has_wallpaper {
+                layers.fallback_blur_view.setAlphaValue(backdrop_op);
+            }
             CATransaction::begin();
             CATransaction::setDisableActions(true);
             layers.backdrop_layer.setOpacity(backdrop_op as f32);
@@ -2113,6 +2142,8 @@ impl PanoLaunchpadView {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         if let Some(ref cg) = st.wallpaper_cg {
+            layers.fallback_blur_view.setHidden(true);
+            layers.fallback_blur_view.setAlphaValue(0.0);
             tile_layer::set_layer_cgimage(&layers.backdrop_layer, cg, true);
             layers.backdrop_layer.setHidden(false);
             let scrim_a = crate::ui::window::wallpaper_scrim_alpha(st.wallpaper_luminance);
@@ -2120,10 +2151,17 @@ impl PanoLaunchpadView {
                 .scrim_layer
                 .setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, scrim_a)));
         } else {
+            // Native macOS FullScreenUI frosted blur + balanced dark contrast veil so Pano NEVER
+            // renders transparent icons floating over underlying windows!
             layers.backdrop_layer.setHidden(true);
+            layers.fallback_blur_view.setHidden(false);
+            layers
+                .fallback_blur_view
+                .setAlphaValue(layers.scrim_layer.opacity() as f64);
+            let (r, g, b, a) = crate::ui::window::FALLBACK_SCRIM_RGBA;
             layers
                 .scrim_layer
-                .setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.04, 0.06, 0.10, 0.14)));
+                .setBackgroundColor(Some(&tile_layer::rgba_cgcolor(r, g, b, a)));
         }
         CATransaction::commit();
     }
@@ -2144,9 +2182,12 @@ impl PanoLaunchpadView {
             if let Some(pl) = layers.search_pill_host.layer() {
                 pl.setTransform(id_xform);
             }
+            layers.fallback_blur_view.setFrame(bounds);
+            layers.backdrop_host_view.setFrame(bounds);
             layers.backdrop_layer.setFrame(bounds);
             layers.scrim_layer.setFrame(bounds);
             layers.pages_viewport_view.setFrame(bounds);
+            layers.chrome_layers_view.setFrame(bounds);
             layers.search_results_layer.setFrame(bounds);
             layers.page_dots_layer.setFrame(bounds);
             layers.folder_dim_layer.setFrame(bounds);
