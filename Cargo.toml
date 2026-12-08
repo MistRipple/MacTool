@@ -1,6 +1,6 @@
 [package]
 name = "meno"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 default-run = "meno"
 description = "Meno — Native macOS Finder right-click New File menu in pure Rust"

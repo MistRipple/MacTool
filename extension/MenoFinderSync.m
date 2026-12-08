@@ -102,21 +102,37 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
                    name:kMenoConfigChangedNotification
                  object:nil
      suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+
+        NSNotificationCenter *wsCenter = [NSWorkspace sharedWorkspace].notificationCenter;
+        [wsCenter addObserver:self
+                     selector:@selector(handleVolumeMountChanged:)
+                         name:NSWorkspaceDidMountNotification
+                       object:nil];
+        [wsCenter addObserver:self
+                     selector:@selector(handleVolumeMountChanged:)
+                         name:NSWorkspaceDidUnmountNotification
+                       object:nil];
     }
     return self;
 }
 
 - (void)dealloc {
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
+    [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:self];
 }
 
-- (NSString *)resolveConfigPath {
+- (NSString *)resolveRealHomePath {
     NSString *home = NSHomeDirectory();
     NSRange containerRange = [home rangeOfString:@"/Library/Containers/"];
     if (containerRange.location != NSNotFound) {
         home = [home substringToIndex:containerRange.location];
     }
-    return [home stringByAppendingPathComponent:@"Library/Application Support/Meno/config.json"];
+    return home;
+}
+
+- (NSString *)resolveConfigPath {
+    return [[self resolveRealHomePath]
+        stringByAppendingPathComponent:@"Library/Application Support/Meno/config.json"];
 }
 
 - (NSDictionary *)loadMenuConfigForce:(BOOL)force {
@@ -163,10 +179,12 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
         NSDictionary *cfg = [self loadMenuConfigForce:force];
         NSArray *paths = [cfg[@"watched_paths"] isKindOfClass:[NSArray class]] ? cfg[@"watched_paths"] : nil;
 
-        // Apple FIFinderSync contract requires non-overlapping directoryURLs.
-        // Watching "/" already covers local volumes and mounted /Volumes/* without nesting.
-        BOOL watchRoot = NO;
-        NSMutableArray<NSString *> *normalized = [NSMutableArray array];
+        // Avoid watching macOS's sealed read-only root snapshot "/" directly:
+        // expand AllLocal ("/") into explicit, non-overlapping real writable roots
+        // (user home for reliable Desktop/iCloud matching + common local roots +
+        // writable mounted external volumes under /Volumes/*).
+        BOOL watchAllLocal = NO;
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
         for (id item in paths) {
             if (![item isKindOfClass:[NSString class]]) {
                 continue;
@@ -176,40 +194,92 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
                 continue;
             }
             if ([stdPath isEqualToString:@"/"]) {
-                watchRoot = YES;
-                break;
+                watchAllLocal = YES;
+                continue;
             }
-            if (![normalized containsObject:stdPath]) {
-                [normalized addObject:stdPath];
+            if (![candidates containsObject:stdPath]) {
+                [candidates addObject:stdPath];
+            }
+        }
+        if (!watchAllLocal && candidates.count == 0) {
+            watchAllLocal = YES;
+        }
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (watchAllLocal) {
+            NSString *realHome = [[self resolveRealHomePath] stringByStandardizingPath];
+            NSArray<NSString *> *localRoots = @[
+                realHome ?: @"",
+                @"/Users/Shared",
+                @"/Applications",
+                @"/opt",
+                @"/private/tmp",
+            ];
+            for (NSString *rootPath in localRoots) {
+                if (rootPath.length == 0) {
+                    continue;
+                }
+                BOOL isDir = NO;
+                if ([fm fileExistsAtPath:rootPath isDirectory:&isDir] && isDir &&
+                    ![candidates containsObject:rootPath]) {
+                    [candidates addObject:rootPath];
+                }
+            }
+
+            // Add writable visible mounted external/secondary volumes (excluding "/" and /System/*)
+            // so read-only DMGs and hidden APFS snapshots never churn directoryURLs.
+            NSArray<NSURL *> *volumes = [fm
+                mountedVolumeURLsIncludingResourceValuesForKeys:@[NSURLVolumeIsReadOnlyKey]
+                                                        options:NSVolumeEnumerationSkipHiddenVolumes];
+            for (NSURL *rawVol in volumes) {
+                NSURL *vol = rawVol.filePathURL ?: rawVol;
+                if (!vol.isFileURL || vol.path.length == 0) {
+                    continue;
+                }
+                NSString *volPath = vol.path.stringByStandardizingPath;
+                if ([volPath isEqualToString:@"/"] ||
+                    [volPath isEqualToString:@"/System"] ||
+                    [volPath hasPrefix:@"/System/"]) {
+                    continue;
+                }
+                NSNumber *volRO = nil;
+                if ([vol getResourceValue:&volRO forKey:NSURLVolumeIsReadOnlyKey error:nil] &&
+                    volRO.boolValue) {
+                    continue;
+                }
+                if (![candidates containsObject:volPath]) {
+                    [candidates addObject:volPath];
+                }
             }
         }
 
+        // Strip any nested child paths so directoryURLs strictly obeys Apple's non-overlapping rule.
+        [candidates sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            if (a.length != b.length) {
+                return a.length < b.length ? NSOrderedAscending : NSOrderedDescending;
+            }
+            return [a compare:b];
+        }];
         NSMutableSet<NSURL *> *urls = [NSMutableSet set];
-        if (watchRoot || normalized.count == 0) {
-            [urls addObject:[NSURL fileURLWithPath:@"/"]];
-        } else {
-            // Strip any nested child paths so directoryURLs never contains overlapping ancestors.
-            [normalized sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-                if (a.length != b.length) {
-                    return a.length < b.length ? NSOrderedAscending : NSOrderedDescending;
-                }
-                return [a compare:b];
-            }];
-            NSMutableArray<NSString *> *nonOverlapping = [NSMutableArray array];
-            for (NSString *candidate in normalized) {
-                BOOL covered = NO;
-                for (NSString *parent in nonOverlapping) {
-                    NSString *prefix = [parent hasSuffix:@"/"] ? parent : [parent stringByAppendingString:@"/"];
-                    if ([candidate isEqualToString:parent] || [candidate hasPrefix:prefix]) {
-                        covered = YES;
-                        break;
-                    }
-                }
-                if (!covered) {
-                    [nonOverlapping addObject:candidate];
-                    [urls addObject:[NSURL fileURLWithPath:candidate]];
+        NSMutableArray<NSString *> *nonOverlapping = [NSMutableArray array];
+        for (NSString *candidate in candidates) {
+            BOOL covered = NO;
+            for (NSString *parent in nonOverlapping) {
+                NSString *prefix = [parent hasSuffix:@"/"] ? parent : [parent stringByAppendingString:@"/"];
+                if ([candidate isEqualToString:parent] || [candidate hasPrefix:prefix]) {
+                    covered = YES;
+                    break;
                 }
             }
+            if (!covered) {
+                [nonOverlapping addObject:candidate];
+                [urls addObject:[NSURL fileURLWithPath:candidate isDirectory:YES]];
+            }
+        }
+        if (urls.count == 0) {
+            NSString *fallback = [[self resolveRealHomePath] stringByStandardizingPath];
+            [urls addObject:[NSURL fileURLWithPath:(fallback.length > 0 ? fallback : @"/")
+                                       isDirectory:YES]];
         }
 
         // Only reassign directoryURLs when the watched set actually changes; redundant writes
@@ -218,6 +288,9 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
             return;
         }
         _watchedURLs = [urls copy];
+        os_log_info(_log, "Setting FinderSync directoryURLs count=%lu paths=%{public}@",
+                    (unsigned long)_watchedURLs.count,
+                    [nonOverlapping componentsJoinedByString:@", "]);
         [FIFinderSyncController defaultController].directoryURLs = _watchedURLs;
     }
 }
@@ -226,6 +299,13 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
     (void)notification;
     dispatch_async(dispatch_get_main_queue(), ^{
         [self reloadWatchedDirectoriesForce:YES];
+    });
+}
+
+- (void)handleVolumeMountChanged:(NSNotification *)notification {
+    (void)notification;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self reloadWatchedDirectoriesForce:NO];
     });
 }
 
@@ -243,7 +323,12 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
     // Never probe user folders (such as ~/Desktop or iCloud Drive) with isWritableFileAtPath:
     // inside menuForMenuKind: because a fresh sandboxed extension can receive NO before first
     // TCC grant and silently hide the entire context menu. Only hide on known immutable OS paths.
+    // Explicitly allow /System/Volumes/Data/... (APFS writable Data volume backing /Users/...).
     NSString *stdPath = dirURL.path.stringByStandardizingPath;
+    if ([stdPath isEqualToString:@"/System/Volumes/Data"] ||
+        [stdPath hasPrefix:@"/System/Volumes/Data/"]) {
+        return NO;
+    }
     if ([stdPath isEqualToString:@"/"] ||
         [stdPath isEqualToString:@"/System"] ||
         [stdPath hasPrefix:@"/System/"] ||
@@ -348,7 +433,12 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
 
         // Avoid offering "New File" inside read-only folders (e.g. /System or read-only DMG mounts).
         NSURL *targetDir = [self resolveTargetDirectoryPreferContainer:preferContainer];
-        if (!targetDir.path.length || [self isDirectoryReadOnly:targetDir]) {
+        BOOL readOnly = targetDir.path.length == 0 || [self isDirectoryReadOnly:targetDir];
+        if (readOnly) {
+            os_log_info(_log,
+                        "menuForMenuKind=%ld skipped: targetDir=%{public}@",
+                        (long)menuKind,
+                        targetDir.path ?: @"(nil)");
             if (isToolbar) {
                 NSMenu *roMenu = [[NSMenu alloc] initWithTitle:@""];
                 NSMenuItem *roItem = [[NSMenuItem alloc] initWithTitle:@"当前目录为只读，无法新建文件"
@@ -360,6 +450,7 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
             }
             return nil;
         }
+        os_log_info(_log, "menuForMenuKind=%ld targetDir=%{public}@", (long)menuKind, targetDir.path);
 
         NSDictionary *cfg = [self loadMenuConfigForce:NO];
         NSArray *items = [cfg[@"items"] isKindOfClass:[NSArray class]] ? cfg[@"items"] : nil;
@@ -453,15 +544,23 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
     }
 }
 
+- (NSURL *)normalizeFileURL:(NSURL *)url {
+    if (!url || !url.isFileURL) {
+        return nil;
+    }
+    NSURL *resolved = url.filePathURL;
+    return resolved ?: url;
+}
+
 - (NSURL *)resolveTargetDirectoryPreferContainer:(BOOL)preferContainer {
     FIFinderSyncController *ctrl = [FIFinderSyncController defaultController];
-    NSURL *targeted = ctrl.targetedURL;
+    NSURL *targeted = [self normalizeFileURL:ctrl.targetedURL];
     NSArray<NSURL *> *selected = ctrl.selectedItemURLs;
 
     if (!preferContainer && selected.count == 1) {
-        NSURL *onlyItem = selected.firstObject;
+        NSURL *onlyItem = [self normalizeFileURL:selected.firstObject];
         BOOL isDir = NO;
-        if (onlyItem.isFileURL &&
+        if (onlyItem &&
             [[NSFileManager defaultManager] fileExistsAtPath:onlyItem.path isDirectory:&isDir] &&
             isDir &&
             ![[NSWorkspace sharedWorkspace] isFilePackageAtPath:onlyItem.path]) {
@@ -469,11 +568,14 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
         }
     }
 
-    if (targeted.isFileURL) {
+    if (targeted) {
         return targeted;
     }
-    if (selected.count > 0 && selected.firstObject.isFileURL) {
-        return [selected.firstObject URLByDeletingLastPathComponent];
+    if (selected.count > 0) {
+        NSURL *firstSelected = [self normalizeFileURL:selected.firstObject];
+        if (firstSelected) {
+            return [firstSelected URLByDeletingLastPathComponent];
+        }
     }
     return nil;
 }
