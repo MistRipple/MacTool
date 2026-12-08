@@ -1,6 +1,6 @@
 [package]
 name = "pano"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 default-run = "pano"
 description = "Pano — Classic native macOS Launchpad in pure Rust"
@@ -12,6 +12,11 @@ path = "src/main.rs"
 [[bin]]
 name = "pano-sign"
 path = "src/bin/pano-sign.rs"
+
+# AppKit events must run on the macOS main thread.
+[[test]]
+name = "launchpad_interactions"
+harness = false
 
 [dependencies]
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }

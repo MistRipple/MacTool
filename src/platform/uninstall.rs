@@ -74,25 +74,6 @@ fn read_bundle_id(bundle_dir: &Path) -> Option<String> {
     }
 }
 
-fn read_bundle_display_name(bundle_dir: &Path) -> Option<String> {
-    let s = bundle_dir.to_str()?;
-    let ns = NSString::from_str(s);
-    let bundle = NSBundle::bundleWithPath(&ns)?;
-    let info = bundle.infoDictionary()?;
-    for key in ["CFBundleName", "CFBundleDisplayName"] {
-        let k = NSString::from_str(key);
-        if let Some(obj) = info.objectForKey(&k)
-            && let Ok(ns_val) = obj.downcast::<NSString>() {
-                let val = ns_val.to_string();
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-    }
-    None
-}
-
 fn is_safe_third_party_bundle_id(bid: &str) -> bool {
     if bid.len() < 5 || !bid.contains('.') {
         return false;
@@ -103,56 +84,6 @@ fn is_safe_third_party_bundle_id(bid: &str) -> bool {
     }
     // Reject path separators or wildcard characters
     !bid.contains('/') && !bid.contains('\\') && !bid.contains("..") && !bid.contains('*')
-}
-
-fn is_safe_exact_app_name(name: &str) -> bool {
-    let t = name.trim();
-    if t.chars().count() < 4 || t.contains('/') || t.contains('\\') || t.contains("..") {
-        return false;
-    }
-    let lower = t.to_ascii_lowercase();
-    !matches!(
-        lower.as_str(),
-        "app"
-            | "apps"
-            | "apple"
-            | "audio"
-            | "cache"
-            | "caches"
-            | "client"
-            | "cloud"
-            | "code"
-            | "data"
-            | "desktop"
-            | "documents"
-            | "downloads"
-            | "finder"
-            | "google"
-            | "helper"
-            | "home"
-            | "icloud"
-            | "launchpad"
-            | "library"
-            | "logs"
-            | "macos"
-            | "mail"
-            | "manager"
-            | "media"
-            | "music"
-            | "notes"
-            | "photos"
-            | "preferences"
-            | "safari"
-            | "service"
-            | "settings"
-            | "system"
-            | "tools"
-            | "update"
-            | "updater"
-            | "utilities"
-            | "video"
-            | "pano"
-    )
 }
 
 /// Collects the main `.app` bundle ID plus any embedded `.appex` / LoginItem / `.xpc` child bundle IDs.
@@ -173,10 +104,14 @@ fn collect_bundle_ids(app_path: &Path, fallback_bundle_id: Option<&str>) -> Vec<
             push_id(fb.to_string());
         }
 
+    // A LoginItems or PlugIns symlink can point to a separately installed app.
+    let Ok(app_root) = app_path.canonicalize() else {
+        return ids;
+    };
     let child_dirs = [
-        app_path.join("Contents/PlugIns"),
-        app_path.join("Contents/Library/LoginItems"),
-        app_path.join("Contents/XPCServices"),
+        app_root.join("Contents/PlugIns"),
+        app_root.join("Contents/Library/LoginItems"),
+        app_root.join("Contents/XPCServices"),
     ];
     for dir in child_dirs {
         if let Ok(entries) = fs::read_dir(&dir) {
@@ -184,9 +119,12 @@ fn collect_bundle_ids(app_path: &Path, fallback_bundle_id: Option<&str>) -> Vec<
                 let p = entry.path();
                 if let Some(ext) = p.extension().and_then(|e| e.to_str())
                     && matches!(ext, "appex" | "app" | "xpc")
-                        && let Some(child_bid) = read_bundle_id(&p) {
-                            push_id(child_bid);
-                        }
+                    && let Ok(child) = p.canonicalize()
+                    && child.starts_with(&app_root)
+                    && let Some(child_bid) = read_bundle_id(&child)
+                {
+                    push_id(child_bid);
+                }
             }
         }
     }
@@ -194,43 +132,32 @@ fn collect_bundle_ids(app_path: &Path, fallback_bundle_id: Option<&str>) -> Vec<
     ids
 }
 
-fn collect_safe_app_names(app_path: &Path) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push_name = |raw: String| {
-        let trimmed = raw.trim().to_string();
-        if is_safe_exact_app_name(&trimmed) && seen.insert(trimmed.to_ascii_lowercase()) {
-            names.push(trimmed);
-        }
-    };
-
-    if let Some(stem) = app_path.file_stem().and_then(|s| s.to_str()) {
-        push_name(stem.to_string());
-    }
-    if let Some(bundle_name) = read_bundle_display_name(app_path) {
-        push_name(bundle_name);
-    }
-    names
+/// Scans `$HOME/Library` on demand using the app and its embedded bundles' exact identifiers.
+/// Display names and group containers can be shared by multiple installed apps.
+pub fn scan_app_uninstall(app_path_str: &str, fallback_bundle_id: Option<&str>) -> UninstallPlan {
+    let library = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library"));
+    scan_app_in_library(PathBuf::from(app_path_str), fallback_bundle_id, library.as_deref())
 }
 
-/// Scans `$HOME/Library` on-demand for exact-match residual files belonging to `app_path`.
-/// Uses strict `CFBundleIdentifier` + exact non-generic folder name matching only.
-pub fn scan_app_uninstall(app_path_str: &str, fallback_bundle_id: Option<&str>) -> UninstallPlan {
-    let app_path = PathBuf::from(app_path_str);
+fn scan_app_in_library(
+    app_path: PathBuf,
+    fallback_bundle_id: Option<&str>,
+    library: Option<&Path>,
+) -> UninstallPlan {
     let bundle_ids = collect_bundle_ids(&app_path, fallback_bundle_id);
-    let app_names = collect_safe_app_names(&app_path);
 
     let deadline = Instant::now() + Duration::from_millis(140);
     let mut entry_budget = 14_000usize;
     let app_size_bytes = measure_path_size(&app_path, deadline, &mut entry_budget);
 
-    let mut related = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let lib = home.join("Library");
-        if lib.is_dir() && (!bundle_ids.is_empty() || !app_names.is_empty()) {
-            related = scan_library_residuals(&lib, &bundle_ids, &app_names, deadline, &mut entry_budget);
-        }
-    }
+    let mut related = if let Some(lib) = library
+        && !bundle_ids.is_empty()
+        && lib.is_dir()
+    {
+        scan_library_residuals(lib, &bundle_ids, deadline, &mut entry_budget)
+    } else {
+        Vec::new()
+    };
 
     related.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.path.cmp(&b.path)));
 
@@ -245,12 +172,12 @@ pub fn scan_app_uninstall(app_path_str: &str, fallback_bundle_id: Option<&str>) 
 fn scan_library_residuals(
     library_dir: &Path,
     bundle_ids: &[String],
-    app_names: &[String],
     deadline: Instant,
     entry_budget: &mut usize,
 ) -> Vec<RelatedItem> {
     let bids_lower: Vec<String> = bundle_ids.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let names_lower: Vec<String> = app_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let known_id = |id: &str| bids_lower.iter().any(|bid| bid == id);
+    let known_plist = |name: &str| name.strip_suffix(".plist").is_some_and(known_id);
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -269,61 +196,45 @@ fn scan_library_residuals(
 
     // 1. ~/Library/Preferences
     scan_dir_entries(&library_dir.join("Preferences"), |name_lower, path| {
-        let matched = bids_lower.iter().any(|bid| {
-            name_lower == format!("{bid}.plist")
-                || (name_lower.starts_with(&format!("{bid}.")) && name_lower.ends_with(".plist"))
-        });
-        if matched {
+        if known_plist(name_lower) {
             push_match(path, "偏好设置", entry_budget);
         }
     });
 
     // 2. ~/Library/Preferences/ByHost
     scan_dir_entries(&library_dir.join("Preferences/ByHost"), |name_lower, path| {
-        let matched = bids_lower.iter().any(|bid| {
-            name_lower.starts_with(&format!("{bid}.")) && name_lower.ends_with(".plist")
-        });
-        if matched {
+        if let Some((id, host)) = name_lower
+            .strip_suffix(".plist")
+            .and_then(|stem| stem.rsplit_once('.'))
+            && known_id(id)
+            && is_host_uuid(host)
+        {
             push_match(path, "偏好设置", entry_budget);
         }
     });
 
     // 3. ~/Library/Application Support
     scan_dir_entries(&library_dir.join("Application Support"), |name_lower, path| {
-        let matched = bids_lower.iter().any(|bid| name_lower == *bid)
-            || names_lower.iter().any(|n| name_lower == *n);
-        if matched {
+        if known_id(name_lower) {
             push_match(path, "应用数据", entry_budget);
         }
     });
 
     // 4. ~/Library/Caches
     scan_dir_entries(&library_dir.join("Caches"), |name_lower, path| {
-        let matched = bids_lower
-            .iter()
-            .any(|bid| name_lower == *bid || name_lower.starts_with(&format!("{bid}.")))
-            || names_lower.iter().any(|n| name_lower == *n);
-        if matched {
+        if known_id(name_lower) {
             push_match(path, "缓存", entry_budget);
         }
     });
 
     // 5. ~/Library/Containers (sandboxed app + .appex extensions)
     scan_dir_entries(&library_dir.join("Containers"), |name_lower, path| {
-        if bids_lower.iter().any(|bid| name_lower == *bid) {
+        if known_id(name_lower) {
             push_match(path, "沙盒容器", entry_budget);
         }
     });
 
-    // 6. ~/Library/Group Containers (ONLY exact `.<bundle_id>` suffix; never shared suite containers)
-    scan_dir_entries(&library_dir.join("Group Containers"), |name_lower, path| {
-        let matched = bids_lower
-            .iter()
-            .any(|bid| name_lower == *bid || name_lower.ends_with(&format!(".{bid}")));
-        if matched {
-            push_match(path, "沙盒容器", entry_budget);
-        }
-    });
+    // Skip ~/Library/Group Containers: even a group named after the app can have other members.
 
     // 7. ~/Library/Saved Application State
     scan_dir_entries(
@@ -350,16 +261,14 @@ fn scan_library_residuals(
 
     // 9. ~/Library/WebKit
     scan_dir_entries(&library_dir.join("WebKit"), |name_lower, path| {
-        if bids_lower.iter().any(|bid| name_lower == *bid) {
+        if known_id(name_lower) {
             push_match(path, "网页缓存", entry_budget);
         }
     });
 
     // 10. ~/Library/Logs
     scan_dir_entries(&library_dir.join("Logs"), |name_lower, path| {
-        let matched = bids_lower.iter().any(|bid| name_lower == *bid)
-            || names_lower.iter().any(|n| name_lower == *n);
-        if matched {
+        if known_id(name_lower) {
             push_match(path, "日志", entry_budget);
         }
     });
@@ -376,23 +285,26 @@ fn scan_library_residuals(
 
     // 12. ~/Library/Application Scripts
     scan_dir_entries(&library_dir.join("Application Scripts"), |name_lower, path| {
-        if bids_lower.iter().any(|bid| name_lower == *bid) {
+        if known_id(name_lower) {
             push_match(path, "扩展脚本", entry_budget);
         }
     });
 
     // 13. ~/Library/LaunchAgents (user background helpers)
     scan_dir_entries(&library_dir.join("LaunchAgents"), |name_lower, path| {
-        let matched = bids_lower.iter().any(|bid| {
-            name_lower == format!("{bid}.plist")
-                || (name_lower.starts_with(&format!("{bid}.")) && name_lower.ends_with(".plist"))
-        });
-        if matched {
+        if known_plist(name_lower) {
             push_match(path, "后台启动项", entry_budget);
         }
     });
 
     out
+}
+
+fn is_host_uuid(host: &str) -> bool {
+    host.len() == 36 && host.bytes().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
 }
 
 fn scan_dir_entries<F: FnMut(&str, PathBuf)>(dir: &Path, mut visit: F) {
@@ -525,7 +437,7 @@ pub fn execute_uninstall(plan: &UninstallPlan, clean_related: bool) -> Uninstall
 pub fn summarize_related_for_alert(plan: &UninstallPlan) -> String {
     if plan.related.is_empty() {
         return format!(
-            "应用本体约 {}，未在用户资源库发现额外关联数据。\n移除后将放入系统废纸篓，随时可还原。",
+            "应用本体约 {}。本次只会将应用移入废纸篓，共享容器和仅按应用名称命名的目录会保留。",
             format_bytes(plan.app_size_bytes)
         );
     }
@@ -558,7 +470,7 @@ pub fn summarize_related_for_alert(plan: &UninstallPlan) -> String {
     }
 
     format!(
-        "应用本体 {}，另检测到 {} 项相关数据（{}，约 {}）：\n{}\n\n• 仅删除应用：保留配置与数据，重装后可继续使用\n• 彻底清理：将应用与上述全部残留一起移入系统废纸篓（仍可从废纸篓恢复）",
+        "应用本体 {}，另检测到 {} 项相关数据（{}，约 {}）。\n{}\n\n选择“仅删除应用”会保留这些数据。选择清理数据会将这些项目和应用一起移入废纸篓。共享容器和仅按应用名称命名的目录会保留。",
         format_bytes(plan.app_size_bytes),
         plan.related.len(),
         categories.join("、"),
@@ -579,66 +491,118 @@ mod tests {
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
     }
 
+    fn create_test_app(bundle: &Path, id: &str, name: &str) {
+        let contents = bundle.join("Contents");
+        fs::create_dir_all(&contents).unwrap();
+        fs::write(
+            contents.join("Info.plist"),
+            format!(
+                r#"<plist version="1.0"><dict>
+                    <key>CFBundleIdentifier</key><string>{id}</string>
+                    <key>CFBundleName</key><string>{name}</string>
+                    <key>CFBundlePackageType</key><string>APPL</string>
+                </dict></plist>"#
+            ),
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn exact_residual_scan_matches_only_target_app() {
-        let base = std::env::temp_dir().join(format!("pano_uninstall_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+    fn residual_scan_separates_stable_beta_and_embedded_helper() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir()
+            .join(format!("pano-uninstall-{}-{nonce}", std::process::id()));
+        fs::create_dir(&base).unwrap();
         let lib = base.join("Library");
-        for sub in [
-            "Preferences",
-            "Caches",
-            "Application Support",
-            "Containers",
-            "Group Containers",
-            "Saved Application State",
-            "LaunchAgents",
-            "HTTPStorages",
-            "Logs",
-        ] {
-            fs::create_dir_all(lib.join(sub)).unwrap();
+        let stable = base.join("DemoApp.app");
+        let beta = base.join("DemoApp Beta.app");
+        create_test_app(&stable, "com.example.DemoApp", "DemoApp");
+        create_test_app(&beta, "com.example.DemoApp.beta", "DemoApp");
+        create_test_app(
+            &stable.join("Contents/Library/LoginItems/Helper.app"),
+            "com.example.DemoApp.helper",
+            "Helper",
+        );
+        std::os::unix::fs::symlink(&beta, stable.join("Contents/Library/LoginItems/Beta.app"))
+            .unwrap();
+
+        let stable_paths = [
+            "Preferences/com.example.DemoApp.plist",
+            "Preferences/com.example.DemoApp.helper.plist",
+            "Preferences/ByHost/com.example.DemoApp.01234567-89AB-CDEF-0123-456789ABCDEF.plist",
+            "Preferences/ByHost/com.example.DemoApp.helper.01234567-89ab-cdef-0123-456789abcdef.plist",
+            "Caches/com.example.DemoApp",
+            "Caches/com.example.DemoApp.helper",
+            "LaunchAgents/com.example.DemoApp.plist",
+            "LaunchAgents/com.example.DemoApp.helper.plist",
+            "Application Support/com.example.DemoApp",
+            "Containers/com.example.DemoApp",
+            "Saved Application State/com.example.DemoApp.savedState",
+            "HTTPStorages/com.example.DemoApp.binarycookies",
+            "WebKit/com.example.DemoApp",
+            "Logs/com.example.DemoApp",
+            "Cookies/com.example.DemoApp.binarycookies",
+            "Application Scripts/com.example.DemoApp.helper",
+        ];
+        let beta_paths = [
+            "Preferences/com.example.DemoApp.beta.plist",
+            "Preferences/ByHost/com.example.DemoApp.beta.01234567-89AB-CDEF-0123-456789ABCDEF.plist",
+            "Caches/com.example.DemoApp.beta",
+            "LaunchAgents/com.example.DemoApp.beta.plist",
+            "Application Support/com.example.DemoApp.beta",
+            "Logs/com.example.DemoApp.beta",
+        ];
+        // Both apps declare the same name. Group membership can also span either bundle ID.
+        let protected_paths = [
+            "Application Support/DemoApp",
+            "Caches/DemoApp",
+            "Logs/DemoApp",
+            "Group Containers/com.example.DemoApp",
+            "Group Containers/ABCDE12345.com.example.DemoApp",
+            "Group Containers/ABCDE12345.com.example.DemoApp.beta",
+            "Preferences/com.example.OtherApp.plist",
+            "Preferences/com.example.DemoAppTwo.plist",
+            "Preferences/com.example.DemoApp.helper.extra.plist",
+            "Preferences/ByHost/com.example.DemoApp.plist",
+            "Preferences/ByHost/com.example.DemoApp.extra.plist",
+            "Preferences/ByHost/com.example.DemoApp.01234567-89AB-CDEF-0123-456789ABCDEG.plist",
+            "Preferences/ByHost/com.example.DemoApp.0123456789ABCDEF0123456789ABCDEF.plist",
+            "Caches/com.example.DemoApp.agent",
+            "LaunchAgents/com.example.DemoApp.agent.plist",
+            "Group Containers/ABCDE12345.com.example.shared",
+            "Group Containers/group.shared.com.example.DemoApp",
+            "Application Support/DemoApp Extra",
+        ];
+        for relative in stable_paths.iter().chain(&beta_paths).chain(&protected_paths) {
+            let path = lib.join(relative);
+            if relative.ends_with(".plist") || relative.ends_with(".binarycookies") {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"example").unwrap();
+            } else {
+                fs::create_dir_all(path).unwrap();
+            }
         }
 
-        // Target files (MUST match)
-        fs::write(lib.join("Preferences/com.example.DemoApp.plist"), b"1234").unwrap();
-        fs::write(lib.join("Preferences/com.example.DemoApp.helper.plist"), b"12").unwrap();
-        fs::create_dir_all(lib.join("Caches/com.example.DemoApp")).unwrap();
-        fs::write(lib.join("Caches/com.example.DemoApp/cache.bin"), b"abcdef").unwrap();
-        fs::create_dir_all(lib.join("Application Support/DemoApp")).unwrap();
-        fs::create_dir_all(lib.join("Containers/com.example.DemoApp")).unwrap();
-        fs::create_dir_all(lib.join("Group Containers/ABCDE12345.com.example.DemoApp")).unwrap();
-        fs::create_dir_all(lib.join("Saved Application State/com.example.DemoApp.savedState")).unwrap();
-        fs::write(lib.join("LaunchAgents/com.example.DemoApp.agent.plist"), b"x").unwrap();
-
-        // Unrelated files (MUST NOT match!)
-        fs::write(lib.join("Preferences/com.example.OtherApp.plist"), b"no").unwrap();
-        fs::write(lib.join("Preferences/com.example.DemoAppTwo.plist"), b"no").unwrap();
-        fs::create_dir_all(lib.join("Group Containers/ABCDE12345.com.example.shared")).unwrap();
-        fs::create_dir_all(lib.join("Application Support/DemoApp Extra")).unwrap();
-
-        let mut budget = 10_000;
-        let items = scan_library_residuals(
-            &lib,
-            &["com.example.DemoApp".to_string()],
-            &["DemoApp".to_string()],
-            Instant::now() + Duration::from_secs(2),
-            &mut budget,
+        let scan = |app| {
+            scan_app_in_library(app, None, Some(&lib))
+                .related
+                .into_iter()
+                .map(|item| item.path.strip_prefix(&lib).unwrap().to_owned())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let stable_result = scan(stable);
+        let beta_result = scan(beta);
+        fs::remove_dir_all(base).unwrap();
+        assert_eq!(
+            stable_result,
+            stable_paths.map(PathBuf::from).into_iter().collect()
         );
-
-        let names: Vec<String> = items
-            .iter()
-            .map(|i| i.path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-
-        assert_eq!(items.len(), 8, "unexpected matches: {names:?}");
-        assert!(names.iter().any(|n| n == "com.example.DemoApp.plist"));
-        assert!(names.iter().any(|n| n == "com.example.DemoApp.helper.plist"));
-        assert!(names.iter().any(|n| n == "ABCDE12345.com.example.DemoApp"));
-        assert!(names.iter().any(|n| n == "DemoApp"));
-        assert!(!names.iter().any(|n| n.contains("OtherApp")));
-        assert!(!names.iter().any(|n| n.contains("DemoAppTwo")));
-        assert!(!names.iter().any(|n| n.contains("shared")));
-        assert!(!names.iter().any(|n| n.contains("Extra")));
-
-        let _ = fs::remove_dir_all(&base);
+        assert_eq!(
+            beta_result,
+            beta_paths.map(PathBuf::from).into_iter().collect()
+        );
     }
 }

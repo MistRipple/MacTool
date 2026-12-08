@@ -1,13 +1,9 @@
-pub mod core;
-pub mod platform;
-pub mod ui;
-
 use objc2::runtime::ProtocolObject;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSRunningApplication};
 use objc2_foundation::{NSDistributedNotificationCenter, NSString};
 
-use crate::ui::app_delegate::{PanoAppDelegate, TOGGLE_NOTIFICATION_NAME};
+use pano::ui::app_delegate::{PanoAppDelegate, TOGGLE_NOTIFICATION_NAME};
 
 const BUNDLE_ID: &str = "dev.pano.launcher";
 

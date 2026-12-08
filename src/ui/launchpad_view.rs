@@ -34,6 +34,7 @@ use crate::ui::tile_layer::{self, LabelWeight, SearchGlyph, TileNode};
 #[derive(Debug, Clone)]
 pub enum LaunchpadAction {
     Dismiss,
+    LaunchApp(String),
     RefreshApps,
     OpenSettings,
     CloseSettings,
@@ -1149,7 +1150,7 @@ define_class!(
                 _ => None,
             };
             if let Some(p) = path {
-                self.launch_and_dismiss(&p);
+                self.launch_and_dismiss(p);
             }
         }
 
@@ -1266,27 +1267,15 @@ define_class!(
 
         #[unsafe(method(ctxOpenFolder:))]
         fn ctx_open_folder(&self, _sender: Option<&AnyObject>) {
-            if let Some(ContextSubject::Folder { folder_id }) =
-                self.ivars().state.borrow().context_subject.clone()
-            {
+            if let Some(folder_id) = self.context_folder_id() {
                 self.open_folder(folder_id);
             }
         }
 
         #[unsafe(method(ctxRenameFolder:))]
         fn ctx_rename_folder(&self, _sender: Option<&AnyObject>) {
-            if let Some(ContextSubject::Folder { folder_id }) =
-                self.ivars().state.borrow().context_subject.clone()
-            {
-                let loc = {
-                    let st = self.ivars().state.borrow();
-                    st.layout.pages.iter().enumerate().find_map(|(p, page)| {
-                        page.iter().enumerate().find_map(|(i, item)| match item {
-                            GridItem::Folder(f) if f.id == folder_id => Some((p, i)),
-                            _ => None,
-                        })
-                    })
-                };
+            if let Some(folder_id) = self.context_folder_id() {
+                let loc = Self::find_folder_grid_slot(&self.ivars().state.borrow(), &folder_id);
                 if let Some((page, index)) = loc {
                     self.begin_grid_folder_label_edit(page, index);
                 } else {
@@ -1298,9 +1287,7 @@ define_class!(
 
         #[unsafe(method(ctxDissolveFolder:))]
         fn ctx_dissolve_folder(&self, _sender: Option<&AnyObject>) {
-            if let Some(ContextSubject::Folder { folder_id }) =
-                self.ivars().state.borrow().context_subject.clone()
-            {
+            if let Some(folder_id) = self.context_folder_id() {
                 let (prev_page, prev_main) = self.capture_main_tile_positions();
                 let mut changed = false;
                 {
@@ -4101,10 +4088,13 @@ impl PanoLaunchpadView {
             }
             HitTarget::PageDot(p) => self.go_to_page(p),
             HitTarget::SearchResult(idx) => {
-                if !jiggle
-                    && let Some(p) = self.ivars().state.borrow().search_results.get(idx).cloned() {
-                        self.launch_and_dismiss(&p);
-                    }
+                if jiggle {
+                    return;
+                }
+                let path = self.ivars().state.borrow().search_results.get(idx).cloned();
+                if let Some(path) = path {
+                    self.launch_and_dismiss(path);
+                }
             }
             HitTarget::FolderApp(idx) => {
                 if jiggle {
@@ -4119,7 +4109,7 @@ impl PanoLaunchpadView {
                         .cloned()
                 };
                 if let Some(p) = path {
-                    self.launch_and_dismiss(&p);
+                    self.launch_and_dismiss(p);
                 }
             }
             HitTarget::GridCell { page, index } => {
@@ -4135,7 +4125,7 @@ impl PanoLaunchpadView {
                 match item {
                     Some(GridItem::App { path }) => {
                         if !jiggle {
-                            self.launch_and_dismiss(&path);
+                            self.launch_and_dismiss(path);
                         }
                     }
                     Some(GridItem::Folder(f)) => self.open_folder(f.id),
@@ -4146,11 +4136,11 @@ impl PanoLaunchpadView {
         }
     }
 
-    fn launch_and_dismiss(&self, path: &str) {
+    fn launch_and_dismiss(&self, path: String) {
         // Dismiss Pano FIRST so level-19/26 windows yield immediately, then launch asynchronously
         // so Gatekeeper/quarantine prompts never trap or deadlock behind Pano.
         self.emit(LaunchpadAction::Dismiss);
-        icons::launch_app(path);
+        self.emit(LaunchpadAction::LaunchApp(path));
     }
 
     fn find_folder_plate_rect(&self, st: &ViewState, folder_id: &str) -> Option<CGRect> {
@@ -4577,7 +4567,7 @@ impl PanoLaunchpadView {
                     }
                 };
                 if let Some(path) = target {
-                    self.launch_and_dismiss(&path);
+                    self.launch_and_dismiss(path);
                 }
                 return true;
             }
@@ -4768,7 +4758,7 @@ impl PanoLaunchpadView {
             }
         };
         match act {
-            Act::Launch(p) => self.launch_and_dismiss(&p),
+            Act::Launch(p) => self.launch_and_dismiss(p),
             Act::OpenFolder(fid) => self.open_folder(fid),
             Act::None => {}
         }
@@ -5597,6 +5587,13 @@ impl PanoLaunchpadView {
             f(action);
         }
         self.ivars().state.borrow_mut().on_action = cb;
+    }
+
+    fn context_folder_id(&self) -> Option<String> {
+        match &self.ivars().state.borrow().context_subject {
+            Some(ContextSubject::Folder { folder_id }) => Some(folder_id.clone()),
+            _ => None,
+        }
     }
 
     fn build_context_menu(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {

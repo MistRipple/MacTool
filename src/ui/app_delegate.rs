@@ -51,6 +51,8 @@ pub struct AppDelegateIvars {
     wallpaper_cache: RefCell<WallpaperCache>,
     apps: RefCell<Vec<AppEntry>>,
     layout_cache: RefCell<Option<LayoutData>>,
+    layout_store: storage::LayoutStore,
+    pending_layout_error: RefCell<Option<String>>,
     pre_optimize_layout: RefCell<Option<LayoutData>>,
     settings: RefCell<AppSettings>,
     hot_corner_monitor: RefCell<HotCornerMonitor>,
@@ -231,6 +233,8 @@ impl PanoAppDelegate {
             wallpaper_cache: RefCell::new(WallpaperCache::new()),
             apps: RefCell::new(Vec::new()),
             layout_cache: RefCell::new(None),
+            layout_store: storage::LayoutStore::new(storage::layout_path()),
+            pending_layout_error: RefCell::new(None),
             pre_optimize_layout: RefCell::new(None),
             settings: RefCell::new(settings),
             hot_corner_monitor: RefCell::new(HotCornerMonitor::new()),
@@ -383,6 +387,7 @@ impl PanoAppDelegate {
 
     fn handle_launchpad_action(&self, action: LaunchpadAction, mtm: MainThreadMarker) {
         match action {
+            LaunchpadAction::LaunchApp(path) => crate::platform::icons::launch_app(&path),
             LaunchpadAction::Dismiss => {
                 // Never close Settings or Launchpad out from under an active confirmation sheet!
                 if self.ivars().modal_open.get() {
@@ -418,7 +423,7 @@ impl PanoAppDelegate {
                 if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
                     let snapshot = view.snapshot_layout();
                     let hidden_count = snapshot.hidden_apps.len();
-                    let _ = storage::save_layout(&snapshot);
+                    self.save_layout(&snapshot);
                     *self.ivars().layout_cache.borrow_mut() = Some(snapshot);
                     if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
                         ctrl.update_hidden_count(hidden_count);
@@ -517,21 +522,14 @@ impl PanoAppDelegate {
 
         let settings = self.ivars().settings.borrow().clone();
         let per_page = settings.per_page();
-        let mut layout = self
-            .ivars()
-            .launchpad_view
-            .borrow()
-            .as_ref()
-            .map(|v| v.snapshot_layout())
-            .or_else(|| self.ivars().layout_cache.borrow().clone())
-            .or_else(storage::load_layout)
+        let mut layout = self.current_layout()
             .unwrap_or_else(|| LayoutData::build_default(&installed, per_page));
 
         layout.reconcile_with_installed(&installed, per_page);
         if layout.pages.is_empty() {
             layout.pages.push(Vec::new());
         }
-        let _ = storage::save_layout(&layout);
+        self.save_layout(&layout);
         let hidden_count = layout.hidden_apps.len();
 
         *self.ivars().apps.borrow_mut() = installed.clone();
@@ -541,6 +539,57 @@ impl PanoAppDelegate {
         }
         if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
             ctrl.update_hidden_count(hidden_count);
+        }
+    }
+
+    fn current_layout(&self) -> Option<LayoutData> {
+        self.ivars()
+            .launchpad_view
+            .borrow()
+            .as_ref()
+            .map(|view| view.snapshot_layout())
+            .or_else(|| self.ivars().layout_cache.borrow().clone())
+    }
+
+    fn save_layout(&self, layout: &LayoutData) {
+        let store = &self.ivars().layout_store;
+        if !store.is_protected() && let Err(err) = store.save(layout) {
+            self.note_layout_error(err);
+        }
+    }
+
+    fn note_layout_error(&self, err: std::io::Error) {
+        self.ivars().pending_layout_error.replace(Some(err.to_string()));
+        self.queue_layout_notice();
+    }
+
+    fn replace_layout(
+        &self,
+        layout: &LayoutData,
+        title: &str,
+        body: &str,
+        mtm: MainThreadMarker,
+    ) -> bool {
+        match self.ivars().layout_store.replace(layout) {
+            Ok(backup) => {
+                self.ivars().pending_layout_error.take();
+                let mut message = body.to_owned();
+                if let Some(path) = backup {
+                    if !message.is_empty() {
+                        message.push_str("\n\n");
+                    }
+                    message.push_str(&format!("原布局文件已备份至：\n{}", path.display()));
+                }
+                if !message.is_empty() {
+                    self.show_info_sheet(NSAlertStyle::Informational, title, &message, mtm);
+                }
+                true
+            }
+            Err(err) => {
+                let reason = format!("{err}\n\n自动保存已暂停。可在偏好设置中导出当前布局，或检查布局文件及目录后重新导入。");
+                self.show_info_sheet(NSAlertStyle::Warning, "无法保存布局", &reason, mtm);
+                false
+            }
         }
     }
 
@@ -554,23 +603,38 @@ impl PanoAppDelegate {
 
         let mut layout = if force_reset {
             LayoutData::build_default(&installed, per_page)
-        } else if let Some(mut saved) = storage::load_layout() {
-            saved.reconcile_with_installed(&installed, per_page);
-            saved
-        } else if let Ok((imported, _)) =
-            legacy_import::import_legacy_launchpad_layout(&installed, per_page)
-        {
-            imported
         } else {
-            LayoutData::build_default(&installed, per_page)
+            self.ivars().pending_layout_error.take();
+            let saved = match self.ivars().layout_store.load() {
+                Ok(Some(saved)) => Some(saved),
+                Ok(None) => self.current_layout().or_else(|| {
+                    legacy_import::import_legacy_launchpad_layout(&installed, per_page)
+                        .ok().map(|(layout, _)| layout)
+                }),
+                Err(err) => {
+                    self.note_layout_error(err);
+                    self.current_layout()
+                }
+            };
+            if let Some(mut layout) = saved {
+                layout.reconcile_with_installed(&installed, per_page);
+                layout
+            } else {
+                LayoutData::build_default(&installed, per_page)
+            }
         };
 
-        // Ensure at least one page exists
         if layout.pages.is_empty() {
             layout.pages.push(Vec::new());
         }
 
-        let _ = storage::save_layout(&layout);
+        if force_reset {
+            if !self.replace_layout(&layout, "已恢复默认布局", "", MainThreadMarker::from(self)) {
+                return;
+            }
+        } else {
+            self.save_layout(&layout);
+        }
         let hidden_count = layout.hidden_apps.len();
 
         *self.ivars().apps.borrow_mut() = installed.clone();
@@ -604,7 +668,7 @@ impl PanoAppDelegate {
             if grid_changed {
                 let mut layout = view.snapshot_layout();
                 layout.enforce_page_capacity(next.per_page());
-                let _ = storage::save_layout(&layout);
+                self.save_layout(&layout);
                 hidden_count = layout.hidden_apps.len();
                 *self.ivars().layout_cache.borrow_mut() = Some(layout.clone());
                 let apps = self.ivars().apps.borrow().clone();
@@ -769,6 +833,9 @@ impl PanoAppDelegate {
     }
 
     fn toggle_launchpad(&self, mtm: MainThreadMarker) {
+        if self.ivars().modal_open.get() {
+            return;
+        }
         if self.ivars().is_launchpad_open.get() {
             self.hide_launchpad();
         } else {
@@ -842,6 +909,64 @@ impl PanoAppDelegate {
             #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
         }
+        self.queue_layout_notice();
+    }
+
+    // Wait for the current action (including any updater sheet) to finish choosing its host.
+    // Background startup and prewarming only retain the error until the user opens Pano.
+    fn queue_layout_notice(&self) {
+        if !self.ivars().is_launchpad_open.get()
+            || self.ivars().pending_layout_error.borrow().is_none()
+        {
+            return;
+        }
+        let delegate = self.retain();
+        let block = RcBlock::new(move || delegate.show_layout_notice());
+        unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&block) };
+    }
+
+    fn show_layout_notice(&self) {
+        if !self.ivars().is_launchpad_open.get() || self.ivars().modal_open.get() {
+            return;
+        }
+        let Some(host) = self.sheet_host_window() else {
+            return;
+        };
+        let Some(error) = self.ivars().pending_layout_error.take() else {
+            return;
+        };
+        let mtm = MainThreadMarker::from(self);
+        self.ivars().modal_open.set(true);
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Warning);
+        alert.setMessageText(&NSString::from_str("当前正在使用临时布局"));
+        alert.setInformativeText(&NSString::from_str(&format!(
+            "Pano 未能读写布局文件，本次修改仅在内存中生效。您可以导入备份或保存当前布局，Pano 会先备份已有的原文件。\n\n选择暂时使用后，可在偏好设置中导出当前布局，或在启动台空白处右键选择“刷新应用列表”，重新读取原文件。\n\n{error}"
+        )));
+        alert.addButtonWithTitle(&NSString::from_str("暂时使用，保留原文件"))
+            .setKeyEquivalent(&NSString::from_str("\u{1b}"));
+        alert.addButtonWithTitle(&NSString::from_str("导入备份…"));
+        alert.addButtonWithTitle(&NSString::from_str("保存当前布局"));
+
+        let delegate = self.retain();
+        let window = alert.window();
+        let block = RcBlock::new(move |response: NSModalResponse| {
+            window.orderOut(None);
+            delegate.ivars().modal_open.set(false);
+            if response == NSAlertSecondButtonReturn {
+                delegate.import_layout_dialog(mtm);
+            } else if response == NSAlertThirdButtonReturn
+                && let Some(layout) = delegate.current_layout()
+            {
+                delegate.replace_layout(
+                    &layout,
+                    "已保存当前布局",
+                    "已恢复自动保存，后续布局修改将正常写入。",
+                    mtm,
+                );
+            }
+        });
+        alert.beginSheetModalForWindow_completionHandler(&host, Some(&block));
     }
 
     fn hide_launchpad(&self) {
@@ -952,7 +1077,7 @@ impl PanoAppDelegate {
                     for path in hidden {
                         layout.unhide_app(&path, per_page);
                     }
-                    let _ = storage::save_layout(&layout);
+                    self.save_layout(&layout);
                     let apps = self.ivars().apps.borrow().clone();
                     let settings = self.ivars().settings.borrow().clone();
                     view.set_data(apps, layout, settings);
@@ -1084,14 +1209,7 @@ impl PanoAppDelegate {
             };
 
             let mtm = MainThreadMarker::from(&*delegate_ref);
-            let current_layout = delegate_ref
-                .ivars()
-                .launchpad_view
-                .borrow()
-                .as_ref()
-                .map(|v| v.snapshot_layout())
-                .or_else(|| delegate_ref.ivars().layout_cache.borrow().clone());
-            let Some(mut layout) = current_layout else {
+            let Some(mut layout) = delegate_ref.current_layout() else {
                 return;
             };
 
@@ -1110,7 +1228,7 @@ impl PanoAppDelegate {
                 OptimizeMode::CompactExisting => layout.compact_and_sort(&app_map, per_page),
                 OptimizeMode::SmartCategorize => layout.smart_auto_organize(&app_map, per_page),
             };
-            let _ = storage::save_layout(&layout);
+            delegate_ref.save_layout(&layout);
             *delegate_ref.ivars().layout_cache.borrow_mut() = Some(layout.clone());
 
             if let Some(ref view) = *delegate_ref.ivars().launchpad_view.borrow() {
@@ -1143,7 +1261,7 @@ impl PanoAppDelegate {
         let settings = self.ivars().settings.borrow().clone();
         restored.reconcile_with_installed(&installed, settings.per_page());
         let hidden_count = restored.hidden_apps.len();
-        let _ = storage::save_layout(&restored);
+        self.save_layout(&restored);
         *self.ivars().layout_cache.borrow_mut() = Some(restored.clone());
 
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
@@ -1284,7 +1402,13 @@ impl PanoAppDelegate {
 
             match legacy_import::import_legacy_launchpad_layout(&installed, per_page) {
                 Ok((layout, summary)) => {
-                    let _ = storage::save_layout(&layout);
+                    let details = format!(
+                        "成功恢复 {} 个原版文件夹、匹配 {} 个应用（共 {} 页），后续新安装的应用已自动追加在末尾。",
+                        summary.imported_folders, summary.matched_apps, summary.total_pages
+                    );
+                    if !delegate_ref.replace_layout(&layout, "已导入 macOS 原版启动台布局", &details, mtm) {
+                        return;
+                    }
                     let hidden_count = layout.hidden_apps.len();
                     *delegate_ref.ivars().apps.borrow_mut() = installed.clone();
                     *delegate_ref.ivars().layout_cache.borrow_mut() = Some(layout.clone());
@@ -1294,15 +1418,6 @@ impl PanoAppDelegate {
                     if let Some(ref ctrl) = *delegate_ref.ivars().settings_ctrl.borrow() {
                         ctrl.update_hidden_count(hidden_count);
                     }
-                    delegate_ref.show_info_sheet(
-                        NSAlertStyle::Informational,
-                        "已导入 macOS 原版启动台布局",
-                        &format!(
-                            "成功恢复 {} 个原版文件夹、匹配 {} 个应用（共 {} 页），后续新安装的应用已自动追加在末尾。",
-                            summary.imported_folders, summary.matched_apps, summary.total_pages
-                        ),
-                        mtm,
-                    );
                 }
                 Err(err) => {
                     delegate_ref.show_info_sheet(
@@ -1356,14 +1471,24 @@ impl PanoAppDelegate {
         let block = RcBlock::new(move |resp: NSModalResponse| {
             panel_ref.orderOut(None);
             delegate_ref.ivars().modal_open.set(false);
-            if resp == NSModalResponseOK
-                && let Some(url) = panel_ref.URL()
-                    && let Some(p) = url.path() {
-                        let path = PathBuf::from(p.to_string());
-                        if let Some(ref view) = *delegate_ref.ivars().launchpad_view.borrow() {
-                            let _ = storage::export_layout_to(&path, &view.snapshot_layout());
-                        }
-                    }
+            if resp != NSModalResponseOK {
+                return;
+            }
+            let Some(path) = panel_ref.URL().and_then(|url| url.path()) else {
+                return;
+            };
+            let Some(layout) = delegate_ref.current_layout() else {
+                return;
+            };
+            let path = PathBuf::from(path.to_string());
+            if let Err(err) = delegate_ref.ivars().layout_store.export_to(&path, &layout) {
+                delegate_ref.show_info_sheet(
+                    NSAlertStyle::Warning,
+                    "无法导出备份",
+                    &err.to_string(),
+                    mtm,
+                );
+            }
         });
         panel.beginSheetModalForWindow_completionHandler(&host, &block);
     }
@@ -1383,26 +1508,40 @@ impl PanoAppDelegate {
         let block = RcBlock::new(move |resp: NSModalResponse| {
             panel_ref.orderOut(None);
             delegate_ref.ivars().modal_open.set(false);
-            if resp == NSModalResponseOK
-                && let Some(url) = panel_ref.URL()
-                    && let Some(p) = url.path() {
-                        let path = PathBuf::from(p.to_string());
-                        if let Ok(mut imported) = storage::import_layout_from(&path) {
-                            let installed = scanner::scan_installed_apps();
-                            let settings = delegate_ref.ivars().settings.borrow().clone();
-                            imported.reconcile_with_installed(&installed, settings.per_page());
-                            let _ = storage::save_layout(&imported);
-                            let hidden_count = imported.hidden_apps.len();
-                            *delegate_ref.ivars().apps.borrow_mut() = installed.clone();
-                            *delegate_ref.ivars().layout_cache.borrow_mut() = Some(imported.clone());
-                            if let Some(ref view) = *delegate_ref.ivars().launchpad_view.borrow() {
-                                view.set_data(installed, imported, settings);
-                            }
-                            if let Some(ref ctrl) = *delegate_ref.ivars().settings_ctrl.borrow() {
-                                ctrl.update_hidden_count(hidden_count);
-                            }
-                        }
-                    }
+            if resp != NSModalResponseOK {
+                return;
+            }
+            let Some(path) = panel_ref.URL().and_then(|url| url.path()) else {
+                return;
+            };
+            let path = PathBuf::from(path.to_string());
+            let mut imported = match storage::import_layout_from(&path) {
+                Ok(layout) => layout,
+                Err(err) => {
+                    delegate_ref.show_info_sheet(
+                        NSAlertStyle::Warning,
+                        "无法导入备份",
+                        &err.to_string(),
+                        mtm,
+                    );
+                    return;
+                }
+            };
+            let installed = scanner::scan_installed_apps();
+            let settings = delegate_ref.ivars().settings.borrow().clone();
+            imported.reconcile_with_installed(&installed, settings.per_page());
+            if !delegate_ref.replace_layout(&imported, "已导入布局备份", "", mtm) {
+                return;
+            }
+            let hidden_count = imported.hidden_apps.len();
+            *delegate_ref.ivars().apps.borrow_mut() = installed.clone();
+            *delegate_ref.ivars().layout_cache.borrow_mut() = Some(imported.clone());
+            if let Some(ref view) = *delegate_ref.ivars().launchpad_view.borrow() {
+                view.set_data(installed, imported, settings);
+            }
+            if let Some(ref ctrl) = *delegate_ref.ivars().settings_ctrl.borrow() {
+                ctrl.update_hidden_count(hidden_count);
+            }
         });
         panel.beginSheetModalForWindow_completionHandler(&host, &block);
     }
