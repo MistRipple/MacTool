@@ -186,7 +186,6 @@ pub struct MenoConfig {
     pub naming_style: NamingStyle,
     pub submenu_title: String,
     pub watch_scope: WatchScope,
-    pub icloud_compat_enabled: bool,
     pub custom_watched_paths: Vec<String>,
     pub file_types: Vec<FileTypeEntry>,
 }
@@ -199,7 +198,6 @@ impl Default for MenoConfig {
             naming_style: NamingStyle::MacOS,
             submenu_title: "新建文件".to_string(),
             watch_scope: WatchScope::AllLocal,
-            icloud_compat_enabled: false,
             custom_watched_paths: Vec::new(),
             file_types: Vec::new(),
         }
@@ -280,7 +278,6 @@ impl MenoConfig {
             "naming_style": self.naming_style.as_str(),
             "submenu_title": self.submenu_title,
             "watch_scope": self.watch_scope.as_str(),
-            "icloud_compat_enabled": self.icloud_compat_enabled,
             "custom_watched_paths": self.custom_watched_paths,
             "file_types": items,
         })
@@ -328,11 +325,6 @@ impl MenoConfig {
             .and_then(Value::as_str)
             .map(WatchScope::from_str_lossy)
             .unwrap_or(WatchScope::AllLocal);
-
-        let icloud_compat_enabled = obj
-            .get("icloud_compat_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
 
         let custom_watched_paths = obj
             .get("custom_watched_paths")
@@ -416,7 +408,6 @@ impl MenoConfig {
             naming_style,
             submenu_title,
             watch_scope,
-            icloud_compat_enabled,
             custom_watched_paths,
             file_types,
         })

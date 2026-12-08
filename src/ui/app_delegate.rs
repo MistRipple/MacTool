@@ -1,6 +1,6 @@
 use std::cell::RefCell;
+use std::fs;
 
-use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -10,9 +10,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
 
-use meno::core::config::load_config;
+use meno::core::config::real_home_dir;
 
-use crate::ui::compat_helper::{is_compat_mode_enabled, set_compat_mode, stop_event_tap};
 use crate::ui::open_system_extensions_settings;
 use crate::ui::settings_window::{ActiveTab, MenoSettingsController};
 use crate::ui::updater_ui::{
@@ -38,6 +37,19 @@ pub fn sync_menu_auto_update_checkmark(enabled: bool) {
     });
 }
 
+/// Removes the retired `v0.2.0` helper LaunchAgent plist if present so upgraded users stay 100% zero-residency.
+fn cleanup_legacy_launch_agent() {
+    if let Some(home) = real_home_dir() {
+        let plist = home
+            .join("Library")
+            .join("LaunchAgents")
+            .join("dev.meno.app.helper.plist");
+        if plist.exists() {
+            let _ = fs::remove_file(&plist);
+        }
+    }
+}
+
 pub struct AppDelegateIvars {
     settings_ctrl: RefCell<Option<Retained<MenoSettingsController>>>,
 }
@@ -55,25 +67,17 @@ define_class!(
         fn did_finish_launching(&self, _notification: &NSNotification) {
             let mtm = MainThreadMarker::new().expect("applicationDidFinishLaunching on main thread");
             let app = NSApplication::sharedApplication(mtm);
-            let background_launch = std::env::args().any(|a| a == "--background");
-            let compat_enabled = load_config()
-                .map(|c| c.icloud_compat_enabled)
-                .unwrap_or(false);
 
-            set_compat_mode(compat_enabled);
-            self.setup_main_menu(mtm);
-
-            if background_launch {
-                if !compat_enabled {
-                    app.terminate(None);
-                    return;
-                }
-                app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-                maybe_schedule_daily_auto_check();
+            // Clean up any leftover LaunchAgent from v0.2.0 and exit immediately if launched via --background.
+            cleanup_legacy_launch_agent();
+            if std::env::args().any(|a| a == "--background") {
+                app.terminate(None);
                 return;
             }
 
             app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            self.setup_main_menu(mtm);
+
             let ctrl = MenoSettingsController::new(mtm);
             ctrl.show();
             *self.ivars().settings_ctrl.borrow_mut() = Some(ctrl);
@@ -85,42 +89,17 @@ define_class!(
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
-        fn should_handle_reopen(&self, sender: &NSApplication, has_visible_windows: bool) -> bool {
-            if !has_visible_windows {
-                sender.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-                if let Some(mtm) = MainThreadMarker::new() {
-                    let mut guard = self.ivars().settings_ctrl.borrow_mut();
-                    let ctrl = guard.get_or_insert_with(|| MenoSettingsController::new(mtm));
-                    ctrl.show();
-                }
-                #[allow(deprecated)]
-                sender.activateIgnoringOtherApps(true);
+        fn should_handle_reopen(&self, _sender: &NSApplication, has_visible_windows: bool) -> bool {
+            if !has_visible_windows && let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
+                ctrl.show();
             }
             true
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
-            if is_downloading_update() {
-                false
-            } else if is_compat_mode_enabled() {
-                // Hide Dock icon and stay ultra-lean in background serving ⌥+Right-Click on iCloud Desktop.
-                DispatchQueue::main().exec_async(|| {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        NSApplication::sharedApplication(mtm)
-                            .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-                    }
-                });
-                false
-            } else {
-                // Default zero-residency lifecycle for local users: exit completely when Settings closes.
-                true
-            }
-        }
-
-        #[unsafe(method(applicationWillTerminate:))]
-        fn will_terminate(&self, _notification: &NSNotification) {
-            stop_event_tap();
+            // Keep app alive only while an approved update archive is actively downloading/staging.
+            !is_downloading_update()
         }
     }
 

@@ -1,5 +1,4 @@
 pub mod app_delegate;
-pub mod compat_helper;
 pub mod custom_sheet;
 pub mod preview_card;
 pub mod settings_window;

@@ -1,6 +1,6 @@
 [package]
 name = "meno"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 default-run = "meno"
 description = "Meno — Native macOS Finder right-click New File menu in pure Rust"
@@ -48,7 +48,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSURLResponse",
     "NSURLSession",
     "NSUserDefaults",
-    "NSValue",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
