@@ -77,7 +77,7 @@ impl HubWindowController {
         let local_map = self.ivars().local_apps.borrow();
         let remote_map = self.ivars().remote_apps.borrow();
         let active_tasks = self.ivars().active_tasks.borrow();
-        let self_upd = self.ivars().self_update.borrow().clone();
+        let self_upd = self.ivars().install_queue.borrow().manifest().cloned();
 
         let filtered: Vec<(usize, &ManagedAppSpec)> = catalog
             .iter()
@@ -793,7 +793,7 @@ impl HubWindowController {
         );
         let mut cur_y = 14.0;
 
-        let self_upd = self.ivars().self_update.borrow().clone();
+        let self_upd = self.ivars().install_queue.borrow().manifest().cloned();
         if let Some(m) = self_upd {
             let banner = self.build_self_update_banner(&m, card_w, mtm);
             banner.setFrame(CGRect::new(

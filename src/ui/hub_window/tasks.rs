@@ -1044,11 +1044,11 @@ impl HubWindowController {
             DispatchQueue::main().exec_async(move || {
                 ACTIVE_CONTROLLER.with(|cell| {
                     if let Some(ref ctrl) = *cell.borrow() {
-                        ctrl.clear_quick_action_busy(&app_id);
                         let lang = ctrl.ivars().lang.get();
                         match res {
                             Ok(report) => {
                                 ctrl.rescan_local_state();
+                                ctrl.release_quick_action_busy(&app_id);
                                 ctrl.rebuild_ui();
                                 let msg = match (lang, mode) {
                                     (Lang::Zh, UninstallMode::AppAndData) => format!(
@@ -1069,8 +1069,9 @@ impl HubWindowController {
                                 ctrl.show_toast(&msg, ToastTone::Success);
                             }
                             Err(e) => {
-                                ctrl.rebuild_ui();
-                                if let Some(mtm) = MainThreadMarker::new() {
+                                if ctrl.ivars().window.isVisible()
+                                    && let Some(mtm) = MainThreadMarker::new()
+                                {
                                     show_alert(
                                         lang.pick("卸载失败", "Uninstall Failed"),
                                         &e,
@@ -1078,9 +1079,14 @@ impl HubWindowController {
                                         lang.pick("好", "OK"),
                                         mtm,
                                     );
+                                } else {
+                                    eprintln!("MistHub: uninstall failed for {app_id}: {e}");
                                 }
+                                ctrl.release_quick_action_busy(&app_id);
+                                ctrl.rebuild_ui();
                             }
                         }
+                        ctrl.finalize_quick_action();
                     }
                 });
             });
@@ -1088,19 +1094,36 @@ impl HubWindowController {
     }
 
     pub(super) fn mark_quick_action_busy(&self, app_id: &str) -> bool {
+        self.mark_quick_action_busy_inner(app_id, false)
+    }
+
+    fn mark_quick_action_busy_inner(&self, app_id: &str, allow_during_waiting: bool) -> bool {
+        if self.app_actions_paused_for_relaunch_inner(allow_during_waiting) {
+            return false;
+        }
         let inserted = self
             .ivars()
             .busy_quick_actions
             .borrow_mut()
             .insert(app_id.to_string());
         if inserted {
+            ACTIVE_TASK_COUNT.fetch_add(1, Ordering::SeqCst);
             self.rebuild_ui();
         }
         inserted
     }
 
-    pub(super) fn clear_quick_action_busy(&self, app_id: &str) {
-        self.ivars().busy_quick_actions.borrow_mut().remove(app_id);
+    fn release_quick_action_busy(&self, app_id: &str) {
+        if self.ivars().busy_quick_actions.borrow_mut().remove(app_id) {
+            ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn finalize_quick_action(&self) {
+        if self.ivars().install_queue.borrow().phase() == SelfUpdatePhase::Waiting {
+            self.pump_install_queue();
+        }
+        self.terminate_if_window_closed_and_idle();
     }
 
     pub(super) fn show_toast(&self, text: &str, tone: ToastTone) {
@@ -1174,21 +1197,18 @@ impl HubWindowController {
                         ctrl.ivars()
                             .verified_manifests
                             .set(snap.verified_manifests);
-                        match snap.self_update {
-                            SelfUpdateCheckResult::UpdateAvailable(m) => {
-                                *ctrl.ivars().self_update.borrow_mut() = Some(m);
-                            }
-                            _ => {
-                                *ctrl.ivars().self_update.borrow_mut() = None;
-                            }
-                        }
+                        let offer = match snap.self_update {
+                            SelfUpdateCheckResult::UpdateAvailable(m) => Some(m),
+                            _ => None,
+                        };
+                        ctrl.ivars().install_queue.borrow_mut().offer_self_update(offer);
                         ctrl.ivars().is_refreshing.set(false);
                         clear_app_icon_cache();
 
                         if interactive {
                             let lang = ctrl.ivars().lang.get();
                             let (installed, updatable) = ctrl.count_summary();
-                            let has_self = ctrl.ivars().self_update.borrow().is_some();
+                            let has_self = ctrl.ivars().install_queue.borrow().manifest().is_some();
                             let total_updates = updatable + usize::from(has_self);
                             if total_updates > 0 {
                                 ctrl.set_feedback_confirmed(
@@ -1315,37 +1335,87 @@ impl HubWindowController {
     }
 
     pub(super) fn enqueue_batch(&self, ids: Vec<String>) {
-        if ids.is_empty() {
+        if ids.is_empty() || self.app_actions_paused_for_relaunch() {
             return;
         }
         {
-            let mut q = self.ivars().queued_installs.borrow_mut();
+            let mut queue = self.ivars().install_queue.borrow_mut();
             let active = self.ivars().active_tasks.borrow();
             for id in ids {
-                if !active.contains_key(&id) && !q.contains(&id) {
-                    q.push_back(id);
+                if !active.contains_key(&id) {
+                    queue.enqueue(id);
                 }
             }
         }
         self.pump_install_queue();
     }
 
-    pub(super) fn pump_install_queue(&self) {
-        if !self.ivars().active_tasks.borrow().is_empty() {
-            return;
-        }
-        let next_id = self.ivars().queued_installs.borrow_mut().pop_front();
-        if let Some(id) = next_id
-            && let Some(spec) = self.find_spec_by_id(&id)
-        {
-            self.start_install_or_upgrade(spec);
+    fn pump_install_queue(&self) {
+        let apps_running = !self.ivars().active_tasks.borrow().is_empty();
+        let actions_running = !self.ivars().busy_quick_actions.borrow().is_empty();
+        loop {
+            let job = self.ivars().install_queue.borrow_mut()
+                .next_job(apps_running, actions_running);
+            match job {
+                Some(InstallJob::App(id)) => {
+                    // A registry refresh can delist an app while it is queued.
+                    if let Some(spec) = self.find_spec_by_id(&id) {
+                        self.launch_install_or_upgrade(spec);
+                        return;
+                    }
+                }
+                Some(InstallJob::SelfUpdate(manifest)) => {
+                    self.run_misthub_self_update(manifest);
+                    return;
+                }
+                None => return,
+            }
         }
     }
 
+    fn app_actions_paused_for_relaunch(&self) -> bool {
+        self.app_actions_paused_for_relaunch_inner(false)
+    }
+
+    fn app_actions_paused_for_relaunch_inner(&self, allow_during_waiting: bool) -> bool {
+        let phase = self.ivars().install_queue.borrow().phase();
+        let paused = match phase {
+            SelfUpdatePhase::Idle => false,
+            SelfUpdatePhase::Waiting => !allow_during_waiting,
+            SelfUpdatePhase::Applying => true,
+        };
+        if !paused {
+            return false;
+        }
+        let lang = self.ivars().lang.get();
+        let msg = match phase {
+            SelfUpdatePhase::Waiting => lang.pick(
+                "MistHub 已排队等待更新重启，请在当前任务完成并重启后重试",
+                "MistHub is queued to update and relaunch. Try again after it restarts.",
+            ),
+            _ => lang.pick(
+                "MistHub 正在更新，请在重启后重试",
+                "MistHub is updating. Try again after it relaunches.",
+            ),
+        };
+        self.show_toast(msg, ToastTone::Info);
+        true
+    }
+
     pub(super) fn start_install_or_upgrade(&self, spec: ManagedAppSpec) {
-        if self.ivars().active_tasks.borrow().contains_key(&spec.id) {
+        if self.app_actions_paused_for_relaunch() {
             return;
         }
+        self.launch_install_or_upgrade(spec);
+    }
+
+    fn launch_install_or_upgrade(&self, spec: ManagedAppSpec) {
+        if self.ivars().install_queue.borrow().phase() == SelfUpdatePhase::Applying
+            || self.ivars().active_tasks.borrow().contains_key(&spec.id)
+        {
+            return;
+        }
+        self.ivars().install_queue.borrow_mut().remove_app(&spec.id);
         let cancelled = Arc::new(AtomicBool::new(false));
         let is_fresh_install = !self.ivars().local_apps.borrow().contains_key(&spec.id);
         let preverified = self
@@ -1438,10 +1508,9 @@ impl HubWindowController {
                 let is_fresh_install = self
                     .ivars()
                     .active_tasks
-                    .borrow_mut()
-                    .remove(app_id)
+                    .borrow()
+                    .get(app_id)
                     .is_some_and(|t| t.is_fresh_install);
-                ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
                 let spec_opt = self.find_spec_by_id(app_id);
                 let name = spec_opt
                     .as_ref()
@@ -1452,9 +1521,6 @@ impl HubWindowController {
                     Lang::En => format!("{name} v{version} verified and installed"),
                 };
                 self.rescan_local_state();
-                self.set_feedback_confirmed(&format!("install_done:{app_id}"), None, 1300);
-                self.rebuild_ui();
-                self.show_toast(&msg, ToastTone::Success);
                 if is_fresh_install
                     && self.ivars().window.isVisible()
                     && let Some(spec) = spec_opt
@@ -1466,6 +1532,11 @@ impl HubWindowController {
                 {
                     self.prompt_post_install_script(&spec, &script);
                 }
+                self.ivars().active_tasks.borrow_mut().remove(app_id);
+                ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
+                self.set_feedback_confirmed(&format!("install_done:{app_id}"), None, 1300);
+                self.rebuild_ui();
+                self.show_toast(&msg, ToastTone::Success);
                 self.pump_install_queue();
                 self.terminate_if_window_closed_and_idle();
             }
@@ -1484,7 +1555,11 @@ impl HubWindowController {
                 self.ivars().active_tasks.borrow_mut().remove(app_id);
                 ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
                 self.rebuild_ui();
-                if let Some(mtm) = MainThreadMarker::new() {
+                let waiting_to_restart =
+                    self.ivars().install_queue.borrow().phase() == SelfUpdatePhase::Waiting;
+                if (!waiting_to_restart || self.ivars().window.isVisible())
+                    && let Some(mtm) = MainThreadMarker::new()
+                {
                     let name = self
                         .find_spec_by_id(app_id)
                         .map(|s| s.name)
@@ -1499,6 +1574,8 @@ impl HubWindowController {
                         lang.pick("好", "OK"),
                         mtm,
                     );
+                } else {
+                    eprintln!("MistHub: install failed for {app_id}: {err}");
                 }
                 self.pump_install_queue();
                 self.terminate_if_window_closed_and_idle();
@@ -1516,7 +1593,8 @@ impl HubWindowController {
     }
 
     pub(super) fn check_misthub_self_update_interactive(&self) {
-        if self.ivars().is_checking_self_update.get() || self.ivars().is_applying_self_update.get()
+        if self.ivars().is_checking_self_update.get()
+            || self.ivars().install_queue.borrow().phase() != SelfUpdatePhase::Idle
         {
             return;
         }
@@ -1532,6 +1610,11 @@ impl HubWindowController {
                 ACTIVE_CONTROLLER.with(|cell| {
                     if let Some(ref ctrl) = *cell.borrow() {
                         ctrl.ivars().is_checking_self_update.set(false);
+                        if ctrl.ivars().install_queue.borrow().phase() != SelfUpdatePhase::Idle {
+                            ctrl.clear_feedback("self_update");
+                            ctrl.rebuild_ui();
+                            return;
+                        }
                         let lang = ctrl.ivars().lang.get();
                         let Some(mtm) = MainThreadMarker::new() else {
                             return;
@@ -1539,7 +1622,7 @@ impl HubWindowController {
                         match res {
                             SelfUpdateCheckResult::UpdateAvailable(manifest) => {
                                 ctrl.clear_feedback("self_update");
-                                *ctrl.ivars().self_update.borrow_mut() = Some(manifest.clone());
+                                ctrl.ivars().install_queue.borrow_mut().offer_self_update(Some(manifest.clone()));
                                 ctrl.rebuild_ui();
                                 let apply = confirm_alert(
                                     &format!(
@@ -1555,17 +1638,18 @@ impl HubWindowController {
                                         ),
                                         manifest.notes
                                     ),
-                                    lang.pick("立即更新并重启", "Update & Relaunch"),
+                                    ctrl.self_update_action_title(lang),
                                     lang.pick("稍后", "Later"),
                                     NSAlertStyle::Informational,
                                     mtm,
                                 );
                                 if apply {
-                                    ctrl.apply_misthub_self_update(manifest);
+                                    ctrl.request_misthub_self_update(manifest);
                                 }
                             }
                             SelfUpdateCheckResult::UpToDate => {
-                                let had_banner = ctrl.ivars().self_update.borrow_mut().take().is_some();
+                                let had_banner = ctrl.ivars().install_queue.borrow().manifest().is_some();
+                                ctrl.ivars().install_queue.borrow_mut().offer_self_update(None);
                                 ctrl.set_feedback_confirmed(
                                     "self_update",
                                     Some(lang.pick("✓ 已最新", "✓ Up to Date").to_string()),
@@ -1627,14 +1711,28 @@ impl HubWindowController {
         });
     }
 
-    pub(super) fn apply_misthub_self_update(&self, manifest: UpdateManifest) {
-        if self.ivars().is_applying_self_update.get() {
+    pub(super) fn request_misthub_self_update(&self, manifest: UpdateManifest) {
+        if !self.ivars().install_queue.borrow_mut().request_self_update(manifest) {
             return;
         }
+        // Keep the process alive from acceptance through staging, including between apps.
+        ACTIVE_TASK_COUNT.fetch_add(1, Ordering::SeqCst);
+        self.pump_install_queue();
+        if self.ivars().install_queue.borrow().phase() == SelfUpdatePhase::Waiting {
+            self.rebuild_ui();
+            self.show_toast(
+                self.ivars().lang.get().pick(
+                    "应用任务结束后，MistHub 将自动更新并重启",
+                    "MistHub will update and relaunch after app tasks finish.",
+                ),
+                ToastTone::Info,
+            );
+        }
+    }
+
+    fn run_misthub_self_update(&self, manifest: UpdateManifest) {
         let lang = self.ivars().lang.get();
         let (_, _, bundle_path) = current_bundle_info();
-        self.ivars().is_applying_self_update.set(true);
-        ACTIVE_TASK_COUNT.fetch_add(1, Ordering::SeqCst);
         self.rebuild_ui();
         self.show_toast(
             lang.pick(
@@ -1649,7 +1747,6 @@ impl HubWindowController {
             DispatchQueue::main().exec_async(move || {
                 ACTIVE_CONTROLLER.with(|cell| {
                     if let Some(ref ctrl) = *cell.borrow() {
-                        ctrl.ivars().is_applying_self_update.set(false);
                         ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
                         let lang = ctrl.ivars().lang.get();
                         match res {
@@ -1659,8 +1756,11 @@ impl HubWindowController {
                                 }
                             }
                             Err(e) => {
+                                ctrl.ivars().install_queue.borrow_mut().self_update_failed();
                                 ctrl.rebuild_ui();
-                                if let Some(mtm) = MainThreadMarker::new() {
+                                if ctrl.ivars().window.isVisible()
+                                    && let Some(mtm) = MainThreadMarker::new()
+                                {
                                     show_alert(
                                         lang.pick(
                                             "MistHub 自更新失败",
@@ -1671,7 +1771,10 @@ impl HubWindowController {
                                         lang.pick("好", "OK"),
                                         mtm,
                                     );
+                                } else {
+                                    eprintln!("MistHub: self-update failed: {e}");
                                 }
+                                ctrl.terminate_if_window_closed_and_idle();
                             }
                         }
                     }
@@ -1694,7 +1797,7 @@ impl HubWindowController {
         let Some(script) = spec.audited_scripts.get(script_idx).cloned() else {
             return;
         };
-        self.run_audited_script_flow(&spec, &script, true);
+        self.run_audited_script_flow(&spec, &script, true, false);
     }
 
     /// Shows a non-intrusive, explicit user confirmation dialog right after a fresh install when
@@ -1736,8 +1839,8 @@ impl HubWindowController {
             NSAlertStyle::Informational,
             mtm,
         ) {
-            ThreeWayChoice::First => self.run_audited_script_flow(spec, script, false),
-            ThreeWayChoice::Second => self.run_audited_script_flow(spec, script, true),
+            ThreeWayChoice::First => self.run_audited_script_flow(spec, script, false, true),
+            ThreeWayChoice::Second => self.run_audited_script_flow(spec, script, true, true),
             ThreeWayChoice::Cancel => {}
         }
     }
@@ -1747,6 +1850,7 @@ impl HubWindowController {
         spec: &ManagedAppSpec,
         script: &misthub::core::catalog::AuditedScriptSpec,
         require_source_preview: bool,
+        allow_during_waiting: bool,
     ) {
         let lang = self.ivars().lang.get();
         let Some(local) = self.ivars().local_apps.borrow().get(&spec.id).cloned() else {
@@ -1759,7 +1863,7 @@ impl HubWindowController {
             );
             return;
         };
-        if !self.mark_quick_action_busy(&spec.id) {
+        if !self.mark_quick_action_busy_inner(&spec.id, allow_during_waiting) {
             return;
         }
         self.show_toast(
@@ -1779,10 +1883,10 @@ impl HubWindowController {
             DispatchQueue::main().exec_async(move || {
                 ACTIVE_CONTROLLER.with(|cell| {
                     if let Some(ref ctrl) = *cell.borrow() {
-                        ctrl.clear_quick_action_busy(&app_id);
-                        ctrl.rebuild_ui();
                         let lang = ctrl.ivars().lang.get();
                         let Some(mtm) = MainThreadMarker::new() else {
+                            ctrl.release_quick_action_busy(&app_id);
+                            ctrl.finalize_quick_action();
                             return;
                         };
                         match verified {
@@ -1796,74 +1900,88 @@ impl HubWindowController {
                                     );
                                     return;
                                 }
-                                let preview = if source.chars().count() > 900 {
-                                    let cut: String = source.chars().take(900).collect();
-                                    format!("{cut}\n…（内容过长，可点击「复制完整脚本」查看全文）")
+                                if !ctrl.ivars().window.isVisible() {
+                                    eprintln!(
+                                        "MistHub: skipped script preview for {app_id} because window is closed"
+                                    );
                                 } else {
-                                    source.clone()
-                                };
-                                let sha_short = &script.sha256[..16.min(script.sha256.len())];
-                                let body = match lang {
-                                    Lang::Zh => format!(
-                                        "⚠️ 安全风险提示：即将执行开发者提交并经 MistHub 特别审核的辅助脚本。\n脚本在你的用户权限下运行，请在确认前仔细核对下方完整源码。\n\n用途：{}\n文件：{}\nSHA-256：{sha_short}…（已通过完整性校验）\n\n----- 脚本源码预览 -----\n{preview}",
-                                        script.description(lang),
-                                        script.script_path,
-                                    ),
-                                    Lang::En => format!(
-                                        "⚠️ Security Warning: You are about to run an audited helper script submitted by the developer and reviewed by MistHub.\nIt runs with your user permissions — inspect the full source below before continuing.\n\nPurpose: {}\nFile: {}\nSHA-256: {sha_short}… (verified)\n\n----- Script Source -----\n{preview}",
-                                        script.description(lang),
-                                        script.script_path,
-                                    ),
-                                };
-                                match three_way_alert(
-                                    &match lang {
+                                    let preview = if source.chars().count() > 900 {
+                                        let cut: String = source.chars().take(900).collect();
+                                        format!("{cut}\n…（内容过长，可点击「复制完整脚本」查看全文）")
+                                    } else {
+                                        source.clone()
+                                    };
+                                    let sha_short = &script.sha256[..16.min(script.sha256.len())];
+                                    let body = match lang {
                                         Lang::Zh => format!(
-                                            "确认执行「{app_name}」辅助脚本：{}？",
-                                            script.title(lang)
+                                            "⚠️ 安全风险提示：即将执行开发者提交并经 MistHub 特别审核的辅助脚本。\n脚本在你的用户权限下运行，请在确认前仔细核对下方完整源码。\n\n用途：{}\n文件：{}\nSHA-256：{sha_short}…（已通过完整性校验）\n\n----- 脚本源码预览 -----\n{preview}",
+                                            script.description(lang),
+                                            script.script_path,
                                         ),
                                         Lang::En => format!(
-                                            "Run Helper Script for {app_name}: {}?",
-                                            script.title(lang)
+                                            "⚠️ Security Warning: You are about to run an audited helper script submitted by the developer and reviewed by MistHub.\nIt runs with your user permissions — inspect the full source below before continuing.\n\nPurpose: {}\nFile: {}\nSHA-256: {sha_short}… (verified)\n\n----- Script Source -----\n{preview}",
+                                            script.description(lang),
+                                            script.script_path,
                                         ),
-                                    },
-                                    &body,
-                                    lang.pick("确认执行脚本", "Run Script"),
-                                    lang.pick("复制完整脚本", "Copy Full Script"),
-                                    lang.pick("取消", "Cancel"),
-                                    NSAlertStyle::Critical,
-                                    mtm,
-                                ) {
-                                    ThreeWayChoice::First => {
-                                        ctrl.spawn_verified_audited_script(
-                                            app_id,
-                                            app_path,
-                                            script.title(lang).to_string(),
-                                            source,
-                                        );
-                                    }
-                                    ThreeWayChoice::Second => {
-                                        let _ = copy_text_to_pasteboard(&source);
-                                        ctrl.show_toast(
-                                            lang.pick(
-                                                "已复制完整脚本源码到剪贴板，可自行审阅",
-                                                "Copied full script source to clipboard",
+                                    };
+                                    match three_way_alert(
+                                        &match lang {
+                                            Lang::Zh => format!(
+                                                "确认执行「{app_name}」辅助脚本：{}？",
+                                                script.title(lang)
                                             ),
-                                            ToastTone::Info,
-                                        );
+                                            Lang::En => format!(
+                                                "Run Helper Script for {app_name}: {}?",
+                                                script.title(lang)
+                                            ),
+                                        },
+                                        &body,
+                                        lang.pick("确认执行脚本", "Run Script"),
+                                        lang.pick("复制完整脚本", "Copy Full Script"),
+                                        lang.pick("取消", "Cancel"),
+                                        NSAlertStyle::Critical,
+                                        mtm,
+                                    ) {
+                                        ThreeWayChoice::First => {
+                                            ctrl.spawn_verified_audited_script(
+                                                app_id,
+                                                app_path,
+                                                script.title(lang).to_string(),
+                                                source,
+                                            );
+                                            return;
+                                        }
+                                        ThreeWayChoice::Second => {
+                                            let _ = copy_text_to_pasteboard(&source);
+                                            ctrl.show_toast(
+                                                lang.pick(
+                                                    "已复制完整脚本源码到剪贴板，可自行审阅",
+                                                    "Copied full script source to clipboard",
+                                                ),
+                                                ToastTone::Info,
+                                            );
+                                        }
+                                        ThreeWayChoice::Cancel => {}
                                     }
-                                    ThreeWayChoice::Cancel => {}
                                 }
                             }
                             Err(err) => {
-                                show_alert(
-                                    lang.pick("脚本校验失败（已拦截）", "Script Blocked"),
-                                    &err,
-                                    NSAlertStyle::Warning,
-                                    lang.pick("好", "OK"),
-                                    mtm,
-                                );
+                                if ctrl.ivars().window.isVisible() {
+                                    show_alert(
+                                        lang.pick("脚本校验失败（已拦截）", "Script Blocked"),
+                                        &err,
+                                        NSAlertStyle::Warning,
+                                        lang.pick("好", "OK"),
+                                        mtm,
+                                    );
+                                } else {
+                                    eprintln!("MistHub: audited script blocked for {app_id}: {err}");
+                                }
                             }
                         }
+                        ctrl.release_quick_action_busy(&app_id);
+                        ctrl.rebuild_ui();
+                        ctrl.finalize_quick_action();
                     }
                 });
             });
@@ -1877,22 +1995,20 @@ impl HubWindowController {
         run_title: String,
         source: String,
     ) {
-        if !self.mark_quick_action_busy(&app_id) {
-            return;
-        }
+        // The source-fetch phase keeps the app busy through execution and its completion callback.
         std::thread::spawn(move || {
             let exec_res = execute_audited_script(&source, &app_path, &app_id);
             DispatchQueue::main().exec_async(move || {
                 ACTIVE_CONTROLLER.with(|cell| {
                     if let Some(ref c) = *cell.borrow() {
-                        c.clear_quick_action_busy(&app_id);
                         c.rescan_local_state();
-                        c.rebuild_ui();
                         let l = c.ivars().lang.get();
                         match exec_res {
                             Ok(msg) => {
                                 if msg.contains('\n') || msg.chars().count() > 64 {
-                                    if let Some(m) = MainThreadMarker::new() {
+                                    if c.ivars().window.isVisible()
+                                        && let Some(m) = MainThreadMarker::new()
+                                    {
                                         let copied = confirm_alert(
                                             &format!(
                                                 "{}：{run_title}",
@@ -1923,7 +2039,9 @@ impl HubWindowController {
                                 }
                             }
                             Err(err) => {
-                                if let Some(m) = MainThreadMarker::new() {
+                                if c.ivars().window.isVisible()
+                                    && let Some(m) = MainThreadMarker::new()
+                                {
                                     show_alert(
                                         l.pick("脚本执行失败", "Script Failed"),
                                         &err,
@@ -1931,9 +2049,14 @@ impl HubWindowController {
                                         l.pick("好", "OK"),
                                         m,
                                     );
+                                } else {
+                                    eprintln!("MistHub: audited script failed for {app_id}: {err}");
                                 }
                             }
                         }
+                        c.release_quick_action_busy(&app_id);
+                        c.rebuild_ui();
+                        c.finalize_quick_action();
                     }
                 });
             });

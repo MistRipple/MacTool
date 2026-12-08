@@ -579,18 +579,24 @@ impl HubWindowController {
         card4.addSubview(&ab_title);
 
         let checking_self = self.ivars().is_checking_self_update.get();
-        let applying_self = self.ivars().is_applying_self_update.get();
-        let ab_idle = if applying_self {
-            lang.pick("正在下载并安装 MistHub 更新…", "Downloading & applying MistHub update…")
-                .to_string()
-        } else {
-            format!(
+        let phase = self.ivars().install_queue.borrow().phase();
+        let ab_idle = match phase {
+            SelfUpdatePhase::Waiting => lang
+                .pick(
+                    "应用任务结束后将更新并重启 MistHub",
+                    "MistHub will update and relaunch after app tasks finish",
+                )
+                .to_string(),
+            SelfUpdatePhase::Applying => lang
+                .pick("正在下载并安装 MistHub 更新…", "Downloading & applying MistHub update…")
+                .to_string(),
+            SelfUpdatePhase::Idle => format!(
                 "Build {build} · {}",
                 lang.pick(
                     "零后台常驻 · 纯 Rust 原生 macOS 应用商店",
                     "Zero-residency · Pure-Rust macOS Native App Store"
                 )
-            )
+            ),
         };
         let ab_loading = lang
             .pick("正在检查 MistHub 新版本…", "Checking for MistHub updates…")
@@ -614,7 +620,7 @@ impl HubWindowController {
             CapsuleTone::PrimaryAccent,
             12.0,
             0,
-            !checking_self && !applying_self,
+            !checking_self && phase == SelfUpdatePhase::Idle,
             target,
             objc2::sel!(hubCheckSelfUpdate:),
             mtm,
@@ -682,6 +688,38 @@ impl HubWindowController {
         host.addSubview(&scroll);
     }
 
+    fn self_update_action_spec(&self, lang: Lang) -> (&'static str, f64) {
+        let queue = self.ivars().install_queue.borrow();
+        match queue.phase() {
+            SelfUpdatePhase::Idle
+                if queue.has_queued_apps()
+                    || !self.ivars().active_tasks.borrow().is_empty()
+                    || !self.ivars().busy_quick_actions.borrow().is_empty() =>
+            {
+                match lang {
+                    Lang::Zh => ("完成当前任务后更新并重启", 184.0),
+                    Lang::En => ("Update After Tasks", 148.0),
+                }
+            }
+            SelfUpdatePhase::Idle => match lang {
+                Lang::Zh => ("立即更新并重启", 130.0),
+                Lang::En => ("Update & Relaunch", 148.0),
+            },
+            SelfUpdatePhase::Waiting => match lang {
+                Lang::Zh => ("已排队，等待应用任务…", 168.0),
+                Lang::En => ("Queued for Relaunch…", 166.0),
+            },
+            SelfUpdatePhase::Applying => match lang {
+                Lang::Zh => ("更新中…", 96.0),
+                Lang::En => ("Updating…", 104.0),
+            },
+        }
+    }
+
+    pub(super) fn self_update_action_title(&self, lang: Lang) -> &'static str {
+        self.self_update_action_spec(lang).0
+    }
+
     pub(super) fn build_self_update_banner(
         &self,
         m: &UpdateManifest,
@@ -690,37 +728,40 @@ impl HubWindowController {
     ) -> Retained<HubCardView> {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
+        let phase = self.ivars().install_queue.borrow().phase();
+        let (btn_title, btn_w) = self.self_update_action_spec(lang);
         let banner = HubCardView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(card_w, 48.0)),
             SurfaceStyle::UpdateBanner,
             false,
             mtm,
         );
-        let txt = make_label(
-            &match lang {
-                Lang::Zh => format!("MistHub v{} 新版本已发布，支持一键校验热更新", m.version),
-                Lang::En => {
-                    format!("MistHub v{} is available for one-click verified update", m.version)
-                }
-            },
-            12.5,
-            true,
-            false,
-            mtm,
-        );
+        let banner_text = match (lang, phase) {
+            (Lang::Zh, SelfUpdatePhase::Waiting) => {
+                format!("MistHub v{} 已就绪，当前任务完成后自动更新并重启", m.version)
+            }
+            (Lang::En, SelfUpdatePhase::Waiting) => {
+                format!("MistHub v{} ready — will update and relaunch after tasks", m.version)
+            }
+            (Lang::Zh, _) => format!("MistHub v{} 新版本已发布，支持一键校验热更新", m.version),
+            (Lang::En, _) => {
+                format!("MistHub v{} is available for one-click verified update", m.version)
+            }
+        };
+        let txt = make_label(&banner_text, 12.5, true, false, mtm);
+        txt.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         txt.setFrame(CGRect::new(
             CGPoint::new(16.0, 15.0),
-            CGSize::new(card_w - 170.0, 18.0),
+            CGSize::new((card_w - btn_w - 42.0).max(120.0), 18.0),
         ));
         banner.addSubview(&txt);
 
         let btn = HubCapsuleButton::new(
-            if self.ivars().is_applying_self_update.get() {
-                lang.pick("更新中…", "Updating…")
-            } else {
-                lang.pick("立即更新并重启", "Update & Relaunch")
-            },
-            CGRect::new(CGPoint::new(card_w - 144.0, 10.0), CGSize::new(130.0, 28.0)),
+            btn_title,
+            CGRect::new(
+                CGPoint::new(card_w - btn_w - 14.0, 10.0),
+                CGSize::new(btn_w, 28.0),
+            ),
             CapsuleTone::PrimaryAccent,
             12.0,
             0,
@@ -728,7 +769,7 @@ impl HubWindowController {
             objc2::sel!(hubApplySelfUpdate:),
             mtm,
         );
-        btn.set_enabled(!self.ivars().is_applying_self_update.get());
+        btn.set_enabled(phase == SelfUpdatePhase::Idle);
         banner.addSubview(&btn);
         banner
     }

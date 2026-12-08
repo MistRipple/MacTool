@@ -1,16 +1,18 @@
 mod detail_pane;
 mod dev_hub_pane;
+mod install_queue;
 mod settings_pane;
 mod store_panes;
 mod tasks;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use self::install_queue::{InstallJob, InstallQueue, SelfUpdatePhase};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
@@ -168,16 +170,14 @@ pub struct HubWindowIvars {
     search_query: RefCell<String>,
     is_refreshing: Cell<bool>,
     is_checking_self_update: Cell<bool>,
-    is_applying_self_update: Cell<bool>,
     synced_registry: Cell<bool>,
     verified_manifests: Cell<usize>,
     catalog: RefCell<Vec<ManagedAppSpec>>,
     local_apps: RefCell<HashMap<String, LocalAppInfo>>,
     remote_apps: RefCell<HashMap<String, RemoteReleaseInfo>>,
-    self_update: RefCell<Option<UpdateManifest>>,
     busy_quick_actions: RefCell<HashSet<String>>,
     active_tasks: RefCell<HashMap<String, ActiveTaskState>>,
-    queued_installs: RefCell<VecDeque<String>>,
+    install_queue: RefCell<InstallQueue>,
     live_progress_views: RefCell<HashMap<String, LiveProgressRefs>>,
     submit_draft: RefCell<SubmissionDraft>,
     submit_form_refs: RefCell<Option<SubmitFormRefs>>,
@@ -646,10 +646,7 @@ define_class!(
             if let Some(task) = self.ivars().active_tasks.borrow().get(&spec.id) {
                 task.cancelled.store(true, Ordering::SeqCst);
             }
-            self.ivars()
-                .queued_installs
-                .borrow_mut()
-                .retain(|id| id != &spec.id);
+            self.ivars().install_queue.borrow_mut().remove_app(&spec.id);
         }
 
         // --- App Detail Navigation & Quick Links ---
@@ -1753,9 +1750,9 @@ echo "检测完成：$MISTHUB_APP_ID ($APP_PATH)"
 
         #[unsafe(method(hubApplySelfUpdate:))]
         fn act_apply_self_update(&self, _sender: Option<&AnyObject>) {
-            let manifest = self.ivars().self_update.borrow().clone();
+            let manifest = self.ivars().install_queue.borrow().manifest().cloned();
             if let Some(m) = manifest {
-                self.apply_misthub_self_update(m);
+                self.request_misthub_self_update(m);
             }
         }
     }
@@ -1903,16 +1900,14 @@ impl HubWindowController {
             search_query: RefCell::new(String::new()),
             is_refreshing: Cell::new(false),
             is_checking_self_update: Cell::new(false),
-            is_applying_self_update: Cell::new(false),
             synced_registry: Cell::new(false),
             verified_manifests: Cell::new(0),
             catalog: RefCell::new(load_cached_registry().unwrap_or_default()),
             local_apps: RefCell::new(HashMap::new()),
             remote_apps: RefCell::new(HashMap::new()),
-            self_update: RefCell::new(None),
             busy_quick_actions: RefCell::new(HashSet::new()),
             active_tasks: RefCell::new(HashMap::new()),
-            queued_installs: RefCell::new(VecDeque::new()),
+            install_queue: RefCell::new(InstallQueue::default()),
             live_progress_views: RefCell::new(HashMap::new()),
             submit_draft: RefCell::new(SubmissionDraft {
                 mode: SubmissionMode::GithubReleases,
@@ -2110,7 +2105,7 @@ impl HubWindowController {
         let active_tab = self.ivars().active_tab.get();
         let target: &AnyObject = self;
         let (installed_count, updatable_count) = self.count_summary();
-        let has_self_update = self.ivars().self_update.borrow().is_some();
+        let has_self_update = self.ivars().install_queue.borrow().manifest().is_some();
         let total_updates = updatable_count + usize::from(has_self_update);
 
         let catalog = self.ivars().catalog.borrow();
