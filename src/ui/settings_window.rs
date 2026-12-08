@@ -1,6 +1,8 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -9,9 +11,10 @@ use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_s
 use objc2_app_kit::{
     NSAlertStyle, NSApplication, NSBackingStoreType, NSBorderType, NSButton, NSColor,
     NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSImageScaling,
-    NSImageView, NSPopUpButton, NSScreen, NSScrollView, NSScrollerStyle, NSSearchField, NSSwitch,
-    NSTextAlignment, NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSImageView, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
+    NSScrollView, NSScrollerStyle, NSSearchField, NSSwitch, NSTextAlignment, NSTextField,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
@@ -55,7 +58,14 @@ const HEADER_H: f64 = 52.0;
 const PAD: f64 = 24.0;
 const CARD_W: f64 = DETAIL_W - PAD * 2.0;
 
+const TYPES_DEFAULT_HINT: &str = "悬停任意行可调整菜单顺序或删除自定义类型 · 修改即时生效";
+const FEEDBACK_DEFAULT_SUB: &str = "复制版本信息或提交问题建议";
+
 static RESCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static RESCAN_HINT_SEQ: AtomicU64 = AtomicU64::new(0);
+static EXT_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static EXT_STATUS_SEQ: AtomicU64 = AtomicU64::new(0);
+static COPY_VER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static ACTIVE_SETTINGS_CTRL: RefCell<Option<Retained<MenoSettingsController>>> =
@@ -92,6 +102,8 @@ pub struct SettingsWindowIvars {
     nav_labels: [Retained<NSTextField>; 3],
     sidebar_badge: Retained<NSTextField>,
     sidebar_dot: Retained<MenoCardView>,
+    sidebar_spinner: Retained<NSProgressIndicator>,
+    sidebar_check_iv: Retained<NSImageView>,
     sidebar_status_lbl: Retained<NSTextField>,
 
     // Detail panes
@@ -102,6 +114,8 @@ pub struct SettingsWindowIvars {
     // General pane dynamic elements
     warning_banner: Retained<MenoCardView>,
     warning_title_lbl: Retained<NSTextField>,
+    enable_ext_btn: Retained<NSButton>,
+    enable_ext_spinner: Retained<NSProgressIndicator>,
     icloud_banner: Retained<MenoCardView>,
     general_body: Retained<MenoFlippedView>,
     preview_submenu: LayoutPreviewCard,
@@ -116,11 +130,16 @@ pub struct SettingsWindowIvars {
     search_field: Retained<NSSearchField>,
     filter_popup: Retained<NSPopUpButton>,
     rescan_btn: Retained<NSButton>,
+    rescan_icon_iv: Retained<NSImageView>,
+    rescan_spinner: Retained<NSProgressIndicator>,
+    types_hint_lbl: Retained<NSTextField>,
     list_doc_view: Retained<MenoFlippedView>,
     list_scroll: Retained<NSScrollView>,
 
     // Updates pane dynamic elements
     auto_update_switch: Retained<NSSwitch>,
+    copy_ver_btn: Retained<NSButton>,
+    feedback_sub_lbl: Retained<NSTextField>,
 }
 
 define_class!(
@@ -181,29 +200,7 @@ define_class!(
 
         #[unsafe(method(menoEnableOrRefreshExtension:))]
         fn act_enable_or_refresh(&self, _sender: Option<&AnyObject>) {
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            deduplicate_extension_registrations();
-            if check_extension_status() == ExtensionStatus::Enabled {
-                self.refresh_extension_status();
-                return;
-            }
-            match enable_finder_extension() {
-                Ok(_) => {
-                    post_config_changed_notification();
-                    self.refresh_extension_status();
-                }
-                Err(err) => {
-                    show_alert(
-                        "无法自动启用访达扩展",
-                        &err,
-                        NSAlertStyle::Informational,
-                        mtm,
-                    );
-                    self.refresh_extension_status();
-                }
-            }
+            self.enable_or_refresh_extension_async();
         }
 
         #[unsafe(method(menoOpenSystemSettings:))]
@@ -337,9 +334,32 @@ define_class!(
             let origin_label = install_origin_label(&bundle_path);
             let summary = format!("Meno v{ver} (Build {build}, {arch}, {origin_label})");
             let _ = copy_text_to_pasteboard(&summary);
-            if let Some(mtm) = MainThreadMarker::new() {
-                show_alert("已复制版本信息", &summary, NSAlertStyle::Informational, mtm);
-            }
+
+            let seq = COPY_VER_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+            self.ivars()
+                .copy_ver_btn
+                .setTitle(&NSString::from_str("✓ 已复制"));
+            self.ivars()
+                .feedback_sub_lbl
+                .setStringValue(&NSString::from_str(&format!("已复制：{summary}")));
+
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1600));
+                DispatchQueue::main().exec_async(move || {
+                    if COPY_VER_SEQ.load(Ordering::SeqCst) == seq {
+                        ACTIVE_SETTINGS_CTRL.with(|cell| {
+                            if let Some(ref ctrl) = *cell.borrow() {
+                                ctrl.ivars()
+                                    .copy_ver_btn
+                                    .setTitle(&NSString::from_str("复制版本"));
+                                ctrl.ivars()
+                                    .feedback_sub_lbl
+                                    .setStringValue(&NSString::from_str(FEEDBACK_DEFAULT_SUB));
+                            }
+                        });
+                    }
+                });
+            });
         }
 
         #[unsafe(method(menoAboutReportIssue:))]
@@ -512,6 +532,29 @@ impl MenoSettingsController {
         );
         status_row.addSubview(&sidebar_dot);
 
+        let sidebar_spinner = NSProgressIndicator::initWithFrame(
+            NSProgressIndicator::alloc(mtm),
+            CGRect::new(CGPoint::new(1.5, 5.0), CGSize::new(12.0, 12.0)),
+        );
+        sidebar_spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        sidebar_spinner.setControlSize(NSControlSize::Mini);
+        sidebar_spinner.setIndeterminate(true);
+        sidebar_spinner.setDisplayedWhenStopped(false);
+        sidebar_spinner.setHidden(true);
+        status_row.addSubview(&sidebar_spinner);
+
+        let sidebar_check_iv = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            CGRect::new(CGPoint::new(1.5, 5.0), CGSize::new(12.0, 12.0)),
+        );
+        sidebar_check_iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        if let Some(img) = sf_symbol("checkmark.circle.fill", 11.5, false) {
+            sidebar_check_iv.setImage(Some(&img));
+            sidebar_check_iv.setContentTintColor(Some(&NSColor::systemGreenColor()));
+        }
+        sidebar_check_iv.setHidden(true);
+        status_row.addSubview(&sidebar_check_iv);
+
         let sidebar_status_lbl = make_label("检测扩展…", 11.0, false, true, mtm);
         sidebar_status_lbl.setFrame(CGRect::new(
             CGPoint::new(16.0, 3.5),
@@ -586,6 +629,17 @@ impl MenoSettingsController {
             mtm,
         );
         warning_banner.addSubview(&enable_ext_btn);
+
+        let enable_ext_spinner = NSProgressIndicator::initWithFrame(
+            NSProgressIndicator::alloc(mtm),
+            CGRect::new(CGPoint::new(CARD_W - 60.0, 14.0), CGSize::new(16.0, 16.0)),
+        );
+        enable_ext_spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        enable_ext_spinner.setControlSize(NSControlSize::Small);
+        enable_ext_spinner.setIndeterminate(true);
+        enable_ext_spinner.setDisplayedWhenStopped(false);
+        enable_ext_spinner.setHidden(true);
+        warning_banner.addSubview(&enable_ext_spinner);
 
         let icloud_banner = MenoCardView::new(
             CGRect::new(CGPoint::new(PAD, HEADER_H + 2.0), CGSize::new(CARD_W, 44.0)),
@@ -786,22 +840,47 @@ impl MenoSettingsController {
         ));
         pane_types.addSubview(&types_title);
 
-        // Borderless SF Symbol header actions positioned safely inside Tahoe corner margin
-        let rescan_btn = NSButton::initWithFrame(
-            NSButton::alloc(mtm),
+        // Borderless SF Symbol header actions positioned safely inside Tahoe corner margin.
+        // Swap cleanly between `arrow.clockwise.circle`, native small spinning NSProgressIndicator,
+        // and a brief green `checkmark.circle.fill` confirmation when rescanning finishes.
+        let rescan_wrap = MenoFlippedView::new(
             CGRect::new(
                 CGPoint::new(DETAIL_W - PAD - 56.0, 14.0),
                 CGSize::new(24.0, 24.0),
             ),
+            mtm,
         );
-        rescan_btn.setTitle(&NSString::from_str(""));
-        rescan_btn.setBordered(false);
-        rescan_btn.setToolTip(Some(&NSString::from_str("重新扫描本机已安装软件 (⌘R)")));
-        if let Some(img) = sf_symbol("arrow.clockwise", 13.5, false) {
-            rescan_btn.setImage(Some(&img));
-            rescan_btn.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        pane_types.addSubview(&rescan_wrap);
+
+        let rescan_icon_iv = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(24.0, 24.0)),
+        );
+        rescan_icon_iv.setImageScaling(NSImageScaling::ScaleNone);
+        if let Some(img) = sf_symbol("arrow.clockwise.circle", 14.5, false) {
+            rescan_icon_iv.setImage(Some(&img));
+            rescan_icon_iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         }
-        pane_types.addSubview(&rescan_btn);
+        rescan_wrap.addSubview(&rescan_icon_iv);
+
+        let rescan_spinner = NSProgressIndicator::initWithFrame(
+            NSProgressIndicator::alloc(mtm),
+            CGRect::new(CGPoint::new(4.0, 4.0), CGSize::new(16.0, 16.0)),
+        );
+        rescan_spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        rescan_spinner.setControlSize(NSControlSize::Small);
+        rescan_spinner.setIndeterminate(true);
+        rescan_spinner.setDisplayedWhenStopped(false);
+        rescan_spinner.setHidden(true);
+        rescan_wrap.addSubview(&rescan_spinner);
+
+        let rescan_btn = make_transparent_hit_button(
+            CGRect::new(CGPoint::ZERO, CGSize::new(24.0, 24.0)),
+            0,
+            mtm,
+        );
+        rescan_btn.setToolTip(Some(&NSString::from_str("重新扫描本机已安装软件 (⌘R)")));
+        rescan_wrap.addSubview(&rescan_btn);
 
         let add_custom_btn = NSButton::initWithFrame(
             NSButton::alloc(mtm),
@@ -873,18 +952,12 @@ impl MenoSettingsController {
         list_scroll.setDocumentView(Some(&list_doc_view));
         list_card.addSubview(&list_scroll);
 
-        let types_hint = make_label(
-            "悬停任意行可调整菜单顺序或删除自定义类型 · 修改即时生效",
-            11.0,
-            false,
-            true,
-            mtm,
-        );
-        types_hint.setFrame(CGRect::new(
+        let types_hint_lbl = make_label(TYPES_DEFAULT_HINT, 11.0, false, true, mtm);
+        types_hint_lbl.setFrame(CGRect::new(
             CGPoint::new(PAD + 2.0, WIN_H - 28.0),
             CGSize::new(CARD_W, 15.0),
         ));
-        pane_types.addSubview(&types_hint);
+        pane_types.addSubview(&types_hint_lbl);
 
         // -------------------------------------------------------------------
         // Right Pane 2: 关于与更新 (Updates & About)
@@ -1029,9 +1102,9 @@ impl MenoSettingsController {
         let fb_t = make_label("诊断与反馈", 13.0, true, false, mtm);
         fb_t.setFrame(CGRect::new(CGPoint::new(14.0, 178.0), CGSize::new(180.0, 18.0)));
         updates_card.addSubview(&fb_t);
-        let fb_s = make_label("复制版本信息或提交问题建议", 11.0, false, true, mtm);
-        fb_s.setFrame(CGRect::new(CGPoint::new(14.0, 198.0), CGSize::new(236.0, 15.0)));
-        updates_card.addSubview(&fb_s);
+        let feedback_sub_lbl = make_label(FEEDBACK_DEFAULT_SUB, 11.0, false, true, mtm);
+        feedback_sub_lbl.setFrame(CGRect::new(CGPoint::new(14.0, 198.0), CGSize::new(236.0, 15.0)));
+        updates_card.addSubview(&feedback_sub_lbl);
         let copy_ver_btn = make_push_button(
             "复制版本",
             CGRect::new(CGPoint::new(CARD_W - 188.0, 182.0), CGSize::new(80.0, 28.0)),
@@ -1058,12 +1131,16 @@ impl MenoSettingsController {
             nav_labels,
             sidebar_badge,
             sidebar_dot,
+            sidebar_spinner,
+            sidebar_check_iv,
             sidebar_status_lbl,
             pane_general,
             pane_types,
             pane_updates,
             warning_banner,
             warning_title_lbl,
+            enable_ext_btn,
+            enable_ext_spinner,
             icloud_banner,
             general_body,
             preview_submenu,
@@ -1076,9 +1153,14 @@ impl MenoSettingsController {
             search_field,
             filter_popup,
             rescan_btn,
+            rescan_icon_iv,
+            rescan_spinner,
+            types_hint_lbl,
             list_doc_view,
             list_scroll,
             auto_update_switch,
+            copy_ver_btn,
+            feedback_sub_lbl,
         });
         let ctrl: Retained<Self> = unsafe { msg_send![super(this), init] };
 
@@ -1090,8 +1172,10 @@ impl MenoSettingsController {
             }
             sidebar_status_hit.setTarget(Some(target));
             sidebar_status_hit.setAction(Some(objc2::sel!(menoEnableOrRefreshExtension:)));
-            enable_ext_btn.setTarget(Some(target));
-            enable_ext_btn.setAction(Some(objc2::sel!(menoEnableOrRefreshExtension:)));
+            ctrl.ivars().enable_ext_btn.setTarget(Some(target));
+            ctrl.ivars()
+                .enable_ext_btn
+                .setAction(Some(objc2::sel!(menoEnableOrRefreshExtension:)));
             icloud_help_btn.setTarget(Some(target));
             icloud_help_btn.setAction(Some(objc2::sel!(menoShowICloudHelp:)));
             footer_sys_btn.setTarget(Some(target));
@@ -1140,8 +1224,10 @@ impl MenoSettingsController {
                 .setAction(Some(objc2::sel!(menoAboutToggleAutoUpdate:)));
             about_sys_btn.setTarget(Some(target));
             about_sys_btn.setAction(Some(objc2::sel!(menoOpenSystemSettings:)));
-            copy_ver_btn.setTarget(Some(target));
-            copy_ver_btn.setAction(Some(objc2::sel!(menoAboutCopyVersion:)));
+            ctrl.ivars().copy_ver_btn.setTarget(Some(target));
+            ctrl.ivars()
+                .copy_ver_btn
+                .setAction(Some(objc2::sel!(menoAboutCopyVersion:)));
             issue_btn.setTarget(Some(target));
             issue_btn.setAction(Some(objc2::sel!(menoAboutReportIssue:)));
         }
@@ -1246,11 +1332,23 @@ impl MenoSettingsController {
         {
             return;
         }
+        RESCAN_HINT_SEQ.fetch_add(1, Ordering::SeqCst);
         self.ivars().rescan_btn.setEnabled(false);
+        self.start_rescan_spin();
+        self.ivars()
+            .types_hint_lbl
+            .setStringValue(&NSString::from_str("正在重新扫描本机已安装软件…"));
 
         std::thread::spawn(|| {
+            let started_at = Instant::now();
             let apps = scan_installed_apps();
             let scanned = build_file_types_from_apps(&apps);
+            // Keep the native spinner visible briefly (~420ms) so fast scans give clear
+            // visual confirmation instead of looking like an accidental blink.
+            let min_spin = Duration::from_millis(420);
+            if let Some(remaining) = min_spin.checked_sub(started_at.elapsed()) {
+                std::thread::sleep(remaining);
+            }
             DispatchQueue::main().exec_async(move || {
                 RESCAN_IN_FLIGHT.store(false, Ordering::SeqCst);
                 ACTIVE_SETTINGS_CTRL.with(|cell| {
@@ -1262,14 +1360,179 @@ impl MenoSettingsController {
         });
     }
 
-    fn apply_rescan_results(&self, scanned: Vec<FileTypeEntry>) {
-        self.ivars().rescan_btn.setEnabled(true);
-        {
-            let mut cfg = self.ivars().config.borrow_mut();
-            cfg.file_types = merge_scanned_types(&cfg.file_types, scanned);
+    fn start_rescan_spin(&self) {
+        self.ivars().rescan_icon_iv.setHidden(true);
+        self.ivars().rescan_spinner.setHidden(false);
+        unsafe { self.ivars().rescan_spinner.startAnimation(None) };
+    }
+
+    fn stop_rescan_spin_with_checkmark(&self, seq: u64) {
+        unsafe { self.ivars().rescan_spinner.stopAnimation(None) };
+        self.ivars().rescan_spinner.setHidden(true);
+        let iv = &self.ivars().rescan_icon_iv;
+        if let Some(img) = sf_symbol("checkmark.circle.fill", 14.5, false) {
+            iv.setImage(Some(&img));
+            iv.setContentTintColor(Some(&NSColor::systemGreenColor()));
         }
+        iv.setHidden(false);
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1100));
+            DispatchQueue::main().exec_async(move || {
+                if RESCAN_HINT_SEQ.load(Ordering::SeqCst) == seq {
+                    ACTIVE_SETTINGS_CTRL.with(|cell| {
+                        if let Some(ref ctrl) = *cell.borrow() {
+                            let iv = &ctrl.ivars().rescan_icon_iv;
+                            if let Some(img) = sf_symbol("arrow.clockwise.circle", 14.5, false) {
+                                iv.setImage(Some(&img));
+                                iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                            }
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    fn apply_rescan_results(&self, scanned: Vec<FileTypeEntry>) {
+        let seq = RESCAN_HINT_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        self.stop_rescan_spin_with_checkmark(seq);
+        self.ivars().rescan_btn.setEnabled(true);
+        let (added_count, total_count) = {
+            let mut cfg = self.ivars().config.borrow_mut();
+            let existing_ids: HashSet<String> =
+                cfg.file_types.iter().map(|e| e.id.clone()).collect();
+            cfg.file_types = merge_scanned_types(&cfg.file_types, scanned);
+            let added = cfg
+                .file_types
+                .iter()
+                .filter(|e| !existing_ids.contains(&e.id))
+                .count();
+            (added, cfg.file_types.len())
+        };
         self.persist_and_notify();
         self.rebuild_file_type_rows(false);
+
+        let feedback = if added_count > 0 {
+            format!("扫描完成 · 新增 {added_count} 种文件类型（共 {total_count} 种）")
+        } else {
+            format!("扫描完成 · 已是最新（共 {total_count} 种文件类型）")
+        };
+        self.ivars()
+            .types_hint_lbl
+            .setStringValue(&NSString::from_str(&feedback));
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2600));
+            DispatchQueue::main().exec_async(move || {
+                if RESCAN_HINT_SEQ.load(Ordering::SeqCst) == seq {
+                    ACTIVE_SETTINGS_CTRL.with(|cell| {
+                        if let Some(ref ctrl) = *cell.borrow() {
+                            ctrl.ivars()
+                                .types_hint_lbl
+                                .setStringValue(&NSString::from_str(TYPES_DEFAULT_HINT));
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    fn enable_or_refresh_extension_async(&self) {
+        if EXT_REFRESH_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        EXT_STATUS_SEQ.fetch_add(1, Ordering::SeqCst);
+
+        self.ivars().sidebar_dot.setHidden(true);
+        self.ivars().sidebar_check_iv.setHidden(true);
+        self.ivars().sidebar_spinner.setHidden(false);
+        unsafe { self.ivars().sidebar_spinner.startAnimation(None) };
+        self.ivars()
+            .sidebar_status_lbl
+            .setStringValue(&NSString::from_str("正在检查扩展…"));
+
+        self.ivars().enable_ext_btn.setEnabled(false);
+        self.ivars().enable_ext_btn.setHidden(true);
+        self.ivars().enable_ext_spinner.setHidden(false);
+        unsafe { self.ivars().enable_ext_spinner.startAnimation(None) };
+
+        std::thread::spawn(|| {
+            let started_at = Instant::now();
+            deduplicate_extension_registrations();
+            let outcome = if check_extension_status() == ExtensionStatus::Enabled {
+                Ok(ExtensionStatus::Enabled)
+            } else {
+                enable_finder_extension()
+            };
+            let min_spin = Duration::from_millis(420);
+            if let Some(remaining) = min_spin.checked_sub(started_at.elapsed()) {
+                std::thread::sleep(remaining);
+            }
+            DispatchQueue::main().exec_async(move || {
+                EXT_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+                ACTIVE_SETTINGS_CTRL.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        ctrl.finish_enable_or_refresh_extension(outcome);
+                    }
+                });
+            });
+        });
+    }
+
+    fn finish_enable_or_refresh_extension(&self, outcome: Result<ExtensionStatus, String>) {
+        unsafe {
+            self.ivars().sidebar_spinner.stopAnimation(None);
+            self.ivars().enable_ext_spinner.stopAnimation(None);
+        }
+        self.ivars().sidebar_spinner.setHidden(true);
+        self.ivars().enable_ext_spinner.setHidden(true);
+        self.ivars().enable_ext_btn.setHidden(false);
+        self.ivars().enable_ext_btn.setEnabled(true);
+        self.ivars().sidebar_dot.setHidden(false);
+
+        match outcome {
+            Ok(_) => {
+                post_config_changed_notification();
+                self.refresh_extension_status();
+                let seq = EXT_STATUS_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+                self.ivars().sidebar_dot.setHidden(true);
+                self.ivars().sidebar_check_iv.setHidden(false);
+                self.ivars()
+                    .sidebar_status_lbl
+                    .setStringValue(&NSString::from_str("访达扩展正常"));
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1100));
+                    DispatchQueue::main().exec_async(move || {
+                        if EXT_STATUS_SEQ.load(Ordering::SeqCst) == seq {
+                            ACTIVE_SETTINGS_CTRL.with(|cell| {
+                                if let Some(ref ctrl) = *cell.borrow() {
+                                    ctrl.ivars().sidebar_check_iv.setHidden(true);
+                                    ctrl.ivars().sidebar_dot.setHidden(false);
+                                    ctrl.ivars()
+                                        .sidebar_status_lbl
+                                        .setStringValue(&NSString::from_str("访达扩展运行中"));
+                                }
+                            });
+                        }
+                    });
+                });
+            }
+            Err(err) => {
+                self.refresh_extension_status();
+                if let Some(mtm) = MainThreadMarker::new() {
+                    show_alert(
+                        "无法自动启用访达扩展",
+                        &err,
+                        NSAlertStyle::Informational,
+                        mtm,
+                    );
+                }
+            }
+        }
     }
 
     fn persist_and_notify(&self) {
