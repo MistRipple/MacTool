@@ -28,26 +28,23 @@ impl HubWindowController {
         ));
         host.addSubview(&header_title);
 
-        // Top-right soft capsule controls
+        // Top-right soft capsule controls (native 3-state inline feedback)
         let mut rx = pane_w - pad_x;
-        let refresh_w = 88.0;
+        let refresh_w = 92.0;
         rx -= refresh_w;
-        let refresh_btn = HubCapsuleButton::new(
-            if self.ivars().is_refreshing.get() {
-                lang.pick("检查中…", "Checking…")
-            } else {
-                lang.pick("检查更新", "Refresh")
-            },
+        self.mount_three_state_capsule(
+            host,
+            "refresh_all",
+            lang.pick("检查更新", "Refresh"),
             CGRect::new(CGPoint::new(rx, 26.0), CGSize::new(refresh_w, 28.0)),
             CapsuleTone::SoftNeutral,
             12.0,
             0,
+            !self.ivars().is_refreshing.get(),
             target,
             objc2::sel!(hubRefreshAll:),
             mtm,
         );
-        refresh_btn.set_enabled(!self.ivars().is_refreshing.get());
-        host.addSubview(&refresh_btn);
 
         if updatable_count > 0 {
             let upd_w = 114.0;
@@ -132,21 +129,32 @@ impl HubWindowController {
             ));
             doc.addSubview(&sec_lbl);
 
+            let sync_idle = if self.ivars().synced_registry.get() {
+                match lang {
+                    Lang::Zh => format!(
+                        "已直连 misthub-registry · 已验签 {} 项 · 支持 .zip / .dmg",
+                        self.ivars().verified_manifests.get()
+                    ),
+                    Lang::En => format!(
+                        "Connected misthub-registry · {} verified · .zip & .dmg",
+                        self.ivars().verified_manifests.get()
+                    ),
+                }
+            } else {
+                lang.pick("支持 .zip / .dmg 验签安装", ".zip & .dmg verified")
+                    .to_string()
+            };
+            let sync_loading = lang
+                .pick(
+                    "正在同步 misthub-registry 最新目录…",
+                    "Syncing misthub-registry…",
+                )
+                .to_string();
             let sync_note = make_colored_label(
-                &if self.ivars().synced_registry.get() {
-                    match lang {
-                        Lang::Zh => format!(
-                            "已直连 misthub-registry · 已验签 {} 项 · 支持 .zip / .dmg",
-                            self.ivars().verified_manifests.get()
-                        ),
-                        Lang::En => format!(
-                            "Connected misthub-registry · {} verified · .zip & .dmg",
-                            self.ivars().verified_manifests.get()
-                        ),
-                    }
+                if self.ivars().is_refreshing.get() {
+                    &sync_loading
                 } else {
-                    lang.pick("支持 .zip / .dmg 验签安装", ".zip & .dmg verified")
-                        .to_string()
+                    &sync_idle
                 },
                 11.5,
                 false,
@@ -160,6 +168,7 @@ impl HubWindowController {
                 CGPoint::new(pad_x + card_w - sync_w - 2.0, cur_y + 2.0),
                 CGSize::new(sync_w, 16.0),
             ));
+            self.register_feedback_subtitle("refresh_all", &sync_note, sync_idle, sync_loading);
             doc.addSubview(&sync_note);
             cur_y += 30.0;
         }
@@ -606,18 +615,21 @@ impl HubWindowController {
                 AppStatus::UpToDate => (lang.pick("打开", "Open"), CapsuleTone::SoftAccent, 74.0),
             };
             rx -= primary_w;
-            let primary_btn = HubCapsuleButton::new(
+            let primary_frame = CGRect::new(CGPoint::new(rx, 34.0), CGSize::new(primary_w, 28.0));
+            let install_key = format!("install_done:{}", spec.id);
+            self.mount_three_state_capsule(
+                &card,
+                &install_key,
                 primary_title,
-                CGRect::new(CGPoint::new(rx, 34.0), CGSize::new(primary_w, 28.0)),
+                primary_frame,
                 tone,
                 13.0,
                 tag,
+                !is_busy,
                 target,
                 objc2::sel!(hubPrimaryAppAction:),
                 mtm,
             );
-            primary_btn.set_enabled(!is_busy);
-            card.addSubview(&primary_btn);
         }
 
         // Line 2: Clean tagline
@@ -734,22 +746,19 @@ impl HubWindowController {
         let mut rx = pane_w - pad_x;
         let check_w = 104.0;
         rx -= check_w;
-        let check_btn = HubCapsuleButton::new(
-            if self.ivars().is_refreshing.get() {
-                lang.pick("检查中…", "Checking…")
-            } else {
-                lang.pick("检查全部更新", "Check Updates")
-            },
+        self.mount_three_state_capsule(
+            host,
+            "refresh_all",
+            lang.pick("检查全部更新", "Check Updates"),
             CGRect::new(CGPoint::new(rx, 26.0), CGSize::new(check_w, 28.0)),
             CapsuleTone::SoftNeutral,
             12.0,
             0,
+            !self.ivars().is_refreshing.get(),
             target,
             objc2::sel!(hubRefreshAll:),
             mtm,
         );
-        check_btn.set_enabled(!self.ivars().is_refreshing.get());
-        host.addSubview(&check_btn);
 
         if updatable_count > 0 {
             let upd_w = 114.0;
@@ -815,10 +824,19 @@ impl HubWindowController {
             t.setFrame(CGRect::new(CGPoint::new(68.0, 16.0), CGSize::new(260.0, 19.0)));
             hub_card.addSubview(&t);
 
+            let self_fb = self.feedback_state("self_update");
+            let self_idle = match lang {
+                Lang::Zh => format!("Build {self_build} · 商店本体支持 Ed25519 + APFS 原子热更新"),
+                Lang::En => format!("Build {self_build} · Ed25519 + APFS atomic self-update ready"),
+            };
+            let self_loading = lang
+                .pick("正在检查 MistHub 新版本…", "Checking for MistHub updates…")
+                .to_string();
             let s = make_label(
-                &match lang {
-                    Lang::Zh => format!("Build {self_build} · 商店本体支持 Ed25519 + APFS 原子热更新"),
-                    Lang::En => format!("Build {self_build} · Ed25519 + APFS atomic self-update ready"),
+                if matches!(self_fb, InlineFeedbackState::Loading) {
+                    &self_loading
+                } else {
+                    &self_idle
                 },
                 12.0,
                 false,
@@ -826,24 +844,22 @@ impl HubWindowController {
                 mtm,
             );
             s.setFrame(CGRect::new(CGPoint::new(68.0, 38.0), CGSize::new(420.0, 16.0)));
+            self.register_feedback_subtitle("self_update", &s, self_idle, self_loading);
             hub_card.addSubview(&s);
 
-            let btn = HubCapsuleButton::new(
-                if self.ivars().is_checking_self_update.get() {
-                    lang.pick("检查中…", "Checking…")
-                } else {
-                    lang.pick("检查商店更新", "Check Client")
-                },
+            self.mount_three_state_capsule(
+                &hub_card,
+                "self_update",
+                lang.pick("检查商店更新", "Check Client"),
                 CGRect::new(CGPoint::new(card_w - 118.0, 22.0), CGSize::new(102.0, 28.0)),
                 CapsuleTone::SoftAccent,
                 12.0,
                 0,
+                !self.ivars().is_checking_self_update.get(),
                 target,
                 objc2::sel!(hubCheckSelfUpdate:),
                 mtm,
             );
-            btn.set_enabled(!self.ivars().is_checking_self_update.get());
-            hub_card.addSubview(&btn);
             doc.addSubview(&hub_card);
             cur_y += 88.0;
         }

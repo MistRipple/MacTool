@@ -551,18 +551,21 @@ impl HubWindowController {
                 ),
                 AppStatus::UpToDate => (lang.pick("打开", "Open"), CapsuleTone::PrimaryAccent, 76.0),
             };
-            let primary_btn = HubCapsuleButton::new(
+            let primary_frame = CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(primary_w, 28.0));
+            let install_key = format!("install_done:{}", spec.id);
+            self.mount_three_state_capsule(
+                &doc,
+                &install_key,
                 primary_title,
-                CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(primary_w, 28.0)),
+                primary_frame,
                 tone,
                 13.0,
                 tag,
+                !is_busy,
                 target,
                 objc2::sel!(hubPrimaryAppAction:),
                 mtm,
             );
-            primary_btn.set_enabled(!is_busy);
-            doc.addSubview(&primary_btn);
 
             let more_x = text_x + primary_w + 10.0;
             let more_btn = make_symbol_button(

@@ -18,13 +18,13 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAlertStyle, NSAnimatablePropertyContainer, NSAnimationContext, NSApplication,
-    NSBackingStoreType, NSButton, NSColor, NSControlStateValueOn, NSControlTextEditingDelegate,
-    NSFocusRingType, NSFont, NSFontWeightBold, NSImageScaling, NSImageView, NSLineBreakMode,
-    NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle, NSSearchField, NSSearchFieldDelegate,
-    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSBackingStoreType, NSButton, NSColor, NSControlStateValueOn,
+    NSControlTextEditingDelegate, NSFocusRingType, NSFont, NSFontWeightBold, NSImageScaling,
+    NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
+    NSOpenPanel, NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle,
+    NSSearchField, NSSearchFieldDelegate, NSTextAlignment, NSTextField, NSTextFieldDelegate,
+    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
@@ -64,9 +64,10 @@ use crate::ui::{
     evict_screenshots_except, invalidate_github_avatar_cache, resolve_app_icon,
 };
 use crate::ui::widgets::{
-    CapsuleTone, DotTone, HubCapsuleButton, HubCardView, HubFlippedView, HubHeroView, SurfaceStyle,
-    ThreeWayChoice, ToastTone, confirm_alert, make_apple_segmented_tabs, make_bold_title,
-    make_colored_label, make_floating_toast, make_inline_form_field, make_inline_picker_button,
+    CapsuleTone, DotTone, HubCapsuleButton, HubCardView, HubFlippedView, HubHeroView,
+    InlineFeedbackSlot, InlineFeedbackState, SurfaceStyle, ThreeWayChoice, ToastTone,
+    confirm_alert, make_apple_segmented_tabs, make_bold_title, make_colored_label,
+    make_floating_toast, make_inline_form_field, make_inline_picker_button,
     make_inline_row_button, make_label, make_mono_wrapped_label, make_pill, make_symbol_button,
     make_transparent_hit_button, make_wrapped_label, popup_menu_inside_window, sf_symbol,
     show_alert, three_way_alert,
@@ -150,6 +151,8 @@ struct SubmitFormRefs {
     tagline: Retained<NSTextField>,
 }
 
+type FeedbackSubtitleEntry = (Retained<NSTextField>, String, String);
+
 pub struct HubWindowIvars {
     window: Retained<NSWindow>,
     sidebar_effect: Retained<NSVisualEffectView>,
@@ -197,6 +200,10 @@ pub struct HubWindowIvars {
     active_scroll_key: RefCell<String>,
     pending_scroll_y: Cell<Option<f64>>,
     resize_gen: Cell<u64>,
+    inline_feedback: RefCell<HashMap<String, InlineFeedbackState>>,
+    feedback_slots: RefCell<HashMap<String, Vec<Retained<InlineFeedbackSlot>>>>,
+    feedback_subtitles: RefCell<HashMap<String, Vec<FeedbackSubtitleEntry>>>,
+    feedback_gen: Cell<u64>,
     toast: RefCell<Option<ToastState>>,
     toast_gen: Cell<u64>,
 }
@@ -809,6 +816,11 @@ define_class!(
             };
             if let Some(uc) = code {
                 let _ = copy_text_to_pasteboard(&uc);
+                self.set_feedback_confirmed(
+                    "copy_device_code",
+                    Some(lang.pick("✓ 已复制", "✓ Copied").to_string()),
+                    1250,
+                );
                 self.show_toast(
                     &match lang {
                         Lang::Zh => format!("已复制授权码 {uc}，请在浏览器粘贴授权"),
@@ -1301,6 +1313,13 @@ define_class!(
             }
             let json_str = draft.to_manifest_json();
             let ok = copy_text_to_pasteboard(&json_str);
+            if ok {
+                self.set_feedback_confirmed(
+                    "copy_submission",
+                    Some(lang.pick("✓ 已复制", "✓ Copied").to_string()),
+                    1250,
+                );
+            }
             self.show_toast(
                 if ok {
                     lang.pick(
@@ -1409,6 +1428,13 @@ echo "检测完成：$MISTHUB_APP_ID ($APP_PATH)"
 "##;
             let ok = copy_text_to_pasteboard(TEMPLATE);
             let lang = self.ivars().lang.get();
+            if ok {
+                self.set_feedback_confirmed(
+                    "copy_script_tpl",
+                    Some(lang.pick("✓ 已复制", "✓ Copied").to_string()),
+                    1250,
+                );
+            }
             self.show_toast(
                 if ok {
                     lang.pick(
@@ -1565,6 +1591,11 @@ echo "检测完成：$MISTHUB_APP_ID ($APP_PATH)"
             if let Some(rep) = self.ivars().health_reports.borrow().get(idx).cloned() {
                 let cmd = quarantine_fix_command(&rep.path);
                 let _ = copy_text_to_pasteboard(&cmd);
+                self.set_feedback_confirmed(
+                    &format!("copy_fix:{idx}"),
+                    Some(lang.pick("✓ 已复制", "✓ Copied").to_string()),
+                    1250,
+                );
                 self.show_toast(
                     &match lang {
                         Lang::Zh => format!("已复制 {} 的隔离修复命令", rep.name),
@@ -1692,27 +1723,7 @@ echo "检测完成：$MISTHUB_APP_ID ($APP_PATH)"
 
         #[unsafe(method(hubClearStoreCache:))]
         fn act_clear_store_cache(&self, _sender: Option<&AnyObject>) {
-            let lang = self.ivars().lang.get();
-            match clear_store_cache() {
-                Ok(freed) => {
-                    clear_app_icon_cache();
-                    self.rebuild_ui();
-                    self.show_toast(
-                        &match lang {
-                            Lang::Zh => {
-                                format!("已清理商店缓存，共释放 {}", format_file_size(freed))
-                            }
-                            Lang::En => {
-                                format!("Cleared store cache ({} freed)", format_file_size(freed))
-                            }
-                        },
-                        ToastTone::Success,
-                    );
-                }
-                Err(e) => {
-                    self.show_toast(&e, ToastTone::Warning);
-                }
-            }
+            self.clear_store_cache_async();
         }
 
         #[unsafe(method(hubOpenWebsite:))]
@@ -1940,6 +1951,10 @@ impl HubWindowController {
             active_scroll_key: RefCell::new(String::new()),
             pending_scroll_y: Cell::new(None),
             resize_gen: Cell::new(0),
+            inline_feedback: RefCell::new(HashMap::new()),
+            feedback_slots: RefCell::new(HashMap::new()),
+            feedback_subtitles: RefCell::new(HashMap::new()),
+            feedback_gen: Cell::new(0),
             toast: RefCell::new(None),
             toast_gen: Cell::new(0),
         });
@@ -2078,6 +2093,8 @@ impl HubWindowController {
         self.ivars().pending_scroll_y.set(saved_y);
 
         self.ivars().live_progress_views.borrow_mut().clear();
+        self.ivars().feedback_slots.borrow_mut().clear();
+        self.ivars().feedback_subtitles.borrow_mut().clear();
         *self.ivars().detail_carousel_scroll.borrow_mut() = None;
         *self.ivars().submit_form_refs.borrow_mut() = None;
         self.build_sidebar_nav(mtm);

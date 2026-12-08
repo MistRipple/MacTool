@@ -10,6 +10,7 @@
   - Dual Verified Install Engine: supports both `ed25519-manifest` and `verified-archive` (SHA-256 pinned `.zip` and `.dmg` with silent `hdiutil` RAII mount/detach), verifying `CFBundleIdentifier` + `codesign --verify --deep --strict` before APFS atomic swap with automatic rollback.
   - Dual-Option Safe Uninstall: exact allowlisted `~/Library` residual scan (`residualPaths`) moving `.app` (and optionally user configs/caches) safely to macOS Trash. Zero per-app hardcoding in MistHub; app-specific maintenance helpers live in `MistRipple/misthub-registry/app-scripts/<id>/*.sh` with pinned SHA-256.
   - Built-in Interactive Submission Builder: lets developers fill app metadata inside MistHub to generate compliant `apps/<id>.json` and jump directly to pre-filled GitHub Issue Forms or PR file creation on `MistRipple/misthub-registry`.
+  - macOS Inline 3-State Native Feedback: short/instant actions (refresh, scan, sync, copy, clear cache, check updates) run asynchronously off the main thread, replace the button/dot in-place with native spinning `NSProgressIndicator` (`Small 16×16` for buttons, `Mini 12×12` for status dots, `>= 420ms` min loading floor), transition to green `checkmark.circle.fill` / `✓` confirmed state, and auto-restore after 1.2–1.4s using monotonic generation IDs. Long determinate tasks use `NSProgressIndicatorStyle::Bar` with `animator().setDoubleValue(...)` + green completion check.
 
 ## Repositories & Distribution Model
 

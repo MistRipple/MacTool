@@ -182,17 +182,19 @@ impl HubWindowController {
                 ));
                 auth_card.addSubview(&wait_lbl);
 
-                let copy_code_btn = HubCapsuleButton::new(
+                self.mount_three_state_capsule(
+                    &auth_card,
+                    "copy_device_code",
                     lang.pick("复制授权码", "Copy Code"),
                     CGRect::new(CGPoint::new(26.0, 174.0), CGSize::new(112.0, 32.0)),
                     CapsuleTone::PrimaryAccent,
                     12.0,
                     0,
+                    true,
                     target,
                     objc2::sel!(hubCopyDeviceCode:),
                     mtm,
                 );
-                auth_card.addSubview(&copy_code_btn);
 
                 let reopen_btn = HubCapsuleButton::new(
                     lang.pick("重新打开授权页 ↗", "Open Verify Page ↗"),
@@ -392,46 +394,53 @@ impl HubWindowController {
         ));
         profile_card.addSubview(&p_title);
 
-        let p_sub_str = if is_loading_repos {
-            lang.pick(
+        let p_sub_idle = match lang {
+            Lang::Zh => format!(
+                "已上架 {} 款作品 · 已同步 {} 个公开仓库（{} 个 Rust 仓库）",
+                owned_apps.len(),
+                repos.len(),
+                rust_repo_count
+            ),
+            Lang::En => format!(
+                "{} listed app(s) · {} public repo(s) synced ({} Rust)",
+                owned_apps.len(),
+                repos.len(),
+                rust_repo_count
+            ),
+        };
+        let p_sub_loading = lang
+            .pick(
                 "正在同步 GitHub 仓库与组织归属…",
                 "Syncing GitHub repositories & organizations…",
             )
-            .to_string()
-        } else {
-            match lang {
-                Lang::Zh => format!(
-                    "已上架 {} 款作品 · 已同步 {} 个公开仓库（{} 个 Rust 仓库）",
-                    owned_apps.len(),
-                    repos.len(),
-                    rust_repo_count
-                ),
-                Lang::En => format!(
-                    "{} listed app(s) · {} public repo(s) synced ({} Rust)",
-                    owned_apps.len(),
-                    repos.len(),
-                    rust_repo_count
-                ),
-            }
-        };
-        let p_sub = make_label(&p_sub_str, 12.0, false, true, mtm);
+            .to_string();
+        let p_sub = make_label(
+            if is_loading_repos {
+                &p_sub_loading
+            } else {
+                &p_sub_idle
+            },
+            12.0,
+            false,
+            true,
+            mtm,
+        );
         p_sub.setFrame(CGRect::new(
             CGPoint::new(78.0, 42.0),
             CGSize::new(card_w - 280.0, 17.0),
         ));
         profile_card.addSubview(&p_sub);
+        self.register_feedback_subtitle("github_sync", &p_sub, p_sub_idle, p_sub_loading);
 
         let signout_w = 84.0;
         let refresh_w = 90.0;
         let signout_x = card_w - 20.0 - signout_w;
         let refresh_x = signout_x - 8.0 - refresh_w;
 
-        let refresh_btn = HubCapsuleButton::new(
-            if is_loading_repos {
-                lang.pick("同步中…", "Syncing…")
-            } else {
-                lang.pick("同步仓库", "Sync Repos")
-            },
+        self.mount_three_state_capsule(
+            &profile_card,
+            "github_sync",
+            lang.pick("同步仓库", "Sync Repos"),
             CGRect::new(
                 CGPoint::new(refresh_x, 26.0),
                 CGSize::new(refresh_w, 28.0),
@@ -439,12 +448,11 @@ impl HubWindowController {
             CapsuleTone::SoftAccent,
             11.5,
             0,
+            !is_loading_repos,
             target,
             objc2::sel!(hubRefreshGitHubData:),
             mtm,
         );
-        refresh_btn.set_enabled(!is_loading_repos);
-        profile_card.addSubview(&refresh_btn);
 
         let signout_btn = HubCapsuleButton::new(
             lang.pick("退出登录", "Sign Out"),
@@ -1094,17 +1102,19 @@ impl HubWindowController {
         // -------------------------------------------------------------------
         // Native macOS Bottom Action Row (secondary left, primary CTA right)
         // -------------------------------------------------------------------
-        let copy_btn = HubCapsuleButton::new(
+        self.mount_three_state_capsule(
+            doc,
+            "copy_submission",
             lang.pick("复制清单 JSON", "Copy JSON"),
             CGRect::new(CGPoint::new(pad_x, y), CGSize::new(114.0, 30.0)),
             CapsuleTone::SoftNeutral,
             12.0,
             0,
+            true,
             target,
             objc2::sel!(hubCopySubmissionTemplate:),
             mtm,
         );
-        doc.addSubview(&copy_btn);
 
         let submit_w = 148.0;
         let pr_w = 132.0;
@@ -1281,7 +1291,9 @@ impl HubWindowController {
         ));
         spec_card.addSubview(&st);
 
-        let cp_tpl_btn = HubCapsuleButton::new(
+        self.mount_three_state_capsule(
+            &spec_card,
+            "copy_script_tpl",
             lang.pick("复制脚本与 JSON 模板", "Copy Script Template"),
             CGRect::new(
                 CGPoint::new(card_w - 22.0 - 152.0, 15.0),
@@ -1290,11 +1302,11 @@ impl HubWindowController {
             CapsuleTone::SoftAccent,
             11.5,
             0,
+            true,
             target,
             objc2::sel!(hubCopyScriptExample:),
             mtm,
         );
-        spec_card.addSubview(&cp_tpl_btn);
 
         let rules_body = make_wrapped_label(
             lang.pick(

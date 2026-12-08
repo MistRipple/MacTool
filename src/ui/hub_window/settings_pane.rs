@@ -104,18 +104,29 @@ impl HubWindowController {
         card1.addSubview(&reg_lbl);
 
         let reg_cnt = self.ivars().catalog.borrow().len();
+        let reg_idle = if self.ivars().synced_registry.get() {
+            match lang {
+                Lang::Zh => format!("MistRipple/misthub-registry · 已同步 {reg_cnt} 款纯 Rust 应用"),
+                Lang::En => format!("MistRipple/misthub-registry · {reg_cnt} pure-Rust apps synced"),
+            }
+        } else {
+            lang.pick(
+                "MistRipple/misthub-registry · 等待同步最新目录",
+                "MistRipple/misthub-registry · Pending sync",
+            )
+            .to_string()
+        };
+        let reg_loading = lang
+            .pick(
+                "MistRipple/misthub-registry · 正在同步最新目录…",
+                "MistRipple/misthub-registry · Syncing catalog…",
+            )
+            .to_string();
         let reg_sub = make_label(
-            &if self.ivars().synced_registry.get() {
-                match lang {
-                    Lang::Zh => format!("MistRipple/misthub-registry · 已同步 {reg_cnt} 款纯 Rust 应用"),
-                    Lang::En => format!("MistRipple/misthub-registry · {reg_cnt} pure-Rust apps synced"),
-                }
+            if self.ivars().is_refreshing.get() {
+                &reg_loading
             } else {
-                lang.pick(
-                    "MistRipple/misthub-registry · 等待同步最新目录",
-                    "MistRipple/misthub-registry · Pending sync",
-                )
-                .to_string()
+                &reg_idle
             },
             11.5,
             false,
@@ -127,24 +138,22 @@ impl HubWindowController {
             CGSize::new(card_w - 140.0, 15.0),
         ));
         card1.addSubview(&reg_sub);
+        self.register_feedback_subtitle("refresh_all", &reg_sub, reg_idle, reg_loading);
 
         let is_ref = self.ivars().is_refreshing.get();
-        let sync_btn = HubCapsuleButton::new(
-            if is_ref {
-                lang.pick("同步中…", "Syncing…")
-            } else {
-                lang.pick("立即同步", "Sync Now")
-            },
-            CGRect::new(CGPoint::new(card_w - 110.0, 79.0), CGSize::new(90.0, 26.0)),
+        self.mount_three_state_capsule(
+            &card1,
+            "refresh_all",
+            lang.pick("立即同步", "Sync Now"),
+            CGRect::new(CGPoint::new(card_w - 112.0, 79.0), CGSize::new(92.0, 26.0)),
             CapsuleTone::SoftAccent,
             11.5,
             0,
+            !is_ref,
             target,
             objc2::sel!(hubRefreshAll:),
             mtm,
         );
-        sync_btn.set_enabled(!is_ref);
-        card1.addSubview(&sync_btn);
 
         doc.addSubview(&card1);
         y += 146.0;
@@ -186,24 +195,32 @@ impl HubWindowController {
             mtm,
         );
 
-        let status_dot = HubCardView::new(
-            CGRect::new(CGPoint::new(20.0, 29.0), CGSize::new(8.0, 8.0)),
-            SurfaceStyle::StatusDot(if is_scanning || reports.is_empty() {
+        // Zero-rebuild status-dot slot: Mini 12×12 native spinning NSProgressIndicator while
+        // scanning, green checkmark.circle.fill on clean completion, calm 8×8 dot when idle.
+        let health_fb = if is_scanning {
+            InlineFeedbackState::Loading
+        } else {
+            self.feedback_state("health_scan")
+        };
+        let dot_initial = if matches!(health_fb, InlineFeedbackState::Confirmed { .. }) && !issues.is_empty() {
+            InlineFeedbackState::Idle
+        } else {
+            health_fb.clone()
+        };
+        let dot_slot = InlineFeedbackSlot::new_status_dot(
+            CGRect::new(CGPoint::new(17.0, 26.0), CGSize::new(14.0, 14.0)),
+            if reports.is_empty() || !issues.is_empty() {
                 DotTone::Amber
-            } else if issues.is_empty() {
-                DotTone::Green
             } else {
-                DotTone::Amber
-            }),
-            false,
+                DotTone::Green
+            },
+            &dot_initial,
             mtm,
         );
-        card2.addSubview(&status_dot);
+        card2.addSubview(&dot_slot);
+        self.register_feedback_slot("health_scan", &dot_slot);
 
-        let diag_title = if is_scanning {
-            lang.pick("正在检测已安装应用的签名与隔离状态…", "Scanning installed apps…")
-                .to_string()
-        } else if reports.is_empty() {
+        let diag_idle = if reports.is_empty() {
             lang.pick("尚未执行启动健康检测", "Ready to inspect installed apps")
                 .to_string()
         } else if issues.is_empty() {
@@ -223,12 +240,22 @@ impl HubWindowController {
                 ),
             }
         };
-        let d_title_lbl = make_label(&diag_title, 13.5, true, false, mtm);
+        let diag_loading = lang
+            .pick("正在检测已安装应用的签名与隔离状态…", "Scanning installed apps…")
+            .to_string();
+        let d_title_lbl = make_label(
+            if is_scanning { &diag_loading } else { &diag_idle },
+            13.5,
+            true,
+            false,
+            mtm,
+        );
         d_title_lbl.setFrame(CGRect::new(
             CGPoint::new(36.0, 15.0),
             CGSize::new(card_w - 230.0, 18.0),
         ));
         card2.addSubview(&d_title_lbl);
+        self.register_feedback_subtitle("health_scan", &d_title_lbl, diag_idle, diag_loading);
 
         let d_sub_lbl = make_label(
             lang.pick(
@@ -248,22 +275,19 @@ impl HubWindowController {
 
         let scan_w = 88.0;
         let scan_x = card_w - 20.0 - scan_w;
-        let scan_btn = HubCapsuleButton::new(
-            if is_scanning {
-                lang.pick("检测中…", "Scanning…")
-            } else {
-                lang.pick("重新检测", "Re-scan")
-            },
+        self.mount_three_state_capsule(
+            &card2,
+            "health_scan",
+            lang.pick("重新检测", "Re-scan"),
             CGRect::new(CGPoint::new(scan_x, 20.0), CGSize::new(scan_w, 26.0)),
             CapsuleTone::SoftNeutral,
             11.5,
             0,
+            !is_scanning,
             target,
             objc2::sel!(hubScanAppHealth:),
             mtm,
         );
-        scan_btn.set_enabled(!is_scanning);
-        card2.addSubview(&scan_btn);
 
         if quarantined_cnt > 0 {
             let fix_all_w = 104.0;
@@ -337,17 +361,20 @@ impl HubWindowController {
             );
             card2.addSubview(&fix_btn);
 
-            let cp_btn = HubCapsuleButton::new(
+            let copy_key = format!("copy_fix:{rep_idx}");
+            self.mount_three_state_capsule(
+                &card2,
+                &copy_key,
                 lang.pick("复制命令", "Copy Cmd"),
                 CGRect::new(CGPoint::new(copy_x, cy + 13.0), CGSize::new(copy_w, 26.0)),
                 CapsuleTone::SoftNeutral,
                 11.5,
                 *rep_idx as isize,
+                true,
                 target,
                 objc2::sel!(hubCopySingleFixCmd:),
                 mtm,
             );
-            card2.addSubview(&cp_btn);
             cy += 52.0;
         }
 
@@ -442,17 +469,25 @@ impl HubWindowController {
         c_title.setFrame(CGRect::new(CGPoint::new(20.0, 14.0), CGSize::new(260.0, 18.0)));
         card3_cache.addSubview(&c_title);
 
+        let cache_idle = match lang {
+            Lang::Zh => format!(
+                "当前占用 {} · 清理后不影响已安装软件与 GitHub 登录状态",
+                format_file_size(cache_bytes)
+            ),
+            Lang::En => format!(
+                "Using {} · Clearing does not affect installed apps or GitHub sign-in",
+                format_file_size(cache_bytes)
+            ),
+        };
+        let cache_loading = lang
+            .pick("正在清理商店缓存…", "Clearing store cache…")
+            .to_string();
+        let cache_is_loading = matches!(
+            self.feedback_state("clear_cache"),
+            InlineFeedbackState::Loading
+        );
         let c_sub = make_label(
-            &match lang {
-                Lang::Zh => format!(
-                    "当前占用 {} · 清理后不影响已安装软件与 GitHub 登录状态",
-                    format_file_size(cache_bytes)
-                ),
-                Lang::En => format!(
-                    "Using {} · Clearing does not affect installed apps or GitHub sign-in",
-                    format_file_size(cache_bytes)
-                ),
-            },
+            if cache_is_loading { &cache_loading } else { &cache_idle },
             11.5,
             false,
             true,
@@ -463,19 +498,21 @@ impl HubWindowController {
             CGSize::new(card_w - 140.0, 15.0),
         ));
         card3_cache.addSubview(&c_sub);
+        self.register_feedback_subtitle("clear_cache", &c_sub, cache_idle, cache_loading);
 
-        let clear_btn = HubCapsuleButton::new(
+        self.mount_three_state_capsule(
+            &card3_cache,
+            "clear_cache",
             lang.pick("清理缓存", "Clear Cache"),
             CGRect::new(CGPoint::new(card_w - 110.0, 19.0), CGSize::new(90.0, 26.0)),
             CapsuleTone::SoftNeutral,
             11.5,
             0,
+            cache_bytes > 0,
             target,
             objc2::sel!(hubClearStoreCache:),
             mtm,
         );
-        clear_btn.set_enabled(cache_bytes > 0);
-        card3_cache.addSubview(&clear_btn);
 
         doc.addSubview(&card3_cache);
         y += 86.0;
@@ -541,14 +578,25 @@ impl HubWindowController {
         ab_title.setFrame(CGRect::new(CGPoint::new(76.0, 16.0), CGSize::new(260.0, 20.0)));
         card4.addSubview(&ab_title);
 
-        let ab_sub = make_label(
-            &format!(
+        let checking_self = self.ivars().is_checking_self_update.get();
+        let applying_self = self.ivars().is_applying_self_update.get();
+        let ab_idle = if applying_self {
+            lang.pick("正在下载并安装 MistHub 更新…", "Downloading & applying MistHub update…")
+                .to_string()
+        } else {
+            format!(
                 "Build {build} · {}",
                 lang.pick(
                     "零后台常驻 · 纯 Rust 原生 macOS 应用商店",
                     "Zero-residency · Pure-Rust macOS Native App Store"
                 )
-            ),
+            )
+        };
+        let ab_loading = lang
+            .pick("正在检查 MistHub 新版本…", "Checking for MistHub updates…")
+            .to_string();
+        let ab_sub = make_label(
+            if checking_self { &ab_loading } else { &ab_idle },
             11.5,
             false,
             true,
@@ -556,27 +604,21 @@ impl HubWindowController {
         );
         ab_sub.setFrame(CGRect::new(CGPoint::new(76.0, 39.0), CGSize::new(440.0, 16.0)));
         card4.addSubview(&ab_sub);
+        self.register_feedback_subtitle("self_update", &ab_sub, ab_idle, ab_loading);
 
-        let checking_self = self.ivars().is_checking_self_update.get();
-        let applying_self = self.ivars().is_applying_self_update.get();
-        let upd_btn = HubCapsuleButton::new(
-            if applying_self {
-                lang.pick("更新中…", "Updating…")
-            } else if checking_self {
-                lang.pick("检查中…", "Checking…")
-            } else {
-                lang.pick("检查更新", "Check Update")
-            },
+        self.mount_three_state_capsule(
+            &card4,
+            "self_update",
+            lang.pick("检查更新", "Check Update"),
             CGRect::new(CGPoint::new(card_w - 112.0, 24.0), CGSize::new(92.0, 28.0)),
             CapsuleTone::PrimaryAccent,
             12.0,
             0,
+            !checking_self && !applying_self,
             target,
             objc2::sel!(hubCheckSelfUpdate:),
             mtm,
         );
-        upd_btn.set_enabled(!checking_self && !applying_self);
-        card4.addSubview(&upd_btn);
 
         for (i, (sym, l_title, l_val, sel)) in links.iter().enumerate() {
             let ry = 76.0 + i as f64 * 45.0;

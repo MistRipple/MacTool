@@ -1,6 +1,190 @@
 use super::*;
 
+/// Ensures very fast background tasks (< 100ms) remain in the native spinning Loading state
+/// for at least ~420ms so users clearly perceive the action ran without a jarring sub-frame flash.
+fn ensure_min_loading_ms(started: std::time::Instant, min_ms: u64) {
+    let min_dur = Duration::from_millis(min_ms);
+    let elapsed = started.elapsed();
+    if elapsed < min_dur {
+        std::thread::sleep(min_dur - elapsed);
+    }
+}
+
 impl HubWindowController {
+    pub(super) fn feedback_state(&self, key: &str) -> InlineFeedbackState {
+        self.ivars()
+            .inline_feedback
+            .borrow()
+            .get(key)
+            .cloned()
+            .unwrap_or(InlineFeedbackState::Idle)
+    }
+
+    pub(super) fn register_feedback_slot(&self, key: &str, slot: &Retained<InlineFeedbackSlot>) {
+        self.ivars()
+            .feedback_slots
+            .borrow_mut()
+            .entry(key.to_string())
+            .or_default()
+            .push(slot.clone());
+    }
+
+    pub(super) fn register_feedback_subtitle(
+        &self,
+        key: &str,
+        label: &Retained<NSTextField>,
+        idle_text: String,
+        loading_text: String,
+    ) {
+        self.ivars()
+            .feedback_subtitles
+            .borrow_mut()
+            .entry(key.to_string())
+            .or_default()
+            .push((label.clone(), idle_text, loading_text));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mount_three_state_capsule(
+        &self,
+        parent: &NSView,
+        key: &str,
+        idle_title: &str,
+        frame: CGRect,
+        tone: CapsuleTone,
+        font_size: f64,
+        tag: isize,
+        enabled: bool,
+        target: &AnyObject,
+        action: objc2::runtime::Sel,
+        mtm: MainThreadMarker,
+    ) {
+        let state = self.feedback_state(key);
+        let slot = InlineFeedbackSlot::new_capsule(
+            idle_title, frame, tone, font_size, tag, enabled, &state, target, action, mtm,
+        );
+        parent.addSubview(&slot);
+        self.register_feedback_slot(key, &slot);
+    }
+
+    fn apply_feedback_visuals(&self, key: &str, state: &InlineFeedbackState) {
+        if let Some(slots) = self.ivars().feedback_slots.borrow().get(key) {
+            for slot in slots {
+                slot.apply_state(state);
+            }
+        }
+        if let Some(subs) = self.ivars().feedback_subtitles.borrow().get(key) {
+            let is_loading = matches!(state, InlineFeedbackState::Loading);
+            for (lbl, idle_txt, loading_txt) in subs {
+                let txt = if is_loading { loading_txt } else { idle_txt };
+                lbl.setStringValue(&NSString::from_str(txt));
+            }
+        }
+    }
+
+    pub(super) fn set_feedback_loading(&self, key: &str) {
+        let state = InlineFeedbackState::Loading;
+        self.ivars()
+            .inline_feedback
+            .borrow_mut()
+            .insert(key.to_string(), state.clone());
+        self.apply_feedback_visuals(key, &state);
+    }
+
+    pub(super) fn clear_feedback(&self, key: &str) {
+        self.ivars().inline_feedback.borrow_mut().remove(key);
+        self.apply_feedback_visuals(key, &InlineFeedbackState::Idle);
+    }
+
+    /// Transitions a feedback slot to its green `Confirmed` state purely in-place (`setHidden`,
+    /// zero page rebuild) and auto-restores to `Idle` after `restore_ms` using a monotonic
+    /// sequence counter to prevent overlapping-click races.
+    pub(super) fn set_feedback_confirmed(&self, key: &str, label: Option<String>, restore_ms: u64) {
+        let seq = self.ivars().feedback_gen.get().wrapping_add(1);
+        self.ivars().feedback_gen.set(seq);
+        let state = InlineFeedbackState::Confirmed { seq, label };
+        self.ivars()
+            .inline_feedback
+            .borrow_mut()
+            .insert(key.to_string(), state.clone());
+        self.apply_feedback_visuals(key, &state);
+
+        let key_owned = key.to_string();
+        let when = DispatchTime::NOW.time((restore_ms as i64) * 1_000_000);
+        let _ = DispatchQueue::main().after(when, move || {
+            ACTIVE_CONTROLLER.with(|cell| {
+                if let Some(ref ctrl) = *cell.borrow() {
+                    let should_clear = matches!(
+                        ctrl.ivars().inline_feedback.borrow().get(&key_owned),
+                        Some(InlineFeedbackState::Confirmed { seq: s, .. }) if *s == seq
+                    );
+                    if should_clear {
+                        ctrl.ivars().inline_feedback.borrow_mut().remove(&key_owned);
+                        ctrl.apply_feedback_visuals(&key_owned, &InlineFeedbackState::Idle);
+                    }
+                }
+            });
+        });
+    }
+
+    pub(super) fn clear_store_cache_async(&self) {
+        if matches!(
+            self.feedback_state("clear_cache"),
+            InlineFeedbackState::Loading
+        ) {
+            return;
+        }
+        self.set_feedback_loading("clear_cache");
+
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let res = clear_store_cache();
+            ensure_min_loading_ms(started, 420);
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    if let Some(ref ctrl) = *cell.borrow() {
+                        let lang = ctrl.ivars().lang.get();
+                        match res {
+                            Ok(freed) => {
+                                clear_app_icon_cache();
+                                ctrl.set_feedback_confirmed(
+                                    "clear_cache",
+                                    Some(lang.pick("✓ 已清理", "✓ Cleared").to_string()),
+                                    1350,
+                                );
+                                ctrl.rebuild_ui();
+                                ctrl.show_toast(
+                                    &match lang {
+                                        Lang::Zh => format!(
+                                            "已清理商店缓存，共释放 {}",
+                                            format_file_size(freed)
+                                        ),
+                                        Lang::En => format!(
+                                            "Cleared store cache ({} freed)",
+                                            format_file_size(freed)
+                                        ),
+                                    },
+                                    ToastTone::Success,
+                                );
+                            }
+                            Err(e) => {
+                                ctrl.clear_feedback("clear_cache");
+                                if let Some(mtm) = MainThreadMarker::new() {
+                                    show_alert(
+                                        lang.pick("清理缓存失败", "Failed to Clear Cache"),
+                                        &e,
+                                        NSAlertStyle::Warning,
+                                        lang.pick("好", "OK"),
+                                        mtm,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
     pub(super) fn apply_inspected_local_app_bundle(&self, path: &std::path::Path) {
         let lang = self.ivars().lang.get();
         let info = match inspect_app_bundle_for_submission(path) {
@@ -87,13 +271,17 @@ impl HubWindowController {
         }
         self.ivars().is_scanning_health.set(true);
         if interactive {
-            self.rebuild_ui();
+            self.set_feedback_loading("health_scan");
         }
         let specs = self.ivars().catalog.borrow().clone();
         let local_map = self.ivars().local_apps.borrow().clone();
 
+        let started = std::time::Instant::now();
         std::thread::spawn(move || {
             let reports = diagnose_all_installed_apps(&specs, &local_map);
+            if interactive {
+                ensure_min_loading_ms(started, 420);
+            }
             DispatchQueue::main().exec_async(move || {
                 ACTIVE_CONTROLLER.with(|cell| {
                     if let Some(ref ctrl) = *cell.borrow() {
@@ -101,11 +289,16 @@ impl HubWindowController {
                         let unhealthy = reports.iter().filter(|r| !r.is_healthy()).count();
                         let total = reports.len();
                         *ctrl.ivars().health_reports.borrow_mut() = reports;
-                        if ctrl.ivars().active_tab.get() == NavTab::Settings {
-                            ctrl.rebuild_ui();
-                        }
                         if interactive {
                             let lang = ctrl.ivars().lang.get();
+                            ctrl.set_feedback_confirmed(
+                                "health_scan",
+                                Some(lang.pick("✓ 已完成", "✓ Done").to_string()),
+                                1350,
+                            );
+                            if ctrl.ivars().active_tab.get() == NavTab::Settings {
+                                ctrl.rebuild_ui();
+                            }
                             if unhealthy == 0 {
                                 ctrl.show_toast(
                                     &match lang {
@@ -131,6 +324,8 @@ impl HubWindowController {
                                     ToastTone::Warning,
                                 );
                             }
+                        } else if ctrl.ivars().active_tab.get() == NavTab::Settings {
+                            ctrl.rebuild_ui();
                         }
                     }
                 });
@@ -407,10 +602,11 @@ impl HubWindowController {
         }
         self.ivars().github_loading_repos.set(true);
         if interactive {
-            self.rebuild_ui();
+            self.set_feedback_loading("github_sync");
         }
 
         let token = existing.access_token.clone();
+        let started = std::time::Instant::now();
         std::thread::spawn(move || {
             let res = fetch_authenticated_session(&token).map(|session| {
                 let _ = save_github_session(&session);
@@ -418,6 +614,9 @@ impl HubWindowController {
                 let repos = fetch_user_public_repos(&session).unwrap_or_default();
                 (session, repos)
             });
+            if interactive {
+                ensure_min_loading_ms(started, 420);
+            }
 
             DispatchQueue::main().exec_async(move || {
                 ACTIVE_CONTROLLER.with(|cell| {
@@ -447,22 +646,32 @@ impl HubWindowController {
                                 }
                                 *ctrl.ivars().github_session.borrow_mut() = Some(session);
                                 *ctrl.ivars().github_repos.borrow_mut() = repos;
-                                ctrl.rebuild_ui();
                                 if interactive {
+                                    ctrl.set_feedback_confirmed(
+                                        "github_sync",
+                                        Some(lang.pick("✓ 已同步", "✓ Synced").to_string()),
+                                        1350,
+                                    );
+                                    ctrl.rebuild_ui();
                                     ctrl.show_toast(
                                         &match lang {
                                             Lang::Zh => {
                                                 format!("已同步 GitHub 账号与 {cnt} 个公开仓库")
                                             }
                                             Lang::En => {
-                                                format!("Synced GitHub profile & {cnt} public repo(s)")
+                                                format!(
+                                                    "Synced GitHub profile & {cnt} public repo(s)"
+                                                )
                                             }
                                         },
                                         ToastTone::Success,
                                     );
+                                } else {
+                                    ctrl.rebuild_ui();
                                 }
                             }
                             Err(e) if e == "UNAUTHORIZED" => {
+                                ctrl.clear_feedback("github_sync");
                                 if let Some(prev) = ctrl.ivars().github_session.borrow().as_ref() {
                                     invalidate_github_avatar_cache(&prev.login);
                                 }
@@ -481,6 +690,7 @@ impl HubWindowController {
                                 }
                             }
                             Err(e) => {
+                                ctrl.clear_feedback("github_sync");
                                 ctrl.rebuild_ui();
                                 if interactive {
                                     ctrl.show_toast(&e, ToastTone::Warning);
@@ -529,6 +739,8 @@ impl HubWindowController {
         }
         if let Some(mtm) = MainThreadMarker::new() {
             self.ivars().live_progress_views.borrow_mut().clear();
+            self.ivars().feedback_slots.borrow_mut().clear();
+            self.ivars().feedback_subtitles.borrow_mut().clear();
             self.build_content(mtm);
         }
     }
@@ -940,14 +1152,18 @@ impl HubWindowController {
             return;
         }
         self.ivars().is_refreshing.set(true);
+        self.set_feedback_loading("refresh_all");
         self.rescan_local_state();
-        self.rebuild_ui();
 
         let (ver, build, _) = current_bundle_info();
+        let started = std::time::Instant::now();
         std::thread::spawn(move || {
             let snap = fetch_all_updates_concurrent(ver, build);
             // Zero-fork native local scan on background thread (0ms main-thread disk I/O)
             let scanned_local = scan_local_apps(&snap.catalog);
+            if interactive {
+                ensure_min_loading_ms(started, 420);
+            }
             DispatchQueue::main().exec_async(move || {
                 ACTIVE_CONTROLLER.with(|cell| {
                     if let Some(ref ctrl) = *cell.borrow() {
@@ -968,7 +1184,6 @@ impl HubWindowController {
                         }
                         ctrl.ivars().is_refreshing.set(false);
                         clear_app_icon_cache();
-                        ctrl.rebuild_ui();
 
                         if interactive {
                             let lang = ctrl.ivars().lang.get();
@@ -976,6 +1191,12 @@ impl HubWindowController {
                             let has_self = ctrl.ivars().self_update.borrow().is_some();
                             let total_updates = updatable + usize::from(has_self);
                             if total_updates > 0 {
+                                ctrl.set_feedback_confirmed(
+                                    "refresh_all",
+                                    Some(lang.pick("✓ 已完成", "✓ Done").to_string()),
+                                    1350,
+                                );
+                                ctrl.rebuild_ui();
                                 ctrl.show_toast(
                                     &match lang {
                                         Lang::Zh => {
@@ -988,6 +1209,12 @@ impl HubWindowController {
                                     ToastTone::Info,
                                 );
                             } else if snap.synced_registry || snap.verified_manifests > 0 {
+                                ctrl.set_feedback_confirmed(
+                                    "refresh_all",
+                                    Some(lang.pick("✓ 已最新", "✓ Up to Date").to_string()),
+                                    1350,
+                                );
+                                ctrl.rebuild_ui();
                                 ctrl.show_toast(
                                     &match lang {
                                         Lang::Zh => format!(
@@ -1000,6 +1227,8 @@ impl HubWindowController {
                                     ToastTone::Success,
                                 );
                             } else {
+                                ctrl.clear_feedback("refresh_all");
+                                ctrl.rebuild_ui();
                                 ctrl.show_toast(
                                     lang.pick(
                                         "网络不可达，暂时显示本地缓存状态",
@@ -1008,6 +1237,9 @@ impl HubWindowController {
                                     ToastTone::Warning,
                                 );
                             }
+                        } else {
+                            ctrl.clear_feedback("refresh_all");
+                            ctrl.rebuild_ui();
                         }
                     }
                 });
@@ -1168,7 +1400,7 @@ impl HubWindowController {
                     refs.bar.setIndeterminate(total == 0);
                     if total > 0 {
                         let pct = ((received as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
-                        refs.bar.setDoubleValue(pct);
+                        refs.bar.animator().setDoubleValue(pct);
                     }
                     let txt = match lang {
                         Lang::Zh => format!(
@@ -1220,6 +1452,7 @@ impl HubWindowController {
                     Lang::En => format!("{name} v{version} verified and installed"),
                 };
                 self.rescan_local_state();
+                self.set_feedback_confirmed(&format!("install_done:{app_id}"), None, 1300);
                 self.rebuild_ui();
                 self.show_toast(&msg, ToastTone::Success);
                 if is_fresh_install
@@ -1288,11 +1521,13 @@ impl HubWindowController {
             return;
         }
         self.ivars().is_checking_self_update.set(true);
-        self.rebuild_ui();
+        self.set_feedback_loading("self_update");
 
         let (cur_ver, cur_build, _) = current_bundle_info();
+        let started = std::time::Instant::now();
         std::thread::spawn(move || {
             let res = check_misthub_self_update_blocking(&cur_ver, cur_build);
+            ensure_min_loading_ms(started, 420);
             DispatchQueue::main().exec_async(move || {
                 ACTIVE_CONTROLLER.with(|cell| {
                     if let Some(ref ctrl) = *cell.borrow() {
@@ -1303,6 +1538,7 @@ impl HubWindowController {
                         };
                         match res {
                             SelfUpdateCheckResult::UpdateAvailable(manifest) => {
+                                ctrl.clear_feedback("self_update");
                                 *ctrl.ivars().self_update.borrow_mut() = Some(manifest.clone());
                                 ctrl.rebuild_ui();
                                 let apply = confirm_alert(
@@ -1329,8 +1565,15 @@ impl HubWindowController {
                                 }
                             }
                             SelfUpdateCheckResult::UpToDate => {
-                                *ctrl.ivars().self_update.borrow_mut() = None;
-                                ctrl.rebuild_ui();
+                                let had_banner = ctrl.ivars().self_update.borrow_mut().take().is_some();
+                                ctrl.set_feedback_confirmed(
+                                    "self_update",
+                                    Some(lang.pick("✓ 已最新", "✓ Up to Date").to_string()),
+                                    1400,
+                                );
+                                if had_banner {
+                                    ctrl.rebuild_ui();
+                                }
                                 ctrl.show_toast(
                                     &match lang {
                                         Lang::Zh => format!("MistHub v{cur_ver} 已是最新版本"),
@@ -1340,7 +1583,7 @@ impl HubWindowController {
                                 );
                             }
                             SelfUpdateCheckResult::NotConfiguredYet => {
-                                ctrl.rebuild_ui();
+                                ctrl.clear_feedback("self_update");
                                 let open_rel = !confirm_alert(
                                     lang.pick("MistHub 本地预览版", "MistHub Local Preview"),
                                     &match lang {
@@ -1361,7 +1604,7 @@ impl HubWindowController {
                                 }
                             }
                             SelfUpdateCheckResult::Failed(e) => {
-                                ctrl.rebuild_ui();
+                                ctrl.clear_feedback("self_update");
                                 let open_rel = !confirm_alert(
                                     lang.pick(
                                         "检查 MistHub 更新失败",
