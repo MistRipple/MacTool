@@ -339,6 +339,35 @@ fn parse_audited_scripts(app_id: &str, val: Option<&Value>) -> Vec<AuditedScript
     out
 }
 
+pub const ALLOWED_RESIDUAL_LIBRARY_SUBDIRS: &[&str] = &[
+    "Application Support",
+    "Preferences",
+    "Caches",
+    "Saved Application State",
+    "Containers",
+    "Group Containers",
+    "LaunchAgents",
+    "Logs",
+];
+
+/// Validates that a residual uninstall path points strictly to an app-owned item inside
+/// an allowlisted `~/Library/<subdir>/<item>` (never `Library/` itself, never sensitive
+/// folders like `Keychains`/`Mail`/`Safari`, never traversal or empty segments).
+pub fn is_safe_residual_path(raw: &str) -> bool {
+    let p = raw.trim();
+    if p.is_empty() || p.starts_with('/') || p.ends_with('/') || p.contains('\\') {
+        return false;
+    }
+    let parts: Vec<&str> = p.split('/').collect();
+    if parts.len() < 3 || parts[0] != "Library" {
+        return false;
+    }
+    if !ALLOWED_RESIDUAL_LIBRARY_SUBDIRS.contains(&parts[1]) {
+        return false;
+    }
+    !parts.iter().any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+}
+
 /// Parses `MistRipple/misthub-registry` `registry.json` into validated `ManagedAppSpec` items.
 pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
     let v: Value = serde_json::from_slice(raw).map_err(|e| format!("解析注册表失败: {e}"))?;
@@ -389,7 +418,7 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
                 arr.iter()
                     .filter_map(Value::as_str)
                     .map(str::trim)
-                    .filter(|p| p.starts_with("Library/") && !p.contains("..") && !p.starts_with('/'))
+                    .filter(|p| is_safe_residual_path(p))
                     .map(ToString::to_string)
                     .collect()
             })
@@ -1523,5 +1552,25 @@ mod tests {
         assert_eq!(apps[0].screenshots.len(), 1);
         assert_eq!(apps[0].github_stars, Some(128));
         assert_eq!(apps[0].github_downloads, Some(420));
+    }
+
+    #[test]
+    fn test_residual_path_strict_allowlist() {
+        assert!(is_safe_residual_path("Library/Application Support/DemoApp"));
+        assert!(is_safe_residual_path("Library/Preferences/dev.demo.app.plist"));
+        assert!(is_safe_residual_path("Library/Caches/dev.demo.app"));
+        assert!(is_safe_residual_path("Library/Containers/dev.demo.ext"));
+        assert!(is_safe_residual_path("Library/LaunchAgents/dev.demo.plist"));
+        assert!(is_safe_residual_path("Library/Saved Application State/dev.demo.savedState"));
+
+        // Must reject top-level directories, sensitive folders, and traversal
+        assert!(!is_safe_residual_path("Library/"));
+        assert!(!is_safe_residual_path("Library/Application Support"));
+        assert!(!is_safe_residual_path("Library/Application Support/"));
+        assert!(!is_safe_residual_path("Library/Keychains/login.keychain-db"));
+        assert!(!is_safe_residual_path("Library/Mail/V10"));
+        assert!(!is_safe_residual_path("Library/Safari/Bookmarks.plist"));
+        assert!(!is_safe_residual_path("Library/Caches/../Keychains"));
+        assert!(!is_safe_residual_path("/Library/Caches/demo"));
     }
 }

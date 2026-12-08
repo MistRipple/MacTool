@@ -566,7 +566,7 @@ fn exact_residual_candidates(spec: &ManagedAppSpec, home: &Path) -> Vec<PathBuf>
         return spec
             .residual_paths
             .iter()
-            .filter(|p| p.starts_with("Library/") && !p.contains("..") && !p.starts_with('/'))
+            .filter(|p| misthub::core::catalog::is_safe_residual_path(p))
             .map(|p| home.join(p))
             .collect();
     }

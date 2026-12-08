@@ -856,7 +856,13 @@ fn find_single_app_bundle(dir: &Path) -> Result<PathBuf, String> {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() && p.extension().and_then(|e| e.to_str()) == Some("app") {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && p.extension().and_then(|e| e.to_str()) == Some("app")
+            {
                 found_apps.push(p);
             }
         }
@@ -988,6 +994,46 @@ fn extract_and_verify_bundle(
     Ok((staging_root, staged_app, ver))
 }
 
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".misthub-write-probe-{}", std::process::id()));
+    if fs::write(&probe, b"").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+/// Resolves the target Applications directory:
+/// - Keeps existing `~/Applications/<App>.app` upgrades in place when not in `/Applications`.
+/// - Prefers `/Applications` whenever writable by the current user.
+/// - Gracefully falls back to `~/Applications` for non-admin standard macOS accounts.
+fn resolve_install_target_dir(app_bundle_name: &str) -> Result<PathBuf, String> {
+    let system_apps = PathBuf::from("/Applications");
+    let user_apps = std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join("Applications"));
+
+    if !system_apps.join(app_bundle_name).exists()
+        && let Some(ref ua) = user_apps
+        && ua.join(app_bundle_name).exists()
+    {
+        return Ok(ua.clone());
+    }
+
+    if is_dir_writable(&system_apps) {
+        return Ok(system_apps);
+    }
+
+    if let Some(ua) = user_apps {
+        fs::create_dir_all(&ua)
+            .map_err(|e| format!("无法创建用户应用程序目录 {}：{e}", ua.display()))?;
+        return Ok(ua);
+    }
+
+    Err("无法写入 /Applications 目录且无法定位用户主目录".to_string())
+}
+
 fn extract_and_atomic_install(
     spec: &ManagedAppSpec,
     archive_bytes: &[u8],
@@ -996,7 +1042,7 @@ fn extract_and_atomic_install(
 ) -> Result<String, String> {
     let format = detect_archive_format(&plan.download_url)
         .ok_or_else(|| "不支持的安装包格式（仅支持 .zip 与 .dmg）".to_string())?;
-    let target_dir = PathBuf::from("/Applications");
+    let target_dir = resolve_install_target_dir(&spec.app_bundle_name)?;
     let target_app = target_dir.join(&spec.app_bundle_name);
     let expected_ver = plan.enforce_exact_version.then_some(plan.version.as_str());
     let (staging_root, staged_app, actual_ver) =
@@ -1218,6 +1264,23 @@ mod tests {
             "DMG should be detached after extraction"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_find_single_app_bundle_rejects_symlink_app() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("misthub-symlink-app-test-{stamp}"));
+        let real_dir = root.join("real");
+        let scan_dir = root.join("scan");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&scan_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, scan_dir.join("Evil.app")).unwrap();
+
+        assert!(find_single_app_bundle(&scan_dir).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

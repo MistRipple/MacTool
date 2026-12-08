@@ -154,7 +154,11 @@ fn http_request_blocking(
     );
     req.setHTTPMethod(&NSString::from_str(method));
     req.setValue_forHTTPHeaderField(
-        Some(&NSString::from_str("MistHub/0.1.0 (+https://qulangya.com)")),
+        Some(&NSString::from_str(concat!(
+            "MistHub/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://qulangya.com)"
+        ))),
         &NSString::from_str("User-Agent"),
     );
     for (k, v) in headers {
