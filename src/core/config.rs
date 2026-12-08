@@ -339,17 +339,20 @@ impl MenoConfig {
             .unwrap_or_default();
 
         let mut file_types = Vec::new();
-        if let Some(arr) = obj.get("file_types").and_then(Value::as_array) {
-            for item in arr {
-                let Some(map) = item.as_object() else {
-                    continue;
-                };
-                let Some(id) = map.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(ext) = map.get("extension").and_then(Value::as_str) else {
-                    continue;
-                };
+        if let Some(items) = obj.get("file_types") {
+            let items = items.as_array().ok_or("配置中的 file_types 必须为数组")?;
+            for (index, item) in items.iter().enumerate() {
+                let map = item
+                    .as_object()
+                    .ok_or_else(|| format!("file_types[{index}] 必须为对象"))?;
+                let id = map
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("file_types[{index}].id 必须为字符串"))?;
+                let ext = map
+                    .get("extension")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("file_types[{index}].extension 必须为字符串"))?;
                 let display_name = map
                     .get("display_name")
                     .and_then(Value::as_str)
@@ -480,33 +483,45 @@ pub fn custom_templates_dir() -> PathBuf {
     app_support_dir().join("templates")
 }
 
-/// Load `config.json` from `path` if it exists and parses cleanly.
-pub fn load_config_from_path(path: &Path) -> Option<MenoConfig> {
-    let bytes = fs::read(path).ok()?;
-    MenoConfig::from_json_bytes(&bytes).ok()
+/// Only a missing file is a first launch. Leave unreadable or invalid files in place.
+pub fn load_config_from_path(path: &Path) -> Result<Option<MenoConfig>, String> {
+    match fs::read(path) {
+        Ok(bytes) => MenoConfig::from_json_bytes(&bytes).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
+        Err(e) => Err(format!("读取配置文件失败：{e}")),
+    }
 }
 
-/// Atomically persist `config` to `path` (write temporary sibling + rename).
-pub fn save_config_to_path(config: &MenoConfig, path: &Path) -> Result<(), String> {
+/// Compare against the configuration the window loaded before publishing a new version.
+pub fn save_config_to_path(
+    config: &MenoConfig,
+    path: &Path,
+    previous: Option<&MenoConfig>,
+) -> Result<(), String> {
+    if load_config_from_path(path)?.as_ref() != previous {
+        return Err("配置文件已在其他位置更改，请重新打开 Meno 读取最新设置。".into());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, config.to_pretty_json()).map_err(|e| format!("写入临时配置失败: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| {
+    let written = fs::write(&tmp, config.to_pretty_json());
+    let result = written.and_then(|()| {
+        if previous.is_none() {
+            // An initial scan may race another process opening settings for the first time.
+            fs::hard_link(&tmp, path)
+        } else {
+            fs::rename(&tmp, path)
+        }
+    });
+    if previous.is_none() || result.is_err() {
         let _ = fs::remove_file(&tmp);
-        format!("替换配置文件失败: {e}")
-    })
+    }
+    result.map_err(|e| format!("保存配置文件失败：{e}"))
 }
 
-/// Load existing config or return `None` if first launch.
-pub fn load_config() -> Option<MenoConfig> {
+pub fn load_config() -> Result<Option<MenoConfig>, String> {
     load_config_from_path(&config_file_path())
-}
-
-/// Atomically save config to `~/Library/Application Support/Meno/config.json`.
-pub fn save_config(config: &MenoConfig) -> Result<(), String> {
-    save_config_to_path(config, &config_file_path())
 }
 
 #[cfg(test)]
@@ -536,6 +551,38 @@ mod tests {
         let raw = cfg.to_pretty_json();
         let parsed = MenoConfig::from_json_bytes(raw.as_bytes()).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn protects_unreadable_corrupt_and_changed_config_when_saving() {
+        let dir = std::env::temp_dir().join(format!("meno-config-save-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        assert!(load_config_from_path(&dir).is_err());
+        assert_eq!(load_config_from_path(&path).unwrap(), None);
+
+        let initial = MenoConfig::default();
+        save_config_to_path(&initial, &path, None).unwrap();
+        let updated = MenoConfig {
+            naming_style: NamingStyle::Windows,
+            ..initial.clone()
+        };
+        assert!(save_config_to_path(&updated, &path, None).is_err());
+        save_config_to_path(&updated, &path, Some(&initial)).unwrap();
+        assert!(save_config_to_path(&initial, &path, Some(&initial)).is_err());
+        assert_eq!(
+            load_config_from_path(&path).unwrap().as_ref(),
+            Some(&updated)
+        );
+
+        for invalid in [b"{broken".as_slice(), br#"{"file_types": [null]}"#] {
+            fs::write(&path, invalid).unwrap();
+            assert!(load_config_from_path(&path).is_err());
+            assert!(save_config_to_path(&initial, &path, Some(&updated)).is_err());
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

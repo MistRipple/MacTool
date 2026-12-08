@@ -9,19 +9,20 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlertStyle, NSApplication, NSBackingStoreType, NSBorderType, NSButton, NSColor,
-    NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSImageScaling,
-    NSImageView, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
-    NSScrollView, NSScrollerStyle, NSSearchField, NSSwitch, NSTextAlignment, NSTextField,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSBackingStoreType,
+    NSBorderType, NSButton, NSColor, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
+    NSFont, NSImageScaling, NSImageView, NSPopUpButton, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSScreen, NSScrollView, NSScrollerStyle, NSSearchField, NSSwitch,
+    NSTextAlignment, NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 
 use meno::core::config::{
     EntrySource, FileTypeEntry, MenoConfig, MenuLayout, NamingStyle, TemplateKind, WatchScope,
-    custom_templates_dir, is_icloud_desktop_synced, load_config, save_config,
+    config_file_path, custom_templates_dir, is_icloud_desktop_synced, load_config_from_path,
+    save_config_to_path,
 };
 use meno::core::scanner::{
     build_file_types_from_apps, friendly_app_name, merge_scanned_types, scan_installed_apps,
@@ -93,6 +94,7 @@ enum TypeFilter {
 pub struct SettingsWindowIvars {
     window: Retained<NSWindow>,
     config: RefCell<MenoConfig>,
+    saved_config: RefCell<MenoConfig>,
     active_tab: Cell<ActiveTab>,
     type_filter: Cell<TypeFilter>,
     search_query: RefCell<String>,
@@ -306,11 +308,15 @@ define_class!(
                     None
                 }
             };
-            if let Some(entry) = removed {
-                if let Some(ref filename) = entry.custom_template_filename {
+            if let Some(entry) = removed && self.persist_and_notify() {
+                if let Some(filename) = entry.custom_template_filename
+                    && std::path::Path::new(&filename).file_name() == Some(filename.as_ref())
+                    && !self.ivars().config.borrow().file_types.iter().any(|e| {
+                        e.custom_template_filename.as_ref() == Some(&filename)
+                    })
+                {
                     let _ = fs::remove_file(custom_templates_dir().join(filename));
                 }
-                self.persist_and_notify();
                 self.rebuild_file_type_rows(false);
             }
         }
@@ -369,38 +375,45 @@ define_class!(
     }
 );
 
-impl MenoSettingsController {
-    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let mut config = match load_config() {
-            Some(cfg) if !cfg.file_types.is_empty() => cfg,
-            Some(mut cfg) => {
-                let apps = scan_installed_apps();
-                cfg.file_types = build_file_types_from_apps(&apps);
-                let _ = save_config(&cfg);
-                cfg
-            }
-            None => {
-                let mut cfg = MenoConfig::default();
-                let apps = scan_installed_apps();
-                cfg.file_types = build_file_types_from_apps(&apps);
-                let _ = save_config(&cfg);
-                cfg
-            }
-        };
+fn load_settings_config(path: &std::path::Path) -> Result<MenoConfig, String> {
+    let previous = load_config_from_path(path)?;
+    let mut config = previous.clone().unwrap_or_default();
+    if config.file_types.is_empty() {
+        config.file_types = build_file_types_from_apps(&scan_installed_apps());
+    }
+    for entry in &mut config.file_types {
+        if let Some(ref raw) = entry.app_name {
+            entry.app_name = Some(friendly_app_name(raw, entry.app_bundle_id.as_deref()));
+        }
+    }
+    if previous.as_ref() != Some(&config) {
+        save_config_to_path(&config, path, previous.as_ref())?;
+    }
+    Ok(config)
+}
 
-        let mut normalized = false;
-        for entry in &mut config.file_types {
-            if let Some(ref raw) = entry.app_name {
-                let nice = friendly_app_name(raw, entry.app_bundle_id.as_deref());
-                if nice != *raw {
-                    entry.app_name = Some(nice);
-                    normalized = true;
+impl MenoSettingsController {
+    pub fn new(mtm: MainThreadMarker) -> Option<Retained<Self>> {
+        let path = config_file_path();
+        let config = loop {
+            match load_settings_config(&path) {
+                Ok(config) => break config,
+                Err(error) => {
+                    let alert = NSAlert::new(mtm);
+                    alert.setAlertStyle(NSAlertStyle::Warning);
+                    alert.setMessageText(&NSString::from_str("无法打开 Meno 设置"));
+                    alert.setInformativeText(&NSString::from_str(&format!(
+                        "{error}\n\n配置位置：{}\n请检查文件内容和访问权限后重试。如需重新初始化，请先将原配置移到其他位置。",
+                        path.display()
+                    )));
+                    alert.addButtonWithTitle(&NSString::from_str("重试"));
+                    alert.addButtonWithTitle(&NSString::from_str("退出"));
+                    if alert.runModal() != NSAlertFirstButtonReturn {
+                        return None;
+                    }
                 }
             }
-        }
-        if normalized {
-            let _ = save_config(&config);
-        }
+        };
 
         let rect = if let Some(screen) = NSScreen::mainScreen(mtm) {
             let vf = screen.visibleFrame();
@@ -800,7 +813,7 @@ impl MenoSettingsController {
         general_body.addSubview(&footer_dot);
 
         let footer_status_lbl = make_label(
-            "访达扩展运行中 · 关闭窗口即自动退出主程序",
+            "访达扩展已启用 · 关闭窗口即自动退出主程序",
             11.0,
             false,
             true,
@@ -1123,6 +1136,7 @@ impl MenoSettingsController {
 
         let this = mtm.alloc::<Self>().set_ivars(SettingsWindowIvars {
             window,
+            saved_config: RefCell::new(config.clone()),
             config: RefCell::new(config),
             active_tab: Cell::new(ActiveTab::General),
             type_filter: Cell::new(TypeFilter::All),
@@ -1242,7 +1256,7 @@ impl MenoSettingsController {
         ctrl.update_counts_and_previews();
         ctrl.rebuild_file_type_rows(true);
         ctrl.switch_tab(ActiveTab::General);
-        ctrl
+        Some(ctrl)
     }
 
     pub fn show(&self) {
@@ -1410,7 +1424,12 @@ impl MenoSettingsController {
                 .count();
             (added, cfg.file_types.len())
         };
-        self.persist_and_notify();
+        if !self.persist_and_notify() {
+            self.ivars()
+                .types_hint_lbl
+                .setStringValue(&NSString::from_str("扫描结果未保存，可重新扫描"));
+            return;
+        }
         self.rebuild_file_type_rows(false);
 
         let feedback = if added_count > 0 {
@@ -1462,12 +1481,7 @@ impl MenoSettingsController {
 
         std::thread::spawn(|| {
             let started_at = Instant::now();
-            deduplicate_extension_registrations();
-            let outcome = if check_extension_status() == ExtensionStatus::Enabled {
-                Ok(ExtensionStatus::Enabled)
-            } else {
-                enable_finder_extension()
-            };
+            let outcome = enable_finder_extension();
             let min_spin = Duration::from_millis(420);
             if let Some(remaining) = min_spin.checked_sub(started_at.elapsed()) {
                 std::thread::sleep(remaining);
@@ -1514,7 +1528,7 @@ impl MenoSettingsController {
                                     ctrl.ivars().sidebar_dot.setHidden(false);
                                     ctrl.ivars()
                                         .sidebar_status_lbl
-                                        .setStringValue(&NSString::from_str("访达扩展运行中"));
+                                        .setStringValue(&NSString::from_str("访达扩展已启用"));
                                 }
                             });
                         }
@@ -1535,12 +1549,37 @@ impl MenoSettingsController {
         }
     }
 
-    fn persist_and_notify(&self) {
-        let cfg = self.ivars().config.borrow();
-        if let Err(err) = save_config(&cfg) {
-            eprintln!("Failed to save Meno config: {err}");
+    fn persist_and_notify(&self) -> bool {
+        let ivars = self.ivars();
+        let path = config_file_path();
+        let result = save_config_to_path(
+            &ivars.config.borrow(),
+            &path,
+            Some(&ivars.saved_config.borrow()),
+        );
+        if let Err(error) = result {
+            let saved = ivars.saved_config.borrow().clone();
+            ivars
+                .naming_popup
+                .selectItemAtIndex(isize::from(saved.naming_style == NamingStyle::Windows));
+            ivars
+                .scope_popup
+                .selectItemAtIndex(isize::from(saved.watch_scope == WatchScope::HomeOnly));
+            *ivars.config.borrow_mut() = saved;
+            self.update_layout_cards();
+            self.update_naming_preview();
+            self.rebuild_file_type_rows(false);
+            show_alert(
+                "设置未保存",
+                &format!("{error}\n\n配置位置：{}", path.display()),
+                NSAlertStyle::Warning,
+                self.mtm(),
+            );
+            return false;
         }
+        ivars.saved_config.replace(ivars.config.borrow().clone());
         post_config_changed_notification();
+        true
     }
 
     fn update_layout_cards(&self) {
@@ -1584,9 +1623,9 @@ impl MenoSettingsController {
                     .set_style(CardStyle::StatusDot(DotTone::Green));
                 self.ivars()
                     .sidebar_status_lbl
-                    .setStringValue(&NSString::from_str("访达扩展运行中"));
+                    .setStringValue(&NSString::from_str("访达扩展已启用"));
                 self.ivars().footer_status_lbl.setStringValue(&NSString::from_str(
-                    "访达扩展运行中 · 关闭窗口即自动退出主程序",
+                    "访达扩展已启用 · 关闭窗口即自动退出主程序",
                 ));
             }
             ExtensionStatus::Disabled => {
@@ -1612,11 +1651,24 @@ impl MenoSettingsController {
                     "点击上方「一键启用」或在系统设置中勾选 Meno 扩展",
                 ));
             }
-            ExtensionStatus::NotRegistered => {
+            ExtensionStatus::NotRegistered | ExtensionStatus::Unavailable => {
+                let (warning, sidebar, footer) = if status == ExtensionStatus::Unavailable {
+                    (
+                        "暂时无法读取访达扩展状态",
+                        "状态未知 · 点击重试",
+                        "请稍后刷新，或在系统设置中查看扩展状态",
+                    )
+                } else {
+                    (
+                        "未检测到访达扩展注册，请先安装并启用",
+                        "扩展未注册 · 点击修复",
+                        "请将 Meno.app 移至「应用程序」后点击一键启用",
+                    )
+                };
                 self.ivars().icloud_banner.setHidden(true);
                 self.ivars()
                     .warning_title_lbl
-                    .setStringValue(&NSString::from_str("未检测到访达扩展注册，请先安装并启用"));
+                    .setStringValue(&NSString::from_str(warning));
                 self.ivars().warning_banner.setHidden(false);
                 self.ivars().general_body.setFrame(CGRect::new(
                     CGPoint::new(0.0, HEADER_H + 54.0),
@@ -1630,10 +1682,8 @@ impl MenoSettingsController {
                     .set_style(CardStyle::StatusDot(DotTone::Red));
                 self.ivars()
                     .sidebar_status_lbl
-                    .setStringValue(&NSString::from_str("扩展未注册 · 点击修复"));
-                self.ivars().footer_status_lbl.setStringValue(&NSString::from_str(
-                    "请将 Meno.app 移至「应用程序」后点击一键启用",
-                ));
+                    .setStringValue(&NSString::from_str(sidebar));
+                self.ivars().footer_status_lbl.setStringValue(&NSString::from_str(footer));
             }
         }
     }
@@ -1916,5 +1966,31 @@ fn install_origin_label(bundle_path: &std::path::Path) -> &'static str {
         InstallOrigin::StandaloneWritable => "独立安装包",
         InstallOrigin::ReadOnly => "只读目录",
         InstallOrigin::Development => "开发构建",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_settings_leaves_invalid_config_intact_and_accepts_repair() {
+        let dir = std::env::temp_dir().join(format!("meno-settings-load-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broken = br#"{"file_types": ["#;
+        fs::write(&path, broken).unwrap();
+        assert!(load_settings_config(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), broken);
+
+        let repaired =
+            br#"{"naming_style":"windows","file_types":[{"id":"txt","extension":"txt"}]}"#;
+        fs::write(&path, repaired).unwrap();
+        let config = load_settings_config(&path).unwrap();
+        assert_eq!(config.naming_style, NamingStyle::Windows);
+        assert_eq!(config.file_types[0].id, "txt");
+        assert_eq!(fs::read(&path).unwrap(), repaired);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 }

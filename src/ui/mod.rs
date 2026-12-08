@@ -29,6 +29,7 @@ pub enum ExtensionStatus {
     Enabled,
     Disabled,
     NotRegistered,
+    Unavailable,
 }
 
 /// Broadcasts a macOS distributed notification so the running FinderSync extension reloads immediately.
@@ -54,15 +55,20 @@ struct PluginRegistration {
     path: String,
 }
 
-fn list_extension_registrations() -> Vec<PluginRegistration> {
-    let Ok(out) = Command::new("/usr/bin/pluginkit")
-        .args(["-m", "-D", "-v", "-i", EXTENSION_BUNDLE_ID])
+fn pluginkit(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("/usr/bin/pluginkit")
+        .args(args)
         .output()
-    else {
-        return Vec::new();
-    };
+        .map_err(|e| format!("调用 pluginkit 失败：{e}"))?;
+    if !out.status.success() {
+        let reason = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("pluginkit {}：{}", out.status, reason.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+fn list_extension_registrations() -> Result<Vec<PluginRegistration>, String> {
+    let stdout = pluginkit(&["-m", "-D", "-v", "-i", EXTENSION_BUNDLE_ID])?;
     let mut regs = Vec::new();
     for line in stdout.lines() {
         if !line.contains(EXTENSION_BUNDLE_ID) {
@@ -76,16 +82,17 @@ fn list_extension_registrations() -> Vec<PluginRegistration> {
         } else {
             PluginElection::Unset
         };
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() >= 4 {
-            regs.push(PluginRegistration {
-                election,
-                uuid: cols[1].trim().to_string(),
-                path: cols[3].trim().to_string(),
-            });
+        let cols: Vec<&str> = line.splitn(4, '\t').collect();
+        if cols.len() != 4 || cols[1].trim().is_empty() || !cols[3].trim().starts_with('/') {
+            return Err("无法解析 pluginkit 返回的扩展注册信息".to_string());
         }
+        regs.push(PluginRegistration {
+            election,
+            uuid: cols[1].trim().to_string(),
+            path: cols[3].trim().to_string(),
+        });
     }
-    regs
+    Ok(regs)
 }
 
 fn current_bundle_path() -> PathBuf {
@@ -109,177 +116,165 @@ fn lsregister_current_bundle() {
     }
 }
 
-fn running_finder_sync_count() -> usize {
-    let Ok(out) = Command::new("/usr/bin/pgrep")
-        .args(["-x", "MenoFinderSync"])
-        .output()
-    else {
-        return 0;
-    };
-    if !out.status.success() {
-        return 0;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .count()
+#[derive(Debug, PartialEq, Eq)]
+enum RegistrationAction<'a> {
+    Remove(&'a str),
+    Register(&'a str),
+    SetEnabled(bool),
 }
 
-fn clean_register_and_enable(
-    target_appex: &str,
-    existing_regs: &[PluginRegistration],
-    enable: bool,
-) {
-    let _ = Command::new("/usr/bin/pluginkit")
-        .args(["-e", "ignore", "-i", EXTENSION_BUNDLE_ID])
-        .output();
-    for reg in existing_regs {
-        let _ = Command::new("/usr/bin/pluginkit")
-            .args(["-e", "ignore", "-u", &reg.uuid])
-            .output();
+// Finder and Open/Save panels may each host their own process. Only PlugInKit
+// registrations identify stale copies of an extension.
+fn registration_actions<'a>(
+    regs: &'a [PluginRegistration],
+    target: &'a str,
+    request_enable: bool,
+) -> Vec<RegistrationAction<'a>> {
+    use RegistrationAction::{Register, Remove, SetEnabled};
+    let mut actions = Vec::new();
+    let mut matching = regs.iter().filter(|reg| reg.path == target);
+    let current = matching.next();
+    let multiple_ids = current.is_some_and(|first| matching.any(|reg| reg.uuid != first.uuid));
+    if multiple_ids {
+        actions.push(Remove(target));
     }
-    let _ = Command::new("/usr/bin/pkill")
-        .args(["-x", "MenoFinderSync"])
-        .output();
-    std::thread::sleep(std::time::Duration::from_millis(250));
-
-    lsregister_current_bundle();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-
-    let mut unique_paths: Vec<String> = Vec::new();
-    for reg in existing_regs {
-        if !unique_paths.iter().any(|p| p == &reg.path) {
-            unique_paths.push(reg.path.clone());
-        }
+    if current.is_none() || multiple_ids {
+        actions.push(Register(target));
     }
-    for path in &unique_paths {
-        if path != target_appex {
-            let _ = Command::new("/usr/bin/pluginkit")
-                .args(["-r", path])
-                .output();
+    for reg in regs.iter().filter(|reg| reg.path != target) {
+        if !actions.contains(&Remove(&reg.path)) {
+            actions.push(Remove(&reg.path));
         }
     }
 
-    let _ = Command::new("/usr/bin/pluginkit")
-        .args(["-a", target_appex])
-        .output();
-    let _ = Command::new("/usr/bin/pkill")
-        .args(["-x", "MenoFinderSync"])
-        .output();
-    std::thread::sleep(std::time::Duration::from_millis(200));
-
-    if enable {
-        let _ = Command::new("/usr/bin/pluginkit")
-            .args(["-e", "use", "-i", EXTENSION_BUNDLE_ID])
-            .output();
-        std::thread::sleep(std::time::Duration::from_millis(350));
+    let election = current.map_or(PluginElection::Unset, |reg| reg.election);
+    if current.is_none() || multiple_ids || election == PluginElection::Unset {
+        // Preserve a user's opt-out when replacing the registration it belongs to.
+        let opted_out = regs.iter().any(|reg| {
+            reg.election == PluginElection::Disabled
+                && (reg.path == target || election == PluginElection::Unset)
+        });
+        actions.push(SetEnabled(request_enable || !opted_out));
+    } else if request_enable && election == PluginElection::Disabled {
+        actions.push(SetEnabled(true));
     }
+    actions
 }
 
-/// Ensures the bundled FinderSync extension is cleanly registered as a single live process:
-/// - Automatically registers & enables on first launch or after an ad-hoc update (Unset / empty / stale path)
-/// - Deduplicates multiple PlugInKit UUIDs or dual running processes
-/// - Revives a suspended extension if enabled (`+`) with 0 live processes
-/// - Respects an explicit user opt-out (`-` on the current bundle path)
-pub fn deduplicate_extension_registrations() {
-    let regs = list_extension_registrations();
-    let live_procs = running_finder_sync_count();
-    let bundled = current_bundled_appex_path().map(|p| p.to_string_lossy().to_string());
-
-    let Some(ref target_appex) = bundled else {
-        if regs.len() > 1 || live_procs > 1 {
-            let was_enabled = regs.iter().any(|r| r.election == PluginElection::Enabled);
-            if let Some(preferred) = regs
-                .iter()
-                .find(|r| r.path.starts_with("/Applications/"))
-                .or_else(|| regs.first())
-                .map(|r| r.path.clone())
-            {
-                clean_register_and_enable(&preferred, &regs, was_enabled);
+fn detach_removed_registrations(
+    regs: &[PluginRegistration],
+    actions: &[RegistrationAction<'_>],
+) -> bool {
+    let mut detached = false;
+    for action in actions {
+        if let RegistrationAction::Remove(path) = action {
+            for reg in regs.iter().filter(|r| r.path == *path) {
+                let _ = Command::new("/usr/bin/pluginkit")
+                    .args(["-e", "ignore", "-u", &reg.uuid])
+                    .output();
+                detached = true;
             }
         }
-        return;
+    }
+    if detached {
+        let _ = Command::new("/usr/bin/pkill")
+            .args(["-x", "MenoFinderSync"])
+            .output();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    detached
+}
+
+fn configure_extension_registration(request_enable: bool) -> Result<(), String> {
+    let regs = list_extension_registrations()?;
+    let bundled = current_bundled_appex_path();
+    let target = if let Some(path) = bundled.as_deref().and_then(|path| path.to_str()) {
+        path
+    } else if !request_enable {
+        // A development binary has no bundled extension to register.
+        return Ok(());
+    } else {
+        regs.iter()
+            .find(|reg| reg.path.starts_with("/Applications/"))
+            .or_else(|| regs.first())
+            .map(|reg| reg.path.as_str())
+            .ok_or_else(|| "未检测到访达扩展，请从打包后的 Meno.app 启动。".to_string())?
     };
 
-    if regs.len() == 1 && regs[0].path == *target_appex {
-        match regs[0].election {
-            PluginElection::Enabled => {
-                if live_procs == 1 {
-                    return;
+    let actions = registration_actions(&regs, target, request_enable);
+    // Detach only the specific stale UUIDs being removed, preserving the active current
+    // registration's election and never disturbing healthy Open/Save panel hosts.
+    let detached_stale_session = detach_removed_registrations(&regs, &actions);
+
+    for action in actions {
+        match action {
+            RegistrationAction::Remove(path) => {
+                pluginkit(&["-r", path])?;
+            }
+            RegistrationAction::Register(path) => {
+                // Avoid calling `lsregister -f` unconditionally right before `pluginkit -a`,
+                // which can register duplicate UUIDs for the same `.appex` path on macOS 27+.
+                pluginkit(&["-a", path])?;
+                let registered = list_extension_registrations()
+                    .map(|curr| curr.iter().any(|reg| reg.path == path))
+                    .unwrap_or(false);
+                if !registered {
+                    lsregister_current_bundle();
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let _ = pluginkit(&["-a", path]);
                 }
-                clean_register_and_enable(target_appex, &regs, true);
-                return;
             }
-            PluginElection::Disabled => {
-                return;
-            }
-            PluginElection::Unset => {
-                clean_register_and_enable(target_appex, &regs, true);
-                return;
+            RegistrationAction::SetEnabled(enable) => {
+                if enable && detached_stale_session {
+                    let _ = Command::new("/usr/bin/pkill")
+                        .args(["-x", "MenoFinderSync"])
+                        .output();
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                let election = if enable { "use" } else { "ignore" };
+                pluginkit(&["-e", election, "-i", EXTENSION_BUNDLE_ID])?;
             }
         }
     }
-
-    let any_enabled = regs.iter().any(|r| r.election == PluginElection::Enabled);
-    let any_disabled = regs.iter().any(|r| r.election == PluginElection::Disabled);
-    let should_enable = regs.is_empty() || any_enabled || !any_disabled;
-    clean_register_and_enable(target_appex, &regs, should_enable);
+    Ok(())
 }
 
-/// Inspects `pluginkit` and live process state to verify `dev.meno.app.finder-sync` is truly active.
-pub fn check_extension_status() -> ExtensionStatus {
-    let regs = list_extension_registrations();
-    if regs.is_empty() {
-        return ExtensionStatus::NotRegistered;
+pub fn deduplicate_extension_registrations() {
+    if let Err(err) = configure_extension_registration(false) {
+        eprintln!("读取或修复访达扩展注册失败：{err}");
     }
+}
 
-    let bundled = current_bundled_appex_path().map(|p| p.to_string_lossy().to_string());
-    let enabled_match = regs.iter().any(|r| {
-        r.election == PluginElection::Enabled
-            && bundled.as_deref().is_none_or(|b| r.path == b)
-    });
-
-    if enabled_match && running_finder_sync_count() >= 1 {
+pub fn check_extension_status() -> ExtensionStatus {
+    let Ok(regs) = list_extension_registrations() else {
+        return ExtensionStatus::Unavailable;
+    };
+    let bundled = current_bundled_appex_path();
+    let mut matches = regs
+        .iter()
+        .filter(|reg| {
+            bundled
+                .as_deref()
+                .is_none_or(|path| path == std::path::Path::new(&reg.path))
+        })
+        .peekable();
+    if matches.peek().is_none() {
+        ExtensionStatus::NotRegistered
+    } else if matches.any(|reg| reg.election == PluginElection::Enabled) {
         ExtensionStatus::Enabled
     } else {
         ExtensionStatus::Disabled
     }
 }
 
-/// Registers the bundled `.appex` cleanly (deduplicating any stale UUIDs first) and enables it.
 pub fn enable_finder_extension() -> Result<ExtensionStatus, String> {
-    let regs = list_extension_registrations();
-    let appex_path = current_bundled_appex_path();
-
-    if let Some(ref appex) = appex_path {
-        clean_register_and_enable(&appex.to_string_lossy(), &regs, true);
-    } else if regs.is_empty() {
-        return Err(
-            "当前正在开发环境直接运行二进制，未检测到打包后的 MenoFinderSync.appex。\n请运行 ./scripts/bundle_app.sh 并从 Meno.app 启动以启用访达扩展。"
-                .to_string(),
-        );
-    } else {
-        let out = Command::new("/usr/bin/pluginkit")
-            .args(["-e", "use", "-i", EXTENSION_BUNDLE_ID])
-            .output()
-            .map_err(|e| format!("调用 pluginkit 失败：{e}"))?;
-
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("启用访达扩展失败：{}", stderr.trim()));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(350));
-    }
-
+    configure_extension_registration(true)?;
     let status = check_extension_status();
-    if status != ExtensionStatus::Enabled {
-        return Err(
-            "扩展已注册但尚未被访达拉起。\n\n请检查：\n1. 若刚通过 Homebrew / DMG 安装或更新，请在终端执行一次：\n   xattr -dr com.apple.quarantine /Applications/Meno.app\n2. 打开「系统设置 → 通用 → 登录项与扩展 → 访达扩展」确认已勾选「Meno 新建文件」；\n3. 若桌面仍未刷新，可按住 Option 右键程序坞「访达」图标选择「重新开启」。"
-                .to_string(),
-        );
+    if status == ExtensionStatus::Enabled {
+        Ok(status)
+    } else {
+        Err("无法确认访达扩展已启用。请打开系统设置中的「访达扩展」，确认已勾选「Meno 新建文件」，再刷新状态。".to_string())
     }
-
-    Ok(status)
 }
 
 /// Opens macOS System Settings directly to the Extensions / Finder Extensions pane.
@@ -380,4 +375,73 @@ pub fn icon_for_extension(ext: &str, size_pt: f64) -> Retained<NSImage> {
         map.insert(key, img.clone());
     });
     img
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PluginElection::{Disabled, Enabled, Unset};
+    use RegistrationAction::{Register, Remove, SetEnabled};
+
+    const CURRENT: &str = "/Applications/Meno.app/Contents/PlugIns/MenoFinderSync.appex";
+    const OLD: &str = "/older/Meno.app/Contents/PlugIns/MenoFinderSync.appex";
+
+    fn registration(path: &str, uuid: &str, election: PluginElection) -> PluginRegistration {
+        PluginRegistration {
+            path: path.into(),
+            uuid: uuid.into(),
+            election,
+        }
+    }
+
+    #[test]
+    fn opening_settings_leaves_the_current_registration_alone() {
+        for election in [Enabled, Disabled] {
+            let reg = registration(CURRENT, "current-id", election);
+            assert!(registration_actions(std::slice::from_ref(&reg), CURRENT, false).is_empty());
+            assert!(registration_actions(&[reg.clone(), reg], CURRENT, false).is_empty());
+        }
+    }
+
+    #[test]
+    fn repairs_only_stale_registrations_and_preserves_the_users_choice() {
+        let old = registration(OLD, "old-id", Enabled);
+        let current = registration(CURRENT, "current-id", Disabled);
+        assert_eq!(
+            registration_actions(&[old, current.clone()], CURRENT, false),
+            [Remove(OLD)]
+        );
+        let stale = registration(CURRENT, "older-id", Enabled);
+        assert_eq!(
+            registration_actions(&[stale, current], CURRENT, false),
+            [Remove(CURRENT), Register(CURRENT), SetEnabled(false)]
+        );
+        let stale_unset = registration(CURRENT, "unset-id", Unset);
+        let enabled_current = registration(CURRENT, "enabled-id", Enabled);
+        assert_eq!(
+            registration_actions(&[enabled_current, stale_unset], CURRENT, false),
+            [Remove(CURRENT), Register(CURRENT), SetEnabled(true)]
+        );
+        let disabled_old = registration(OLD, "old-id", Disabled);
+        assert_eq!(
+            registration_actions(&[disabled_old], CURRENT, false),
+            [Register(CURRENT), Remove(OLD), SetEnabled(false)]
+        );
+    }
+
+    #[test]
+    fn enables_new_and_explicitly_requested_registrations() {
+        assert_eq!(
+            registration_actions(&[], CURRENT, false),
+            [Register(CURRENT), SetEnabled(true)]
+        );
+        assert_eq!(
+            registration_actions(&[registration(CURRENT, "id", Unset)], CURRENT, false),
+            [SetEnabled(true)]
+        );
+        assert_eq!(
+            registration_actions(&[registration(CURRENT, "id", Disabled)], CURRENT, true),
+            [SetEnabled(true)]
+        );
+    }
 }

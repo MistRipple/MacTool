@@ -41,7 +41,10 @@ fn fallback_default_config() -> MenoConfig {
 }
 
 fn load_effective_config() -> MenoConfig {
-    load_config().unwrap_or_else(fallback_default_config)
+    load_config()
+        .ok()
+        .flatten()
+        .unwrap_or_else(fallback_default_config)
 }
 
 fn to_c_string(s: &str) -> *mut c_char {

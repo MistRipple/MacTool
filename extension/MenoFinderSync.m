@@ -20,15 +20,32 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
     time_t _cachedMtimeSec;
     long _cachedMtimeNsec;
     NSCache<NSString *, NSImage *> *_iconCache;
-    NSImage *_submenuIcon;
-    NSImage *_toolbarIcon;
+    NSImage *_submenuIconLight;
+    NSImage *_submenuIconDark;
+    NSImage *_toolbarIconLight;
+    NSImage *_toolbarIconDark;
     NSSet<NSURL *> *_watchedURLs;
     NSArray<NSDictionary<NSString *, NSString *> *> *_lastMenuActions;
+    FIMenuKind _lastMenuKind;
+}
+
+- (BOOL)isDarkModeEnabled {
+    NSDictionary<NSString *, id> *global =
+        [[NSUserDefaults standardUserDefaults] persistentDomainForName:NSGlobalDomain];
+    if (global != nil) {
+        id style = global[@"AppleInterfaceStyle"];
+        return [style isKindOfClass:[NSString class]] &&
+               [((NSString *)style).lowercaseString containsString:@"dark"];
+    }
+    NSAppearanceName match = [[NSApp effectiveAppearance]
+        bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    return [match isEqualToString:NSAppearanceNameDarkAqua];
 }
 
 - (NSImage *)makeTemplateSymbol:(NSString *)symbolName
                       pointSize:(CGFloat)ptSize
-                     canvasSize:(CGFloat)canvasPt {
+                     canvasSize:(CGFloat)canvasPt
+                       darkMode:(BOOL)darkMode {
     NSImage *sym = [NSImage imageWithSystemSymbolName:symbolName
                              accessibilityDescription:@"新建文件"];
     if (!sym) {
@@ -74,6 +91,15 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
                       fromRect:NSZeroRect
                      operation:NSCompositingOperationSourceOver
                       fraction:1.0];
+        // FIFinderSync XPC strips `NSImage.isTemplate` on some macOS versions (rendering black-on-dark
+        // in Dark Mode). Tint RGB to match the active appearance via SourceIn while still setting
+        // `template = YES` so both template-preserving and bitmap-only XPC paths look crisp.
+        NSColor *tint = darkMode
+                            ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.92]
+                            : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.85];
+        [tint setFill];
+        NSRectFillUsingOperation(NSMakeRect(0.0, 0.0, canvasPt, canvasPt),
+                                 NSCompositingOperationSourceIn);
         [NSGraphicsContext restoreGraphicsState];
     }
 
@@ -91,8 +117,10 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
         _iconCache = [[NSCache alloc] init];
         _iconCache.countLimit = 48;
 
-        _submenuIcon = [self makeTemplateSymbol:@"doc.badge.plus" pointSize:13.5 canvasSize:16.0];
-        _toolbarIcon = [self makeTemplateSymbol:@"doc.badge.plus" pointSize:15.5 canvasSize:18.0];
+        _submenuIconLight = [self makeTemplateSymbol:@"doc.badge.plus" pointSize:13.5 canvasSize:16.0 darkMode:NO];
+        _submenuIconDark = [self makeTemplateSymbol:@"doc.badge.plus" pointSize:13.5 canvasSize:16.0 darkMode:YES];
+        _toolbarIconLight = [self makeTemplateSymbol:@"doc.badge.plus" pointSize:15.5 canvasSize:18.0 darkMode:NO];
+        _toolbarIconDark = [self makeTemplateSymbol:@"doc.badge.plus" pointSize:15.5 canvasSize:18.0 darkMode:YES];
 
         [self reloadWatchedDirectoriesForce:YES];
 
@@ -417,7 +445,7 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
 }
 
 - (NSImage *)toolbarItemImage {
-    return _toolbarIcon;
+    return [self isDarkModeEnabled] ? _toolbarIconDark : _toolbarIconLight;
 }
 
 - (NSMenu *)menuForMenuKind:(FIMenuKind)menuKind {
@@ -429,10 +457,9 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
 
     @autoreleasepool {
         BOOL isToolbar = (menuKind == FIMenuKindToolbarItemMenu);
-        BOOL preferContainer = (isToolbar || menuKind == FIMenuKindContextualMenuForContainer);
 
         // Avoid offering "New File" inside read-only folders (e.g. /System or read-only DMG mounts).
-        NSURL *targetDir = [self resolveTargetDirectoryPreferContainer:preferContainer];
+        NSURL *targetDir = [self resolveTargetDirectoryForMenuKind:menuKind];
         BOOL readOnly = targetDir.path.length == 0 || [self isDirectoryReadOnly:targetDir];
         if (readOnly) {
             os_log_info(_log,
@@ -441,7 +468,8 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
                         targetDir.path ?: @"(nil)");
             if (isToolbar) {
                 NSMenu *roMenu = [[NSMenu alloc] initWithTitle:@""];
-                NSMenuItem *roItem = [[NSMenuItem alloc] initWithTitle:@"当前目录为只读，无法新建文件"
+                NSString *reason = targetDir ? @"当前目录为只读，无法新建文件" : @"当前视图没有可新建文件的目录";
+                NSMenuItem *roItem = [[NSMenuItem alloc] initWithTitle:reason
                                                                 action:nil
                                                          keyEquivalent:@""];
                 roItem.enabled = NO;
@@ -464,6 +492,7 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
             submenuTitle = @"新建文件";
         }
 
+        _lastMenuKind = menuKind;
         NSMenu *rootMenu = [[NSMenu alloc] initWithTitle:@""];
         NSMutableArray<NSDictionary<NSString *, NSString *> *> *menuActions = [NSMutableArray array];
 
@@ -537,7 +566,7 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
         NSMenuItem *parentItem = [[NSMenuItem alloc] initWithTitle:submenuTitle
                                                             action:nil
                                                      keyEquivalent:@""];
-        parentItem.image = _submenuIcon;
+        parentItem.image = [self isDarkModeEnabled] ? _submenuIconDark : _submenuIconLight;
         parentItem.submenu = subMenu;
         [rootMenu addItem:parentItem];
         return rootMenu;
@@ -552,32 +581,79 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
     return resolved ?: url;
 }
 
-- (NSURL *)resolveTargetDirectoryPreferContainer:(BOOL)preferContainer {
+- (BOOL)isCreationDirectory:(NSURL *)url {
+    NSString *path = url.URLByResolvingSymlinksInPath.path;
+    BOOL isDirectory = NO;
+    if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDirectory] || !isDirectory) {
+        return NO;
+    }
+    // Finder also exposes folders inside a package via “Show Package Contents”.
+    NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
+    while (path.length > 1) {
+        if ([workspace isFilePackageAtPath:path]) {
+            return NO;
+        }
+        path = path.stringByDeletingLastPathComponent;
+    }
+    return YES;
+}
+
+- (NSURL *)commonParentOfSelection:(NSArray<NSURL *> *)selection {
+    NSURL *parent = nil;
+    for (NSURL *url in selection) {
+        NSURL *itemParent = [self normalizeFileURL:url].URLByDeletingLastPathComponent;
+        if (!itemParent || (parent && ![parent.path isEqualToString:itemParent.path])) {
+            return nil;
+        }
+        parent = itemParent;
+    }
+    return parent;
+}
+
+- (BOOL)selection:(NSArray<NSURL *> *)selection containsNormalizedURL:(NSURL *)target {
+    if (!target.path.length) {
+        return NO;
+    }
+    for (NSURL *url in selection) {
+        NSURL *normalized = [self normalizeFileURL:url];
+        if (normalized.path.length && [normalized.path isEqualToString:target.path]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (NSURL *)resolveTargetDirectoryForMenuKind:(FIMenuKind)kind {
     FIFinderSyncController *ctrl = [FIFinderSyncController defaultController];
-    NSURL *targeted = [self normalizeFileURL:ctrl.targetedURL];
-    NSArray<NSURL *> *selected = ctrl.selectedItemURLs;
+    NSURL *target = [self normalizeFileURL:ctrl.targetedURL];
+    NSArray<NSURL *> *selection = ctrl.selectedItemURLs;
+    BOOL itemMenu = kind == FIMenuKindContextualMenuForItems;
+    NSURL *directory = nil;
 
-    if (!preferContainer && selected.count == 1) {
-        NSURL *onlyItem = [self normalizeFileURL:selected.firstObject];
-        BOOL isDir = NO;
-        if (onlyItem &&
-            [[NSFileManager defaultManager] fileExistsAtPath:onlyItem.path isDirectory:&isDir] &&
-            isDir &&
-            ![[NSWorkspace sharedWorkspace] isFilePackageAtPath:onlyItem.path]) {
-            return onlyItem;
+    if ((itemMenu && selection.count > 1) || (!itemMenu && !target)) {
+        // A multi-selection acts on its containing folder, even when the clicked item is a folder.
+        // Search results can have different parents and no single creation directory.
+        directory = [self commonParentOfSelection:selection];
+    } else {
+        if (itemMenu && selection.count == 1) {
+            NSURL *selected = [self normalizeFileURL:selection.firstObject];
+            if (!target || [target.path isEqualToString:selected.URLByDeletingLastPathComponent.path]) {
+                target = selected;
+            }
+        }
+        BOOL isDirectory = NO;
+        if (target && [[NSFileManager defaultManager] fileExistsAtPath:target.path isDirectory:&isDirectory]) {
+            BOOL isPackage = isDirectory && [[NSWorkspace sharedWorkspace]
+                isFilePackageAtPath:target.URLByResolvingSymlinksInPath.path];
+            if (!isDirectory ||
+                (isPackage && (itemMenu || [self selection:selection containsNormalizedURL:target]))) {
+                directory = target.URLByDeletingLastPathComponent;
+            } else {
+                directory = target;
+            }
         }
     }
-
-    if (targeted) {
-        return targeted;
-    }
-    if (selected.count > 0) {
-        NSURL *firstSelected = [self normalizeFileURL:selected.firstObject];
-        if (firstSelected) {
-            return [firstSelected URLByDeletingLastPathComponent];
-        }
-    }
-    return nil;
+    return [self isCreationDirectory:directory] ? directory : nil;
 }
 
 - (IBAction)createNewFile:(id)sender {
@@ -616,10 +692,10 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
         }
 
         if (dirPath.length == 0) {
-            NSURL *targetDir = [self resolveTargetDirectoryPreferContainer:YES];
-            dirPath = targetDir.path;
+            dirPath = [self resolveTargetDirectoryForMenuKind:_lastMenuKind].path;
         }
-        if (dirPath.length == 0) {
+        NSURL *directory = dirPath.length ? [NSURL fileURLWithPath:dirPath isDirectory:YES] : nil;
+        if (![self isCreationDirectory:directory] || [self isDirectoryReadOnly:directory]) {
             os_log_error(_log, "Could not resolve target directory for Finder new file action (type=%{public}@)", typeId);
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSBeep();

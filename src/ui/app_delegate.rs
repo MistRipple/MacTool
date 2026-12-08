@@ -78,7 +78,10 @@ define_class!(
             app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
             self.setup_main_menu(mtm);
 
-            let ctrl = MenoSettingsController::new(mtm);
+            let Some(ctrl) = MenoSettingsController::new(mtm) else {
+                app.terminate(None);
+                return;
+            };
             ctrl.show();
             *self.ivars().settings_ctrl.borrow_mut() = Some(ctrl);
 
