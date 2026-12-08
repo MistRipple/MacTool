@@ -99,7 +99,7 @@ impl HubWindowController {
             CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, scroll_h)),
             mtm,
         );
-        let mut cur_y = 6.0;
+        let mut cur_y = 14.0;
 
         if let Some(m) = self_upd {
             let banner = self.build_self_update_banner(&m, card_w, mtm);
@@ -116,10 +116,10 @@ impl HubWindowController {
             let hero = self.build_featured_hero(card_w, mtm);
             hero.setFrame(CGRect::new(
                 CGPoint::new(pad_x, cur_y),
-                CGSize::new(card_w, 166.0),
+                CGSize::new(card_w, 174.0),
             ));
             doc.addSubview(&hero);
-            cur_y += 186.0;
+            cur_y += 194.0;
 
             let sec_lbl = make_bold_title(
                 lang.pick("精选纯 Rust 原生应用", "Curated Pure-Rust Essentials"),
@@ -128,7 +128,7 @@ impl HubWindowController {
             );
             sec_lbl.setFrame(CGRect::new(
                 CGPoint::new(pad_x + 2.0, cur_y),
-                CGSize::new(360.0, 20.0),
+                CGSize::new(220.0, 20.0),
             ));
             doc.addSubview(&sec_lbl);
 
@@ -154,9 +154,11 @@ impl HubWindowController {
                 mtm,
             );
             sync_note.setAlignment(NSTextAlignment::Right);
+            sync_note.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+            let sync_w = (card_w - 228.0).max(280.0);
             sync_note.setFrame(CGRect::new(
-                CGPoint::new(pad_x + card_w - 280.0, cur_y + 2.0),
-                CGSize::new(278.0, 16.0),
+                CGPoint::new(pad_x + card_w - sync_w - 2.0, cur_y + 2.0),
+                CGSize::new(sync_w, 16.0),
             ));
             doc.addSubview(&sync_note);
             cur_y += 30.0;
@@ -310,26 +312,33 @@ impl HubWindowController {
     pub(super) fn build_featured_hero(&self, card_w: f64, mtm: MainThreadMarker) -> Retained<HubHeroView> {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
-        let hero = HubHeroView::new(CGRect::new(CGPoint::ZERO, CGSize::new(card_w, 166.0)), mtm);
+        let hero = HubHeroView::new(CGRect::new(CGPoint::ZERO, CGSize::new(card_w, 174.0)), mtm);
 
+        // Frosted Apple editorial eyebrow badge
+        let badge = HubCardView::new(
+            CGRect::new(CGPoint::new(24.0, 20.0), CGSize::new(212.0, 20.0)),
+            SurfaceStyle::HeroEyebrowPill,
+            false,
+            mtm,
+        );
         let eyebrow = make_colored_label(
             "PURE RUST · MACOS NATIVE STORE",
-            10.5,
+            10.0,
             true,
-            &NSColor::whiteColor().colorWithAlphaComponent(0.72),
+            &NSColor::controlAccentColor(),
             mtm,
         );
-        eyebrow.setFrame(CGRect::new(CGPoint::new(24.0, 20.0), CGSize::new(340.0, 14.0)));
-        hero.addSubview(&eyebrow);
+        eyebrow.setAlignment(NSTextAlignment::Center);
+        eyebrow.setFrame(CGRect::new(CGPoint::new(6.0, 3.0), CGSize::new(200.0, 14.0)));
+        badge.addSubview(&eyebrow);
+        hero.addSubview(&badge);
 
-        let headline = make_colored_label(
+        let headline = make_bold_title(
             lang.pick("纯 Rust 原生，轻如系统自带", "Pure Rust. Native Speed."),
-            22.0,
-            true,
-            &NSColor::whiteColor(),
+            23.0,
             mtm,
         );
-        headline.setFrame(CGRect::new(CGPoint::new(24.0, 39.0), CGSize::new(400.0, 28.0)));
+        headline.setFrame(CGRect::new(CGPoint::new(24.0, 46.0), CGSize::new(420.0, 30.0)));
         hero.addSubview(&headline);
 
         let desc = make_wrapped_label(
@@ -338,17 +347,16 @@ impl HubWindowController {
                 "Exclusively curating pure-Rust macOS essentials—zero Electron bloat, Ed25519 verified .zip & .dmg installs.",
             ),
             12.5,
-            false,
-            CGRect::new(CGPoint::new(24.0, 74.0), CGSize::new(card_w - 265.0, 38.0)),
+            true,
+            CGRect::new(CGPoint::new(24.0, 82.0), CGSize::new(card_w - 285.0, 38.0)),
             mtm,
         );
-        desc.setTextColor(Some(&NSColor::whiteColor().colorWithAlphaComponent(0.84)));
         hero.addSubview(&desc);
 
         let cta1 = HubCapsuleButton::new(
             lang.pick("提交我的 Rust 工具", "Submit Your Rust App"),
-            CGRect::new(CGPoint::new(24.0, 122.0), CGSize::new(146.0, 30.0)),
-            CapsuleTone::HeroSolidWhite,
+            CGRect::new(CGPoint::new(24.0, 128.0), CGSize::new(148.0, 30.0)),
+            CapsuleTone::PrimaryAccent,
             12.0,
             6,
             target,
@@ -359,7 +367,7 @@ impl HubWindowController {
 
         let cta2 = HubCapsuleButton::new(
             lang.pick("访问官网 ↗", "Visit Website ↗"),
-            CGRect::new(CGPoint::new(180.0, 122.0), CGSize::new(104.0, 30.0)),
+            CGRect::new(CGPoint::new(182.0, 128.0), CGSize::new(106.0, 30.0)),
             CapsuleTone::HeroGlass,
             12.0,
             0,
@@ -371,9 +379,9 @@ impl HubWindowController {
 
         // Right-side floating Apple editorial icon triad (dynamically populated from catalog)
         let slots: [(f64, f64, f64); 3] = [
-            (card_w - 208.0, 26.0, 62.0),
-            (card_w - 134.0, 78.0, 62.0),
-            (card_w - 86.0, 20.0, 56.0),
+            (card_w - 224.0, 26.0, 66.0),
+            (card_w - 144.0, 82.0, 68.0),
+            (card_w - 92.0, 18.0, 58.0),
         ];
         let featured_ids: Vec<String> = self
             .ivars()
@@ -590,6 +598,11 @@ impl HubWindowController {
                 AppStatus::UpdateAvailable { .. } => {
                     (lang.pick("更新", "Update"), CapsuleTone::PrimaryAccent, 74.0)
                 }
+                AppStatus::UpToDate if local.is_some_and(|l| l.has_quarantine) => (
+                    lang.pick("授权并打开", "Authorize"),
+                    CapsuleTone::PrimaryAccent,
+                    96.0,
+                ),
                 AppStatus::UpToDate => (lang.pick("打开", "Open"), CapsuleTone::SoftAccent, 74.0),
             };
             rx -= primary_w;
@@ -769,7 +782,7 @@ impl HubWindowController {
             CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, scroll_h)),
             mtm,
         );
-        let mut cur_y = 6.0;
+        let mut cur_y = 14.0;
 
         let self_upd = self.ivars().self_update.borrow().clone();
         if let Some(m) = self_upd {

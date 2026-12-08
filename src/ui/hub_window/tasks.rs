@@ -541,20 +541,20 @@ impl HubWindowController {
             let cmd = quarantine_fix_command(path);
             let body = match lang {
                 Lang::Zh => format!(
-                    "检测到 {name} 带有系统下载隔离标记，直接打开可能会弹出「Apple 无法验证恶意软件」拦截提示。\n\n修复命令：\n{cmd}"
+                    "检测到 {name} 带有 macOS 首次下载安全隔离标记，直接打开可能会被系统拦截。\n\n点击「一键授权并打开」将自动解除隔离（若目录受保护会弹出触控 ID / 管理员密码确认），无需使用终端。\n\n对应命令：\n{cmd}"
                 ),
                 Lang::En => format!(
-                    "{name} carries macOS com.apple.quarantine and may be blocked from opening.\n\nFix command:\n{cmd}"
+                    "{name} carries macOS's download quarantine flag and may be blocked on first launch.\n\nClick 'Authorize & Open' to clear it automatically (prompts Touch ID / admin password only if required).\n\nCommand:\n{cmd}"
                 ),
             };
             match three_way_alert(
                 &match lang {
-                    Lang::Zh => format!("解除「{name}」隔离标记后打开？"),
-                    Lang::En => format!("Clear Quarantine & Open {name}?"),
+                    Lang::Zh => format!("允许「{name}」正常运行？"),
+                    Lang::En => format!("Authorize & Open {name}?"),
                 },
                 &body,
-                lang.pick("解除隔离并打开", "Fix & Open"),
-                lang.pick("复制修复命令", "Copy Command"),
+                lang.pick("一键授权并打开", "Authorize & Open"),
+                lang.pick("复制命令", "Copy Command"),
                 lang.pick("取消", "Cancel"),
                 NSAlertStyle::Warning,
                 mtm,

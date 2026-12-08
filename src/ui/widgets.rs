@@ -12,7 +12,7 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObjectProtocol, NSString};
-use objc2_quartz_core::CAGradientLayer;
+use objc2_quartz_core::{CAGradientLayer, CALayer, kCAGradientLayerRadial};
 
 /// Detects whether a view is currently rendering in macOS Dark Mode.
 pub fn is_dark_appearance(view: &NSView) -> bool {
@@ -87,8 +87,8 @@ pub enum SurfaceStyle {
     StatusDot(DotTone),
     /// Crisp 0.5pt Retina hairline divider.
     Hairline,
-    /// Soft decorative orb on Hero banner.
-    GlowOrb { r: f64, g: f64, b: f64, alpha: f64 },
+    /// Frosted editorial eyebrow badge pill inside the Hero banner.
+    HeroEyebrowPill,
     /// Floating icon pedestal on Hero banner.
     HeroIconPedestal,
     /// Apple macOS Sequoia soft-gray segmented control track.
@@ -299,19 +299,46 @@ impl HubCardView {
                 };
                 layer.setBackgroundColor(Some(&col.CGColor()));
             }
-            SurfaceStyle::GlowOrb { r, g, b, alpha } => {
+            SurfaceStyle::HeroEyebrowPill => {
                 layer.setCornerRadius(self.frame().size.height * 0.5);
-                layer.setBorderWidth(0.0);
-                let col = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha);
-                layer.setBackgroundColor(Some(&col.CGColor()));
+                layer.setBorderWidth(0.5);
+                if dark {
+                    let fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.35, 0.65, 1.0, 0.16);
+                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.18);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                } else {
+                    let fill = NSColor::whiteColor().colorWithAlphaComponent(0.68);
+                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.85);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                }
             }
             SurfaceStyle::HeroIconPedestal => {
                 layer.setCornerRadius(16.0);
                 layer.setBorderWidth(0.75);
-                let fill = NSColor::whiteColor().colorWithAlphaComponent(0.14);
-                let border = NSColor::whiteColor().colorWithAlphaComponent(0.24);
-                layer.setBackgroundColor(Some(&fill.CGColor()));
-                layer.setBorderColor(Some(&border.CGColor()));
+                if dark {
+                    let fill = NSColor::whiteColor().colorWithAlphaComponent(0.10);
+                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.20);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                    let shadow_col = NSColor::blackColor();
+                    layer.setShadowColor(Some(&shadow_col.CGColor()));
+                    layer.setShadowOpacity(0.30);
+                    layer.setShadowRadius(8.0);
+                    layer.setShadowOffset(CGSize::new(0.0, -3.5));
+                } else {
+                    let fill = NSColor::whiteColor().colorWithAlphaComponent(0.38);
+                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.72);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                    let shadow_col =
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.24, 0.62, 1.0);
+                    layer.setShadowColor(Some(&shadow_col.CGColor()));
+                    layer.setShadowOpacity(0.14);
+                    layer.setShadowRadius(8.0);
+                    layer.setShadowOffset(CGSize::new(0.0, -3.5));
+                }
             }
             SurfaceStyle::SegmentedTrack => {
                 layer.setCornerRadius(8.0);
@@ -380,12 +407,21 @@ impl HubCardView {
 }
 
 // ---------------------------------------------------------------------------
-// Apple App Store Editorial Gradient Hero Card (`HubHeroView`)
+// Native macOS Sequoia Liquid-Prism Editorial Hero Card (`HubHeroView`)
 // ---------------------------------------------------------------------------
+
+pub struct HeroIvars {
+    backdrop: Retained<CALayer>,
+    base_grad: Retained<CAGradientLayer>,
+    bloom_sky: Retained<CAGradientLayer>,
+    bloom_prism: Retained<CAGradientLayer>,
+    sheen_grad: Retained<CAGradientLayer>,
+}
 
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = HeroIvars]
     pub struct HubHeroView;
 
     unsafe impl NSObjectProtocol for HubHeroView {}
@@ -395,74 +431,214 @@ define_class!(
         fn is_flipped(&self) -> bool {
             true
         }
+
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            self.apply_hero_style();
+        }
+
+        #[unsafe(method(layout))]
+        fn layout_subviews(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            self.layout_gradient_layers();
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn moved_to_window(&self) {
+            self.apply_hero_style();
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            self.apply_hero_style();
+        }
     }
 );
 
+fn set_grad_colors_3(
+    grad: &CAGradientLayer,
+    c1: &NSColor,
+    c2: &NSColor,
+    c3: &NSColor,
+) {
+    let g1 = c1.CGColor();
+    let g2 = c2.CGColor();
+    let g3 = c3.CGColor();
+    let colors: Retained<NSArray<AnyObject>> = unsafe {
+        let ptrs: [&AnyObject; 3] = [
+            &*(g1.as_ref() as *const _),
+            &*(g2.as_ref() as *const _),
+            &*(g3.as_ref() as *const _),
+        ];
+        NSArray::from_slice(&ptrs)
+    };
+    unsafe {
+        grad.setColors(Some(&colors));
+    }
+}
+
+fn set_grad_colors_2(grad: &CAGradientLayer, c1: &NSColor, c2: &NSColor) {
+    let g1 = c1.CGColor();
+    let g2 = c2.CGColor();
+    let colors: Retained<NSArray<AnyObject>> = unsafe {
+        let ptrs: [&AnyObject; 2] = [
+            &*(g1.as_ref() as *const _),
+            &*(g2.as_ref() as *const _),
+        ];
+        NSArray::from_slice(&ptrs)
+    };
+    unsafe {
+        grad.setColors(Some(&colors));
+    }
+}
+
 impl HubHeroView {
     pub fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(());
+        let backdrop = CALayer::layer();
+        backdrop.setCornerRadius(16.0);
+        backdrop.setMasksToBounds(true);
+
+        let base_grad = CAGradientLayer::layer();
+        base_grad.setStartPoint(CGPoint::new(0.0, 0.0));
+        base_grad.setEndPoint(CGPoint::new(1.0, 1.0));
+
+        // Pure GPU radial aurora bloom #1 (upper-right sky glow behind floating icons)
+        let bloom_sky = CAGradientLayer::layer();
+        bloom_sky.setType(unsafe { kCAGradientLayerRadial });
+        bloom_sky.setStartPoint(CGPoint::new(0.5, 0.5));
+        bloom_sky.setEndPoint(CGPoint::new(1.0, 1.0));
+
+        // Pure GPU radial aurora bloom #2 (lower-right iridescent coral/violet prism)
+        let bloom_prism = CAGradientLayer::layer();
+        bloom_prism.setType(unsafe { kCAGradientLayerRadial });
+        bloom_prism.setStartPoint(CGPoint::new(0.5, 0.5));
+        bloom_prism.setEndPoint(CGPoint::new(1.0, 1.0));
+
+        // Crisp top-edge Liquid Glass specular reflection
+        let sheen_grad = CAGradientLayer::layer();
+        sheen_grad.setStartPoint(CGPoint::new(0.5, 0.0));
+        sheen_grad.setEndPoint(CGPoint::new(0.5, 0.42));
+
+        backdrop.addSublayer(&base_grad);
+        backdrop.addSublayer(&bloom_sky);
+        backdrop.addSublayer(&bloom_prism);
+        backdrop.addSublayer(&sheen_grad);
+
+        let this = mtm.alloc::<Self>().set_ivars(HeroIvars {
+            backdrop: backdrop.clone(),
+            base_grad,
+            bloom_sky,
+            bloom_prism,
+            sheen_grad,
+        });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
 
         if let Some(layer) = view.layer() {
             layer.setCornerRadius(16.0);
-            layer.setMasksToBounds(true);
-
-            let grad = CAGradientLayer::layer();
-            grad.setFrame(CGRect::new(CGPoint::ZERO, frame.size));
-            let c1 = NSColor::colorWithSRGBRed_green_blue_alpha(0.086, 0.137, 0.286, 1.0).CGColor();
-            let c2 = NSColor::colorWithSRGBRed_green_blue_alpha(0.118, 0.251, 0.525, 1.0).CGColor();
-            let c3 = NSColor::colorWithSRGBRed_green_blue_alpha(0.067, 0.325, 0.445, 1.0).CGColor();
-            let colors: Retained<NSArray<AnyObject>> = unsafe {
-                let ptrs: [&AnyObject; 3] = [
-                    &*(c1.as_ref() as *const _),
-                    &*(c2.as_ref() as *const _),
-                    &*(c3.as_ref() as *const _),
-                ];
-                NSArray::from_slice(&ptrs)
-            };
-            unsafe {
-                grad.setColors(Some(&colors));
-            }
-            grad.setStartPoint(CGPoint::new(0.0, 0.0));
-            grad.setEndPoint(CGPoint::new(1.0, 1.0));
-            layer.addSublayer(&grad);
+            layer.setMasksToBounds(false);
+            layer.addSublayer(&backdrop);
         }
-
-        // Subtle luminous atmospheric orbs on right side
-        let orb1 = HubCardView::new(
-            CGRect::new(
-                CGPoint::new(frame.size.width - 210.0, -40.0),
-                CGSize::new(220.0, 220.0),
-            ),
-            SurfaceStyle::GlowOrb {
-                r: 0.30,
-                g: 0.62,
-                b: 1.0,
-                alpha: 0.16,
-            },
-            false,
-            mtm,
-        );
-        view.addSubview(&orb1);
-
-        let orb2 = HubCardView::new(
-            CGRect::new(
-                CGPoint::new(frame.size.width - 130.0, 62.0),
-                CGSize::new(140.0, 140.0),
-            ),
-            SurfaceStyle::GlowOrb {
-                r: 0.10,
-                g: 0.85,
-                b: 0.78,
-                alpha: 0.14,
-            },
-            false,
-            mtm,
-        );
-        view.addSubview(&orb2);
-
+        view.layout_gradient_layers();
+        view.apply_hero_style();
         view
+    }
+
+    fn layout_gradient_layers(&self) {
+        let b = self.bounds();
+        let w = b.size.width;
+        let h = b.size.height;
+        let iv = self.ivars();
+        iv.backdrop.setFrame(b);
+        iv.base_grad.setFrame(b);
+        iv.sheen_grad.setFrame(b);
+        // Oversized smooth radial fields so edges fade completely to 0 before hitting card bounds
+        iv.bloom_sky.setFrame(CGRect::new(
+            CGPoint::new(w - 390.0, -135.0),
+            CGSize::new(500.0, 380.0),
+        ));
+        iv.bloom_prism.setFrame(CGRect::new(
+            CGPoint::new(w - 490.0, h - 185.0),
+            CGSize::new(470.0, 320.0),
+        ));
+    }
+
+    fn apply_hero_style(&self) {
+        let Some(layer) = self.layer() else {
+            return;
+        };
+        self.layout_gradient_layers();
+        let dark = is_dark_appearance(self);
+        let iv = self.ivars();
+
+        if dark {
+            // Apple Sequoia Midnight Sapphire & Aurora Prism
+            let c1 = NSColor::colorWithSRGBRed_green_blue_alpha(0.068, 0.095, 0.175, 1.0);
+            let c2 = NSColor::colorWithSRGBRed_green_blue_alpha(0.088, 0.148, 0.295, 1.0);
+            let c3 = NSColor::colorWithSRGBRed_green_blue_alpha(0.125, 0.112, 0.268, 1.0);
+            set_grad_colors_3(&iv.base_grad, &c1, &c2, &c3);
+
+            let s1 = NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.56, 1.00, 0.52);
+            let s2 = NSColor::colorWithSRGBRed_green_blue_alpha(0.24, 0.72, 1.00, 0.20);
+            let s3 = NSColor::colorWithSRGBRed_green_blue_alpha(0.24, 0.72, 1.00, 0.00);
+            set_grad_colors_3(&iv.bloom_sky, &s1, &s2, &s3);
+
+            let p1 = NSColor::colorWithSRGBRed_green_blue_alpha(1.00, 0.43, 0.32, 0.30);
+            let p2 = NSColor::colorWithSRGBRed_green_blue_alpha(0.58, 0.36, 0.98, 0.16);
+            let p3 = NSColor::colorWithSRGBRed_green_blue_alpha(0.58, 0.36, 0.98, 0.00);
+            set_grad_colors_3(&iv.bloom_prism, &p1, &p2, &p3);
+
+            let sh1 = NSColor::whiteColor().colorWithAlphaComponent(0.11);
+            let sh2 = NSColor::whiteColor().colorWithAlphaComponent(0.00);
+            set_grad_colors_2(&iv.sheen_grad, &sh1, &sh2);
+
+            let border = NSColor::whiteColor().colorWithAlphaComponent(0.14);
+            iv.backdrop.setBorderWidth(0.5);
+            iv.backdrop.setBorderColor(Some(&border.CGColor()));
+            layer.setBorderWidth(0.0);
+            layer.setBackgroundColor(Some(&c1.CGColor()));
+            let shadow_col = NSColor::blackColor();
+            layer.setShadowColor(Some(&shadow_col.CGColor()));
+            layer.setShadowOpacity(0.28);
+            layer.setShadowRadius(8.0);
+            layer.setShadowOffset(CGSize::new(0.0, -3.5));
+        } else {
+            // Apple Sequoia Daylight Sky & Liquid Glass Iridescent Prism
+            let c1 = NSColor::colorWithSRGBRed_green_blue_alpha(0.875, 0.930, 1.000, 1.0);
+            let c2 = NSColor::colorWithSRGBRed_green_blue_alpha(0.795, 0.890, 1.000, 1.0);
+            let c3 = NSColor::colorWithSRGBRed_green_blue_alpha(0.855, 0.835, 1.000, 1.0);
+            set_grad_colors_3(&iv.base_grad, &c1, &c2, &c3);
+
+            let s1 = NSColor::colorWithSRGBRed_green_blue_alpha(0.04, 0.52, 1.00, 0.34);
+            let s2 = NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.72, 1.00, 0.14);
+            let s3 = NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.72, 1.00, 0.00);
+            set_grad_colors_3(&iv.bloom_sky, &s1, &s2, &s3);
+
+            let p1 = NSColor::colorWithSRGBRed_green_blue_alpha(1.00, 0.45, 0.56, 0.24);
+            let p2 = NSColor::colorWithSRGBRed_green_blue_alpha(0.56, 0.38, 0.98, 0.13);
+            let p3 = NSColor::colorWithSRGBRed_green_blue_alpha(0.56, 0.38, 0.98, 0.00);
+            set_grad_colors_3(&iv.bloom_prism, &p1, &p2, &p3);
+
+            let sh1 = NSColor::whiteColor().colorWithAlphaComponent(0.45);
+            let sh2 = NSColor::whiteColor().colorWithAlphaComponent(0.00);
+            set_grad_colors_2(&iv.sheen_grad, &sh1, &sh2);
+
+            let border = NSColor::colorWithSRGBRed_green_blue_alpha(0.18, 0.42, 0.86, 0.14);
+            iv.backdrop.setBorderWidth(0.5);
+            iv.backdrop.setBorderColor(Some(&border.CGColor()));
+            layer.setBorderWidth(0.0);
+            layer.setBackgroundColor(Some(&c1.CGColor()));
+            let shadow_col = NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.28, 0.72, 1.0);
+            layer.setShadowColor(Some(&shadow_col.CGColor()));
+            layer.setShadowOpacity(0.10);
+            layer.setShadowRadius(8.0);
+            layer.setShadowOffset(CGSize::new(0.0, -3.5));
+        }
     }
 }
 
@@ -478,10 +654,8 @@ pub enum CapsuleTone {
     SoftAccent,
     /// Soft neutral tinted pill + label text (Compact actions like Refresh / Restart / Copy).
     SoftNeutral,
-    /// Frosted white glass pill for dark Hero banners.
+    /// Appearance-adaptive Liquid Glass secondary pill for Hero cards.
     HeroGlass,
-    /// Solid crisp white pill with dark-indigo text for primary Hero CTA.
-    HeroSolidWhite,
 }
 
 pub struct CapsuleIvars {
@@ -700,16 +874,29 @@ impl HubCapsuleButton {
                     Some(ink.colorWithAlphaComponent(border_alpha)),
                 )
             }
-            CapsuleTone::HeroGlass => (
-                NSColor::whiteColor().colorWithAlphaComponent(if hovered { 0.26 } else { 0.16 }),
-                NSColor::whiteColor(),
-                Some(NSColor::whiteColor().colorWithAlphaComponent(0.28)),
-            ),
-            CapsuleTone::HeroSolidWhite => (
-                NSColor::whiteColor().colorWithAlphaComponent(if hovered { 0.92 } else { 1.0 }),
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.15, 0.34, 1.0),
-                None,
-            ),
+            CapsuleTone::HeroGlass => {
+                if dark {
+                    (
+                        NSColor::whiteColor().colorWithAlphaComponent(if hovered {
+                            0.22
+                        } else {
+                            0.13
+                        }),
+                        NSColor::whiteColor().colorWithAlphaComponent(0.95),
+                        Some(NSColor::whiteColor().colorWithAlphaComponent(0.24)),
+                    )
+                } else {
+                    (
+                        NSColor::whiteColor().colorWithAlphaComponent(if hovered {
+                            0.92
+                        } else {
+                            0.74
+                        }),
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.11, 0.22, 0.92),
+                        Some(NSColor::whiteColor().colorWithAlphaComponent(0.92)),
+                    )
+                }
+            }
         };
 
         layer.setBackgroundColor(Some(&bg.CGColor()));

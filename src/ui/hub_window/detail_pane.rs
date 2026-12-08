@@ -531,6 +531,7 @@ impl HubWindowController {
                 LiveProgressRefs { bar, label: p_lbl },
             );
         } else {
+            let is_quarantined = local.as_ref().is_some_and(|l| l.has_quarantine);
             let (primary_title, tone, primary_w) = match status {
                 AppStatus::NotInstalled if !spec.supports_verified_direct_install() => (
                     lang.pick("官网下载", "Website"),
@@ -543,6 +544,11 @@ impl HubWindowController {
                 AppStatus::UpdateAvailable { .. } => {
                     (lang.pick("更新", "Update"), CapsuleTone::PrimaryAccent, 76.0)
                 }
+                AppStatus::UpToDate if is_quarantined => (
+                    lang.pick("授权并打开", "Authorize & Open"),
+                    CapsuleTone::PrimaryAccent,
+                    if lang == Lang::Zh { 102.0 } else { 134.0 },
+                ),
                 AppStatus::UpToDate => (lang.pick("打开", "Open"), CapsuleTone::PrimaryAccent, 76.0),
             };
             let primary_btn = HubCapsuleButton::new(
@@ -572,6 +578,24 @@ impl HubWindowController {
             more_btn.setEnabled(!is_busy);
             doc.addSubview(&more_btn);
 
+            let mut meta_x = more_x + 34.0;
+            if is_quarantined {
+                let (q_pill, q_w) = make_pill(
+                    lang.pick("需首次一键授权", "Needs Authorization"),
+                    SurfaceStyle::Pill {
+                        r: 0.94,
+                        g: 0.48,
+                        b: 0.08,
+                        alpha: 0.16,
+                    },
+                    &NSColor::systemOrangeColor(),
+                    CGPoint::new(meta_x, act_y + 4.0),
+                    mtm,
+                );
+                doc.addSubview(&q_pill);
+                meta_x += q_w + 10.0;
+            }
+
             let trust_lbl = make_colored_label(
                 &format!("{} · {}", spec.trust_tier.badge_label(lang), spec.license),
                 11.5,
@@ -580,8 +604,8 @@ impl HubWindowController {
                 mtm,
             );
             trust_lbl.setFrame(CGRect::new(
-                CGPoint::new(more_x + 34.0, act_y + 6.0),
-                CGSize::new((pad_x + card_w - (more_x + 34.0)).max(120.0), 16.0),
+                CGPoint::new(meta_x, act_y + 6.0),
+                CGSize::new((pad_x + card_w - meta_x).max(120.0), 16.0),
             ));
             doc.addSubview(&trust_lbl);
         }

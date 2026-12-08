@@ -371,23 +371,61 @@ pub fn quarantine_fix_command(path: &Path) -> String {
 }
 
 /// User-initiated removal of `com.apple.quarantine` on a specific `.app` bundle.
+/// Tries direct user-level `xattr -dr` first (succeeds immediately for user-owned apps);
+/// if permissions block it (e.g., root-owned bundle), transparently falls back to macOS's
+/// native Touch ID / administrator authorization prompt via `osascript` using `argv`
+/// (zero shell/AppleScript string interpolation).
 pub fn clear_quarantine_flag(path: &Path) -> Result<(), String> {
     let out = Command::new("/usr/bin/xattr")
         .args(["-dr", "com.apple.quarantine"])
         .arg(path)
         .output()
         .map_err(|e| format!("无法执行 xattr：{e}"))?;
-    if !out.status.success() {
+
+    if out.status.success() && !has_quarantine_flag(path) {
+        return Ok(());
+    }
+
+    // Fallback: native macOS admin/Touch ID authorization dialog when the app bundle requires elevation
+    if has_quarantine_flag(path) && is_valid_app_bundle_path(path) {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let script = r#"on run argv
+    set targetPath to item 1 of argv
+    do shell script "/usr/bin/xattr -dr com.apple.quarantine " & quoted form of targetPath with administrator privileges
+end run"#;
+        let osa = Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .arg("--")
+            .arg(&canonical)
+            .output()
+            .map_err(|e| format!("无法调起系统管理员授权窗口：{e}"))?;
+
+        if !osa.status.success() {
+            let stderr = String::from_utf8_lossy(&osa.stderr);
+            if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("user canceled") {
+                return Err("已取消系统管理员授权".to_string());
+            }
+            let msg = stderr.trim();
+            if !msg.is_empty() {
+                return Err(format!("管理员授权解除隔离失败：{msg}"));
+            }
+        }
+    }
+
+    if has_quarantine_flag(path) {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let msg = stderr.trim();
         if !msg.is_empty() {
             return Err(format!("解除隔离标记失败：{msg}"));
         }
-    }
-    if has_quarantine_flag(path) {
-        return Err("隔离标记仍存在（可能需要管理员权限，请复制命令在终端运行）".to_string());
+        return Err("隔离标记仍存在（请检查应用目录权限或复制命令在终端运行）".to_string());
     }
     Ok(())
+}
+
+fn is_valid_app_bundle_path(path: &Path) -> bool {
+    path.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("app")
 }
 
 /// Opens macOS System Settings -> Privacy & Security so users can click "Open Anyway".
@@ -739,6 +777,24 @@ mod tests {
         assert!(info.finder_sync_ext_id.is_none());
 
         assert!(inspect_app_bundle_for_submission(&tmp).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_is_valid_app_bundle_path() {
+        let tmp = std::env::temp_dir().join("misthub-valid-app-path-test");
+        let _ = fs::remove_dir_all(&tmp);
+        let app_dir = tmp.join("Sample.app");
+        let plain_dir = tmp.join("PlainFolder");
+        let fake_file = tmp.join("NotADir.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::write(&fake_file, b"nope").unwrap();
+
+        assert!(is_valid_app_bundle_path(&app_dir));
+        assert!(!is_valid_app_bundle_path(&plain_dir));
+        assert!(!is_valid_app_bundle_path(&fake_file));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
