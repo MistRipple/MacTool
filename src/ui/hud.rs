@@ -7,17 +7,19 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
-    NSAppearanceNameVibrantDark, NSApplication, NSBezelStyle, NSButton, NSColor, NSControlSize,
-    NSFont, NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSSlider,
-    NSTextAlignment, NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView,
+    NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight, NSApplication, NSBezelStyle,
+    NSButton, NSColor, NSControlSize, NSFont, NSImage, NSImageScaling, NSImageSymbolConfiguration,
+    NSImageView, NSSlider, NSTextAlignment, NSTextField, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
 use objc2_foundation::NSString;
 use objc2_quartz_core::CALayer;
 
-/// Immersive minimalist frosted-glass HUD overlay suite:
+use crate::core::i18n::{Lang, current_lang};
+
+/// Immersive minimalist frosted-glass HUD overlay suite (reactive to Light/Dark & Zh/En):
 /// - Top subtle pill (filename, index, dimensions/duration, file size, zoom %)
 /// - Auto-hiding bottom floating toolbar capsule for photos (SF Symbols)
 /// - Auto-hiding bottom floating video player capsule for videos (play/pause, scrubber, time, mute)
@@ -46,6 +48,16 @@ pub struct HudOverlay {
 
     pub empty_card: Retained<NSVisualEffectView>,
     pub empty_subtitle: Retained<NSTextField>,
+    empty_title: Retained<NSTextField>,
+    empty_open_btn: Retained<NSButton>,
+    empty_hint: Retained<NSTextField>,
+
+    // References retained for zero-rebuild theme & language updates
+    capsules: Vec<Retained<NSVisualEffectView>>,
+    symbol_buttons: Vec<Retained<NSButton>>,
+    vertical_dividers: Vec<Retained<NSView>>,
+    card_divider: Retained<NSView>,
+    tooltip_items: Vec<(Retained<NSButton>, &'static str, &'static str)>,
 
     // Diff caches to avoid redundant AppKit layout, sizeToFit, and SF Symbol allocations
     last_info_text: RefCell<String>,
@@ -54,21 +66,36 @@ pub struct HudOverlay {
     last_mute_state: Cell<Option<bool>>,
     last_time_text: RefCell<String>,
     last_slider_max: Cell<f64>,
+    last_is_dark: Cell<Option<bool>>,
+    last_lang: Cell<Option<Lang>>,
+    has_custom_empty_subtitle: Cell<bool>,
 }
 
 impl HudOverlay {
-    pub fn new(parent: &NSView, target: &AnyObject, mtm: MainThreadMarker) -> Self {
-        let dark_appearance = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameVibrantDark) };
+    pub fn new(
+        parent: &NSView,
+        target: &AnyObject,
+        is_dark: bool,
+        mtm: MainThreadMarker,
+    ) -> Self {
+        let lang = current_lang();
+        let vibrant = vibrant_appearance(is_dark);
+
+        let mut capsules: Vec<Retained<NSVisualEffectView>> = Vec::with_capacity(8);
+        let mut symbol_buttons: Vec<Retained<NSButton>> = Vec::with_capacity(18);
+        let mut vertical_dividers: Vec<Retained<NSView>> = Vec::with_capacity(6);
+        let mut tooltip_items: Vec<(Retained<NSButton>, &'static str, &'static str)> =
+            Vec::with_capacity(18);
 
         // 1. Top subtle info pill
         let top_pill = make_frosted_capsule(
             CGRect::new(CGPoint::ZERO, CGSize::new(360.0, 30.0)),
             15.0,
-            dark_appearance.as_deref(),
+            vibrant.as_deref(),
+            is_dark,
             mtm,
         );
         let top_label = make_label("", 12.0, true, mtm);
-        top_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.94, 0.96)));
         top_label.setFrame(CGRect::new(
             CGPoint::new(14.0, 6.0),
             CGSize::new(332.0, 18.0),
@@ -77,6 +104,7 @@ impl HudOverlay {
         top_pill.setAlphaValue(0.0);
         top_pill.setHidden(true);
         parent.addSubview(&top_pill);
+        capsules.push(top_pill.retain());
 
         // 2. Bottom floating photo toolbar pill
         let bottom_width = 408.0;
@@ -84,7 +112,8 @@ impl HudOverlay {
         let bottom_bar = make_frosted_capsule(
             CGRect::new(CGPoint::ZERO, CGSize::new(bottom_width, bottom_height)),
             22.0,
-            dark_appearance.as_deref(),
+            vibrant.as_deref(),
+            is_dark,
             mtm,
         );
 
@@ -94,159 +123,201 @@ impl HudOverlay {
 
         let prev_btn = make_symbol_button(
             "chevron.left",
-            "上一张 (←)",
+            lang.pick("上一张 (←)", "Previous (←)"),
             CGRect::new(CGPoint::new(x, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloPrevImage:),
             mtm,
         );
         bottom_bar.addSubview(&prev_btn);
+        symbol_buttons.push(prev_btn.retain());
+        tooltip_items.push((prev_btn, "上一张 (←)", "Previous (←)"));
         x += btn_s + 2.0;
 
         let next_btn = make_symbol_button(
             "chevron.right",
-            "下一张 (→)",
+            lang.pick("下一张 (→)", "Next (→)"),
             CGRect::new(CGPoint::new(x, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloNextImage:),
             mtm,
         );
         bottom_bar.addSubview(&next_btn);
+        symbol_buttons.push(next_btn.retain());
+        tooltip_items.push((next_btn, "下一张 (→)", "Next (→)"));
         x += btn_s + 8.0;
 
-        bottom_bar.addSubview(&make_divider(x, 11.0, 22.0, mtm));
+        let d1 = make_divider(x, 11.0, 22.0, mtm);
+        bottom_bar.addSubview(&d1);
+        vertical_dividers.push(d1);
         x += 9.0;
 
         let zoom_out_btn = make_symbol_button(
             "minus.magnifyingglass",
-            "缩小 (-)",
+            lang.pick("缩小 (-)", "Zoom Out (-)"),
             CGRect::new(CGPoint::new(x, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloZoomOut:),
             mtm,
         );
         bottom_bar.addSubview(&zoom_out_btn);
+        symbol_buttons.push(zoom_out_btn.retain());
+        tooltip_items.push((zoom_out_btn, "缩小 (-)", "Zoom Out (-)"));
         x += btn_s + 2.0;
 
         let fit_button = make_text_button(
             "100%",
-            "切换适应窗口 / 100% (0 / 1)",
+            lang.pick("切换适应窗口 / 100% (0 / 1)", "Toggle Fit / 100% (0 / 1)"),
             CGRect::new(CGPoint::new(x, btn_y), CGSize::new(54.0, btn_s)),
             target,
             objc2::sel!(veloToggleFitActual:),
             mtm,
         );
         bottom_bar.addSubview(&fit_button);
+        symbol_buttons.push(fit_button.retain());
+        tooltip_items.push((
+            fit_button.retain(),
+            "切换适应窗口 / 100% (0 / 1)",
+            "Toggle Fit / 100% (0 / 1)",
+        ));
         x += 54.0 + 2.0;
 
         let zoom_in_btn = make_symbol_button(
             "plus.magnifyingglass",
-            "放大 (+)",
+            lang.pick("放大 (+)", "Zoom In (+)"),
             CGRect::new(CGPoint::new(x, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloZoomIn:),
             mtm,
         );
         bottom_bar.addSubview(&zoom_in_btn);
+        symbol_buttons.push(zoom_in_btn.retain());
+        tooltip_items.push((zoom_in_btn, "放大 (+)", "Zoom In (+)"));
         x += btn_s + 8.0;
 
-        bottom_bar.addSubview(&make_divider(x, 11.0, 22.0, mtm));
+        let d2 = make_divider(x, 11.0, 22.0, mtm);
+        bottom_bar.addSubview(&d2);
+        vertical_dividers.push(d2);
         x += 9.0;
 
         let rot_l_btn = make_symbol_button(
             "rotate.left",
-            "逆时针旋转 (Shift+R)",
+            lang.pick("逆时针旋转 (Shift+R)", "Rotate Left (Shift+R)"),
             CGRect::new(CGPoint::new(x, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloRotateCCW:),
             mtm,
         );
         bottom_bar.addSubview(&rot_l_btn);
+        symbol_buttons.push(rot_l_btn.retain());
+        tooltip_items.push((rot_l_btn, "逆时针旋转 (Shift+R)", "Rotate Left (Shift+R)"));
         x += btn_s + 2.0;
 
         let rot_r_btn = make_symbol_button(
             "rotate.right",
-            "顺时针旋转 (R)",
+            lang.pick("顺时针旋转 (R)", "Rotate Right (R)"),
             CGRect::new(CGPoint::new(x, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloRotateCW:),
             mtm,
         );
         bottom_bar.addSubview(&rot_r_btn);
+        symbol_buttons.push(rot_r_btn.retain());
+        tooltip_items.push((rot_r_btn, "顺时针旋转 (R)", "Rotate Right (R)"));
         x += btn_s + 8.0;
 
-        bottom_bar.addSubview(&make_divider(x, 11.0, 22.0, mtm));
+        let d3 = make_divider(x, 11.0, 22.0, mtm);
+        bottom_bar.addSubview(&d3);
+        vertical_dividers.push(d3);
         x += 9.0;
 
         let finder_btn = make_symbol_button(
             "folder",
-            "在访达中显示 (⌘R)",
+            lang.pick("在访达中显示 (⌘R)", "Reveal in Finder (⌘R)"),
             CGRect::new(CGPoint::new(x, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloRevealInFinder:),
             mtm,
         );
         bottom_bar.addSubview(&finder_btn);
+        symbol_buttons.push(finder_btn.retain());
+        tooltip_items.push((finder_btn, "在访达中显示 (⌘R)", "Reveal in Finder (⌘R)"));
         x += btn_s + 2.0;
 
         let trash_btn = make_symbol_button(
             "trash",
-            "移到废纸篓 (Delete)",
+            lang.pick("移到废纸篓 (Delete)", "Move to Trash (Delete)"),
             CGRect::new(CGPoint::new(x, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloTrashCurrent:),
             mtm,
         );
         bottom_bar.addSubview(&trash_btn);
+        symbol_buttons.push(trash_btn.retain());
+        tooltip_items.push((trash_btn, "移到废纸篓 (Delete)", "Move to Trash (Delete)"));
 
         bottom_bar.setAlphaValue(0.0);
         bottom_bar.setHidden(true);
         parent.addSubview(&bottom_bar);
+        capsules.push(bottom_bar.retain());
 
-        // 2b. Bottom floating video playback toolbar pill (swaps in seamlessly for videos)
+        // 2b. Bottom floating video playback toolbar pill
         let video_bar_width = 528.0;
         let video_bar = make_frosted_capsule(
             CGRect::new(CGPoint::ZERO, CGSize::new(video_bar_width, bottom_height)),
             22.0,
-            dark_appearance.as_deref(),
+            vibrant.as_deref(),
+            is_dark,
             mtm,
         );
 
         let mut vx = 12.0;
         let v_prev = make_symbol_button(
             "chevron.left",
-            "上一个 (←)",
+            lang.pick("上一个 (←)", "Previous (←)"),
             CGRect::new(CGPoint::new(vx, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloPrevImage:),
             mtm,
         );
         video_bar.addSubview(&v_prev);
+        symbol_buttons.push(v_prev.retain());
+        tooltip_items.push((v_prev, "上一个 (←)", "Previous (←)"));
         vx += btn_s + 2.0;
 
         let v_next = make_symbol_button(
             "chevron.right",
-            "下一个 (→)",
+            lang.pick("下一个 (→)", "Next (→)"),
             CGRect::new(CGPoint::new(vx, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloNextImage:),
             mtm,
         );
         video_bar.addSubview(&v_next);
+        symbol_buttons.push(v_next.retain());
+        tooltip_items.push((v_next, "下一个 (→)", "Next (→)"));
         vx += btn_s + 8.0;
 
-        video_bar.addSubview(&make_divider(vx, 11.0, 22.0, mtm));
+        let vd1 = make_divider(vx, 11.0, 22.0, mtm);
+        video_bar.addSubview(&vd1);
+        vertical_dividers.push(vd1);
         vx += 9.0;
 
         let play_pause_btn = make_symbol_button(
             "pause.fill",
-            "播放 / 暂停 (Space)",
+            lang.pick("播放 / 暂停 (Space)", "Play / Pause (Space)"),
             CGRect::new(CGPoint::new(vx, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloTogglePlayPause:),
             mtm,
         );
         video_bar.addSubview(&play_pause_btn);
+        symbol_buttons.push(play_pause_btn.retain());
+        tooltip_items.push((
+            play_pause_btn.retain(),
+            "播放 / 暂停 (Space)",
+            "Play / Pause (Space)",
+        ));
         vx += btn_s + 6.0;
 
         let video_slider = unsafe {
@@ -269,7 +340,6 @@ impl HudOverlay {
         vx += 166.0 + 8.0;
 
         let video_time_label = make_mono_label("00:00 / 00:00", 11.0, mtm);
-        video_time_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.88, 0.94)));
         video_time_label.setFrame(CGRect::new(
             CGPoint::new(vx, 14.0),
             CGSize::new(92.0, 16.0),
@@ -279,53 +349,67 @@ impl HudOverlay {
 
         let mute_btn = make_symbol_button(
             "speaker.wave.2.fill",
-            "静音 / 取消静音 (M)",
+            lang.pick("静音 / 取消静音 (M)", "Mute / Unmute (M)"),
             CGRect::new(CGPoint::new(vx, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloToggleMute:),
             mtm,
         );
         video_bar.addSubview(&mute_btn);
+        symbol_buttons.push(mute_btn.retain());
+        tooltip_items.push((
+            mute_btn.retain(),
+            "静音 / 取消静音 (M)",
+            "Mute / Unmute (M)",
+        ));
         vx += btn_s + 8.0;
 
-        video_bar.addSubview(&make_divider(vx, 11.0, 22.0, mtm));
+        let vd2 = make_divider(vx, 11.0, 22.0, mtm);
+        video_bar.addSubview(&vd2);
+        vertical_dividers.push(vd2);
         vx += 9.0;
 
         let v_finder = make_symbol_button(
             "folder",
-            "在访达中显示 (⌘R)",
+            lang.pick("在访达中显示 (⌘R)", "Reveal in Finder (⌘R)"),
             CGRect::new(CGPoint::new(vx, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloRevealInFinder:),
             mtm,
         );
         video_bar.addSubview(&v_finder);
+        symbol_buttons.push(v_finder.retain());
+        tooltip_items.push((v_finder, "在访达中显示 (⌘R)", "Reveal in Finder (⌘R)"));
         vx += btn_s + 2.0;
 
         let v_trash = make_symbol_button(
             "trash",
-            "移到废纸篓 (Delete)",
+            lang.pick("移到废纸篓 (Delete)", "Move to Trash (Delete)"),
             CGRect::new(CGPoint::new(vx, btn_y), CGSize::new(btn_s, btn_s)),
             target,
             objc2::sel!(veloTrashCurrent:),
             mtm,
         );
         video_bar.addSubview(&v_trash);
+        symbol_buttons.push(v_trash.retain());
+        tooltip_items.push((v_trash, "移到废纸篓 (Delete)", "Move to Trash (Delete)"));
 
         video_bar.setAlphaValue(0.0);
         video_bar.setHidden(true);
         parent.addSubview(&video_bar);
+        capsules.push(video_bar.retain());
 
         // 2c. Centered frosted-glass Play button shown when a video is paused or awaiting manual play
         let center_play_bg = make_frosted_capsule(
             CGRect::new(CGPoint::ZERO, CGSize::new(72.0, 72.0)),
             36.0,
-            dark_appearance.as_deref(),
+            vibrant.as_deref(),
+            is_dark,
             mtm,
         );
         let center_play_btn = make_large_symbol_button(
             "play.fill",
-            "播放视频 (Space)",
+            lang.pick("播放视频 (Space)", "Play Video (Space)"),
             CGRect::new(CGPoint::new(2.0, 0.0), CGSize::new(70.0, 72.0)),
             28.0,
             target,
@@ -333,57 +417,68 @@ impl HudOverlay {
             mtm,
         );
         center_play_bg.addSubview(&center_play_btn);
+        symbol_buttons.push(center_play_btn.retain());
+        tooltip_items.push((center_play_btn, "播放视频 (Space)", "Play Video (Space)"));
         center_play_bg.setHidden(true);
         parent.addSubview(&center_play_bg);
+        capsules.push(center_play_bg.retain());
 
         // 3. Left & Right subtle edge hover arrows
         let left_arrow_bg = make_frosted_capsule(
             CGRect::new(CGPoint::ZERO, CGSize::new(42.0, 42.0)),
             21.0,
-            dark_appearance.as_deref(),
+            vibrant.as_deref(),
+            is_dark,
             mtm,
         );
         let left_arrow_btn = make_symbol_button(
             "chevron.left",
-            "上一个 (←)",
+            lang.pick("上一个 (←)", "Previous (←)"),
             CGRect::new(CGPoint::ZERO, CGSize::new(42.0, 42.0)),
             target,
             objc2::sel!(veloPrevImage:),
             mtm,
         );
         left_arrow_bg.addSubview(&left_arrow_btn);
+        symbol_buttons.push(left_arrow_btn.retain());
+        tooltip_items.push((left_arrow_btn, "上一个 (←)", "Previous (←)"));
         left_arrow_bg.setAlphaValue(0.0);
         left_arrow_bg.setHidden(true);
         parent.addSubview(&left_arrow_bg);
+        capsules.push(left_arrow_bg.retain());
 
         let right_arrow_bg = make_frosted_capsule(
             CGRect::new(CGPoint::ZERO, CGSize::new(42.0, 42.0)),
             21.0,
-            dark_appearance.as_deref(),
+            vibrant.as_deref(),
+            is_dark,
             mtm,
         );
         let right_arrow_btn = make_symbol_button(
             "chevron.right",
-            "下一个 (→)",
+            lang.pick("下一个 (→)", "Next (→)"),
             CGRect::new(CGPoint::ZERO, CGSize::new(42.0, 42.0)),
             target,
             objc2::sel!(veloNextImage:),
             mtm,
         );
         right_arrow_bg.addSubview(&right_arrow_btn);
+        symbol_buttons.push(right_arrow_btn.retain());
+        tooltip_items.push((right_arrow_btn, "下一个 (→)", "Next (→)"));
         right_arrow_bg.setAlphaValue(0.0);
         right_arrow_bg.setHidden(true);
         parent.addSubview(&right_arrow_bg);
+        capsules.push(right_arrow_bg.retain());
 
         // 4. Transient toast pill
         let toast_pill = make_frosted_capsule(
             CGRect::new(CGPoint::ZERO, CGSize::new(200.0, 32.0)),
             16.0,
-            dark_appearance.as_deref(),
+            vibrant.as_deref(),
+            is_dark,
             mtm,
         );
         let toast_label = make_label("", 12.5, true, mtm);
-        toast_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.96, 0.98)));
         toast_label.setFrame(CGRect::new(
             CGPoint::new(14.0, 7.0),
             CGSize::new(172.0, 18.0),
@@ -392,6 +487,7 @@ impl HudOverlay {
         toast_pill.setAlphaValue(0.0);
         toast_pill.setHidden(true);
         parent.addSubview(&toast_pill);
+        capsules.push(toast_pill.retain());
 
         // 5. Empty welcome card (visible only when no media is loaded)
         let card_w = 388.0;
@@ -399,11 +495,11 @@ impl HudOverlay {
         let empty_card = make_frosted_capsule(
             CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h)),
             24.0,
-            dark_appearance.as_deref(),
+            vibrant.as_deref(),
+            is_dark,
             mtm,
         );
 
-        // Hero Velo app icon (loads crisp Retina AppIcon.icns from the .app bundle)
         let app_icon = NSApplication::sharedApplication(mtm)
             .applicationIconImage()
             .or_else(|| {
@@ -420,36 +516,32 @@ impl HudOverlay {
             empty_card.addSubview(&icon_view);
         }
 
-        let title_label = make_semibold_label("Velo", 24.0, mtm);
-        title_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.97, 0.99)));
-        title_label.setFrame(CGRect::new(
+        let empty_title = make_semibold_label("Velo", 24.0, mtm);
+        empty_title.setFrame(CGRect::new(
             CGPoint::new(24.0, 140.0),
             CGSize::new(card_w - 48.0, 30.0),
         ));
-        empty_card.addSubview(&title_label);
+        empty_card.addSubview(&empty_title);
 
-        let empty_subtitle = make_label("拖入图片、视频或文件夹，或按 ⌘O 打开", 13.0, false, mtm);
-        empty_subtitle.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.68, 0.96)));
+        let empty_subtitle = make_label(default_welcome_subtitle(lang), 13.0, false, mtm);
         empty_subtitle.setFrame(CGRect::new(
             CGPoint::new(24.0, 114.0),
             CGSize::new(card_w - 48.0, 20.0),
         ));
         empty_card.addSubview(&empty_subtitle);
 
-        let open_btn = unsafe {
-            let title = NSString::from_str("打开文件…");
+        let empty_open_btn = unsafe {
+            let title = NSString::from_str(lang.pick("打开文件…", "Open File…"));
             let sym_name = NSString::from_str("folder.badge.plus");
-            let sym_img = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &sym_name,
-                None,
-            )
-            .and_then(|img| {
-                let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(
-                    13.5,
-                    objc2_app_kit::NSFontWeightMedium,
-                );
-                img.imageWithSymbolConfiguration(&cfg)
-            });
+            let sym_img =
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym_name, None)
+                    .and_then(|img| {
+                        let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+                            13.5,
+                            objc2_app_kit::NSFontWeightMedium,
+                        );
+                        img.imageWithSymbolConfiguration(&cfg)
+                    });
             let btn = if let Some(img) = sym_img {
                 NSButton::buttonWithTitle_image_target_action(
                     &title,
@@ -476,28 +568,23 @@ impl HudOverlay {
             ));
             btn
         };
-        empty_card.addSubview(&open_btn);
+        empty_card.addSubview(&empty_open_btn);
 
         let card_divider = make_horizontal_divider(44.0, 44.0, card_w - 88.0, mtm);
         empty_card.addSubview(&card_divider);
 
-        let hint_label = make_label(
-            "HEIC / RAW / PNG / JPG / GIF / MP4 / MOV   |   ← → 翻阅",
-            11.0,
-            false,
-            mtm,
-        );
-        hint_label.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.46, 0.95)));
-        hint_label.setFrame(CGRect::new(
+        let empty_hint = make_label(welcome_hint(lang), 11.0, false, mtm);
+        empty_hint.setFrame(CGRect::new(
             CGPoint::new(20.0, 18.0),
             CGSize::new(card_w - 40.0, 16.0),
         ));
-        empty_card.addSubview(&hint_label);
+        empty_card.addSubview(&empty_hint);
 
         empty_card.setHidden(false);
         parent.addSubview(&empty_card);
+        capsules.push(empty_card.retain());
 
-        Self {
+        let hud = Self {
             top_pill,
             top_label,
             bottom_bar,
@@ -514,12 +601,110 @@ impl HudOverlay {
             toast_label,
             empty_card,
             empty_subtitle,
+            empty_title,
+            empty_open_btn,
+            empty_hint,
+            capsules,
+            symbol_buttons,
+            vertical_dividers,
+            card_divider,
+            tooltip_items,
             last_info_text: RefCell::new(String::new()),
             last_zoom_label: RefCell::new(String::new()),
             last_play_state: Cell::new(None),
             last_mute_state: Cell::new(None),
             last_time_text: RefCell::new(String::new()),
             last_slider_max: Cell::new(-1.0),
+            last_is_dark: Cell::new(None),
+            last_lang: Cell::new(Some(lang)),
+            has_custom_empty_subtitle: Cell::new(false),
+        };
+        hud.apply_appearance(is_dark);
+        hud
+    }
+
+    /// Updates all HUD frosted capsules, borders, dividers, labels, and SF Symbol tints
+    /// in-place when macOS switches between Light and Dark appearance (diff-cached).
+    pub fn apply_appearance(&self, is_dark: bool) {
+        if self.last_is_dark.get() == Some(is_dark) {
+            return;
+        }
+        self.last_is_dark.set(Some(is_dark));
+
+        let vibrant = vibrant_appearance(is_dark);
+        let border = capsule_border_color(is_dark);
+        let v_div_color = if is_dark {
+            CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.16)
+        } else {
+            CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.14)
+        };
+        let h_div_color = if is_dark {
+            CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.09)
+        } else {
+            CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.09)
+        };
+
+        for cap in &self.capsules {
+            cap.setAppearance(vibrant.as_deref());
+            if let Some(layer) = cap.layer() {
+                layer.setBorderColor(Some(&border));
+            }
+        }
+        for div in &self.vertical_dividers {
+            if let Some(layer) = div.layer() {
+                layer.setBackgroundColor(Some(&v_div_color));
+            }
+        }
+        if let Some(layer) = self.card_divider.layer() {
+            layer.setBackgroundColor(Some(&h_div_color));
+        }
+
+        let (primary_text, secondary_text, muted_text, symbol_tint) = if is_dark {
+            (
+                NSColor::colorWithWhite_alpha(0.96, 0.98),
+                NSColor::colorWithWhite_alpha(0.72, 0.96),
+                NSColor::colorWithWhite_alpha(0.48, 0.95),
+                NSColor::colorWithWhite_alpha(0.96, 0.94),
+            )
+        } else {
+            (
+                NSColor::colorWithWhite_alpha(0.10, 0.95),
+                NSColor::colorWithWhite_alpha(0.36, 0.94),
+                NSColor::colorWithWhite_alpha(0.46, 0.92),
+                NSColor::colorWithWhite_alpha(0.12, 0.90),
+            )
+        };
+
+        self.top_label.setTextColor(Some(&primary_text));
+        self.toast_label.setTextColor(Some(&primary_text));
+        self.video_time_label.setTextColor(Some(&secondary_text));
+        self.empty_title.setTextColor(Some(&primary_text));
+        self.empty_subtitle.setTextColor(Some(&secondary_text));
+        self.empty_hint.setTextColor(Some(&muted_text));
+
+        for btn in &self.symbol_buttons {
+            btn.setContentTintColor(Some(&symbol_tint));
+        }
+    }
+
+    /// Updates all localized tooltips and welcome card copy in-place (zero rebuild).
+    pub fn apply_language(&self, lang: Lang) {
+        if self.last_lang.get() == Some(lang) {
+            return;
+        }
+        self.last_lang.set(Some(lang));
+
+        for (btn, zh, en) in &self.tooltip_items {
+            let tip = NSString::from_str(lang.pick(zh, en));
+            btn.setToolTip(Some(&tip));
+        }
+        self.empty_open_btn
+            .setTitle(&NSString::from_str(lang.pick("打开文件…", "Open File…")));
+        self.empty_hint
+            .setStringValue(&NSString::from_str(welcome_hint(lang)));
+        if !self.has_custom_empty_subtitle.get() {
+            self.empty_subtitle
+                .setStringValue(&NSString::from_str(default_welcome_subtitle(lang)));
         }
     }
 
@@ -529,27 +714,23 @@ impl HudOverlay {
 
         self.layout_top_pill(bounds);
 
-        // Bottom floating photo bar centered 20pt above bottom
         let bot_size = self.bottom_bar.frame().size;
         self.bottom_bar.setFrame(CGRect::new(
             CGPoint::new(((w - bot_size.width) * 0.5).round(), 20.0),
             bot_size,
         ));
 
-        // Bottom floating video bar centered 20pt above bottom
         let vid_size = self.video_bar.frame().size;
         self.video_bar.setFrame(CGRect::new(
             CGPoint::new(((w - vid_size.width) * 0.5).round(), 20.0),
             vid_size,
         ));
 
-        // Centered circular video play button
         self.center_play_bg.setFrame(CGRect::new(
             CGPoint::new(((w - 72.0) * 0.5).round(), ((h - 72.0) * 0.5).round()),
             CGSize::new(72.0, 72.0),
         ));
 
-        // Left / right edge arrows vertically centered
         let arrow_y = ((h - 42.0) * 0.5).round();
         self.left_arrow_bg.setFrame(CGRect::new(
             CGPoint::new(18.0, arrow_y),
@@ -560,14 +741,12 @@ impl HudOverlay {
             CGSize::new(42.0, 42.0),
         ));
 
-        // Toast pill centered above bottom toolbar
         let toast_size = self.toast_pill.frame().size;
         self.toast_pill.setFrame(CGRect::new(
             CGPoint::new(((w - toast_size.width) * 0.5).round(), 76.0),
             toast_size,
         ));
 
-        // Empty welcome card dead-center
         let card_size = self.empty_card.frame().size;
         self.empty_card.setFrame(CGRect::new(
             CGPoint::new(
@@ -688,8 +867,15 @@ impl HudOverlay {
     pub fn set_empty_state(&self, is_empty: bool, subtitle: Option<&str>) {
         self.empty_card.setHidden(!is_empty);
         if let Some(sub) = subtitle {
+            self.has_custom_empty_subtitle.set(true);
             let ns = NSString::from_str(sub);
             self.empty_subtitle.setStringValue(&ns);
+        } else if is_empty {
+            self.has_custom_empty_subtitle.set(false);
+            let ns = NSString::from_str(default_welcome_subtitle(current_lang()));
+            self.empty_subtitle.setStringValue(&ns);
+        } else {
+            self.has_custom_empty_subtitle.set(false);
         }
         if is_empty {
             self.center_play_bg.setHidden(true);
@@ -735,7 +921,7 @@ impl HudOverlay {
         let ns = NSString::from_str(text);
         self.toast_label.setStringValue(&ns);
         self.toast_label.sizeToFit();
-        let needed_w = (self.toast_label.frame().size.width + 32.0).clamp(110.0, 380.0);
+        let needed_w = (self.toast_label.frame().size.width + 32.0).clamp(110.0, 420.0);
         self.toast_pill.setFrameSize(CGSize::new(needed_w, 32.0));
         self.toast_label.setFrame(CGRect::new(
             CGPoint::new(16.0, 7.0),
@@ -762,6 +948,38 @@ impl HudOverlay {
     }
 }
 
+fn default_welcome_subtitle(lang: Lang) -> &'static str {
+    lang.pick(
+        "拖入图片、视频或文件夹，或按 ⌘O 打开",
+        "Drop images, videos, or a folder, or press ⌘O",
+    )
+}
+
+fn welcome_hint(lang: Lang) -> &'static str {
+    lang.pick(
+        "HEIC / RAW / PNG / JPG / GIF / MP4 / MOV   |   ← → 翻阅",
+        "HEIC / RAW / PNG / JPG / GIF / MP4 / MOV   |   ← → Browse",
+    )
+}
+
+fn vibrant_appearance(is_dark: bool) -> Option<Retained<NSAppearance>> {
+    unsafe {
+        if is_dark {
+            NSAppearance::appearanceNamed(NSAppearanceNameVibrantDark)
+        } else {
+            NSAppearance::appearanceNamed(NSAppearanceNameVibrantLight)
+        }
+    }
+}
+
+fn capsule_border_color(is_dark: bool) -> objc2_core_foundation::CFRetained<CGColor> {
+    if is_dark {
+        CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.14)
+    } else {
+        CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.12)
+    }
+}
+
 fn animate_alpha(view: &NSView, target_alpha: f64, duration: f64) {
     let hiding = target_alpha <= 0.01;
     if hiding && view.isHidden() && view.alphaValue() <= 0.01 {
@@ -781,8 +999,6 @@ fn animate_alpha(view: &NSView, target_alpha: f64, duration: f64) {
     if hiding {
         let view_done = view.retain();
         let completion = RcBlock::new(move || {
-            // Hide completely after fade-out so macOS WindowServer stops sampling backdrop blur
-            // and invisible buttons never intercept clicks.
             if view_done.alphaValue() <= 0.01 {
                 view_done.setHidden(true);
             }
@@ -797,6 +1013,7 @@ fn make_frosted_capsule(
     frame: CGRect,
     corner_radius: f64,
     appearance: Option<&NSAppearance>,
+    is_dark: bool,
     mtm: MainThreadMarker,
 ) -> Retained<NSVisualEffectView> {
     let view = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
@@ -810,7 +1027,7 @@ fn make_frosted_capsule(
     if let Some(layer) = view.layer() {
         layer.setCornerRadius(corner_radius);
         layer.setMasksToBounds(true);
-        let border = CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.14);
+        let border = capsule_border_color(is_dark);
         layer.setBorderWidth(0.75);
         layer.setBorderColor(Some(&border));
     }
@@ -909,7 +1126,6 @@ fn make_large_symbol_button(
     };
     btn.setFrame(frame);
     btn.setBordered(false);
-    btn.setContentTintColor(Some(&NSColor::colorWithWhite_alpha(0.96, 0.94)));
     let tip = NSString::from_str(tooltip);
     btn.setToolTip(Some(&tip));
     btn
@@ -933,7 +1149,6 @@ fn make_text_button(
         objc2_app_kit::NSFontWeightMedium
     });
     btn.setFont(Some(&font));
-    btn.setContentTintColor(Some(&NSColor::colorWithWhite_alpha(0.95, 0.94)));
     let tip = NSString::from_str(tooltip);
     btn.setToolTip(Some(&tip));
     btn
@@ -946,8 +1161,6 @@ fn make_divider(x: f64, y: f64, height: f64, mtm: MainThreadMarker) -> Retained<
     );
     v.setWantsLayer(true);
     let layer = CALayer::layer();
-    let color = CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.16);
-    layer.setBackgroundColor(Some(&color));
     v.setLayer(Some(&layer));
     v
 }
@@ -959,8 +1172,6 @@ fn make_horizontal_divider(x: f64, y: f64, width: f64, mtm: MainThreadMarker) ->
     );
     v.setWantsLayer(true);
     let layer = CALayer::layer();
-    let color = CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.09);
-    layer.setBackgroundColor(Some(&color));
     v.setLayer(Some(&layer));
     v
 }

@@ -1,7 +1,8 @@
 pub mod app_delegate;
 pub mod canvas_view;
 pub mod hud;
-pub mod updater_ui;
+pub mod prefs_store;
+pub mod updater;
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,8 @@ use objc2_app_kit::{
     NSPasteboardWriting, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSFileManager, NSString, NSURL};
+
+use crate::core::i18n::tr;
 
 /// Opens an `https://` URL in the user's default web browser.
 pub fn open_external_url(url_str: &str) {
@@ -78,14 +81,14 @@ pub fn copy_path_to_pasteboard(path: &Path) -> bool {
     unsafe { pb.setString_forType(&s, NSPasteboardTypeString) }
 }
 
-/// Opens a native macOS file/folder picker to choose an image or directory.
+/// Opens a native macOS file/folder picker to choose an image, video, or directory.
 pub fn open_image_panel(mtm: MainThreadMarker) -> Option<PathBuf> {
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(true);
     panel.setAllowsMultipleSelection(false);
     panel.setResolvesAliases(true);
-    let title = NSString::from_str("选择图片或文件夹");
+    let title = NSString::from_str(tr("选择图片、视频或文件夹", "Open Image, Video, or Folder"));
     panel.setTitle(Some(&title));
 
     let resp = panel.runModal();

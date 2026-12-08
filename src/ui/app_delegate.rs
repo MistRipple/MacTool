@@ -6,26 +6,28 @@ use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, msg_send, DeclaredClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSColor,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
     NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSMenu, NSMenuItem,
     NSScreen, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
     NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{
-    NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, NSUserDefaults, NSURL,
-};
+use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
 
 use crate::core::gallery::GalleryBatch;
+use crate::core::i18n::{LangPref, current_lang};
+use crate::core::prefs::ThemeMode;
 use crate::decode::cache::ImageLoader;
-use crate::ui::canvas_view::VeloCanvasView;
+use crate::ui::canvas_view::{VeloCanvasView, canvas_ns_bg};
 use crate::ui::nsurl_to_path;
-use crate::ui::updater_ui;
-
-const PREF_OPEN_IN_NEW_WINDOW: &str = "openInNewWindow";
+use crate::ui::prefs_store::{
+    apply_app_appearance, init_language_from_defaults, is_dark_appearance, load_auto_check_pref,
+    load_open_in_new_window_pref, load_theme_mode, save_auto_check_pref, save_lang_pref,
+    save_open_in_new_window_pref, save_theme_mode,
+};
+use crate::ui::updater;
 
 #[derive(Clone)]
 struct WindowEntry {
@@ -40,9 +42,12 @@ pub struct AppDelegateIvars {
     launched: Cell<bool>,
     open_in_new_window: Cell<bool>,
     auto_check_updates: Cell<bool>,
+    lang_pref: Cell<LangPref>,
+    theme_mode: Cell<ThemeMode>,
     cascade_counter: Cell<usize>,
     new_window_pref_item: RefCell<Option<Retained<NSMenuItem>>>,
     auto_update_pref_item: RefCell<Option<Retained<NSMenuItem>>>,
+    theme_items: RefCell<Vec<(ThemeMode, Retained<NSMenuItem>)>>,
 }
 
 define_class!(
@@ -88,6 +93,9 @@ define_class!(
             let app = NSApplication::sharedApplication(mtm);
             app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
+            // Apply saved appearance (Auto / Light / Dark) before creating any window
+            apply_app_appearance(self.ivars().theme_mode.get(), mtm);
+
             self.setup_main_menu(mtm);
             self.ivars().launched.set(true);
 
@@ -103,7 +111,7 @@ define_class!(
             app.activateIgnoringOtherApps(true);
 
             // Opt-in daily update check (no-op by default so zero background network calls occur)
-            updater_ui::maybe_schedule_daily_auto_check(Vec::new);
+            updater::maybe_schedule_daily_auto_check(Vec::new);
         }
 
         #[unsafe(method(application:openURLs:))]
@@ -138,17 +146,18 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
-            !updater_ui::is_downloading_update()
+            !updater::is_downloading_update()
         }
 
         #[unsafe(method_id(applicationDockMenu:))]
         fn application_dock_menu(&self, _sender: &NSApplication) -> Option<Retained<NSMenu>> {
             let mtm = MainThreadMarker::from(self);
+            let lang = current_lang();
             let menu = NSMenu::new(mtm);
             let delegate_target: Option<&AnyObject> = Some(self as &AnyObject);
             add_menu_item(
                 &menu,
-                "新建窗口",
+                lang.pick("新建窗口", "New Window"),
                 delegate_target,
                 Some(objc2::sel!(veloNewWindow:)),
                 "",
@@ -184,20 +193,20 @@ define_class!(
         #[unsafe(method(veloAbout:))]
         fn act_about(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
-            updater_ui::show_about_dialog(mtm);
+            updater::show_about_dialog(mtm);
         }
 
         #[unsafe(method(veloCheckForUpdates:))]
         fn act_check_for_updates(&self, _sender: Option<&AnyObject>) {
             let open_files = self.collect_open_file_paths();
-            updater_ui::start_update_check(true, open_files);
+            updater::start_update_check(true, open_files);
         }
 
         #[unsafe(method(veloToggleAutoCheckUpdates:))]
         fn act_toggle_auto_check_updates(&self, _sender: Option<&AnyObject>) {
             let next = !self.ivars().auto_check_updates.get();
             self.ivars().auto_check_updates.set(next);
-            updater_ui::save_auto_check_pref(next);
+            save_auto_check_pref(next);
             if let Some(ref item) = *self.ivars().auto_update_pref_item.borrow() {
                 item.setState(if next {
                     NSControlStateValueOn
@@ -206,13 +215,46 @@ define_class!(
                 });
             }
         }
+
+        #[unsafe(method(veloThemeAuto:))]
+        fn act_theme_auto(&self, _sender: Option<&AnyObject>) {
+            self.set_theme_mode(ThemeMode::Auto);
+        }
+
+        #[unsafe(method(veloThemeLight:))]
+        fn act_theme_light(&self, _sender: Option<&AnyObject>) {
+            self.set_theme_mode(ThemeMode::Light);
+        }
+
+        #[unsafe(method(veloThemeDark:))]
+        fn act_theme_dark(&self, _sender: Option<&AnyObject>) {
+            self.set_theme_mode(ThemeMode::Dark);
+        }
+
+        #[unsafe(method(veloLangSystem:))]
+        fn act_lang_system(&self, _sender: Option<&AnyObject>) {
+            self.set_lang_pref(LangPref::System);
+        }
+
+        #[unsafe(method(veloLangZh:))]
+        fn act_lang_zh(&self, _sender: Option<&AnyObject>) {
+            self.set_lang_pref(LangPref::Zh);
+        }
+
+        #[unsafe(method(veloLangEn:))]
+        fn act_lang_en(&self, _sender: Option<&AnyObject>) {
+            self.set_lang_pref(LangPref::En);
+        }
     }
 );
 
 impl VeloAppDelegate {
     pub fn new(initial_paths: Vec<PathBuf>, mtm: MainThreadMarker) -> Retained<Self> {
+        let (lang_pref, _resolved_lang) = init_language_from_defaults();
+        let theme_mode = load_theme_mode();
         let open_in_new_window = load_open_in_new_window_pref();
-        let auto_check_updates = updater_ui::load_auto_check_pref();
+        let auto_check_updates = load_auto_check_pref();
+
         let this = mtm.alloc::<Self>().set_ivars(AppDelegateIvars {
             loader: Arc::new(ImageLoader::new()),
             windows: RefCell::new(Vec::new()),
@@ -220,11 +262,49 @@ impl VeloAppDelegate {
             launched: Cell::new(false),
             open_in_new_window: Cell::new(open_in_new_window),
             auto_check_updates: Cell::new(auto_check_updates),
+            lang_pref: Cell::new(lang_pref),
+            theme_mode: Cell::new(theme_mode),
             cascade_counter: Cell::new(0),
             new_window_pref_item: RefCell::new(None),
             auto_update_pref_item: RefCell::new(None),
+            theme_items: RefCell::new(Vec::new()),
         });
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn set_theme_mode(&self, mode: ThemeMode) {
+        let mtm = MainThreadMarker::from(self);
+        self.ivars().theme_mode.set(mode);
+        save_theme_mode(mode);
+        apply_app_appearance(mode, mtm);
+
+        for (item_mode, item) in self.ivars().theme_items.borrow().iter() {
+            item.setState(if *item_mode == mode {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
+
+        // Propagate immediately to every open window & progress window
+        let windows = self.ivars().windows.borrow().clone();
+        for entry in &windows {
+            entry.canvas.apply_appearance();
+        }
+        updater::refresh_progress_appearance();
+    }
+
+    fn set_lang_pref(&self, pref: LangPref) {
+        let mtm = MainThreadMarker::from(self);
+        self.ivars().lang_pref.set(pref);
+        let resolved = save_lang_pref(pref);
+
+        // Live-rebuild menu bar with new language and refresh all open windows in-place
+        self.setup_main_menu(mtm);
+        let windows = self.ivars().windows.borrow().clone();
+        for entry in &windows {
+            entry.canvas.apply_language(resolved);
+        }
     }
 
     fn collect_open_file_paths(&self) -> Vec<PathBuf> {
@@ -250,7 +330,8 @@ impl VeloAppDelegate {
         let mut empty_windows = VecDeque::new();
         for entry in self.ivars().windows.borrow().iter() {
             if let Some(path) = entry.canvas.current_file_path() {
-                open_files.entry(canonicalize_loose(&path))
+                open_files
+                    .entry(canonicalize_loose(&path))
                     .or_insert_with(|| entry.window.retain());
             } else if entry.canvas.is_empty() {
                 empty_windows.push_back(entry.clone());
@@ -266,20 +347,21 @@ impl VeloAppDelegate {
                 win.makeKeyAndOrderFront(None);
                 continue;
             }
-            let entry = empty_windows.pop_front()
+            let entry = empty_windows
+                .pop_front()
                 .or_else(|| {
                     if !reuse_active {
                         return None;
                     }
                     let windows = self.ivars().windows.borrow();
-                    windows.iter()
+                    windows
+                        .iter()
                         .find(|e| e.window.isKeyWindow())
                         .or_else(|| windows.last())
                         .cloned()
                 })
                 .unwrap_or_else(|| self.create_window_entry(mtm));
 
-            // Only the last newly-opened window in a multi-file request prefetches neighbors.
             let should_prefetch = Some(idx) == last_new_idx;
             let last = idx + 1 == total;
             entry
@@ -287,10 +369,11 @@ impl VeloAppDelegate {
                 .open_gallery_with_prefetch(galleries.open_resolved(&path), should_prefetch);
             entry.window.makeKeyAndOrderFront(None);
             if !last {
-                // A directory opens its first file, which may also occur later in this request.
                 if let Some(current) = entry.canvas.current_file_path() {
                     if current != path {
-                        open_files.entry(canonicalize_loose(&current)).or_insert(entry.window);
+                        open_files
+                            .entry(canonicalize_loose(&current))
+                            .or_insert(entry.window);
                     }
                 } else if entry.canvas.is_empty() {
                     empty_windows.push_front(entry);
@@ -351,17 +434,10 @@ impl VeloAppDelegate {
         window.setTitlebarAppearsTransparent(true);
         window.setMovableByWindowBackground(false);
         window.setMinSize(CGSize::new(480.0, 340.0));
-        window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-            0.075, 0.075, 0.088, 1.0,
-        )));
         window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
         window.setExcludedFromWindowsMenu(false);
         window.setTitle(&NSString::from_str("Velo"));
-        if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
-            window.setAppearance(Some(&dark));
-        }
 
-        // Keep window owned cleanly by our WindowEntry vec until windowWillClose releases it
         unsafe { window.setReleasedWhenClosed(false) };
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
 
@@ -373,6 +449,8 @@ impl VeloAppDelegate {
             mtm,
         );
         window.setContentView(Some(&canvas));
+        window.setBackgroundColor(Some(&canvas_ns_bg(is_dark_appearance(&canvas))));
+        canvas.apply_appearance();
         window.makeFirstResponder(Some(&canvas));
 
         let entry = WindowEntry { window, canvas };
@@ -382,25 +460,30 @@ impl VeloAppDelegate {
 
     fn setup_main_menu(&self, mtm: MainThreadMarker) {
         let app = NSApplication::sharedApplication(mtm);
+        let lang = current_lang();
         let main_menu = NSMenu::new(mtm);
         let delegate_target: Option<&AnyObject> = Some(self as &AnyObject);
 
-        // App menu (about, visible version info, update actions, and persistent toggles)
+        // App menu
         let app_menu_item = NSMenuItem::new(mtm);
         let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Velo"));
-        let (ver, build, _) = updater_ui::current_bundle_info();
+        let (ver, build, _) = updater::current_bundle_info();
         add_menu_item(
             &app_menu,
-            "关于 Velo",
+            lang.pick("关于 Velo", "About Velo"),
             delegate_target,
             Some(objc2::sel!(veloAbout:)),
             "",
             NSEventModifierFlags::empty(),
             mtm,
         );
+        let ver_label = match lang {
+            crate::core::i18n::Lang::Zh => format!("版本 v{ver} ({build})"),
+            crate::core::i18n::Lang::En => format!("Version v{ver} ({build})"),
+        };
         let version_item = add_menu_item(
             &app_menu,
-            &format!("版本 v{ver} ({build})"),
+            &ver_label,
             None,
             None,
             "",
@@ -409,9 +492,10 @@ impl VeloAppDelegate {
         );
         version_item.setEnabled(false);
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
         add_menu_item(
             &app_menu,
-            "检查更新…",
+            lang.pick("检查更新…", "Check for Updates…"),
             delegate_target,
             Some(objc2::sel!(veloCheckForUpdates:)),
             "",
@@ -420,7 +504,7 @@ impl VeloAppDelegate {
         );
         let auto_update_item = add_menu_item(
             &app_menu,
-            "自动检查更新（每天）",
+            lang.pick("自动检查更新（每天）", "Check for Updates Daily"),
             delegate_target,
             Some(objc2::sel!(veloToggleAutoCheckUpdates:)),
             "",
@@ -434,9 +518,91 @@ impl VeloAppDelegate {
         });
         *self.ivars().auto_update_pref_item.borrow_mut() = Some(auto_update_item);
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        // Appearance submenu (Follow System / Light / Dark)
+        let theme_menu_item = NSMenuItem::new(mtm);
+        theme_menu_item.setTitle(&NSString::from_str(lang.pick("外观", "Appearance")));
+        let theme_menu = NSMenu::initWithTitle(
+            NSMenu::alloc(mtm),
+            &NSString::from_str(lang.pick("外观", "Appearance")),
+        );
+        let cur_theme = self.ivars().theme_mode.get();
+        let mut theme_items = Vec::with_capacity(3);
+        for (mode, title, sel) in [
+            (
+                ThemeMode::Auto,
+                lang.pick("跟随系统", "Follow System"),
+                objc2::sel!(veloThemeAuto:),
+            ),
+            (
+                ThemeMode::Light,
+                lang.pick("浅色", "Light"),
+                objc2::sel!(veloThemeLight:),
+            ),
+            (
+                ThemeMode::Dark,
+                lang.pick("深色", "Dark"),
+                objc2::sel!(veloThemeDark:),
+            ),
+        ] {
+            let item = add_menu_item(
+                &theme_menu,
+                title,
+                delegate_target,
+                Some(sel),
+                "",
+                NSEventModifierFlags::empty(),
+                mtm,
+            );
+            item.setState(if cur_theme == mode {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            theme_items.push((mode, item));
+        }
+        *self.ivars().theme_items.borrow_mut() = theme_items;
+        theme_menu_item.setSubmenu(Some(&theme_menu));
+        app_menu.addItem(&theme_menu_item);
+
+        // Language submenu (Follow System / 中文 / English)
+        let lang_menu_item = NSMenuItem::new(mtm);
+        lang_menu_item.setTitle(&NSString::from_str(lang.pick("语言", "Language")));
+        let lang_menu = NSMenu::initWithTitle(
+            NSMenu::alloc(mtm),
+            &NSString::from_str(lang.pick("语言", "Language")),
+        );
+        let cur_lang_pref = self.ivars().lang_pref.get();
+        for (pref, title, sel) in [
+            (
+                LangPref::System,
+                lang.pick("跟随系统", "Follow System"),
+                objc2::sel!(veloLangSystem:),
+            ),
+            (LangPref::Zh, "中文", objc2::sel!(veloLangZh:)),
+            (LangPref::En, "English", objc2::sel!(veloLangEn:)),
+        ] {
+            let item = add_menu_item(
+                &lang_menu,
+                title,
+                delegate_target,
+                Some(sel),
+                "",
+                NSEventModifierFlags::empty(),
+                mtm,
+            );
+            item.setState(if cur_lang_pref == pref {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
+        lang_menu_item.setSubmenu(Some(&lang_menu));
+        app_menu.addItem(&lang_menu_item);
+
         let pref_item = add_menu_item(
             &app_menu,
-            "打开文件时新建窗口",
+            lang.pick("打开文件时新建窗口", "Open Files in New Window"),
             delegate_target,
             Some(objc2::sel!(veloToggleOpenInNewWindow:)),
             "",
@@ -450,9 +616,10 @@ impl VeloAppDelegate {
         });
         *self.ivars().new_window_pref_item.borrow_mut() = Some(pref_item);
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
         add_menu_item(
             &app_menu,
-            "退出 Velo",
+            lang.pick("退出 Velo", "Quit Velo"),
             None,
             Some(objc2::sel!(terminate:)),
             "q",
@@ -462,12 +629,15 @@ impl VeloAppDelegate {
         app_menu_item.setSubmenu(Some(&app_menu));
         main_menu.addItem(&app_menu_item);
 
-        // File menu (target: None routes automatically via First Responder to whichever window has focus!)
+        // File menu
         let file_menu_item = NSMenuItem::new(mtm);
-        let file_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("文件"));
+        let file_menu = NSMenu::initWithTitle(
+            NSMenu::alloc(mtm),
+            &NSString::from_str(lang.pick("文件", "File")),
+        );
         add_menu_item(
             &file_menu,
-            "新建窗口",
+            lang.pick("新建窗口", "New Window"),
             delegate_target,
             Some(objc2::sel!(veloNewWindow:)),
             "n",
@@ -476,7 +646,7 @@ impl VeloAppDelegate {
         );
         add_menu_item(
             &file_menu,
-            "打开图片或文件夹…",
+            lang.pick("打开图片或文件夹…", "Open Image or Folder…"),
             None,
             Some(objc2::sel!(veloOpenDialog:)),
             "o",
@@ -485,7 +655,7 @@ impl VeloAppDelegate {
         );
         add_menu_item(
             &file_menu,
-            "在访达中显示",
+            lang.pick("在访达中显示", "Reveal in Finder"),
             None,
             Some(objc2::sel!(veloRevealInFinder:)),
             "r",
@@ -495,7 +665,7 @@ impl VeloAppDelegate {
         file_menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_menu_item(
             &file_menu,
-            "复制图片",
+            lang.pick("复制图片", "Copy Image"),
             None,
             Some(objc2::sel!(veloCopyImage:)),
             "c",
@@ -504,7 +674,7 @@ impl VeloAppDelegate {
         );
         add_menu_item(
             &file_menu,
-            "复制文件路径",
+            lang.pick("复制文件路径", "Copy File Path"),
             None,
             Some(objc2::sel!(veloCopyPath:)),
             "c",
@@ -514,7 +684,7 @@ impl VeloAppDelegate {
         file_menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_menu_item(
             &file_menu,
-            "关闭窗口",
+            lang.pick("关闭窗口", "Close Window"),
             None,
             Some(objc2::sel!(performClose:)),
             "w",
@@ -524,12 +694,15 @@ impl VeloAppDelegate {
         file_menu_item.setSubmenu(Some(&file_menu));
         main_menu.addItem(&file_menu_item);
 
-        // View menu (First Responder chain -> active window)
+        // View menu
         let view_menu_item = NSMenuItem::new(mtm);
-        let view_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("显示"));
+        let view_menu = NSMenu::initWithTitle(
+            NSMenu::alloc(mtm),
+            &NSString::from_str(lang.pick("显示", "View")),
+        );
         add_menu_item(
             &view_menu,
-            "适应窗口",
+            lang.pick("适应窗口", "Fit to Window"),
             None,
             Some(objc2::sel!(veloResetFit:)),
             "0",
@@ -538,7 +711,7 @@ impl VeloAppDelegate {
         );
         add_menu_item(
             &view_menu,
-            "实际大小 (100%)",
+            lang.pick("实际大小 (100%)", "Actual Size (100%)"),
             None,
             Some(objc2::sel!(veloActualSize:)),
             "1",
@@ -547,7 +720,7 @@ impl VeloAppDelegate {
         );
         add_menu_item(
             &view_menu,
-            "放大",
+            lang.pick("放大", "Zoom In"),
             None,
             Some(objc2::sel!(veloZoomIn:)),
             "=",
@@ -556,7 +729,7 @@ impl VeloAppDelegate {
         );
         add_menu_item(
             &view_menu,
-            "缩小",
+            lang.pick("缩小", "Zoom Out"),
             None,
             Some(objc2::sel!(veloZoomOut:)),
             "-",
@@ -566,7 +739,7 @@ impl VeloAppDelegate {
         view_menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_menu_item(
             &view_menu,
-            "固定/隐藏信息栏",
+            lang.pick("固定/隐藏信息栏", "Pin / Hide Info Bar"),
             None,
             Some(objc2::sel!(veloToggleInfoPin:)),
             "i",
@@ -575,7 +748,7 @@ impl VeloAppDelegate {
         );
         add_menu_item(
             &view_menu,
-            "进入/退出全屏",
+            lang.pick("进入/退出全屏", "Toggle Full Screen"),
             None,
             Some(objc2::sel!(veloToggleFullscreen:)),
             "f",
@@ -585,13 +758,15 @@ impl VeloAppDelegate {
         view_menu_item.setSubmenu(Some(&view_menu));
         main_menu.addItem(&view_menu_item);
 
-        // Window menu: registering via setWindowsMenu lets macOS automatically list every
-        // open file window in BOTH the Window menu AND the Dock icon right-click menu.
+        // Window menu
         let window_menu_item = NSMenuItem::new(mtm);
-        let window_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("窗口"));
+        let window_menu = NSMenu::initWithTitle(
+            NSMenu::alloc(mtm),
+            &NSString::from_str(lang.pick("窗口", "Window")),
+        );
         add_menu_item(
             &window_menu,
-            "最小化",
+            lang.pick("最小化", "Minimize"),
             None,
             Some(objc2::sel!(performMiniaturize:)),
             "m",
@@ -600,7 +775,7 @@ impl VeloAppDelegate {
         );
         add_menu_item(
             &window_menu,
-            "缩放",
+            lang.pick("缩放", "Zoom"),
             None,
             Some(objc2::sel!(performZoom:)),
             "",
@@ -610,7 +785,7 @@ impl VeloAppDelegate {
         window_menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_menu_item(
             &window_menu,
-            "前置全部窗口",
+            lang.pick("前置全部窗口", "Bring All to Front"),
             None,
             Some(objc2::sel!(arrangeInFront:)),
             "",
@@ -623,22 +798,6 @@ impl VeloAppDelegate {
         app.setMainMenu(Some(&main_menu));
         app.setWindowsMenu(Some(&window_menu));
     }
-}
-
-fn load_open_in_new_window_pref() -> bool {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_OPEN_IN_NEW_WINDOW);
-    if defaults.objectForKey(&key).is_none() {
-        true // Default: open new window on double-click (unless already showing that exact file)
-    } else {
-        defaults.boolForKey(&key)
-    }
-}
-
-fn save_open_in_new_window_pref(val: bool) {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_OPEN_IN_NEW_WINDOW);
-    defaults.setBool_forKey(val, &key);
 }
 
 fn canonicalize_loose(path: &Path) -> PathBuf {
