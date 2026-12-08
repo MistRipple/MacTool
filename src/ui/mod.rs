@@ -40,9 +40,16 @@ pub fn post_config_changed_notification() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginElection {
+    Enabled,
+    Disabled,
+    Unset,
+}
+
 #[derive(Debug, Clone)]
 struct PluginRegistration {
-    enabled: bool,
+    election: PluginElection,
     uuid: String,
     path: String,
 }
@@ -61,11 +68,18 @@ fn list_extension_registrations() -> Vec<PluginRegistration> {
         if !line.contains(EXTENSION_BUNDLE_ID) {
             continue;
         }
-        let enabled = line.trim_start().starts_with('+');
+        let trimmed = line.trim_start();
+        let election = if trimmed.starts_with('+') {
+            PluginElection::Enabled
+        } else if trimmed.starts_with('-') {
+            PluginElection::Disabled
+        } else {
+            PluginElection::Unset
+        };
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() >= 4 {
             regs.push(PluginRegistration {
-                enabled,
+                election,
                 uuid: cols[1].trim().to_string(),
                 path: cols[3].trim().to_string(),
             });
@@ -74,10 +88,25 @@ fn list_extension_registrations() -> Vec<PluginRegistration> {
     regs
 }
 
+fn current_bundle_path() -> PathBuf {
+    PathBuf::from(NSBundle::mainBundle().bundlePath().to_string())
+}
+
 fn current_bundled_appex_path() -> Option<PathBuf> {
-    let bundle_path = PathBuf::from(NSBundle::mainBundle().bundlePath().to_string());
-    let appex_path = bundle_path.join("Contents/PlugIns/MenoFinderSync.appex");
+    let appex_path = current_bundle_path().join("Contents/PlugIns/MenoFinderSync.appex");
     appex_path.is_dir().then_some(appex_path)
+}
+
+fn lsregister_current_bundle() {
+    let bundle_path = current_bundle_path();
+    if bundle_path.extension().and_then(|s| s.to_str()) == Some("app") {
+        let _ = Command::new(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+        )
+        .args(["-f"])
+        .arg(&bundle_path)
+        .output();
+    }
 }
 
 fn running_finder_sync_count() -> usize {
@@ -96,37 +125,15 @@ fn running_finder_sync_count() -> usize {
         .count()
 }
 
-/// Removes duplicate PlugInKit UUID registrations AND self-heals duplicate live
-/// `MenoFinderSync` processes (e.g. after an app bundle replacement or Homebrew upgrade)
-/// so Finder never displays duplicate "新建文件" menus.
-pub fn deduplicate_extension_registrations() {
-    let regs = list_extension_registrations();
-    let live_procs = running_finder_sync_count();
-    let was_enabled = regs.iter().any(|r| r.enabled);
-    if regs.len() <= 1 && live_procs <= 1 {
-        // If macOS suspended/terminated the enabled extension (e.g. after sleep or reboot),
-        // gently re-assert `use` so Finder reconnects immediately without spawning duplicates.
-        if regs.len() == 1 && was_enabled && live_procs == 0 {
-            let _ = Command::new("/usr/bin/pluginkit")
-                .args(["-e", "use", "-i", EXTENSION_BUNDLE_ID])
-                .output();
-        }
-        return;
-    }
-
-    let preferred_path = current_bundled_appex_path()
-        .map(|p| p.to_string_lossy().to_string())
-        .or_else(|| {
-            regs.iter()
-                .find(|r| r.path.starts_with("/Applications/"))
-                .map(|r| r.path.clone())
-        })
-        .or_else(|| regs.first().map(|r| r.path.clone()));
-
+fn clean_register_and_enable(
+    target_appex: &str,
+    existing_regs: &[PluginRegistration],
+    enable: bool,
+) {
     let _ = Command::new("/usr/bin/pluginkit")
         .args(["-e", "ignore", "-i", EXTENSION_BUNDLE_ID])
         .output();
-    for reg in &regs {
+    for reg in existing_regs {
         let _ = Command::new("/usr/bin/pluginkit")
             .args(["-e", "ignore", "-u", &reg.uuid])
             .output();
@@ -136,39 +143,103 @@ pub fn deduplicate_extension_registrations() {
         .output();
     std::thread::sleep(std::time::Duration::from_millis(250));
 
-    if regs.len() > 1 {
-        let mut unique_paths: Vec<String> = Vec::new();
-        for reg in &regs {
-            if !unique_paths.iter().any(|p| p == &reg.path) {
-                unique_paths.push(reg.path.clone());
-            }
+    lsregister_current_bundle();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let mut unique_paths: Vec<String> = Vec::new();
+    for reg in existing_regs {
+        if !unique_paths.iter().any(|p| p == &reg.path) {
+            unique_paths.push(reg.path.clone());
         }
-        for path in &unique_paths {
+    }
+    for path in &unique_paths {
+        if path != target_appex {
             let _ = Command::new("/usr/bin/pluginkit")
                 .args(["-r", path])
                 .output();
         }
-        if let Some(target) = preferred_path {
-            let _ = Command::new("/usr/bin/pluginkit")
-                .args(["-a", &target])
-                .output();
-        }
     }
 
-    if was_enabled {
+    let _ = Command::new("/usr/bin/pluginkit")
+        .args(["-a", target_appex])
+        .output();
+    let _ = Command::new("/usr/bin/pkill")
+        .args(["-x", "MenoFinderSync"])
+        .output();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    if enable {
         let _ = Command::new("/usr/bin/pluginkit")
             .args(["-e", "use", "-i", EXTENSION_BUNDLE_ID])
             .output();
+        std::thread::sleep(std::time::Duration::from_millis(350));
     }
 }
 
-/// Inspects `pluginkit` to determine whether `dev.meno.app.finder-sync` is registered and enabled.
+/// Ensures the bundled FinderSync extension is cleanly registered as a single live process:
+/// - Automatically registers & enables on first launch or after an ad-hoc update (Unset / empty / stale path)
+/// - Deduplicates multiple PlugInKit UUIDs or dual running processes
+/// - Revives a suspended extension if enabled (`+`) with 0 live processes
+/// - Respects an explicit user opt-out (`-` on the current bundle path)
+pub fn deduplicate_extension_registrations() {
+    let regs = list_extension_registrations();
+    let live_procs = running_finder_sync_count();
+    let bundled = current_bundled_appex_path().map(|p| p.to_string_lossy().to_string());
+
+    let Some(ref target_appex) = bundled else {
+        if regs.len() > 1 || live_procs > 1 {
+            let was_enabled = regs.iter().any(|r| r.election == PluginElection::Enabled);
+            if let Some(preferred) = regs
+                .iter()
+                .find(|r| r.path.starts_with("/Applications/"))
+                .or_else(|| regs.first())
+                .map(|r| r.path.clone())
+            {
+                clean_register_and_enable(&preferred, &regs, was_enabled);
+            }
+        }
+        return;
+    };
+
+    if regs.len() == 1 && regs[0].path == *target_appex {
+        match regs[0].election {
+            PluginElection::Enabled => {
+                if live_procs == 1 {
+                    return;
+                }
+                clean_register_and_enable(target_appex, &regs, true);
+                return;
+            }
+            PluginElection::Disabled => {
+                return;
+            }
+            PluginElection::Unset => {
+                clean_register_and_enable(target_appex, &regs, true);
+                return;
+            }
+        }
+    }
+
+    let any_enabled = regs.iter().any(|r| r.election == PluginElection::Enabled);
+    let any_disabled = regs.iter().any(|r| r.election == PluginElection::Disabled);
+    let should_enable = regs.is_empty() || any_enabled || !any_disabled;
+    clean_register_and_enable(target_appex, &regs, should_enable);
+}
+
+/// Inspects `pluginkit` and live process state to verify `dev.meno.app.finder-sync` is truly active.
 pub fn check_extension_status() -> ExtensionStatus {
     let regs = list_extension_registrations();
     if regs.is_empty() {
         return ExtensionStatus::NotRegistered;
     }
-    if regs.iter().any(|r| r.enabled) {
+
+    let bundled = current_bundled_appex_path().map(|p| p.to_string_lossy().to_string());
+    let enabled_match = regs.iter().any(|r| {
+        r.election == PluginElection::Enabled
+            && bundled.as_deref().is_none_or(|b| r.path == b)
+    });
+
+    if enabled_match && running_finder_sync_count() >= 1 {
         ExtensionStatus::Enabled
     } else {
         ExtensionStatus::Disabled
@@ -177,43 +248,38 @@ pub fn check_extension_status() -> ExtensionStatus {
 
 /// Registers the bundled `.appex` cleanly (deduplicating any stale UUIDs first) and enables it.
 pub fn enable_finder_extension() -> Result<ExtensionStatus, String> {
-    deduplicate_extension_registrations();
-
     let regs = list_extension_registrations();
     let appex_path = current_bundled_appex_path();
 
     if let Some(ref appex) = appex_path {
-        let appex_str = appex.to_string_lossy();
-        let already_single_match = regs.len() == 1 && regs[0].path == appex_str;
-        if !already_single_match {
-            for reg in &regs {
-                let _ = Command::new("/usr/bin/pluginkit")
-                    .args(["-r", &reg.path])
-                    .output();
-            }
-            let _ = Command::new("/usr/bin/pluginkit")
-                .args(["-a"])
-                .arg(appex)
-                .output();
-        }
+        clean_register_and_enable(&appex.to_string_lossy(), &regs, true);
     } else if regs.is_empty() {
         return Err(
             "当前正在开发环境直接运行二进制，未检测到打包后的 MenoFinderSync.appex。\n请运行 ./scripts/bundle_app.sh 并从 Meno.app 启动以启用访达扩展。"
                 .to_string(),
         );
+    } else {
+        let out = Command::new("/usr/bin/pluginkit")
+            .args(["-e", "use", "-i", EXTENSION_BUNDLE_ID])
+            .output()
+            .map_err(|e| format!("调用 pluginkit 失败：{e}"))?;
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("启用访达扩展失败：{}", stderr.trim()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(350));
     }
 
-    let out = Command::new("/usr/bin/pluginkit")
-        .args(["-e", "use", "-i", EXTENSION_BUNDLE_ID])
-        .output()
-        .map_err(|e| format!("调用 pluginkit 失败：{e}"))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("启用访达扩展失败：{}", stderr.trim()));
+    let status = check_extension_status();
+    if status != ExtensionStatus::Enabled {
+        return Err(
+            "扩展已注册但尚未被访达拉起。\n\n请检查：\n1. 若刚通过 Homebrew / DMG 安装或更新，请在终端执行一次：\n   xattr -dr com.apple.quarantine /Applications/Meno.app\n2. 打开「系统设置 → 通用 → 登录项与扩展 → 访达扩展」确认已勾选「Meno 新建文件」；\n3. 若桌面仍未刷新，可按住 Option 右键程序坞「访达」图标选择「重新开启」。"
+                .to_string(),
+        );
     }
 
-    Ok(check_extension_status())
+    Ok(status)
 }
 
 /// Opens macOS System Settings directly to the Extensions / Finder Extensions pane.

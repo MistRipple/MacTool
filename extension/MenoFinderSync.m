@@ -240,20 +240,26 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
         return YES;
     }
 
-    NSNumber *volIsLocal = nil;
-    BOOL isLocal = YES;
-    if ([dirURL getResourceValue:&volIsLocal forKey:NSURLVolumeIsLocalKey error:nil] &&
-        volIsLocal != nil) {
-        isLocal = volIsLocal.boolValue;
+    // Never probe user folders (such as ~/Desktop or iCloud Drive) with isWritableFileAtPath:
+    // inside menuForMenuKind: because a fresh sandboxed extension can receive NO before first
+    // TCC grant and silently hide the entire context menu. Only hide on known immutable OS paths.
+    NSString *stdPath = dirURL.path.stringByStandardizingPath;
+    if ([stdPath isEqualToString:@"/"] ||
+        [stdPath isEqualToString:@"/System"] ||
+        [stdPath hasPrefix:@"/System/"] ||
+        [stdPath isEqualToString:@"/usr"] ||
+        [stdPath hasPrefix:@"/usr/"] ||
+        [stdPath isEqualToString:@"/bin"] ||
+        [stdPath hasPrefix:@"/bin/"] ||
+        [stdPath isEqualToString:@"/sbin"] ||
+        [stdPath hasPrefix:@"/sbin/"] ||
+        [stdPath isEqualToString:@"/dev"] ||
+        [stdPath hasPrefix:@"/dev/"] ||
+        [stdPath isEqualToString:@"/Volumes"]) {
+        return YES;
     }
 
-    // For remote/network volumes (SMB/WebDAV), POSIX W_OK can falsely report non-writable
-    // inside a sandboxed extension even when file creation succeeds.
-    if (!isLocal) {
-        return NO;
-    }
-
-    return ![[NSFileManager defaultManager] isWritableFileAtPath:dirURL.path];
+    return NO;
 }
 
 - (NSImage *)iconForExtension:(NSString *)ext {

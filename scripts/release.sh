@@ -97,11 +97,12 @@ cask "meno" do
 
   caveats <<~EOS
     Meno is currently ad-hoc signed (not Apple-notarized).
-    After installing or upgrading, clear macOS quarantine before first launch:
-      xattr -dr com.apple.quarantine /Applications/Meno.app
+    After installing or upgrading, clear macOS quarantine and launch Meno once
+    so macOS registers the updated Finder Sync extension:
+      xattr -dr com.apple.quarantine /Applications/Meno.app && open -a Meno
 
-    Launch Meno once and enable the Finder Sync extension (or tick "Meno 新建文件"
-    in System Settings -> Login Items & Extensions -> Finder Extensions).
+    If the Desktop right-click menu does not refresh immediately after enabling,
+    relaunch Finder (Option + right-click Finder in the Dock -> Relaunch).
   EOS
 end
 EOF
