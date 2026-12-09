@@ -42,11 +42,21 @@ fi
 plutil -lint "$APP_DIR/Contents/Info.plist"
 
 # Inside-out code signing (avoid deprecated --deep).
-# Defaults to ad-hoc ("-"); set CODESIGN_IDENTITY="Developer ID Application: ..." for official signing.
-SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
-SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
-if [[ "$SIGN_IDENTITY" != "-" ]]; then
+# Prefers dedicated "MistRipple Code Signing" cert when available, falling back to ad-hoc ("-").
+# Set CODESIGN_IDENTITY="Developer ID Application: ..." for official Apple signing.
+DEFAULT_SELF_SIGNED_ID="MistRipple Code Signing"
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+    SIGN_IDENTITY="$CODESIGN_IDENTITY"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"${DEFAULT_SELF_SIGNED_ID}\""; then
+    SIGN_IDENTITY="$DEFAULT_SELF_SIGNED_ID"
+else
+    SIGN_IDENTITY="-"
+fi
+SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --identifier "dev.reko.app")
+if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* ]]; then
     SIGN_ARGS+=(--options runtime --timestamp)
+elif [[ "$SIGN_IDENTITY" != "-" ]]; then
+    SIGN_ARGS+=(--timestamp=none)
 fi
 
 echo "==> Signing $APP_DIR inside-out (identity: $SIGN_IDENTITY)..."

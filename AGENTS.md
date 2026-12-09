@@ -16,7 +16,7 @@
 - **Public Release & Feedback Repo (Public)**: `MistRipple/reko-releases`
 - **Homebrew Tap Repo (Public, Pure Index)**: `MistRipple/homebrew-tap` (`Casks/reko.rb`)
 - **Bundle Identifier**: `dev.reko.app` (keep stable permanently)
-- **Signing**: Inside-out ad-hoc (`codesign --force --sign -` on binary then `.app`, never `--deep`). Set `CODESIGN_IDENTITY="Developer ID Application: ..."` when moving to notarized builds (automatically enables `--options runtime --timestamp`).
+- **Signing**: Inside-out signing (no deprecated `--deep`). Automatically prefers the dedicated 10-year self-signed `"MistRipple Code Signing"` certificate with `--identifier dev.reko.app --timestamp=none` (backed up at `/Users/xie/Documents/AppleID授权文件/MistRipple-CodeSigning/`) so the Designated Requirement binds to `identifier + certificate root` instead of `cdhash` and macOS TCC permissions (such as Accessibility auto-paste) persist across rebuilds/updates; falls back to ad-hoc `"-"` in CI/environments without the cert. Never wildcard-match third-party `Developer ID Application` certs. Set `CODESIGN_IDENTITY="Developer ID Application: ..."` when moving to official Apple signing + Hardened Runtime (`--options runtime --timestamp`) + Notarization (notarized apps like MistHub keep their independent Apple Developer ID flow). Keep `xattr -dr com.apple.quarantine /Applications/Reko.app` in Homebrew Cask caveats & README until notarized.
 
 ## Daily Dev & Local Install Commands
 

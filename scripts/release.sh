@@ -103,7 +103,7 @@ cask "reko" do
   ]
 
   caveats <<~EOS
-    Reko is currently ad-hoc signed (not Apple-notarized).
+    Reko is currently not Apple-notarized (signed with MistRipple self-signed certificate).
     After installing or upgrading, clear macOS quarantine before first launch:
       xattr -dr com.apple.quarantine /Applications/Reko.app
   EOS
