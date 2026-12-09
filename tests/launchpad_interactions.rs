@@ -6,7 +6,9 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSTextView};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
+use pano::core::i18n::{self, AppLanguage};
 use pano::core::model::{AppEntry, AppSettings, FolderItem, GridItem, LayoutData};
+use pano::core::theme::{self, ResolvedTheme};
 use pano::ui::launchpad_view::{LaunchpadAction, PanoLaunchpadView};
 use pano::ui::window::PanoWindow;
 
@@ -28,8 +30,11 @@ fn main() {
     let settings = AppSettings {
         cols: 7,
         rows: 5,
+        language: AppLanguage::Zh,
         ..AppSettings::default()
     };
+    i18n::set_active_language(settings.language);
+    theme::set_resolved_theme(ResolvedTheme::Dark);
     let view = PanoLaunchpadView::new(
         frame,
         settings.clone(),
@@ -118,5 +123,30 @@ fn main() {
         actions.take().as_slice(),
         [LaunchpadAction::LayoutChanged]
     ));
-    println!("Search click and folder open, rename, and dissolve passed");
+    // Verify live English language switching without rebuilding/crashing.
+    let en = AppSettings {
+        language: AppLanguage::En,
+        ..AppSettings::default()
+    };
+    i18n::set_active_language(en.language);
+    theme::set_resolved_theme(ResolvedTheme::Light);
+    view.update_settings_only(en);
+    view.apply_language(i18n::Lang::En);
+    let bg_menu = view
+        .menuForEvent(&mouse_event(NSEventType::RightMouseDown, 1000.0))
+        .unwrap();
+    assert!(
+        bg_menu.indexOfItemWithTitle(&NSString::from_str("Refresh Apps")) >= 0,
+        "expected English background menu item"
+    );
+    assert!(
+        bg_menu.indexOfItemWithTitle(&NSString::from_str("Language")) >= 0,
+        "expected Language submenu in English"
+    );
+    assert!(
+        bg_menu.indexOfItemWithTitle(&NSString::from_str("Appearance")) < 0,
+        "manual Appearance submenu should not be exposed"
+    );
+
+    println!("Search click, folder actions, and bilingual menus passed");
 }

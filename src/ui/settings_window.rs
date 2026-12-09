@@ -1,20 +1,22 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
-    NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSFont, NSFontWeightSemibold, NSPopUpButton, NSScreen, NSTextAlignment, NSTextField,
-    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSBackingStoreType, NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSFont, NSFontWeightSemibold, NSPopUpButton, NSScreen,
+    NSTextAlignment, NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CATransaction, CATransform3D};
 
+use crate::core::i18n::{self, AppLanguage, Lang};
 use crate::core::model::{AppSettings, HotCorner};
+use crate::core::theme::{self, ResolvedTheme};
 use crate::ui::{glass, tile_layer};
 
 #[derive(Debug, Clone)]
@@ -37,8 +39,9 @@ pub struct SettingsPanelWindowIvars {
 }
 
 define_class!(
-    /// Borderless dark frosted-glass floating card window (no titlebar or traffic lights, matching
-    /// Pano's expanded folder aesthetic) that accepts full key focus and closes cleanly on `Esc`.
+    /// Borderless frosted-glass floating card window (no titlebar or traffic lights, matching
+    /// Pano's expanded folder aesthetic) that accepts full key focus, inherits `NSApplication`'s
+    /// Light/Dark/System appearance, and closes cleanly on `Esc`.
     #[unsafe(super(NSWindow))]
     #[thread_kind = MainThreadOnly]
     #[ivars = SettingsPanelWindowIvars]
@@ -94,9 +97,6 @@ impl SettingsPanelWindow {
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(true);
-        if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-            window.setAppearance(Some(&dark));
-        }
         unsafe {
             window.setReleasedWhenClosed(false);
         }
@@ -112,15 +112,38 @@ impl SettingsPanelWindow {
 
 type SettingsEventCallback = Box<dyn Fn(SettingsEvent)>;
 
+struct SettingsUiRefs {
+    content: Retained<NSVisualEffectView>,
+    dividers: [Retained<NSView>; 2],
+    title_lbl: Retained<NSTextField>,
+    grid_lbl: Retained<NSTextField>,
+    corner_lbl: Retained<NSTextField>,
+    lang_lbl: Retained<NSTextField>,
+    autostart_lbl: Retained<NSTextField>,
+    hidden_row_lbl: Retained<NSTextField>,
+    layout_lbl: Retained<NSTextField>,
+    update_lbl: Retained<NSTextField>,
+    grid_popup: Retained<NSPopUpButton>,
+    corner_popup: Retained<NSPopUpButton>,
+    lang_popup: Retained<NSPopUpButton>,
+    autostart_check: Retained<NSButton>,
+    auto_update_check: Retained<NSButton>,
+    hidden_label: Retained<NSTextField>,
+    restore_btn: Retained<NSButton>,
+    optimize_btn: Retained<NSButton>,
+    undo_optimize_btn: Retained<NSButton>,
+    legacy_btn: Retained<NSButton>,
+    export_btn: Retained<NSButton>,
+    import_btn: Retained<NSButton>,
+    reset_btn: Retained<NSButton>,
+    check_btn: Retained<NSButton>,
+    tip_lbl: Retained<NSTextField>,
+}
+
 pub struct SettingsControllerIvars {
     window: RefCell<Option<Retained<SettingsPanelWindow>>>,
-    grid_popup: RefCell<Option<Retained<NSPopUpButton>>>,
-    corner_popup: RefCell<Option<Retained<NSPopUpButton>>>,
-    autostart_check: RefCell<Option<Retained<NSButton>>>,
-    auto_update_check: RefCell<Option<Retained<NSButton>>>,
-    hidden_label: RefCell<Option<Retained<NSTextField>>>,
-    restore_btn: RefCell<Option<Retained<NSButton>>>,
-    undo_optimize_btn: RefCell<Option<Retained<NSButton>>>,
+    ui: RefCell<Option<SettingsUiRefs>>,
+    hidden_count: Cell<usize>,
     settings: RefCell<AppSettings>,
     on_event: RefCell<Option<SettingsEventCallback>>,
 }
@@ -185,10 +208,10 @@ define_class!(
         fn on_auto_update_changed(&self, _sender: Option<&AnyObject>) {
             let enabled = self
                 .ivars()
-                .auto_update_check
+                .ui
                 .borrow()
                 .as_ref()
-                .is_some_and(|chk| chk.state() == NSControlStateValueOn);
+                .is_some_and(|ui| ui.auto_update_check.state() == NSControlStateValueOn);
             self.emit(SettingsEvent::AutoCheckUpdatesChanged(enabled));
         }
     }
@@ -202,13 +225,8 @@ impl SettingsWindowController {
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(SettingsControllerIvars {
             window: RefCell::new(None),
-            grid_popup: RefCell::new(None),
-            corner_popup: RefCell::new(None),
-            autostart_check: RefCell::new(None),
-            auto_update_check: RefCell::new(None),
-            hidden_label: RefCell::new(None),
-            restore_btn: RefCell::new(None),
-            undo_optimize_btn: RefCell::new(None),
+            ui: RefCell::new(None),
+            hidden_count: Cell::new(0),
             settings: RefCell::new(initial),
             on_event: RefCell::new(Some(Box::new(on_event))),
         });
@@ -225,12 +243,17 @@ impl SettingsWindowController {
         mtm: MainThreadMarker,
     ) {
         *self.ivars().settings.borrow_mut() = current.clone();
+        self.ivars().hidden_count.set(hidden_count);
+        self.apply_language(i18n::active_lang());
+        self.apply_theme(theme::active_theme());
         self.sync_controls(current, hidden_count);
         self.update_undo_optimize(can_undo_optimize);
         self.update_auto_check_updates(crate::ui::updater_ui::load_auto_check_pref());
         if let Some(ref win) = *self.ivars().window.borrow() {
             let already_visible = win.isVisible();
-            if let Some(screen) = crate::ui::screen_for_mouse(mtm).or_else(|| NSScreen::mainScreen(mtm)) {
+            if let Some(screen) =
+                crate::ui::screen_for_mouse(mtm).or_else(|| NSScreen::mainScreen(mtm))
+            {
                 let sf = screen.frame();
                 let wf = win.frame();
                 let x = (sf.origin.x + (sf.size.width - wf.size.width) * 0.5).round();
@@ -270,23 +293,24 @@ impl SettingsWindowController {
         let alpha = (t * t * (3.0 - 2.0 * t)).clamp(0.0, 1.0);
         win.setAlphaValue(if alpha > 0.998 { 1.0 } else { alpha });
         if let Some(content) = win.contentView()
-            && let Some(layer) = content.layer() {
-                let b = layer.bounds();
-                let cx = b.size.width * 0.5;
-                let cy = b.size.height * 0.5;
-                let s = 0.95 + 0.05 * t;
-                let xform = if (s - 1.0).abs() < 0.0005 {
-                    CATransform3D::new_scale(1.0, 1.0, 1.0)
-                } else {
-                    CATransform3D::new_translation(-cx, -cy, 0.0)
-                        .concat(CATransform3D::new_scale(s, s, 1.0))
-                        .concat(CATransform3D::new_translation(cx, cy, 0.0))
-                };
-                CATransaction::begin();
-                CATransaction::setDisableActions(true);
-                layer.setTransform(xform);
-                CATransaction::commit();
-            }
+            && let Some(layer) = content.layer()
+        {
+            let b = layer.bounds();
+            let cx = b.size.width * 0.5;
+            let cy = b.size.height * 0.5;
+            let s = 0.95 + 0.05 * t;
+            let xform = if (s - 1.0).abs() < 0.0005 {
+                CATransform3D::new_scale(1.0, 1.0, 1.0)
+            } else {
+                CATransform3D::new_translation(-cx, -cy, 0.0)
+                    .concat(CATransform3D::new_scale(s, s, 1.0))
+                    .concat(CATransform3D::new_translation(cx, cy, 0.0))
+            };
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.setTransform(xform);
+            CATransaction::commit();
+        }
     }
 
     pub fn close(&self) {
@@ -298,7 +322,116 @@ impl SettingsWindowController {
     /// Synchronizes Settings window controls when settings are changed externally (e.g. via right-click menu).
     pub fn sync_from_external(&self, current: &AppSettings, hidden_count: usize) {
         *self.ivars().settings.borrow_mut() = current.clone();
+        self.ivars().hidden_count.set(hidden_count);
+        self.apply_language(i18n::active_lang());
+        self.apply_theme(theme::active_theme());
         self.sync_controls(current, hidden_count);
+    }
+
+    pub fn apply_theme(&self, resolved: ResolvedTheme) {
+        let palette = resolved.palette();
+        if let Some(ref ui) = *self.ivars().ui.borrow() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            if let Some(layer) = ui.content.layer() {
+                layer.setBorderColor(Some(&tile_layer::rgba_tuple_cgcolor(palette.card_border)));
+            }
+            let div_col = tile_layer::rgba_tuple_cgcolor(palette.card_divider);
+            for sep in &ui.dividers {
+                if let Some(layer) = sep.layer() {
+                    layer.setBackgroundColor(Some(&div_col));
+                }
+            }
+            CATransaction::commit();
+        }
+        if let Some(ref win) = *self.ivars().window.borrow() {
+            win.invalidateShadow();
+        }
+    }
+
+    pub fn apply_language(&self, lang: Lang) {
+        let hidden_count = self.ivars().hidden_count.get();
+        if let Some(ref ui) = *self.ivars().ui.borrow() {
+            ui.title_lbl
+                .setStringValue(&NSString::from_str(lang.pick("偏好设置", "Settings")));
+            ui.grid_lbl
+                .setStringValue(&NSString::from_str(lang.pick("网格布局：", "Grid Layout:")));
+            ui.corner_lbl
+                .setStringValue(&NSString::from_str(lang.pick("屏幕触发角：", "Hot Corner:")));
+            ui.lang_lbl
+                .setStringValue(&NSString::from_str(lang.pick("界面语言：", "Language:")));
+            ui.autostart_lbl
+                .setStringValue(&NSString::from_str(lang.pick("启动方式：", "Startup:")));
+            ui.hidden_row_lbl
+                .setStringValue(&NSString::from_str(lang.pick("隐藏应用：", "Hidden Apps:")));
+            ui.layout_lbl
+                .setStringValue(&NSString::from_str(lang.pick("布局管理：", "Layout:")));
+            ui.update_lbl
+                .setStringValue(&NSString::from_str(lang.pick("软件更新：", "Updates:")));
+
+            replace_popup_titles(
+                &ui.grid_popup,
+                &[
+                    lang.pick("6 × 4（大图标）", "6 × 4 (Large Icons)"),
+                    lang.pick("7 × 5（经典默认）", "7 × 5 (Classic Default)"),
+                    lang.pick("8 × 5（宽屏推荐）", "8 × 5 (Widescreen)"),
+                    lang.pick("8 × 6（高密度）", "8 × 6 (Compact)"),
+                ],
+            );
+            replace_popup_titles(
+                &ui.corner_popup,
+                &[
+                    lang.pick("关闭", "Off"),
+                    lang.pick("左上角", "Top Left"),
+                    lang.pick("右上角", "Top Right"),
+                    lang.pick("左下角", "Bottom Left"),
+                    lang.pick("右下角", "Bottom Right"),
+                ],
+            );
+            replace_popup_titles(
+                &ui.lang_popup,
+                &[
+                    lang.pick("跟随系统（自动）", "Auto (Follow System)"),
+                    "简体中文",
+                    "English",
+                ],
+            );
+
+            ui.autostart_check.setTitle(&NSString::from_str(lang.pick(
+                "登录时自动后台常驻（开机自启）",
+                "Launch in background at login",
+            )));
+            ui.restore_btn
+                .setTitle(&NSString::from_str(lang.pick("全部恢复", "Restore All")));
+            ui.optimize_btn
+                .setTitle(&NSString::from_str(lang.pick("一键优化排版…", "Smart Organize…")));
+            ui.undo_optimize_btn
+                .setTitle(&NSString::from_str(lang.pick("撤销整理", "Undo")));
+            ui.legacy_btn.setTitle(&NSString::from_str(lang.pick(
+                "导入 macOS 原版启动台布局…",
+                "Import Classic macOS Launchpad Layout…",
+            )));
+            ui.export_btn
+                .setTitle(&NSString::from_str(lang.pick("导出备份…", "Export…")));
+            ui.import_btn
+                .setTitle(&NSString::from_str(lang.pick("导入备份…", "Import…")));
+            ui.reset_btn
+                .setTitle(&NSString::from_str(lang.pick("恢复默认…", "Reset…")));
+            ui.auto_update_check.setTitle(&NSString::from_str(lang.pick(
+                "自动检查更新（每天）",
+                "Check automatically (daily)",
+            )));
+            ui.check_btn
+                .setTitle(&NSString::from_str(lang.pick("检查更新…", "Check Now…")));
+
+            let ver_label = crate::ui::updater_ui::app_version_label();
+            let tip_text = match lang {
+                Lang::Zh => format!("Pano {ver_label} · 更改即时生效 · 点击外部或 Esc 关闭"),
+                Lang::En => format!("Pano {ver_label} · Live preview · Click outside or press Esc"),
+            };
+            ui.tip_lbl.setStringValue(&NSString::from_str(&tip_text));
+        }
+        self.update_hidden_count(hidden_count);
     }
 
     pub fn is_visible(&self) -> bool {
@@ -318,28 +451,31 @@ impl SettingsWindowController {
     }
 
     pub fn update_hidden_count(&self, hidden_count: usize) {
-        if let Some(ref lbl) = *self.ivars().hidden_label.borrow() {
+        self.ivars().hidden_count.set(hidden_count);
+        let lang = i18n::active_lang();
+        if let Some(ref ui) = *self.ivars().ui.borrow() {
             let text = if hidden_count == 0 {
-                "当前无隐藏应用".to_string()
+                lang.pick("当前无隐藏应用", "No hidden apps").to_string()
             } else {
-                format!("已隐藏 {hidden_count} 个应用")
+                match lang {
+                    Lang::Zh => format!("已隐藏 {hidden_count} 个应用"),
+                    Lang::En => format!("{hidden_count} hidden app(s)"),
+                }
             };
-            lbl.setStringValue(&NSString::from_str(&text));
-        }
-        if let Some(ref btn) = *self.ivars().restore_btn.borrow() {
-            btn.setEnabled(hidden_count > 0);
+            ui.hidden_label.setStringValue(&NSString::from_str(&text));
+            ui.restore_btn.setEnabled(hidden_count > 0);
         }
     }
 
     pub fn update_undo_optimize(&self, can_undo: bool) {
-        if let Some(ref btn) = *self.ivars().undo_optimize_btn.borrow() {
-            btn.setEnabled(can_undo);
+        if let Some(ref ui) = *self.ivars().ui.borrow() {
+            ui.undo_optimize_btn.setEnabled(can_undo);
         }
     }
 
     pub fn update_auto_check_updates(&self, enabled: bool) {
-        if let Some(ref chk) = *self.ivars().auto_update_check.borrow() {
-            chk.setState(if enabled {
+        if let Some(ref ui) = *self.ivars().ui.borrow() {
+            ui.auto_update_check.setState(if enabled {
                 NSControlStateValueOn
             } else {
                 NSControlStateValueOff
@@ -354,8 +490,8 @@ impl SettingsWindowController {
     }
 
     fn build_window(&self, mtm: MainThreadMarker) {
-        let w = 452.0;
-        let h = 420.0;
+        let w = 474.0;
+        let h = 456.0;
         let rect = CGRect::new(CGPoint::new(300.0, 300.0), CGSize::new(w, h));
         let ctrl_for_esc: Retained<SettingsWindowController> = self.retain();
         let window = SettingsPanelWindow::new(
@@ -370,8 +506,7 @@ impl SettingsWindowController {
             NSVisualEffectView::alloc(mtm),
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h)),
         );
-        // Dark frosted glass card matching Pano's expanded folder aesthetic (zero traffic lights).
-        // `setMaskImage` clips WindowServer's behind-window blur & drop shadow to the exact rounded corners.
+        // Native HUDWindow frosted glass card automatically adapts to Light (Aqua) & Dark (DarkAqua).
         let corner_radius = 24.0;
         content.setMaterial(NSVisualEffectMaterial::HUDWindow);
         content.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
@@ -380,99 +515,142 @@ impl SettingsWindowController {
             content.setMaskImage(Some(&mask));
         }
         content.setWantsLayer(true);
+        let palette = theme::active_theme().palette();
         if let Some(layer) = content.layer() {
             layer.setCornerRadius(corner_radius);
             layer.setMasksToBounds(true);
             layer.setBorderWidth(1.0);
-            layer.setBorderColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.22)));
+            layer.setBorderColor(Some(&tile_layer::rgba_tuple_cgcolor(palette.card_border)));
         }
 
-        // Clean centered modal title at top (like expanded folder panel header, zero window chrome)
-        let title = NSTextField::labelWithString(&NSString::from_str("偏好设置"), mtm);
-        title.setFrame(CGRect::new(
+        let title_lbl = NSTextField::labelWithString(&NSString::from_str("偏好设置"), mtm);
+        title_lbl.setFrame(CGRect::new(
             CGPoint::new(24.0, h - 42.0),
             CGSize::new(w - 48.0, 22.0),
         ));
-        title.setFont(Some(&NSFont::systemFontOfSize_weight(15.5, unsafe {
+        title_lbl.setFont(Some(&NSFont::systemFontOfSize_weight(15.5, unsafe {
             NSFontWeightSemibold
         })));
-        title.setTextColor(Some(&NSColor::labelColor()));
-        title.setAlignment(NSTextAlignment::Center);
-        content.addSubview(&title);
+        title_lbl.setTextColor(Some(&NSColor::labelColor()));
+        title_lbl.setAlignment(NSTextAlignment::Center);
+        content.addSubview(&title_lbl);
 
         // Symmetric macOS HIG two-column grid (26pt outer margins on BOTH left and right)
-        // with every row aligned to its exact horizontal centerline `cy`.
         let margin_x = 26.0;
         let label_x = margin_x;
-        let label_w = 88.0;
-        let ctrl_x = label_x + label_w + 10.0; // 124.0
-        let ctrl_w = w - ctrl_x - margin_x;    // 302.0 (flush right at 426.0 = w - 26.0)
+        let label_w = 104.0;
+        let ctrl_x = label_x + label_w + 10.0; // 140.0
+        let ctrl_w = w - ctrl_x - margin_x;    // 308.0
 
         // Row 1: Grid density
-        let cy1 = 346.0;
-        add_label(&content, "网格布局：", CGRect::new(CGPoint::new(label_x, cy1 - 8.5), CGSize::new(label_w, 17.0)), mtm);
+        let cy1 = 382.0;
+        let grid_lbl = add_label(
+            &content,
+            "网格布局：",
+            CGRect::new(CGPoint::new(label_x, cy1 - 8.5), CGSize::new(label_w, 17.0)),
+            mtm,
+        );
         let grid_popup = make_popup(
             CGRect::new(CGPoint::new(ctrl_x, cy1 - 13.0), CGSize::new(ctrl_w, 26.0)),
-            &["6 × 4（大图标）", "7 × 5（经典默认）", "8 × 5（宽屏推荐）", "8 × 6（高密度）"],
+            &["6 × 4", "7 × 5", "8 × 5", "8 × 6"],
             self,
             sel!(onControlChanged:),
             mtm,
         );
         content.addSubview(&grid_popup);
-        *self.ivars().grid_popup.borrow_mut() = Some(grid_popup);
 
         // Row 2: Multi-monitor Hot Corner activation
-        let cy_corner = 310.0;
-        add_label(&content, "屏幕触发角：", CGRect::new(CGPoint::new(label_x, cy_corner - 8.5), CGSize::new(label_w, 17.0)), mtm);
+        let cy_corner = 346.0;
+        let corner_lbl = add_label(
+            &content,
+            "屏幕触发角：",
+            CGRect::new(
+                CGPoint::new(label_x, cy_corner - 8.5),
+                CGSize::new(label_w, 17.0),
+            ),
+            mtm,
+        );
         let corner_popup = make_popup(
-            CGRect::new(CGPoint::new(ctrl_x, cy_corner - 13.0), CGSize::new(ctrl_w, 26.0)),
-            &["关闭", "左上角", "右上角", "左下角", "右下角"],
+            CGRect::new(
+                CGPoint::new(ctrl_x, cy_corner - 13.0),
+                CGSize::new(ctrl_w, 26.0),
+            ),
+            &["Off", "TL", "TR", "BL", "BR"],
             self,
             sel!(onControlChanged:),
             mtm,
         );
         content.addSubview(&corner_popup);
-        *self.ivars().corner_popup.borrow_mut() = Some(corner_popup);
 
-        // Row 3: Login auto-start resident daemon
+        // Row 3: Language (Auto / ZH / EN)
+        let cy_lang = 310.0;
+        let lang_lbl = add_label(
+            &content,
+            "界面语言：",
+            CGRect::new(
+                CGPoint::new(label_x, cy_lang - 8.5),
+                CGSize::new(label_w, 17.0),
+            ),
+            mtm,
+        );
+        let lang_popup = make_popup(
+            CGRect::new(
+                CGPoint::new(ctrl_x, cy_lang - 13.0),
+                CGSize::new(ctrl_w, 26.0),
+            ),
+            &["Auto", "简体中文", "English"],
+            self,
+            sel!(onControlChanged:),
+            mtm,
+        );
+        content.addSubview(&lang_popup);
+
+        // Row 5: Login auto-start resident daemon
         let cy2 = 274.0;
-        add_label(&content, "启动方式：", CGRect::new(CGPoint::new(label_x, cy2 - 8.5), CGSize::new(label_w, 17.0)), mtm);
-        let auto_chk = NSButton::initWithFrame(
+        let autostart_lbl = add_label(
+            &content,
+            "启动方式：",
+            CGRect::new(CGPoint::new(label_x, cy2 - 8.5), CGSize::new(label_w, 17.0)),
+            mtm,
+        );
+        let autostart_check = NSButton::initWithFrame(
             NSButton::alloc(mtm),
             CGRect::new(CGPoint::new(ctrl_x, cy2 - 10.0), CGSize::new(ctrl_w, 20.0)),
         );
-        auto_chk.setButtonType(NSButtonType::Switch);
-        auto_chk.setTitle(&NSString::from_str("登录时自动后台常驻（开机自启）"));
+        autostart_check.setButtonType(NSButtonType::Switch);
         unsafe {
-            auto_chk.setTarget(Some(self));
-            auto_chk.setAction(Some(sel!(onControlChanged:)));
+            autostart_check.setTarget(Some(self));
+            autostart_check.setAction(Some(sel!(onControlChanged:)));
         }
-        content.addSubview(&auto_chk);
-        *self.ivars().autostart_check.borrow_mut() = Some(auto_chk);
+        content.addSubview(&autostart_check);
 
-        // Balanced divider line (exact midpoint between Row 3 and Row 4)
-        let sep = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            CGRect::new(CGPoint::new(margin_x, 248.0), CGSize::new(w - margin_x * 2.0, 1.0)),
+        // Divider 1
+        let sep1 = make_divider(
+            CGRect::new(
+                CGPoint::new(margin_x, 248.0),
+                CGSize::new(w - margin_x * 2.0, 1.0),
+            ),
+            palette.card_divider,
+            mtm,
         );
-        sep.setWantsLayer(true);
-        if let Some(layer) = sep.layer() {
-            layer.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.14)));
-        }
-        content.addSubview(&sep);
+        content.addSubview(&sep1);
 
-        // Row 4: Hidden apps
+        // Row 6: Hidden apps
         let cy3 = 222.0;
-        add_label(&content, "隐藏应用：", CGRect::new(CGPoint::new(label_x, cy3 - 8.5), CGSize::new(label_w, 17.0)), mtm);
-        let restore_w = 96.0;
-        let hidden_lbl = NSTextField::labelWithString(&NSString::from_str("当前无隐藏应用"), mtm);
-        hidden_lbl.setFrame(CGRect::new(
+        let hidden_row_lbl = add_label(
+            &content,
+            "隐藏应用：",
+            CGRect::new(CGPoint::new(label_x, cy3 - 8.5), CGSize::new(label_w, 17.0)),
+            mtm,
+        );
+        let restore_w = 104.0;
+        let hidden_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        hidden_label.setFrame(CGRect::new(
             CGPoint::new(ctrl_x, cy3 - 8.5),
-            CGSize::new(ctrl_w - restore_w - 12.0, 17.0),
+            CGSize::new(ctrl_w - restore_w - 10.0, 17.0),
         ));
-        hidden_lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        content.addSubview(&hidden_lbl);
-        *self.ivars().hidden_label.borrow_mut() = Some(hidden_lbl);
+        hidden_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        content.addSubview(&hidden_label);
 
         let restore_btn = make_push_button(
             "全部恢复",
@@ -485,12 +663,16 @@ impl SettingsWindowController {
             mtm,
         );
         content.addSubview(&restore_btn);
-        *self.ivars().restore_btn.borrow_mut() = Some(restore_btn);
 
-        // Row 5: One-click smart layout optimization + reversible 1-step Undo
+        // Row 7: One-click smart layout optimization + reversible 1-step Undo
         let cy4 = 182.0;
-        add_label(&content, "布局管理：", CGRect::new(CGPoint::new(label_x, cy4 - 8.5), CGSize::new(label_w, 17.0)), mtm);
-        let undo_w = 92.0;
+        let layout_lbl = add_label(
+            &content,
+            "布局管理：",
+            CGRect::new(CGPoint::new(label_x, cy4 - 8.5), CGSize::new(label_w, 17.0)),
+            mtm,
+        );
+        let undo_w = 96.0;
         let opt_gap = 8.0;
         let opt_w = ctrl_w - undo_w - opt_gap;
         let optimize_btn = make_push_button(
@@ -500,7 +682,7 @@ impl SettingsWindowController {
             sel!(onOptimizeLayout:),
             mtm,
         );
-        let undo_btn = make_push_button(
+        let undo_optimize_btn = make_push_button(
             "撤销整理",
             CGRect::new(
                 CGPoint::new(ctrl_x + opt_w + opt_gap, cy4 - 14.0),
@@ -510,12 +692,11 @@ impl SettingsWindowController {
             sel!(onUndoOptimize:),
             mtm,
         );
-        undo_btn.setEnabled(false);
+        undo_optimize_btn.setEnabled(false);
         content.addSubview(&optimize_btn);
-        content.addSubview(&undo_btn);
-        *self.ivars().undo_optimize_btn.borrow_mut() = Some(undo_btn);
+        content.addSubview(&undo_optimize_btn);
 
-        // Row 6: Import legacy macOS Launchpad layout
+        // Row 8: Import legacy macOS Launchpad layout
         let cy5 = 146.0;
         let legacy_btn = make_push_button(
             "导入 macOS 原版启动台布局…",
@@ -526,12 +707,12 @@ impl SettingsWindowController {
         );
         content.addSubview(&legacy_btn);
 
-        // Row 7: Three equal buttons flush-aligned with `ctrl_x .. ctrl_x + ctrl_w`
+        // Row 9: Three equal buttons flush-aligned with `ctrl_x .. ctrl_x + ctrl_w`
         let cy6 = 110.0;
         let gap = 8.0;
-        let b1_w = 95.0;
-        let b2_w = 96.0;
-        let b3_w = ctrl_w - b1_w - b2_w - gap * 2.0; // 95.0
+        let b1_w = 97.0;
+        let b2_w = 98.0;
+        let b3_w = ctrl_w - b1_w - b2_w - gap * 2.0;
         let export_btn = make_push_button(
             "导出备份…",
             CGRect::new(CGPoint::new(ctrl_x, cy6 - 14.0), CGSize::new(b1_w, 28.0)),
@@ -541,7 +722,10 @@ impl SettingsWindowController {
         );
         let import_btn = make_push_button(
             "导入备份…",
-            CGRect::new(CGPoint::new(ctrl_x + b1_w + gap, cy6 - 14.0), CGSize::new(b2_w, 28.0)),
+            CGRect::new(
+                CGPoint::new(ctrl_x + b1_w + gap, cy6 - 14.0),
+                CGSize::new(b2_w, 28.0),
+            ),
             self,
             sel!(onImportLayout:),
             mtm,
@@ -560,46 +744,44 @@ impl SettingsWindowController {
         content.addSubview(&import_btn);
         content.addSubview(&reset_btn);
 
-        // Divider above Software Update row
-        let sep2 = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            CGRect::new(CGPoint::new(margin_x, 84.0), CGSize::new(w - margin_x * 2.0, 1.0)),
+        // Divider 2 above Software Update row
+        let sep2 = make_divider(
+            CGRect::new(
+                CGPoint::new(margin_x, 84.0),
+                CGSize::new(w - margin_x * 2.0, 1.0),
+            ),
+            palette.card_divider,
+            mtm,
         );
-        sep2.setWantsLayer(true);
-        if let Some(layer) = sep2.layer() {
-            layer.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.14)));
-        }
         content.addSubview(&sep2);
 
-        // Row 8: Opt-in daily (24h) auto-update toggle + manual Check for Updates button
+        // Row 10: Opt-in daily (24h) auto-update toggle + manual Check for Updates button
         let cy7 = 58.0;
-        add_label(
+        let update_lbl = add_label(
             &content,
             "软件更新：",
             CGRect::new(CGPoint::new(label_x, cy7 - 8.5), CGSize::new(label_w, 17.0)),
             mtm,
         );
-        let check_w = 96.0;
-        let auto_upd_chk = NSButton::initWithFrame(
+        let check_w = 104.0;
+        let auto_update_check = NSButton::initWithFrame(
             NSButton::alloc(mtm),
             CGRect::new(
                 CGPoint::new(ctrl_x, cy7 - 10.0),
                 CGSize::new(ctrl_w - check_w - 8.0, 20.0),
             ),
         );
-        auto_upd_chk.setButtonType(NSButtonType::Switch);
-        auto_upd_chk.setTitle(&NSString::from_str("自动检查更新（每天）"));
-        auto_upd_chk.setState(if crate::ui::updater_ui::load_auto_check_pref() {
+        auto_update_check.setButtonType(NSButtonType::Switch);
+        auto_update_check.setState(if crate::ui::updater_ui::load_auto_check_pref() {
             NSControlStateValueOn
         } else {
             NSControlStateValueOff
         });
         unsafe {
-            auto_upd_chk.setTarget(Some(self));
-            auto_upd_chk.setAction(Some(sel!(onAutoUpdateChanged:)));
+            auto_update_check.setTarget(Some(self));
+            auto_update_check.setAction(Some(sel!(onAutoUpdateChanged:)));
         }
-        content.addSubview(&auto_upd_chk);
-        *self.ivars().auto_update_check.borrow_mut() = Some(auto_upd_chk);
+        content.addSubview(&auto_update_check);
 
         let check_btn = make_push_button(
             "检查更新…",
@@ -614,50 +796,81 @@ impl SettingsWindowController {
         content.addSubview(&check_btn);
 
         // Subtle footer showing exact running version + dismissal tip
-        let ver_label = crate::ui::updater_ui::app_version_label();
-        let tip = NSTextField::labelWithString(
-            &NSString::from_str(&format!(
-                "Pano {ver_label} · 网格修改实时预览 · 点击外部或 Esc 关闭"
-            )),
-            mtm,
-        );
-        tip.setFrame(CGRect::new(CGPoint::new(margin_x, 18.0), CGSize::new(w - margin_x * 2.0, 16.0)));
-        tip.setFont(Some(&NSFont::systemFontOfSize(11.5)));
-        tip.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        tip.setAlignment(NSTextAlignment::Center);
-        content.addSubview(&tip);
+        let tip_lbl = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        tip_lbl.setFrame(CGRect::new(
+            CGPoint::new(margin_x, 18.0),
+            CGSize::new(w - margin_x * 2.0, 16.0),
+        ));
+        tip_lbl.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        tip_lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        tip_lbl.setAlignment(NSTextAlignment::Center);
+        content.addSubview(&tip_lbl);
 
         window.setContentView(Some(&content));
         window.invalidateShadow();
         *self.ivars().window.borrow_mut() = Some(window);
+        *self.ivars().ui.borrow_mut() = Some(SettingsUiRefs {
+            content,
+            dividers: [sep1, sep2],
+            title_lbl,
+            grid_lbl,
+            corner_lbl,
+            lang_lbl,
+            autostart_lbl,
+            hidden_row_lbl,
+            layout_lbl,
+            update_lbl,
+            grid_popup,
+            corner_popup,
+            lang_popup,
+            autostart_check,
+            auto_update_check,
+            hidden_label,
+            restore_btn,
+            optimize_btn,
+            undo_optimize_btn,
+            legacy_btn,
+            export_btn,
+            import_btn,
+            reset_btn,
+            check_btn,
+            tip_lbl,
+        });
 
         let initial = self.ivars().settings.borrow().clone();
+        self.apply_language(i18n::active_lang());
+        self.apply_theme(theme::active_theme());
         self.sync_controls(&initial, 0);
     }
 
     fn sync_controls(&self, s: &AppSettings, hidden_count: usize) {
-        if let Some(ref p) = *self.ivars().grid_popup.borrow() {
-            let idx = match (s.cols, s.rows) {
+        if let Some(ref ui) = *self.ivars().ui.borrow() {
+            let grid_idx = match (s.cols, s.rows) {
                 (6, 4) => 0,
                 (7, 5) => 1,
                 (8, 5) => 2,
                 (8, 6) => 3,
                 _ => 1,
             };
-            p.selectItemAtIndex(idx);
-        }
-        if let Some(ref p) = *self.ivars().corner_popup.borrow() {
-            let idx = match s.hot_corner {
+            ui.grid_popup.selectItemAtIndex(grid_idx);
+
+            let corner_idx = match s.hot_corner {
                 HotCorner::None => 0,
                 HotCorner::TopLeft => 1,
                 HotCorner::TopRight => 2,
                 HotCorner::BottomLeft => 3,
                 HotCorner::BottomRight => 4,
             };
-            p.selectItemAtIndex(idx);
-        }
-        if let Some(ref chk) = *self.ivars().autostart_check.borrow() {
-            chk.setState(if s.launch_at_login {
+            ui.corner_popup.selectItemAtIndex(corner_idx);
+
+            let lang_idx = match s.language {
+                AppLanguage::Auto => 0,
+                AppLanguage::Zh => 1,
+                AppLanguage::En => 2,
+            };
+            ui.lang_popup.selectItemAtIndex(lang_idx);
+
+            ui.autostart_check.setState(if s.launch_at_login {
                 NSControlStateValueOn
             } else {
                 NSControlStateValueOff
@@ -668,8 +881,8 @@ impl SettingsWindowController {
 
     fn read_settings_from_controls(&self) -> AppSettings {
         let mut s = self.ivars().settings.borrow().clone();
-        if let Some(ref p) = *self.ivars().grid_popup.borrow() {
-            let (c, r) = match p.indexOfSelectedItem() {
+        if let Some(ref ui) = *self.ivars().ui.borrow() {
+            let (c, r) = match ui.grid_popup.indexOfSelectedItem() {
                 0 => (6, 4),
                 1 => (7, 5),
                 2 => (8, 5),
@@ -678,28 +891,62 @@ impl SettingsWindowController {
             };
             s.cols = c;
             s.rows = r;
-        }
-        if let Some(ref p) = *self.ivars().corner_popup.borrow() {
-            s.hot_corner = match p.indexOfSelectedItem() {
+
+            s.hot_corner = match ui.corner_popup.indexOfSelectedItem() {
                 1 => HotCorner::TopLeft,
                 2 => HotCorner::TopRight,
                 3 => HotCorner::BottomLeft,
                 4 => HotCorner::BottomRight,
                 _ => HotCorner::None,
             };
-        }
-        if let Some(ref chk) = *self.ivars().autostart_check.borrow() {
-            s.launch_at_login = chk.state() == NSControlStateValueOn;
+
+            s.language = match ui.lang_popup.indexOfSelectedItem() {
+                1 => AppLanguage::Zh,
+                2 => AppLanguage::En,
+                _ => AppLanguage::Auto,
+            };
+
+            s.launch_at_login = ui.autostart_check.state() == NSControlStateValueOn;
         }
         s.sanitized()
     }
 }
 
-fn add_label(parent: &NSView, text: &str, frame: CGRect, mtm: MainThreadMarker) {
+fn replace_popup_titles(popup: &NSPopUpButton, titles: &[&str]) {
+    let selected = popup.indexOfSelectedItem();
+    popup.removeAllItems();
+    for title in titles {
+        popup.addItemWithTitle(&NSString::from_str(title));
+    }
+    if selected >= 0 && (selected as usize) < titles.len() {
+        popup.selectItemAtIndex(selected);
+    }
+}
+
+fn make_divider(
+    frame: CGRect,
+    rgba: (f64, f64, f64, f64),
+    mtm: MainThreadMarker,
+) -> Retained<NSView> {
+    let sep = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    sep.setWantsLayer(true);
+    if let Some(layer) = sep.layer() {
+        layer.setBackgroundColor(Some(&tile_layer::rgba_tuple_cgcolor(rgba)));
+    }
+    sep
+}
+
+fn add_label(
+    parent: &NSView,
+    text: &str,
+    frame: CGRect,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
     let lbl = NSTextField::labelWithString(&NSString::from_str(text), mtm);
     lbl.setFrame(frame);
     lbl.setAlignment(NSTextAlignment::Right);
     parent.addSubview(&lbl);
+    lbl
 }
 
 fn make_popup(

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 
+use crate::core::i18n::{self, Lang};
 use crate::core::model::{AppEntry, FolderItem, GridItem, LayoutData};
 
 const SQLITE_OK: c_int = 0;
@@ -74,8 +75,13 @@ pub fn import_legacy_launchpad_layout(
     installed: &[AppEntry],
     per_page: usize,
 ) -> Result<(LayoutData, ImportSummary), String> {
-    let db_path = legacy_launchpad_db_path()
-        .ok_or_else(|| "未在本机找到 macOS 原版启动台布局数据库".to_string())?;
+    let db_path = legacy_launchpad_db_path().ok_or_else(|| {
+        i18n::t(
+            "未在本机找到 macOS 原版启动台布局数据库",
+            "No classic macOS Launchpad database was found on this Mac.",
+        )
+        .to_string()
+    })?;
     import_from_db_path(&db_path, installed, per_page)
 }
 
@@ -93,7 +99,11 @@ pub fn import_from_db_path(
 ) -> Result<(LayoutData, ImportSummary), String> {
     let rows = read_db_rows(db_path)?;
     if rows.is_empty() {
-        return Err("原版启动台数据库中没有可导入的布局数据".to_string());
+        return Err(i18n::t(
+            "原版启动台数据库中没有可导入的布局数据",
+            "The classic Launchpad database contains no importable layout data.",
+        )
+        .to_string());
     }
 
     // Build lookup tables from installed apps.
@@ -207,7 +217,11 @@ pub fn import_from_db_path(
     }
 
     if matched_apps == 0 {
-        return Err("原版启动台数据库中未匹配到本机已安装应用".to_string());
+        return Err(i18n::t(
+            "原版启动台数据库中未匹配到本机已安装应用",
+            "No installed apps matched the classic Launchpad database.",
+        )
+        .to_string());
     }
 
     // Keep the user's original curated pages clean and intact, and place newly installed
@@ -242,7 +256,7 @@ pub fn import_from_db_path(
 
 fn read_db_rows(db_path: &Path) -> Result<Vec<DbRow>, String> {
     let c_path = CString::new(db_path.to_string_lossy().as_bytes())
-        .map_err(|_| "无效的数据库路径".to_string())?;
+        .map_err(|_| i18n::t("无效的数据库路径", "Invalid database path.").to_string())?;
 
     let mut db: *mut c_void = std::ptr::null_mut();
     let rc = unsafe {
@@ -257,7 +271,10 @@ fn read_db_rows(db_path: &Path) -> Result<Vec<DbRow>, String> {
         if !db.is_null() {
             unsafe { sqlite3_close(db) };
         }
-        return Err(format!("无法只读打开原版启动台数据库 (SQLite rc={rc})"));
+        return Err(match i18n::active_lang() {
+            Lang::Zh => format!("无法只读打开原版启动台数据库 (SQLite rc={rc})"),
+            Lang::En => format!("Unable to open classic Launchpad database read-only (SQLite rc={rc})"),
+        });
     }
 
     let sql = CString::new(
@@ -275,7 +292,10 @@ fn read_db_rows(db_path: &Path) -> Result<Vec<DbRow>, String> {
     };
     if prep_rc != SQLITE_OK || stmt.is_null() {
         unsafe { sqlite3_close(db) };
-        return Err(format!("原版启动台数据库表结构不兼容 (SQLite rc={prep_rc})"));
+        return Err(match i18n::active_lang() {
+            Lang::Zh => format!("原版启动台数据库表结构不兼容 (SQLite rc={prep_rc})"),
+            Lang::En => format!("Incompatible classic Launchpad database schema (SQLite rc={prep_rc})"),
+        });
     }
 
     let mut rows = Vec::new();

@@ -21,7 +21,9 @@ use objc2_foundation::{
     NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
 };
 
+use crate::core::i18n::{self, Lang};
 use crate::core::model::{AppEntry, AppSettings, HotCorner, LayoutData, OptimizeMode};
+use crate::core::theme::{self, ResolvedTheme};
 use crate::core::{legacy_import, scanner, storage};
 use crate::platform::app_watcher::AppDirWatcher;
 use crate::platform::autostart;
@@ -35,6 +37,7 @@ use crate::ui::updater_ui;
 use crate::ui::window::{MenuBarCoverWindow, PanoWindow};
 
 pub const TOGGLE_NOTIFICATION_NAME: &str = "dev.pano.launcher.toggle";
+const SYSTEM_THEME_CHANGED_NOTIFICATION: &str = "AppleInterfaceThemeChangedNotification";
 
 type AppDirsChangedHook = Rc<dyn Fn(MainThreadMarker)>;
 
@@ -49,7 +52,7 @@ pub struct AppDelegateIvars {
     launchpad_view: RefCell<Option<Retained<PanoLaunchpadView>>>,
     settings_ctrl: RefCell<Option<Retained<SettingsWindowController>>>,
     wallpaper_cache: RefCell<WallpaperCache>,
-    apps: RefCell<Vec<AppEntry>>,
+    apps: RefCell<Rc<[AppEntry]>>,
     layout_cache: RefCell<Option<LayoutData>>,
     layout_store: storage::LayoutStore,
     pending_layout_error: RefCell<Option<String>>,
@@ -86,9 +89,14 @@ define_class!(
             // stays warm in memory, ZERO running dot under pinned Dock icon, zero Cmd+Tab clutter!
             app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
+            let lang_pref = self.ivars().settings.borrow().language;
+            i18n::set_active_language(lang_pref);
+            crate::ui::sync_system_appearance(mtm);
+
             self.setup_main_menu(mtm);
             self.load_apps_and_layout(false);
             self.register_single_instance_observer();
+            self.register_system_theme_observer();
 
             // Keep LaunchAgent in sync with user's login auto-start preference.
             let autostart_on = self.ivars().settings.borrow().launch_at_login;
@@ -176,6 +184,13 @@ define_class!(
             self.toggle_launchpad(mtm);
         }
 
+        #[unsafe(method(onSystemThemeChanged:))]
+        fn on_system_theme_changed(&self, _notification: &NSNotification) {
+            let mtm = MainThreadMarker::from(self);
+            let resolved = crate::ui::sync_system_appearance(mtm);
+            self.propagate_theme_change(resolved);
+        }
+
         #[unsafe(method(menuToggleLaunchpad:))]
         fn menu_toggle_launchpad(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
@@ -224,6 +239,8 @@ define_class!(
 impl PanoAppDelegate {
     pub fn new(start_in_background: bool, mtm: MainThreadMarker) -> Retained<Self> {
         let settings = storage::load_settings();
+        i18n::set_active_language(settings.language);
+        theme::refresh_system_theme();
         let auto_check_updates = updater_ui::load_auto_check_pref();
         let this = mtm.alloc::<Self>().set_ivars(AppDelegateIvars {
             window: RefCell::new(None),
@@ -231,7 +248,7 @@ impl PanoAppDelegate {
             launchpad_view: RefCell::new(None),
             settings_ctrl: RefCell::new(None),
             wallpaper_cache: RefCell::new(WallpaperCache::new()),
-            apps: RefCell::new(Vec::new()),
+            apps: RefCell::new(Rc::from(Vec::new())),
             layout_cache: RefCell::new(None),
             layout_store: storage::LayoutStore::new(storage::layout_path()),
             pending_layout_error: RefCell::new(None),
@@ -266,17 +283,38 @@ impl PanoAppDelegate {
         }
     }
 
+    fn register_system_theme_observer(&self) {
+        let center = NSDistributedNotificationCenter::defaultCenter();
+        let name = NSString::from_str(SYSTEM_THEME_CHANGED_NOTIFICATION);
+        unsafe {
+            center.addObserver_selector_name_object(
+                self,
+                sel!(onSystemThemeChanged:),
+                Some(&name),
+                None,
+            );
+        }
+    }
+
+    fn propagate_theme_change(&self, resolved: ResolvedTheme) {
+        if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
+            ctrl.apply_theme(resolved);
+        }
+        updater_ui::apply_active_theme(resolved);
+    }
+
     fn ensure_window_ready(&self, mtm: MainThreadMarker) {
         if self.ivars().window.borrow().is_some() {
             return;
         }
         self.setup_launchpad_window(mtm);
-        let apps = self.ivars().apps.borrow().clone();
+        let apps = Rc::clone(&self.ivars().apps.borrow());
         let settings = self.ivars().settings.borrow().clone();
         if let Some(layout) = self.ivars().layout_cache.borrow().clone()
-            && let Some(ref view) = *self.ivars().launchpad_view.borrow() {
-                view.set_data(apps, layout, settings);
-            }
+            && let Some(ref view) = *self.ivars().launchpad_view.borrow()
+        {
+            view.set_data(&*apps, layout, settings);
+        }
     }
 
     /// One-shot 1.5s delayed offscreen warmup for `--background` boot:
@@ -327,6 +365,9 @@ impl PanoAppDelegate {
             .unwrap_or_else(|| CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1440.0, 900.0)));
 
         let window = PanoWindow::new(frame, mtm);
+        // Classic macOS Launchpad wallpaper canvas stays in DarkAqua so Liquid Glass tiles,
+        // search bar, and blurred wallpaper remain vibrant and un-washed-out even in Light Mode,
+        // while Settings, HUD, menus, and Sheets follow macOS Light/Dark Mode automatically.
         if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
             window.setAppearance(Some(&dark));
         }
@@ -515,8 +556,8 @@ impl PanoAppDelegate {
         }
         self.ivars().last_apps_fingerprint.set(fp);
 
-        let installed = scanner::scan_installed_apps();
-        if installed == *self.ivars().apps.borrow() {
+        let installed: Rc<[AppEntry]> = Rc::from(scanner::scan_installed_apps());
+        if *installed == **self.ivars().apps.borrow() {
             return;
         }
 
@@ -532,10 +573,10 @@ impl PanoAppDelegate {
         self.save_layout(&layout);
         let hidden_count = layout.hidden_apps.len();
 
-        *self.ivars().apps.borrow_mut() = installed.clone();
+        *self.ivars().apps.borrow_mut() = Rc::clone(&installed);
         *self.ivars().layout_cache.borrow_mut() = Some(layout.clone());
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
-            view.set_data(installed, layout, settings);
+            view.set_data(&*installed, layout, settings);
         }
         if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
             ctrl.update_hidden_count(hidden_count);
@@ -570,6 +611,7 @@ impl PanoAppDelegate {
         body: &str,
         mtm: MainThreadMarker,
     ) -> bool {
+        let lang = i18n::active_lang();
         match self.ivars().layout_store.replace(layout) {
             Ok(backup) => {
                 self.ivars().pending_layout_error.take();
@@ -578,7 +620,10 @@ impl PanoAppDelegate {
                     if !message.is_empty() {
                         message.push_str("\n\n");
                     }
-                    message.push_str(&format!("原布局文件已备份至：\n{}", path.display()));
+                    message.push_str(&match lang {
+                        Lang::Zh => format!("原布局文件已备份至：\n{}", path.display()),
+                        Lang::En => format!("Original layout backed up to:\n{}", path.display()),
+                    });
                 }
                 if !message.is_empty() {
                     self.show_info_sheet(NSAlertStyle::Informational, title, &message, mtm);
@@ -586,8 +631,20 @@ impl PanoAppDelegate {
                 true
             }
             Err(err) => {
-                let reason = format!("{err}\n\n自动保存已暂停。可在偏好设置中导出当前布局，或检查布局文件及目录后重新导入。");
-                self.show_info_sheet(NSAlertStyle::Warning, "无法保存布局", &reason, mtm);
+                let reason = match lang {
+                    Lang::Zh => format!(
+                        "{err}\n\n自动保存已暂停。可在偏好设置中导出当前布局，或检查布局文件及目录后重新导入。"
+                    ),
+                    Lang::En => format!(
+                        "{err}\n\nAuto-save is paused. You can export the current layout in Settings, or check the layout file/folder and import again."
+                    ),
+                };
+                self.show_info_sheet(
+                    NSAlertStyle::Warning,
+                    lang.pick("无法保存布局", "Unable to Save Layout"),
+                    &reason,
+                    mtm,
+                );
                 false
             }
         }
@@ -597,7 +654,7 @@ impl PanoAppDelegate {
         self.ivars()
             .last_apps_fingerprint
             .set(scanner::app_dirs_fingerprint());
-        let installed = scanner::scan_installed_apps();
+        let installed: Rc<[AppEntry]> = Rc::from(scanner::scan_installed_apps());
         let settings = self.ivars().settings.borrow().clone();
         let per_page = settings.per_page();
 
@@ -609,7 +666,8 @@ impl PanoAppDelegate {
                 Ok(Some(saved)) => Some(saved),
                 Ok(None) => self.current_layout().or_else(|| {
                     legacy_import::import_legacy_launchpad_layout(&installed, per_page)
-                        .ok().map(|(layout, _)| layout)
+                        .ok()
+                        .map(|(layout, _)| layout)
                 }),
                 Err(err) => {
                     self.note_layout_error(err);
@@ -629,7 +687,8 @@ impl PanoAppDelegate {
         }
 
         if force_reset {
-            if !self.replace_layout(&layout, "已恢复默认布局", "", MainThreadMarker::from(self)) {
+            let title = i18n::t("已恢复默认布局", "Default Layout Restored");
+            if !self.replace_layout(&layout, title, "", MainThreadMarker::from(self)) {
                 return;
             }
         } else {
@@ -637,10 +696,10 @@ impl PanoAppDelegate {
         }
         let hidden_count = layout.hidden_apps.len();
 
-        *self.ivars().apps.borrow_mut() = installed.clone();
+        *self.ivars().apps.borrow_mut() = Rc::clone(&installed);
         *self.ivars().layout_cache.borrow_mut() = Some(layout.clone());
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
-            view.set_data(installed, layout, settings);
+            view.set_data(&*installed, layout, settings);
         }
         if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
             ctrl.update_hidden_count(hidden_count);
@@ -660,8 +719,16 @@ impl PanoAppDelegate {
             self.sync_hot_corner_monitor(mtm);
         }
 
+        if prev.language != next.language {
+            let lang = i18n::set_active_language(next.language);
+            self.setup_main_menu(mtm);
+            if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
+                view.apply_language(lang);
+            }
+        }
+
         // Re-flow & rebuild grid ONLY when grid dimensions actually changed; non-grid changes
-        // (hot corner, launch at login) sync silently with zero NSGlassEffectView churn.
+        // (hot corner, launch at login, language) sync silently with zero NSGlassEffectView churn.
         let grid_changed = prev.cols != next.cols || prev.rows != next.rows;
         let mut hidden_count = 0usize;
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
@@ -671,8 +738,8 @@ impl PanoAppDelegate {
                 self.save_layout(&layout);
                 hidden_count = layout.hidden_apps.len();
                 *self.ivars().layout_cache.borrow_mut() = Some(layout.clone());
-                let apps = self.ivars().apps.borrow().clone();
-                view.set_data(apps, layout, next.clone());
+                let apps = Rc::clone(&self.ivars().apps.borrow());
+                view.set_data(&*apps, layout, next.clone());
             } else {
                 hidden_count = self
                     .ivars()
@@ -936,20 +1003,37 @@ impl PanoAppDelegate {
             return;
         };
         let mtm = MainThreadMarker::from(self);
+        let lang = i18n::active_lang();
         self.ivars().modal_open.set(true);
         let alert = NSAlert::new(mtm);
         alert.setAlertStyle(NSAlertStyle::Warning);
-        alert.setMessageText(&NSString::from_str("当前正在使用临时布局"));
-        alert.setInformativeText(&NSString::from_str(&format!(
-            "Pano 未能读写布局文件，本次修改仅在内存中生效。您可以导入备份或保存当前布局，Pano 会先备份已有的原文件。\n\n选择暂时使用后，可在偏好设置中导出当前布局，或在启动台空白处右键选择“刷新应用列表”，重新读取原文件。\n\n{error}"
-        )));
-        alert.addButtonWithTitle(&NSString::from_str("暂时使用，保留原文件"))
+        alert.setMessageText(&NSString::from_str(
+            lang.pick("当前正在使用临时布局", "Using Temporary Layout"),
+        ));
+        let info = match lang {
+            Lang::Zh => format!(
+                "Pano 未能读写布局文件，本次修改仅在内存中生效。您可以导入备份或保存当前布局，Pano 会先备份已有的原文件。\n\n选择暂时使用后，可在偏好设置中导出当前布局，或在启动台空白处右键选择“刷新应用列表”，重新读取原文件。\n\n{error}"
+            ),
+            Lang::En => format!(
+                "Pano couldn't read or write your layout file, so changes are currently kept in memory only. You can import a backup or save the current layout (Pano will back up the existing file first).\n\nIf you keep the original file for now, you can export this layout from Settings or right-click and choose \"Refresh Apps\" to retry loading.\n\n{error}"
+            ),
+        };
+        alert.setInformativeText(&NSString::from_str(&info));
+        alert
+            .addButtonWithTitle(&NSString::from_str(
+                lang.pick("暂时使用，保留原文件", "Keep Original File"),
+            ))
             .setKeyEquivalent(&NSString::from_str("\u{1b}"));
-        alert.addButtonWithTitle(&NSString::from_str("导入备份…"));
-        alert.addButtonWithTitle(&NSString::from_str("保存当前布局"));
+        alert.addButtonWithTitle(&NSString::from_str(
+            lang.pick("导入备份…", "Import Backup…"),
+        ));
+        alert.addButtonWithTitle(&NSString::from_str(
+            lang.pick("保存当前布局", "Save Current Layout"),
+        ));
 
         let delegate = self.retain();
         let window = alert.window();
+        window.setAppearance(crate::ui::system_ns_appearance().as_deref());
         let block = RcBlock::new(move |response: NSModalResponse| {
             window.orderOut(None);
             delegate.ivars().modal_open.set(false);
@@ -958,10 +1042,14 @@ impl PanoAppDelegate {
             } else if response == NSAlertThirdButtonReturn
                 && let Some(layout) = delegate.current_layout()
             {
+                let lang = i18n::active_lang();
                 delegate.replace_layout(
                     &layout,
-                    "已保存当前布局",
-                    "已恢复自动保存，后续布局修改将正常写入。",
+                    lang.pick("已保存当前布局", "Current Layout Saved"),
+                    lang.pick(
+                        "已恢复自动保存，后续布局修改将正常写入。",
+                        "Auto-save has been resumed. Future layout edits will be saved normally.",
+                    ),
                     mtm,
                 );
             }
@@ -1078,9 +1166,9 @@ impl PanoAppDelegate {
                         layout.unhide_app(&path, per_page);
                     }
                     self.save_layout(&layout);
-                    let apps = self.ivars().apps.borrow().clone();
+                    let apps = Rc::clone(&self.ivars().apps.borrow());
                     let settings = self.ivars().settings.borrow().clone();
-                    view.set_data(apps, layout, settings);
+                    view.set_data(&*apps, layout, settings);
                     if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
                         ctrl.update_hidden_count(0);
                     }
@@ -1157,10 +1245,11 @@ impl PanoAppDelegate {
         alert.setAlertStyle(style);
         alert.setMessageText(&NSString::from_str(title));
         alert.setInformativeText(&NSString::from_str(body));
-        alert.addButtonWithTitle(&NSString::from_str("好"));
+        alert.addButtonWithTitle(&NSString::from_str(i18n::t("好", "OK")));
 
         let delegate_ref: Retained<PanoAppDelegate> = self.retain();
         let alert_win = alert.window();
+        alert_win.setAppearance(crate::ui::system_ns_appearance().as_deref());
         let block = RcBlock::new(move |_resp: NSModalResponse| {
             alert_win.orderOut(None);
             delegate_ref.ivars().modal_open.set(false);
@@ -1182,20 +1271,30 @@ impl PanoAppDelegate {
         let Some(host) = self.sheet_host_window() else {
             return;
         };
+        let lang = i18n::active_lang();
         self.ivars().modal_open.set(true);
         let confirm = NSAlert::new(mtm);
         confirm.setAlertStyle(NSAlertStyle::Informational);
-        confirm.setMessageText(&NSString::from_str("一键优化启动台排版"));
-        confirm.setInformativeText(&NSString::from_str(
-            "请选择整理方式：\n\n• 仅紧凑整理：保留您现有的所有文件夹名称与分组，消除零散分页与空位，并按名称整齐排列。\n• 智能分类分组：按系统应用、系统工具、安全插件、文档办公、硬件 EDA、图像创作、影音娱乐、网络与远程、云盘下载、实用工具、浏览器、社交沟通、开发工具、AI 工具等精细归类并紧凑铺满（空类自动跳过，单项保留为独立图标）。\n\n整理前会自动保存当前布局快照，如不满意可随时一键「撤销整理」恢复原样。",
+        confirm.setMessageText(&NSString::from_str(
+            lang.pick("一键优化启动台排版", "Smart Organize Launchpad"),
         ));
-        let cancel_btn = confirm.addButtonWithTitle(&NSString::from_str("取消"));
+        confirm.setInformativeText(&NSString::from_str(lang.pick(
+            "请选择整理方式：\n\n• 仅紧凑整理：保留您现有的所有文件夹名称与分组，消除零散分页与空位，并按名称整齐排列。\n• 智能分类分组：按系统应用、系统工具、安全插件、文档办公、硬件 EDA、图像创作、影音娱乐、网络与远程、云盘下载、实用工具、浏览器、社交沟通、开发工具、AI 工具等精细归类并紧凑铺满（空类自动跳过，单项保留为独立图标）。\n\n整理前会自动保存当前布局快照，如不满意可随时一键「撤销整理」恢复原样。",
+            "Choose how to organize your apps:\n\n• Compact Existing: Keep all of your current folders, eliminate gaps and spare pages, and sort neatly by name.\n• Smart Categorize: Group apps into curated folders (System Apps, System Utilities, Security & Plugins, Office & Docs, Hardware & EDA, Creative & Design, Media & Fun, Network & Remote, Cloud & Downloads, Utilities, Browsers, Social & Mail, Developer Tools, AI Tools). Empty categories are skipped and single-app categories stay top-level.\n\nA snapshot is saved automatically so you can Undo in one click.",
+        )));
+        let cancel_btn =
+            confirm.addButtonWithTitle(&NSString::from_str(lang.pick("取消", "Cancel")));
         cancel_btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));
-        confirm.addButtonWithTitle(&NSString::from_str("仅紧凑整理"));
-        confirm.addButtonWithTitle(&NSString::from_str("智能分类分组"));
+        confirm.addButtonWithTitle(&NSString::from_str(
+            lang.pick("仅紧凑整理", "Compact Existing"),
+        ));
+        confirm.addButtonWithTitle(&NSString::from_str(
+            lang.pick("智能分类分组", "Smart Categorize"),
+        ));
 
         let delegate_ref: Retained<PanoAppDelegate> = self.retain();
         let confirm_win = confirm.window();
+        confirm_win.setAppearance(crate::ui::system_ns_appearance().as_deref());
         let block = RcBlock::new(move |resp: NSModalResponse| {
             confirm_win.orderOut(None);
             delegate_ref.ivars().modal_open.set(false);
@@ -1209,6 +1308,7 @@ impl PanoAppDelegate {
             };
 
             let mtm = MainThreadMarker::from(&*delegate_ref);
+            let lang = i18n::active_lang();
             let Some(mut layout) = delegate_ref.current_layout() else {
                 return;
             };
@@ -1216,7 +1316,7 @@ impl PanoAppDelegate {
             // Auto-save reversible 1-step snapshot before changing anything
             *delegate_ref.ivars().pre_optimize_layout.borrow_mut() = Some(layout.clone());
 
-            let installed = delegate_ref.ivars().apps.borrow().clone();
+            let installed = Rc::clone(&delegate_ref.ivars().apps.borrow());
             let app_map: std::collections::HashMap<String, AppEntry> = installed
                 .iter()
                 .map(|a| (a.path.clone(), a.clone()))
@@ -1226,29 +1326,35 @@ impl PanoAppDelegate {
 
             let summary = match mode {
                 OptimizeMode::CompactExisting => layout.compact_and_sort(&app_map, per_page),
-                OptimizeMode::SmartCategorize => layout.smart_auto_organize(&app_map, per_page),
+                OptimizeMode::SmartCategorize => {
+                    layout.smart_auto_organize_in_lang(&app_map, per_page, lang)
+                }
             };
             delegate_ref.save_layout(&layout);
             *delegate_ref.ivars().layout_cache.borrow_mut() = Some(layout.clone());
 
             if let Some(ref view) = *delegate_ref.ivars().launchpad_view.borrow() {
-                view.set_data(installed, layout, settings);
+                view.set_data(&*installed, layout, settings);
             }
             delegate_ref.sync_undo_optimize_ui();
 
             let title = match mode {
-                OptimizeMode::CompactExisting => "已完成紧凑整理",
-                OptimizeMode::SmartCategorize => "已完成智能分类排版",
+                OptimizeMode::CompactExisting => lang.pick("已完成紧凑整理", "Layout Compacted"),
+                OptimizeMode::SmartCategorize => {
+                    lang.pick("已完成智能分类排版", "Smart Organize Complete")
+                }
             };
-            delegate_ref.show_info_sheet(
-                NSAlertStyle::Informational,
-                title,
-                &format!(
+            let body = match lang {
+                Lang::Zh => format!(
                     "已整理 {} 个应用、{} 个分组，紧凑排布为 {} 页。\n如想回到整理前的排版，可随时点击「撤销整理」或空白处右键选择「撤销上次整理」。",
                     summary.total_apps, summary.folder_count, summary.total_pages
                 ),
-                mtm,
-            );
+                Lang::En => format!(
+                    "Organized {} app(s) and {} folder(s) across {} page(s).\nClick \"Undo\" in Settings or right-click to restore your previous layout anytime.",
+                    summary.total_apps, summary.folder_count, summary.total_pages
+                ),
+            };
+            delegate_ref.show_info_sheet(NSAlertStyle::Informational, title, &body, mtm);
         });
         confirm.beginSheetModalForWindow_completionHandler(&host, Some(&block));
     }
@@ -1257,7 +1363,7 @@ impl PanoAppDelegate {
         let Some(mut restored) = self.ivars().pre_optimize_layout.borrow_mut().take() else {
             return;
         };
-        let installed = self.ivars().apps.borrow().clone();
+        let installed = Rc::clone(&self.ivars().apps.borrow());
         let settings = self.ivars().settings.borrow().clone();
         restored.reconcile_with_installed(&installed, settings.per_page());
         let hidden_count = restored.hidden_apps.len();
@@ -1265,17 +1371,21 @@ impl PanoAppDelegate {
         *self.ivars().layout_cache.borrow_mut() = Some(restored.clone());
 
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
-            view.set_data(installed, restored, settings);
+            view.set_data(&*installed, restored, settings);
         }
         if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
             ctrl.update_hidden_count(hidden_count);
         }
         self.sync_undo_optimize_ui();
 
+        let lang = i18n::active_lang();
         self.show_info_sheet(
             NSAlertStyle::Informational,
-            "已恢复整理前的布局",
-            "您的原有分组与分页排版已完整还原。",
+            lang.pick("已恢复整理前的布局", "Previous Layout Restored"),
+            lang.pick(
+                "您的原有分组与分页排版已完整还原。",
+                "Your original folders and page layout have been restored.",
+            ),
             mtm,
         );
     }
@@ -1304,6 +1414,7 @@ impl PanoAppDelegate {
 
         let plan = uninstall::scan_app_uninstall(&path, fallback_bid.as_deref());
         let has_related = !plan.related.is_empty();
+        let lang = i18n::active_lang();
 
         self.ivars().modal_open.set(true);
         let alert = NSAlert::new(mtm);
@@ -1313,24 +1424,36 @@ impl PanoAppDelegate {
         unsafe {
             alert.setIcon(Some(&app_icon));
         }
-        alert.setMessageText(&NSString::from_str(&format!("卸载“{name}”？")));
+        let msg = match lang {
+            Lang::Zh => format!("卸载“{name}”？"),
+            Lang::En => format!("Uninstall \"{name}\"?"),
+        };
+        alert.setMessageText(&NSString::from_str(&msg));
         alert.setInformativeText(&NSString::from_str(&uninstall::summarize_related_for_alert(
             &plan,
         )));
 
-        let cancel_btn = alert.addButtonWithTitle(&NSString::from_str("取消"));
+        let cancel_btn =
+            alert.addButtonWithTitle(&NSString::from_str(lang.pick("取消", "Cancel")));
         cancel_btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));
         if has_related {
-            let _ = alert.addButtonWithTitle(&NSString::from_str("仅删除应用"));
-            let deep_btn = alert.addButtonWithTitle(&NSString::from_str("彻底卸载并清理数据"));
+            let _ = alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("仅删除应用", "App Only"),
+            ));
+            let deep_btn = alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("彻底卸载并清理数据", "App & Data"),
+            ));
             deep_btn.setHasDestructiveAction(true);
         } else {
-            let del_btn = alert.addButtonWithTitle(&NSString::from_str("删除应用"));
+            let del_btn = alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("删除应用", "Move to Trash"),
+            ));
             del_btn.setHasDestructiveAction(true);
         }
 
         let delegate_ref: Retained<PanoAppDelegate> = self.retain();
         let alert_win = alert.window();
+        alert_win.setAppearance(crate::ui::system_ns_appearance().as_deref());
         let app_name = name.clone();
         let block = RcBlock::new(move |resp: NSModalResponse| {
             alert_win.orderOut(None);
@@ -1360,12 +1483,18 @@ impl PanoAppDelegate {
                 delegate_ref.ivars().wallpaper_cache.borrow_mut().invalidate();
                 delegate_ref.load_apps_and_layout(false);
             } else if let Some(err) = report.app_error {
-                delegate_ref.show_info_sheet(
-                    NSAlertStyle::Warning,
-                    &format!("无法卸载“{app_name}”"),
-                    &format!("未能将应用移入废纸篓：{err}\n关联数据均未被修改。"),
-                    mtm,
-                );
+                let lang = i18n::active_lang();
+                let (title, body) = match lang {
+                    Lang::Zh => (
+                        format!("无法卸载“{app_name}”"),
+                        format!("未能将应用移入废纸篓：{err}\n关联数据均未被修改。"),
+                    ),
+                    Lang::En => (
+                        format!("Unable to Uninstall \"{app_name}\""),
+                        format!("Couldn't move the app to Trash: {err}\nNo related data was modified."),
+                    ),
+                };
+                delegate_ref.show_info_sheet(NSAlertStyle::Warning, &title, &body, mtm);
             }
         });
         alert.beginSheetModalForWindow_completionHandler(&host, Some(&block));
@@ -1375,20 +1504,26 @@ impl PanoAppDelegate {
         let Some(host) = self.sheet_host_window() else {
             return;
         };
+        let lang = i18n::active_lang();
         // Non-blocking native sheet attached to the active window (never trapped behind Pano!).
         // Safe default button ("取消") is first so accidental Return never overwrites layout.
         self.ivars().modal_open.set(true);
         let confirm = NSAlert::new(mtm);
         confirm.setAlertStyle(NSAlertStyle::Warning);
-        confirm.setMessageText(&NSString::from_str("确定导入 macOS 原版启动台布局？"));
-        confirm.setInformativeText(&NSString::from_str(
+        confirm.setMessageText(&NSString::from_str(lang.pick(
+            "确定导入 macOS 原版启动台布局？",
+            "Import Classic macOS Launchpad Layout?",
+        )));
+        confirm.setInformativeText(&NSString::from_str(lang.pick(
             "此操作会读取系统原版启动台数据库，并覆盖您当前在 Pano 中的所有分页与文件夹排列。如需保留当前布局，建议先点击“导出备份…”。",
-        ));
-        confirm.addButtonWithTitle(&NSString::from_str("取消"));
-        confirm.addButtonWithTitle(&NSString::from_str("确认导入"));
+            "This reads macOS's classic Launchpad database and replaces your current Pano pages and folders. Export a backup first if you'd like to keep your current layout.",
+        )));
+        confirm.addButtonWithTitle(&NSString::from_str(lang.pick("取消", "Cancel")));
+        confirm.addButtonWithTitle(&NSString::from_str(lang.pick("确认导入", "Import")));
 
         let delegate_ref: Retained<PanoAppDelegate> = self.retain();
         let confirm_win = confirm.window();
+        confirm_win.setAppearance(crate::ui::system_ns_appearance().as_deref());
         let block = RcBlock::new(move |resp: NSModalResponse| {
             confirm_win.orderOut(None);
             delegate_ref.ivars().modal_open.set(false);
@@ -1396,24 +1531,36 @@ impl PanoAppDelegate {
                 return;
             }
             let mtm = MainThreadMarker::from(&*delegate_ref);
-            let installed = scanner::scan_installed_apps();
+            let lang = i18n::active_lang();
+            let installed: Rc<[AppEntry]> = Rc::from(scanner::scan_installed_apps());
             let settings = delegate_ref.ivars().settings.borrow().clone();
             let per_page = settings.per_page();
 
             match legacy_import::import_legacy_launchpad_layout(&installed, per_page) {
                 Ok((layout, summary)) => {
-                    let details = format!(
-                        "成功恢复 {} 个原版文件夹、匹配 {} 个应用（共 {} 页），后续新安装的应用已自动追加在末尾。",
-                        summary.imported_folders, summary.matched_apps, summary.total_pages
-                    );
-                    if !delegate_ref.replace_layout(&layout, "已导入 macOS 原版启动台布局", &details, mtm) {
+                    let details = match lang {
+                        Lang::Zh => format!(
+                            "成功恢复 {} 个原版文件夹、匹配 {} 个应用（共 {} 页），后续新安装的应用已自动追加在末尾。",
+                            summary.imported_folders, summary.matched_apps, summary.total_pages
+                        ),
+                        Lang::En => format!(
+                            "Restored {} folder(s) and {} app(s) across {} page(s). Newer apps have been appended at the end.",
+                            summary.imported_folders, summary.matched_apps, summary.total_pages
+                        ),
+                    };
+                    if !delegate_ref.replace_layout(
+                        &layout,
+                        lang.pick("已导入 macOS 原版启动台布局", "Classic Launchpad Imported"),
+                        &details,
+                        mtm,
+                    ) {
                         return;
                     }
                     let hidden_count = layout.hidden_apps.len();
-                    *delegate_ref.ivars().apps.borrow_mut() = installed.clone();
+                    *delegate_ref.ivars().apps.borrow_mut() = Rc::clone(&installed);
                     *delegate_ref.ivars().layout_cache.borrow_mut() = Some(layout.clone());
                     if let Some(ref view) = *delegate_ref.ivars().launchpad_view.borrow() {
-                        view.set_data(installed, layout, settings);
+                        view.set_data(&*installed, layout, settings);
                     }
                     if let Some(ref ctrl) = *delegate_ref.ivars().settings_ctrl.borrow() {
                         ctrl.update_hidden_count(hidden_count);
@@ -1422,7 +1569,7 @@ impl PanoAppDelegate {
                 Err(err) => {
                     delegate_ref.show_info_sheet(
                         NSAlertStyle::Warning,
-                        "未能导入原版启动台布局",
+                        lang.pick("未能导入原版启动台布局", "Import Failed"),
                         &err,
                         mtm,
                     );
@@ -1436,18 +1583,23 @@ impl PanoAppDelegate {
         let Some(host) = self.sheet_host_window() else {
             return;
         };
+        let lang = i18n::active_lang();
         self.ivars().modal_open.set(true);
         let alert = NSAlert::new(mtm);
         alert.setAlertStyle(NSAlertStyle::Warning);
-        alert.setMessageText(&NSString::from_str("恢复默认启动台布局？"));
-        alert.setInformativeText(&NSString::from_str(
-            "将清除当前的自定义分页与文件夹，重新按经典 macOS 默认方式排列所有应用。建议先导出备份。",
+        alert.setMessageText(&NSString::from_str(
+            lang.pick("恢复默认启动台布局？", "Reset to Default Layout?"),
         ));
-        alert.addButtonWithTitle(&NSString::from_str("取消"));
-        alert.addButtonWithTitle(&NSString::from_str("恢复默认"));
+        alert.setInformativeText(&NSString::from_str(lang.pick(
+            "将清除当前的自定义分页与文件夹，重新按经典 macOS 默认方式排列所有应用。建议先导出备份。",
+            "This clears your custom pages and folders and resets all apps to the classic default arrangement. Export a backup first if needed.",
+        )));
+        alert.addButtonWithTitle(&NSString::from_str(lang.pick("取消", "Cancel")));
+        alert.addButtonWithTitle(&NSString::from_str(lang.pick("恢复默认", "Reset")));
 
         let delegate_ref: Retained<PanoAppDelegate> = self.retain();
         let alert_win = alert.window();
+        alert_win.setAppearance(crate::ui::system_ns_appearance().as_deref());
         let block = RcBlock::new(move |resp: NSModalResponse| {
             alert_win.orderOut(None);
             delegate_ref.ivars().modal_open.set(false);
@@ -1464,6 +1616,7 @@ impl PanoAppDelegate {
         };
         self.ivars().modal_open.set(true);
         let panel = NSSavePanel::savePanel(mtm);
+        panel.setAppearance(crate::ui::system_ns_appearance().as_deref());
         panel.setNameFieldStringValue(&NSString::from_str("pano-layout.json"));
 
         let delegate_ref: Retained<PanoAppDelegate> = self.retain();
@@ -1484,7 +1637,7 @@ impl PanoAppDelegate {
             if let Err(err) = delegate_ref.ivars().layout_store.export_to(&path, &layout) {
                 delegate_ref.show_info_sheet(
                     NSAlertStyle::Warning,
-                    "无法导出备份",
+                    i18n::t("无法导出备份", "Export Failed"),
                     &err.to_string(),
                     mtm,
                 );
@@ -1499,6 +1652,7 @@ impl PanoAppDelegate {
         };
         self.ivars().modal_open.set(true);
         let panel = NSOpenPanel::openPanel(mtm);
+        panel.setAppearance(crate::ui::system_ns_appearance().as_deref());
         panel.setCanChooseFiles(true);
         panel.setCanChooseDirectories(false);
         panel.setAllowsMultipleSelection(false);
@@ -1520,24 +1674,29 @@ impl PanoAppDelegate {
                 Err(err) => {
                     delegate_ref.show_info_sheet(
                         NSAlertStyle::Warning,
-                        "无法导入备份",
+                        i18n::t("无法导入备份", "Import Failed"),
                         &err.to_string(),
                         mtm,
                     );
                     return;
                 }
             };
-            let installed = scanner::scan_installed_apps();
+            let installed: Rc<[AppEntry]> = Rc::from(scanner::scan_installed_apps());
             let settings = delegate_ref.ivars().settings.borrow().clone();
             imported.reconcile_with_installed(&installed, settings.per_page());
-            if !delegate_ref.replace_layout(&imported, "已导入布局备份", "", mtm) {
+            if !delegate_ref.replace_layout(
+                &imported,
+                i18n::t("已导入布局备份", "Layout Backup Imported"),
+                "",
+                mtm,
+            ) {
                 return;
             }
             let hidden_count = imported.hidden_apps.len();
-            *delegate_ref.ivars().apps.borrow_mut() = installed.clone();
+            *delegate_ref.ivars().apps.borrow_mut() = Rc::clone(&installed);
             *delegate_ref.ivars().layout_cache.borrow_mut() = Some(imported.clone());
             if let Some(ref view) = *delegate_ref.ivars().launchpad_view.borrow() {
-                view.set_data(installed, imported, settings);
+                view.set_data(&*installed, imported, settings);
             }
             if let Some(ref ctrl) = *delegate_ref.ivars().settings_ctrl.borrow() {
                 ctrl.update_hidden_count(hidden_count);
@@ -1547,22 +1706,27 @@ impl PanoAppDelegate {
     }
 
     fn setup_main_menu(&self, mtm: MainThreadMarker) {
+        let lang = i18n::active_lang();
         let app = NSApplication::sharedApplication(mtm);
         let menubar = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
 
         // App menu
         let app_item = NSMenuItem::new(mtm);
         let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Pano"));
-        let about_title = format!("关于 Pano (v{})…", updater_ui::app_short_version());
+        let ver = updater_ui::app_short_version();
+        let about_title = match lang {
+            Lang::Zh => format!("关于 Pano (v{ver})…"),
+            Lang::En => format!("About Pano (v{ver})…"),
+        };
         self.add_item(&app_menu, &about_title, sel!(menuAboutPano:), "", NSEventModifierFlags::empty(), mtm);
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        self.add_item(&app_menu, "打开 / 收起启动台", sel!(menuToggleLaunchpad:), "l", NSEventModifierFlags::Command, mtm);
-        self.add_item(&app_menu, "偏好设置…", sel!(menuOpenSettings:), ",", NSEventModifierFlags::Command, mtm);
+        self.add_item(&app_menu, lang.pick("打开 / 收起启动台", "Toggle Launchpad"), sel!(menuToggleLaunchpad:), "l", NSEventModifierFlags::Command, mtm);
+        self.add_item(&app_menu, lang.pick("偏好设置…", "Settings…"), sel!(menuOpenSettings:), ",", NSEventModifierFlags::Command, mtm);
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        self.add_item(&app_menu, "检查更新…", sel!(menuCheckForUpdates:), "", NSEventModifierFlags::empty(), mtm);
+        self.add_item(&app_menu, lang.pick("检查更新…", "Check for Updates…"), sel!(menuCheckForUpdates:), "", NSEventModifierFlags::empty(), mtm);
         let auto_update_item = self.add_item(
             &app_menu,
-            "自动检查更新（每天）",
+            lang.pick("自动检查更新（每天）", "Check for Updates Automatically (Daily)"),
             sel!(menuToggleAutoCheckUpdates:),
             "",
             NSEventModifierFlags::empty(),
@@ -1575,18 +1739,21 @@ impl PanoAppDelegate {
         });
         *self.ivars().auto_update_pref_item.borrow_mut() = Some(auto_update_item);
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        self.add_item(&app_menu, "退出 Pano", sel!(menuQuit:), "q", NSEventModifierFlags::Command, mtm);
+        self.add_item(&app_menu, lang.pick("退出 Pano", "Quit Pano"), sel!(menuQuit:), "q", NSEventModifierFlags::Command, mtm);
         app_item.setSubmenu(Some(&app_menu));
         menubar.addItem(&app_item);
 
         // Standard Edit menu so Cmd+C / Cmd+V / Cmd+A work in Search & Folder Rename!
         let edit_item = NSMenuItem::new(mtm);
-        let edit_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("编辑"));
+        let edit_menu = NSMenu::initWithTitle(
+            NSMenu::alloc(mtm),
+            &NSString::from_str(lang.pick("编辑", "Edit")),
+        );
         for (title, action, key) in [
-            ("剪切", sel!(cut:), "x"),
-            ("拷贝", sel!(copy:), "c"),
-            ("粘贴", sel!(paste:), "v"),
-            ("全选", sel!(selectAll:), "a"),
+            (lang.pick("剪切", "Cut"), sel!(cut:), "x"),
+            (lang.pick("拷贝", "Copy"), sel!(copy:), "c"),
+            (lang.pick("粘贴", "Paste"), sel!(paste:), "v"),
+            (lang.pick("全选", "Select All"), sel!(selectAll:), "a"),
         ] {
             let mi = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(

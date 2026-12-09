@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, AnyThread};
 use objc2_app_kit::{
@@ -16,7 +16,9 @@ use objc2_foundation::{NSArray, NSFileManager, NSString, NSURL};
 /// rasterized via Apple's native `NSImageInterpolation::High` resampler (1:1 physical pixels on
 /// screen — zero `CALayer` bilinear downsampling softness, zero retained `NSImage` wrapper bloat).
 pub struct IconCache {
-    cg_cache: HashMap<(String, u32), Retained<CGImage>>,
+    /// Keyed by `Box<str>` so `cgimage_for_app(&str, ..)` does ZERO heap allocations on cache hit.
+    /// Each app holds at most 1–2 pixel buckets (grid size + folder mini size).
+    cg_cache: HashMap<Box<str>, Vec<(u32, Retained<CGImage>)>>,
 }
 
 impl Default for IconCache {
@@ -37,50 +39,60 @@ impl IconCache {
     /// oversized uncompressed texture waste.
     pub fn cgimage_for_app(&mut self, path: &str, target_px: f64) -> Option<Retained<CGImage>> {
         let px: u32 = (((target_px.ceil() as u32).clamp(32, 512) + 1) & !1).min(512);
-        let key = (path.to_string(), px);
-        if let Some(cg) = self.cg_cache.get(&key) {
+        if let Some(entries) = self.cg_cache.get(path)
+            && let Some((_, cg)) = entries.iter().find(|(p, _)| *p == px)
+        {
             return Some(cg.clone());
         }
 
-        // Resolve symlinks (e.g. `/Applications/Safari.app` -> Cryptex real bundle) so macOS
-        // never overlays a black alias arrow onto system apps.
-        let resolved_path = std::fs::canonicalize(Path::new(path))
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| path.to_string());
+        let retained = autoreleasepool(|_| {
+            // Resolve symlinks (e.g. `/Applications/Safari.app` -> Cryptex real bundle) so macOS
+            // never overlays a black alias arrow onto system apps.
+            let resolved_path = std::fs::canonicalize(Path::new(path))
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()));
+            let lookup_path = resolved_path.as_deref().unwrap_or(path);
 
-        let ws = NSWorkspace::sharedWorkspace();
-        let ns_path = NSString::from_str(&resolved_path);
-        let img = ws.iconForFile(&ns_path);
+            let ws = NSWorkspace::sharedWorkspace();
+            let ns_path = NSString::from_str(lookup_path);
+            let img = ws.iconForFile(&ns_path);
 
-        let cg_opt = render_icon_exact_px(&img, px).or_else(|| {
-            let mut proposed = CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(px as f64, px as f64),
-            );
-            let cg_ptr: *mut CGImage = unsafe {
-                msg_send![
-                    &*img,
-                    CGImageForProposedRect: &mut proposed as *mut CGRect,
-                    context: std::ptr::null::<AnyObject>(),
-                    hints: std::ptr::null::<AnyObject>()
-                ]
-            };
-            if cg_ptr.is_null() {
-                None
-            } else {
-                unsafe { Retained::retain(cg_ptr) }
+            render_icon_exact_px(&img, px).or_else(|| {
+                let mut proposed = CGRect::new(
+                    CGPoint::new(0.0, 0.0),
+                    CGSize::new(px as f64, px as f64),
+                );
+                let cg_ptr: *mut CGImage = unsafe {
+                    msg_send![
+                        &*img,
+                        CGImageForProposedRect: &mut proposed as *mut CGRect,
+                        context: std::ptr::null::<AnyObject>(),
+                        hints: std::ptr::null::<AnyObject>()
+                    ]
+                };
+                if cg_ptr.is_null() {
+                    None
+                } else {
+                    unsafe { Retained::retain(cg_ptr) }
+                }
+            })
+        })?;
+
+        if let Some(entries) = self.cg_cache.get_mut(path) {
+            if entries.len() >= 4 {
+                entries.remove(0);
             }
-        });
-
-        let retained = cg_opt?;
-        self.cg_cache.insert(key, retained.clone());
+            entries.push((px, retained.clone()));
+        } else {
+            self.cg_cache
+                .insert(path.into(), vec![(px, retained.clone())]);
+        }
         Some(retained)
     }
 
     /// Evicts cached `CGImage` textures for apps that are no longer installed.
     pub fn retain_paths(&mut self, valid_paths: &HashSet<&str>) {
-        self.cg_cache.retain(|(p, _), _| valid_paths.contains(p.as_str()));
+        self.cg_cache.retain(|p, _| valid_paths.contains(p.as_ref()));
     }
 
     pub fn clear(&mut self) {

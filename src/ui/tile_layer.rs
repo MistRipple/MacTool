@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, AnyThread, MainThreadMarker};
 use objc2_app_kit::{
@@ -39,16 +39,56 @@ pub fn snap_rect_px(r: CGRect, scale: f64) -> CGRect {
     )
 }
 
-type LabelCacheKey = (String, u16, u8, u16, u16);
-type LabelCacheMap = HashMap<LabelCacheKey, (Retained<CGImage>, f64)>;
+/// `(font_x10, weight_id, max_w, scale_x10)`
+type LabelStyleKey = (u16, u8, u16, u16);
+type LabelCacheEntry = (LabelStyleKey, Retained<CGImage>, f64);
+
+struct LabelCache {
+    map: HashMap<Box<str>, Vec<LabelCacheEntry>>,
+    total: usize,
+}
+
+impl LabelCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            total: 0,
+        }
+    }
+
+    /// Zero-allocation lookup by `&str` + style tuple.
+    fn get(&self, text: &str, style: LabelStyleKey) -> Option<(Retained<CGImage>, f64)> {
+        let list = self.map.get(text)?;
+        list.iter()
+            .find(|(k, _, _)| *k == style)
+            .map(|(_, cg, w)| (cg.clone(), *w))
+    }
+
+    fn insert(&mut self, text: &str, style: LabelStyleKey, cg: Retained<CGImage>, w: f64) {
+        if self.total >= 512 {
+            self.map.clear();
+            self.total = 0;
+        }
+        if let Some(list) = self.map.get_mut(text) {
+            list.push((style, cg, w));
+        } else {
+            self.map.insert(text.into(), vec![(style, cg, w)]);
+        }
+        self.total += 1;
+    }
+}
 
 thread_local! {
-    /// Main-thread cache of rendered SF Pro label `CGImage`s keyed by
-    /// `(text, font_x10, weight, max_w, scale_x10)` so 1x & 2x monitors never cross-contaminate.
-    static LABEL_CACHE: RefCell<LabelCacheMap> =
-        RefCell::new(HashMap::new());
+    /// Main-thread zero-allocation-hit cache of rendered SF Pro label `CGImage`s keyed by
+    /// `(text -> [(font_x10, weight, max_w, scale_x10, is_dark)])`.
+    static LABEL_CACHE: RefCell<LabelCache> = RefCell::new(LabelCache::new());
     /// Shared single 24×24pt Retina `×` badge glyph reused across all uninstallable app tiles (~2 KB total).
     static DELETE_BADGE_GLYPH: RefCell<Option<Retained<CGImage>>> = const { RefCell::new(None) };
+    /// Cached Apple fluid deceleration timing curve reused across all 120Hz reflow/ghost animations.
+    static FLUID_TIMING_CACHE: RefCell<Option<Retained<CAMediaTimingFunction>>> = const { RefCell::new(None) };
+    /// Cached animation `NSString` keys to avoid per-tile ObjC allocations during 120Hz reflow.
+    static SHIFT_KEY_CACHE: RefCell<Option<Retained<NSString>>> = const { RefCell::new(None) };
+    static POS_KEYPATH_CACHE: RefCell<Option<Retained<NSString>>> = const { RefCell::new(None) };
 }
 
 /// Returns `true` for user-installed apps that can safely be moved to Trash (excludes SIP-protected `/System`).
@@ -116,14 +156,44 @@ pub mod motion {
 
 /// Apple's signature fluid ease-out deceleration curve (`cubic-bezier(0.22, 1.0, 0.36, 1.0)`):
 /// snappy departure with a silky, cushioned, zero-overshoot landing — matched to `ζ = 1.0` springs.
+/// Cached per-thread to avoid repeated ObjC object allocations during 120Hz reflows.
 pub fn apple_fluid_timing() -> Retained<CAMediaTimingFunction> {
-    CAMediaTimingFunction::functionWithControlPoints(0.22, 1.0, 0.36, 1.0)
+    FLUID_TIMING_CACHE.with(|slot| {
+        if let Some(ref cached) = *slot.borrow() {
+            return cached.clone();
+        }
+        let tf = CAMediaTimingFunction::functionWithControlPoints(0.22, 1.0, 0.36, 1.0);
+        *slot.borrow_mut() = Some(tf.clone());
+        tf
+    })
+}
+
+fn cached_shift_key() -> Retained<NSString> {
+    SHIFT_KEY_CACHE.with(|slot| {
+        if let Some(ref s) = *slot.borrow() {
+            return s.clone();
+        }
+        let s = NSString::from_str("pano.shift");
+        *slot.borrow_mut() = Some(s.clone());
+        s
+    })
+}
+
+fn cached_position_keypath() -> Retained<NSString> {
+    POS_KEYPATH_CACHE.with(|slot| {
+        if let Some(ref s) = *slot.borrow() {
+            return s.clone();
+        }
+        let s = NSString::from_str("position");
+        *slot.borrow_mut() = Some(s.clone());
+        s
+    })
 }
 
 /// Smoothly translates a `CALayer` via `position` (decoupled from `transform` so jiggle rotation
 /// never multiplies a cross-row translation vector into vertical thrashing!).
 fn set_layer_position_animated(layer: &CALayer, target: CGPoint, animated: bool) {
-    let key = NSString::from_str("pano.shift");
+    let key = cached_shift_key();
     let cur = layer.position();
     if (cur.x - target.x).abs() <= 0.1 && (cur.y - target.y).abs() <= 0.1 {
         if !animated {
@@ -141,7 +211,8 @@ fn set_layer_position_animated(layer: &CALayer, target: CGPoint, animated: bool)
         pres.map(|pl| pl.position()).unwrap_or(cur)
     };
     layer.setPosition(target);
-    let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
+    let keypath = cached_position_keypath();
+    let anim = CABasicAnimation::animationWithKeyPath(Some(&keypath));
     unsafe {
         let v_from = NSValue::valueWithPoint(from_pos);
         let v_to = NSValue::valueWithPoint(target);
@@ -511,6 +582,11 @@ pub fn set_layer_cgimage_exact(
 
 pub fn rgba_cgcolor(r: f64, g: f64, b: f64, a: f64) -> Retained<CGColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).CGColor()
+}
+
+#[inline]
+pub fn rgba_tuple_cgcolor(c: (f64, f64, f64, f64)) -> Retained<CGColor> {
+    rgba_cgcolor(c.0, c.1, c.2, c.3)
 }
 
 /// Shared vertical layout math for both App tiles and Folder tiles so icons, folders, and
@@ -931,15 +1007,14 @@ pub fn make_label_layer(
         LabelWeight::Medium => 1,
         LabelWeight::Semibold => 2,
     };
-    let cache_key = (
-        text.to_string(),
+    let style_key: LabelStyleKey = (
         (font_size * 10.0).round() as u16,
         weight_id,
         max_w as u16,
         (s * 10.0).round() as u16,
     );
 
-    if let Some((cg, cached_w)) = LABEL_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
+    if let Some((cg, cached_w)) = LABEL_CACHE.with(|c| c.borrow().get(text, style_key)) {
         let tight_frame = CGRect::new(
             CGPoint::new(
                 snap_px(frame.origin.x + (frame.size.width - cached_w) * 0.5, s),
@@ -1022,11 +1097,7 @@ pub fn make_label_layer(
     }) {
         set_layer_cgimage_exact(&layer, &cg);
         LABEL_CACHE.with(|c| {
-            let mut map = c.borrow_mut();
-            if map.len() > 512 {
-                map.clear();
-            }
-            map.insert(cache_key, (cg, w));
+            c.borrow_mut().insert(text, style_key, cg, w);
         });
     }
     layer
@@ -1039,43 +1110,45 @@ fn render_srgb_bitmap(
     scale: f64,
     draw: impl FnOnce(),
 ) -> Option<Retained<objc2_core_graphics::CGImage>> {
-    let s = scale.max(1.0);
-    let px_w = (pt_size.width * s).ceil().max(1.0) as isize;
-    let px_h = (pt_size.height * s).ceil().max(1.0) as isize;
-    let rep = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            std::ptr::null_mut(),
-            px_w,
-            px_h,
-            8,
-            4,
-            true,
-            false,
-            NSCalibratedRGBColorSpace,
-            0,
-            0,
-        )
-    }?;
-    rep.setSize(pt_size);
-    let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
-    let prev = NSGraphicsContext::currentContext();
-    NSGraphicsContext::setCurrentContext(Some(&ctx));
-    ctx.setShouldAntialias(true);
-    ctx.setImageInterpolation(NSImageInterpolation::High);
-    let cg_ctx = ctx.CGContext();
-    CGContext::set_allows_antialiasing(Some(&cg_ctx), true);
-    CGContext::set_should_antialias(Some(&cg_ctx), true);
-    CGContext::set_allows_font_smoothing(Some(&cg_ctx), true);
-    CGContext::set_should_smooth_fonts(Some(&cg_ctx), true);
-    CGContext::set_allows_font_subpixel_positioning(Some(&cg_ctx), true);
-    CGContext::set_should_subpixel_position_fonts(Some(&cg_ctx), true);
-    CGContext::set_allows_font_subpixel_quantization(Some(&cg_ctx), true);
-    CGContext::set_should_subpixel_quantize_fonts(Some(&cg_ctx), true);
-    draw();
-    ctx.flushGraphics();
-    NSGraphicsContext::setCurrentContext(prev.as_deref());
-    rep.CGImage()
+    autoreleasepool(|_| {
+        let s = scale.max(1.0);
+        let px_w = (pt_size.width * s).ceil().max(1.0) as isize;
+        let px_h = (pt_size.height * s).ceil().max(1.0) as isize;
+        let rep = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                px_w,
+                px_h,
+                8,
+                4,
+                true,
+                false,
+                NSCalibratedRGBColorSpace,
+                0,
+                0,
+            )
+        }?;
+        rep.setSize(pt_size);
+        let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+        let prev = NSGraphicsContext::currentContext();
+        NSGraphicsContext::setCurrentContext(Some(&ctx));
+        ctx.setShouldAntialias(true);
+        ctx.setImageInterpolation(NSImageInterpolation::High);
+        let cg_ctx = ctx.CGContext();
+        CGContext::set_allows_antialiasing(Some(&cg_ctx), true);
+        CGContext::set_should_antialias(Some(&cg_ctx), true);
+        CGContext::set_allows_font_smoothing(Some(&cg_ctx), true);
+        CGContext::set_should_smooth_fonts(Some(&cg_ctx), true);
+        CGContext::set_allows_font_subpixel_positioning(Some(&cg_ctx), true);
+        CGContext::set_should_subpixel_position_fonts(Some(&cg_ctx), true);
+        CGContext::set_allows_font_subpixel_quantization(Some(&cg_ctx), true);
+        CGContext::set_should_subpixel_quantize_fonts(Some(&cg_ctx), true);
+        draw();
+        ctx.flushGraphics();
+        NSGraphicsContext::setCurrentContext(prev.as_deref());
+        rep.CGImage()
+    })
 }
 
 /// Renders a crisp Retina glyph (magnifying glass, settings gear, or clear ×) into a `CALayer`.

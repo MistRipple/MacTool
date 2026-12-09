@@ -11,22 +11,15 @@ use objc2_core_graphics::CGImage;
 use objc2_foundation::NSObjectProtocol;
 use objc2_quartz_core::{CALayer, CATransaction};
 
+use crate::core::theme::{self, FALLBACK_SCRIM_RGBA};
 use crate::ui::glass::{PassThroughView, PassThroughVisualEffectView};
 use crate::ui::tile_layer;
 
 /// Shared adaptive contrast veil formula so main Launchpad backdrop and top menu bar cover
 /// match down to the exact pixel with zero visible seam.
 pub fn wallpaper_scrim_alpha(luminance: f64) -> f64 {
-    if luminance > 0.56 {
-        ((luminance - 0.50) * 0.45).clamp(0.06, 0.24)
-    } else {
-        0.04
-    }
+    theme::wallpaper_scrim_alpha(luminance)
 }
-
-/// Shared fallback dark scrim painted above `FullScreenUI` live blur ONLY when a wallpaper
-/// file cannot be decoded (e.g. `.mov` aerial video or TCC-protected path).
-pub const FALLBACK_SCRIM_RGBA: (f64, f64, f64, f64) = (0.04, 0.05, 0.09, 0.36);
 
 define_class!(
     /// Borderless fullscreen overlay window that still accepts full keyboard focus and IME input.
@@ -223,8 +216,7 @@ impl MenuBarCoverView {
                 let alpha = wallpaper_scrim_alpha(luminance);
                 scrim.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, alpha)));
             } else {
-                let (r, g, b, a) = FALLBACK_SCRIM_RGBA;
-                scrim.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(r, g, b, a)));
+                scrim.setBackgroundColor(Some(&tile_layer::rgba_tuple_cgcolor(FALLBACK_SCRIM_RGBA)));
             }
         }
         if let Some(ref dim) = *self.ivars().folder_dim_layer.borrow() {
@@ -306,8 +298,8 @@ impl MenuBarCoverWindow {
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(false);
-        // Match `PanoWindow`'s DarkAqua appearance so fallback `FullScreenUI` matches seamlessly
-        // in both macOS Light Mode and Dark Mode.
+        // Match `PanoWindow`'s DarkAqua canvas so fallback `FullScreenUI` and top strip match
+        // classic Launchpad seamlessly in both macOS Light Mode and Dark Mode.
         if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
             window.setAppearance(Some(&dark));
         }

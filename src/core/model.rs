@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::i18n::{AppLanguage, Lang};
+
 /// Metadata for a discovered macOS `.app` bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppEntry {
@@ -44,33 +46,82 @@ impl AppEntry {
     }
 
     /// Case-insensitive substring & acronym search across localized name, English name, custom name, and bundle id.
+    /// Uses a zero-allocation ASCII fast path so typing in the search bar does zero heap allocations per app.
     pub fn matches_query(&self, query_lower: &str, custom_names: &HashMap<String, String>) -> bool {
         if query_lower.is_empty() {
             return true;
         }
-        let eff = self.effective_name(custom_names).to_lowercase();
-        if eff.contains(query_lower) {
+        let eff = self.effective_name(custom_names);
+        if contains_ci_with_lower_needle(eff, query_lower) {
             return true;
         }
-        let disp = self.display_name.to_lowercase();
-        if disp.contains(query_lower) {
+        if !std::ptr::eq(eff, self.display_name.as_str())
+            && contains_ci_with_lower_needle(&self.display_name, query_lower)
+        {
             return true;
         }
-        let eng = self.english_name.to_lowercase();
-        if eng.contains(query_lower) {
+        if contains_ci_with_lower_needle(&self.english_name, query_lower) {
             return true;
         }
         // Acronym / camel-case initials matching on English name (e.g. "vsc" -> "Visual Studio Code")
-        let initials = extract_initials(&self.english_name);
-        if !initials.is_empty() && initials.contains(query_lower) {
+        if initials_contain_lower_needle(&self.english_name, query_lower) {
             return true;
         }
         // Fuzzy subsequence match for short ASCII queries (e.g. "sfri" -> "safari")
-        if query_lower.is_ascii() && query_lower.len() >= 2 && is_subsequence(query_lower, &eng) {
+        if query_lower.is_ascii()
+            && query_lower.len() >= 2
+            && is_subsequence_ascii_ci(query_lower.as_bytes(), self.english_name.as_bytes())
+        {
             return true;
         }
         false
     }
+}
+
+#[inline]
+fn contains_ci_with_lower_needle(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        hb.windows(nb.len()).any(|w| {
+            w.iter()
+                .zip(nb.iter())
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        })
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn initials_contain_lower_needle(name: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_ascii() {
+        // Stack buffer avoids heap allocation for virtually all macOS app names (< 64 words).
+        let mut buf = [0u8; 64];
+        let mut len = 0usize;
+        let mut prev_sep = true;
+        for ch in name.chars() {
+            if ch.is_alphanumeric() {
+                if prev_sep || ch.is_uppercase() {
+                    if ch.is_ascii() && len < buf.len() {
+                        buf[len] = (ch as u8).to_ascii_lowercase();
+                        len += 1;
+                    } else {
+                        return extract_initials(name).contains(needle_lower);
+                    }
+                }
+                prev_sep = false;
+            } else {
+                prev_sep = true;
+            }
+        }
+        let nb = needle_lower.as_bytes();
+        return len >= nb.len() && buf[..len].windows(nb.len()).any(|w| w == nb);
+    }
+    let initials = extract_initials(name);
+    !initials.is_empty() && initials.contains(needle_lower)
 }
 
 fn extract_initials(name: &str) -> String {
@@ -91,10 +142,20 @@ fn extract_initials(name: &str) -> String {
     out
 }
 
-fn is_subsequence(needle: &str, haystack: &str) -> bool {
-    let mut hay_chars = haystack.chars();
-    for nc in needle.chars() {
-        if !hay_chars.any(|hc| hc == nc) {
+#[inline]
+fn is_subsequence_ascii_ci(needle_lower: &[u8], haystack: &[u8]) -> bool {
+    let mut hi = 0usize;
+    for &nc in needle_lower {
+        let mut found = false;
+        while hi < haystack.len() {
+            let hc = haystack[hi].to_ascii_lowercase();
+            hi += 1;
+            if hc == nc {
+                found = true;
+                break;
+            }
+        }
+        if !found {
             return false;
         }
     }
@@ -860,26 +921,36 @@ impl LayoutData {
         apps: &HashMap<String, AppEntry>,
         page_capacity: usize,
     ) -> OptimizeSummary {
+        self.smart_auto_organize_in_lang(apps, page_capacity, Lang::Zh)
+    }
+
+    /// Bilingual variant of `smart_auto_organize` naming generated folders in `lang`.
+    pub fn smart_auto_organize_in_lang(
+        &mut self,
+        apps: &HashMap<String, AppEntry>,
+        page_capacity: usize,
+        lang: Lang,
+    ) -> OptimizeSummary {
         let cap = page_capacity.max(1);
         let hidden: HashSet<&str> = self.hidden_apps.iter().map(|s| s.as_str()).collect();
         let custom_names = self.custom_names.clone();
 
-        const BUCKETS: [(&str, &str); 15] = [
-            ("macos-apps", "系统应用"),
-            ("macos-utilities", "系统工具"),
-            ("security-plugins", "安全插件"),
-            ("office-docs", "文档办公"),
-            ("hardware-eda", "硬件 EDA"),
-            ("image-creative", "图像创作"),
-            ("media-entertainment", "影音娱乐"),
-            ("network-remote", "网络与远程"),
-            ("cloud-download", "云盘下载"),
-            ("practical-utilities", "实用工具"),
-            ("browsers", "浏览器"),
-            ("social-comm", "社交沟通"),
-            ("dev-tools", "开发工具"),
-            ("ai-tools", "AI 工具"),
-            ("other", "其他"),
+        const BUCKETS: [(&str, &str, &str); 15] = [
+            ("macos-apps", "系统应用", "System Apps"),
+            ("macos-utilities", "系统工具", "System Utilities"),
+            ("security-plugins", "安全插件", "Security & Plugins"),
+            ("office-docs", "文档办公", "Office & Docs"),
+            ("hardware-eda", "硬件 EDA", "Hardware & EDA"),
+            ("image-creative", "图像创作", "Creative & Design"),
+            ("media-entertainment", "影音娱乐", "Media & Fun"),
+            ("network-remote", "网络与远程", "Network & Remote"),
+            ("cloud-download", "云盘下载", "Cloud & Downloads"),
+            ("practical-utilities", "实用工具", "Utilities"),
+            ("browsers", "浏览器", "Browsers"),
+            ("social-comm", "社交沟通", "Social & Mail"),
+            ("dev-tools", "开发工具", "Developer Tools"),
+            ("ai-tools", "AI 工具", "AI Tools"),
+            ("other", "其他", "Other"),
         ];
 
         let mut grouped: Vec<Vec<&AppEntry>> = vec![Vec::new(); BUCKETS.len()];
@@ -910,7 +981,8 @@ impl LayoutData {
             if b_idx == BUCKETS.len() - 1 || list.len() == 1 {
                 single_apps.extend(list);
             } else {
-                let (id, title) = BUCKETS[b_idx];
+                let (id, zh_title, en_title) = BUCKETS[b_idx];
+                let title = lang.pick(zh_title, en_title);
                 let paths: Vec<String> = list.into_iter().map(|a| a.path.clone()).collect();
                 folder_items.push(GridItem::Folder(FolderItem {
                     id: id.to_string(),
@@ -1362,7 +1434,7 @@ pub enum HotCorner {
     BottomRight,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppSettings {
     #[serde(default = "default_cols")]
     pub cols: usize,
@@ -1372,6 +1444,8 @@ pub struct AppSettings {
     pub launch_at_login: bool,
     #[serde(default)]
     pub hot_corner: HotCorner,
+    #[serde(default)]
+    pub language: AppLanguage,
 }
 
 fn default_cols() -> usize {
@@ -1391,6 +1465,7 @@ impl Default for AppSettings {
             rows: default_rows(),
             launch_at_login: true,
             hot_corner: HotCorner::None,
+            language: AppLanguage::Auto,
         }
     }
 }
@@ -1747,6 +1822,43 @@ mod tests {
         assert!(matches!(
             &layout.pages[0][0],
             GridItem::App { path } if path == "/Applications/Visual Studio Code.app"
+        ));
+    }
+
+    #[test]
+    fn settings_deserialize_old_schema_and_english_smart_organize() {
+        let old_json = r#"{"cols":8,"rows":5,"launch_at_login":true,"hot_corner":"top_left"}"#;
+        let parsed: AppSettings = serde_json::from_str(old_json).unwrap();
+        assert_eq!(parsed.cols, 8);
+        assert_eq!(parsed.rows, 5);
+        assert_eq!(parsed.language, AppLanguage::Auto);
+
+        let apps = vec![
+            AppEntry {
+                path: "/Applications/Google Chrome.app".into(),
+                bundle_id: "com.google.Chrome".into(),
+                display_name: "Google Chrome".into(),
+                english_name: "Google Chrome".into(),
+                is_utility: false,
+                category: String::new(),
+            },
+            AppEntry {
+                path: "/Applications/Safari.app".into(),
+                bundle_id: "com.apple.Safari".into(),
+                display_name: "Safari".into(),
+                english_name: "Safari".into(),
+                is_utility: false,
+                category: String::new(),
+            },
+        ];
+        let map: HashMap<String, AppEntry> =
+            apps.iter().map(|a| (a.path.clone(), a.clone())).collect();
+        let mut layout = LayoutData::build_default(&apps, 35);
+        let summary = layout.smart_auto_organize_in_lang(&map, 35, Lang::En);
+        assert_eq!(summary.folder_count, 1);
+        assert!(matches!(
+            &layout.pages[0][0],
+            GridItem::Folder(f) if f.name == "Browsers"
         ));
     }
 }

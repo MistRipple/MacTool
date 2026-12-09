@@ -433,19 +433,47 @@ pub fn execute_uninstall(plan: &UninstallPlan, clean_related: bool) -> Uninstall
     }
 }
 
+use crate::core::i18n::{self, Lang};
+
 /// Formats a compact, user-friendly summary of discovered related items for the confirmation Sheet.
 pub fn summarize_related_for_alert(plan: &UninstallPlan) -> String {
+    let lang = i18n::active_lang();
     if plan.related.is_empty() {
-        return format!(
-            "应用本体约 {}。本次只会将应用移入废纸篓，共享容器和仅按应用名称命名的目录会保留。",
-            format_bytes(plan.app_size_bytes)
-        );
+        let size = format_bytes(plan.app_size_bytes);
+        return match lang {
+            Lang::Zh => format!(
+                "应用本体约 {size}。本次只会将应用移入废纸篓，共享容器和仅按应用名称命名的目录会保留。"
+            ),
+            Lang::En => format!(
+                "App bundle size is about {size}. Only the app will be moved to Trash; shared containers and name-only folders will be preserved."
+            ),
+        };
     }
+
+    let localized_cat = |cat: &'static str| -> &'static str {
+        if lang == Lang::Zh {
+            return cat;
+        }
+        match cat {
+            "偏好设置" => "Preferences",
+            "应用数据" => "App Data",
+            "缓存" => "Cache",
+            "沙盒容器" => "Container",
+            "窗口状态" => "Saved State",
+            "网络存储" => "Network Data",
+            "网页缓存" => "WebKit Cache",
+            "日志" => "Logs",
+            "扩展脚本" => "App Scripts",
+            "后台启动项" => "Launch Agent",
+            other => other,
+        }
+    };
 
     let mut categories = Vec::new();
     for item in &plan.related {
-        if !categories.contains(&item.category) {
-            categories.push(item.category);
+        let label = localized_cat(item.category);
+        if !categories.contains(&label) {
+            categories.push(label);
         }
     }
 
@@ -460,23 +488,33 @@ pub fn summarize_related_for_alert(plan: &UninstallPlan) -> String {
         };
         preview_lines.push(format!(
             "• [{}] {} ({})",
-            item.category,
+            localized_cat(item.category),
             short,
             format_bytes(item.size_bytes)
         ));
     }
     if plan.related.len() > 5 {
-        preview_lines.push(format!("• 等共 {} 项关联文件", plan.related.len()));
+        preview_lines.push(match lang {
+            Lang::Zh => format!("• 等共 {} 项关联文件", plan.related.len()),
+            Lang::En => format!("• and {} related item(s) in total", plan.related.len()),
+        });
     }
 
-    format!(
-        "应用本体 {}，另检测到 {} 项相关数据（{}，约 {}）。\n{}\n\n选择“仅删除应用”会保留这些数据。选择清理数据会将这些项目和应用一起移入废纸篓。共享容器和仅按应用名称命名的目录会保留。",
-        format_bytes(plan.app_size_bytes),
-        plan.related.len(),
-        categories.join("、"),
-        format_bytes(plan.related_total_bytes()),
-        preview_lines.join("\n"),
-    )
+    let app_sz = format_bytes(plan.app_size_bytes);
+    let rel_sz = format_bytes(plan.related_total_bytes());
+    let preview = preview_lines.join("\n");
+    match lang {
+        Lang::Zh => format!(
+            "应用本体 {app_sz}，另检测到 {} 项相关数据（{}，约 {rel_sz}）。\n{preview}\n\n选择“仅删除应用”会保留这些数据。选择清理数据会将这些项目和应用一起移入废纸篓。共享容器和仅按应用名称命名的目录会保留。",
+            plan.related.len(),
+            categories.join("、"),
+        ),
+        Lang::En => format!(
+            "App bundle: {app_sz}. Found {} related item(s) ({}, about {rel_sz}):\n{preview}\n\n\"App Only\" keeps these files. \"App & Data\" moves both the app and listed files to Trash. Shared containers and name-only folders are preserved.",
+            plan.related.len(),
+            categories.join(", "),
+        ),
+    }
 }
 
 #[cfg(test)]

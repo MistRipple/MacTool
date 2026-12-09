@@ -15,12 +15,11 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
-    NSAlertThirdButtonReturn, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua,
-    NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSFont,
-    NSFontWeightRegular, NSFontWeightSemibold, NSModalResponse, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScreen, NSTextAlignment, NSTextField, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAlertThirdButtonReturn, NSAppearanceCustomization, NSApplication, NSBackingStoreType,
+    NSBezelStyle, NSButton, NSColor, NSFont, NSFontWeightRegular, NSFontWeightSemibold,
+    NSModalResponse, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTextAlignment,
+    NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -35,6 +34,8 @@ use objc2_quartz_core::{
     CATransform3D, NSValueCATransform3DAdditions, kCAFilterTrilinear, kCAGravityResizeAspect,
 };
 
+use crate::core::i18n::{self, Lang};
+use crate::core::theme::{self, ResolvedTheme};
 use crate::core::updater::{
     EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, ISSUES_PAGE_URL, InstallOrigin, LATEST_MANIFEST_URL,
     MAX_UPDATE_ARCHIVE_BYTES, RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome,
@@ -111,6 +112,15 @@ fn close_active_progress_immediately() {
     ACTIVE_PROGRESS.with(|slot| {
         if let Some(ctrl) = slot.borrow_mut().take() {
             ctrl.close_immediately();
+        }
+    });
+}
+
+/// Refreshes any currently visible update HUD card border when the app theme changes live.
+pub fn apply_active_theme(resolved: ResolvedTheme) {
+    ACTIVE_PROGRESS.with(|slot| {
+        if let Some(ref ctrl) = *slot.borrow() {
+            ctrl.apply_theme(resolved);
         }
     });
 }
@@ -213,6 +223,7 @@ pub fn app_version_label() -> String {
 /// Shows a native non-blocking "About Pano" Sheet displaying exact version, build, architecture,
 /// macOS version, install origin, and one-click buttons to copy diagnostic info or open Issues.
 pub fn show_about_sheet(mtm: MainThreadMarker) {
+    let lang = i18n::active_lang();
     let (ver, build, bundle_path) = current_bundle_info();
     let arch = current_release_arch();
     let os_ver = NSProcessInfo::processInfo()
@@ -220,31 +231,51 @@ pub fn show_about_sheet(mtm: MainThreadMarker) {
         .to_string();
     let origin_label = match detect_install_origin(&bundle_path) {
         InstallOrigin::Homebrew => "Homebrew Cask",
-        InstallOrigin::StandaloneWritable => "独立应用 (.app)",
-        InstallOrigin::ReadOnly => "只读位置",
-        InstallOrigin::Development => "开发环境",
+        InstallOrigin::StandaloneWritable => lang.pick("独立应用 (.app)", "Standalone App (.app)"),
+        InstallOrigin::ReadOnly => lang.pick("只读位置", "Read-only Volume"),
+        InstallOrigin::Development => lang.pick("开发环境", "Development Build"),
     };
-    let diagnostic = format!(
-        "Pano v{ver} (Build {build})\n架构：{arch}\n系统：macOS {os_ver}\n安装方式：{origin_label}"
-    );
+    let diagnostic = match lang {
+        Lang::Zh => format!(
+            "Pano v{ver} (Build {build})\n架构：{arch}\n系统：macOS {os_ver}\n安装方式：{origin_label}"
+        ),
+        Lang::En => format!(
+            "Pano v{ver} (Build {build})\nArchitecture: {arch}\nOS: macOS {os_ver}\nInstall: {origin_label}"
+        ),
+    };
 
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Informational);
     alert.setMessageText(&NSString::from_str(&format!("Pano v{ver}")));
-    alert.setInformativeText(&NSString::from_str(&format!(
-        "原生纯 Rust macOS 经典启动台\n\n版本号：v{ver} (Build {build})\n架构：{arch}\n系统：macOS {os_ver}\n安装方式：{origin_label}\n\n反馈问题时可点击「复制版本信息」一键附带环境信息。"
-    )));
-    let ok_btn = alert.addButtonWithTitle(&NSString::from_str("好"));
+    let info = match lang {
+        Lang::Zh => format!(
+            "原生纯 Rust macOS 经典启动台\n\n版本号：v{ver} (Build {build})\n架构：{arch}\n系统：macOS {os_ver}\n安装方式：{origin_label}\n\n反馈问题时可点击「复制版本信息」一键附带环境信息。"
+        ),
+        Lang::En => format!(
+            "Native Pure-Rust Classic macOS Launchpad\n\nVersion: v{ver} (Build {build})\nArchitecture: {arch}\nOS: macOS {os_ver}\nInstall: {origin_label}\n\nClick \"Copy Diagnostics\" when reporting an issue to include environment details."
+        ),
+    };
+    alert.setInformativeText(&NSString::from_str(&info));
+    let ok_btn = alert.addButtonWithTitle(&NSString::from_str(lang.pick("好", "OK")));
     ok_btn.setKeyEquivalent(&NSString::from_str("\r"));
-    alert.addButtonWithTitle(&NSString::from_str("复制版本信息"));
-    alert.addButtonWithTitle(&NSString::from_str("问题反馈"));
+    alert.addButtonWithTitle(&NSString::from_str(
+        lang.pick("复制版本信息", "Copy Diagnostics"),
+    ));
+    alert.addButtonWithTitle(&NSString::from_str(
+        lang.pick("问题反馈", "Report Issue"),
+    ));
 
     let _ = present_sheet_alert(alert, mtm, move |resp, mtm| {
         if resp == NSAlertSecondButtonReturn {
             let _ = copy_text_to_pasteboard(&diagnostic);
+            let lang = i18n::active_lang();
+            let body = match lang {
+                Lang::Zh => format!("以下环境信息已复制到剪贴板，可直接粘贴至反馈页面：\n\n{diagnostic}"),
+                Lang::En => format!("Copied to clipboard for issue reports:\n\n{diagnostic}"),
+            };
             show_info_sheet(
-                "已复制版本信息",
-                &format!("以下环境信息已复制到剪贴板，可直接粘贴至反馈页面：\n\n{diagnostic}"),
+                lang.pick("已复制版本信息", "Diagnostics Copied"),
+                &body,
                 mtm,
             );
         } else if resp == NSAlertThirdButtonReturn {
@@ -281,9 +312,13 @@ pub fn start_update_check(interactive: bool) {
         .is_err()
     {
         if interactive && let Some(mtm) = MainThreadMarker::new() {
+            let lang = i18n::active_lang();
             show_info_sheet(
-                "正在检查或下载更新",
-                "已有更新任务正在进行中，请稍候片刻。",
+                lang.pick("正在检查或下载更新", "Update in Progress"),
+                lang.pick(
+                    "已有更新任务正在进行中，请稍候片刻。",
+                    "An update check or download is already in progress. Please wait.",
+                ),
                 mtm,
             );
         }
@@ -301,12 +336,16 @@ pub fn start_update_check(interactive: bool) {
     // Manual "检查更新…" shows an immediate frosted-glass animated checking HUD with Cancel support
     // so slow networks never feel unresponsive; silent daily checks stay 100% invisible.
     if interactive && let Some(mtm) = MainThreadMarker::new() {
+        let lang = i18n::active_lang();
         with_presenter(|p| (p.set_modal_open)(true));
         let cancel_flag = Arc::clone(&check_cancelled);
         let cancel_task = Rc::clone(&check_task_slot);
         let check_ctrl = UpdateProgressController::new(
-            "正在检查 Pano 更新",
-            "正在连接 GitHub Releases 获取最新版本…",
+            lang.pick("正在检查 Pano 更新", "Checking for Updates"),
+            lang.pick(
+                "正在连接 GitHub Releases 获取最新版本…",
+                "Contacting GitHub Releases for the latest version…",
+            ),
             move || {
                 cancel_flag.store(true, Ordering::SeqCst);
                 if let Some(task) = cancel_task.borrow_mut().take() {
@@ -348,9 +387,14 @@ pub fn start_update_check(interactive: bool) {
                 Err(err) => {
                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                     if interactive {
+                        let lang = i18n::active_lang();
+                        let body = match lang {
+                            Lang::Zh => format!("无法连接 GitHub Releases 获取版本信息：{err}"),
+                            Lang::En => format!("Couldn't reach GitHub Releases: {err}"),
+                        };
                         show_error_with_releases_button(
-                            "检查更新失败",
-                            &format!("无法连接 GitHub Releases 获取版本信息：{err}"),
+                            lang.pick("检查更新失败", "Update Check Failed"),
+                            &body,
                             mtm,
                         );
                     }
@@ -366,15 +410,24 @@ pub fn start_update_check(interactive: bool) {
                         Err(err) => {
                             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                             if interactive {
-                                show_error_with_releases_button("更新校验失败", &err, mtm);
+                                show_error_with_releases_button(
+                                    i18n::t("更新校验失败", "Update Verification Failed"),
+                                    &err,
+                                    mtm,
+                                );
                             }
                         }
                         Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
                             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                             if interactive {
+                                let lang = i18n::active_lang();
+                                let body = match lang {
+                                    Lang::Zh => format!("Pano v{current_version} 已经是最新版本。"),
+                                    Lang::En => format!("Pano v{current_version} is already up to date."),
+                                };
                                 show_info_sheet(
-                                    "当前已是最新版本",
-                                    &format!("Pano v{current_version} 已经是最新版本。"),
+                                    lang.pick("当前已是最新版本", "You're Up to Date"),
+                                    &body,
                                     mtm,
                                 );
                             }
@@ -410,6 +463,7 @@ fn present_sheet_alert(
     };
 
     let alert_win = alert.window();
+    alert_win.setAppearance(crate::ui::system_ns_appearance().as_deref());
     let cb_cell = RefCell::new(Some(on_response));
     let block = RcBlock::new(move |resp: NSModalResponse| {
         alert_win.orderOut(None);
@@ -430,30 +484,45 @@ fn prompt_for_update(
     bundle_path: PathBuf,
     mtm: MainThreadMarker,
 ) {
+    let lang = i18n::active_lang();
     let origin = detect_install_origin(&bundle_path);
     let size_mb = manifest.size as f64 / (1024.0 * 1024.0);
     let notes_section = if manifest.notes.trim().is_empty() {
-        "包含性能改进与问题修复。".to_string()
+        lang.pick("包含性能改进与问题修复。", "Performance improvements and bug fixes.")
+            .to_string()
     } else {
         manifest.notes.trim().to_string()
     };
 
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Informational);
-    alert.setMessageText(&NSString::from_str(&format!(
-        "发现新版本 Pano v{}",
-        manifest.version
-    )));
+    let title = match lang {
+        Lang::Zh => format!("发现新版本 Pano v{}", manifest.version),
+        Lang::En => format!("Pano v{} is Available", manifest.version),
+    };
+    alert.setMessageText(&NSString::from_str(&title));
 
     match origin {
         InstallOrigin::StandaloneWritable => {
-            alert.setInformativeText(&NSString::from_str(&format!(
-                "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n应用内升级将自动完成 Ed25519 数字签名与 SHA-256 校验，并在替换完成后自动重启 Pano。",
-                manifest.version
-            )));
-            alert.addButtonWithTitle(&NSString::from_str("立即更新并重启"));
-            alert.addButtonWithTitle(&NSString::from_str("前往发布页"));
-            let later_btn = alert.addButtonWithTitle(&NSString::from_str("稍后"));
+            let info = match lang {
+                Lang::Zh => format!(
+                    "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n应用内升级将自动完成 Ed25519 数字签名与 SHA-256 校验，并在替换完成后自动重启 Pano。",
+                    manifest.version
+                ),
+                Lang::En => format!(
+                    "Current: v{current_version}  →  Latest: v{} ({size_mb:.1} MB)\n\nRelease Notes:\n{notes_section}\n\nThe in-app updater verifies both the Ed25519 signature and SHA-256 checksum, then restarts Pano automatically.",
+                    manifest.version
+                ),
+            };
+            alert.setInformativeText(&NSString::from_str(&info));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("立即更新并重启", "Update & Restart"),
+            ));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("前往发布页", "Open Releases"),
+            ));
+            let later_btn =
+                alert.addButtonWithTitle(&NSString::from_str(lang.pick("稍后", "Later")));
             later_btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));
 
             let shown = present_sheet_alert(alert, mtm, move |resp, mtm| {
@@ -471,22 +540,40 @@ fn prompt_for_update(
             }
         }
         InstallOrigin::Homebrew => {
-            alert.setInformativeText(&NSString::from_str(&format!(
-                "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n检测到你通过 Homebrew 安装了 Pano。推荐使用 Homebrew 升级以保持版本记录同步；也可以直接执行应用内一键替换升级。",
-                manifest.version
+            let info = match lang {
+                Lang::Zh => format!(
+                    "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n检测到你通过 Homebrew 安装了 Pano。推荐使用 Homebrew 升级以保持版本记录同步；也可以直接执行应用内一键替换升级。",
+                    manifest.version
+                ),
+                Lang::En => format!(
+                    "Current: v{current_version}  →  Latest: v{} ({size_mb:.1} MB)\n\nRelease Notes:\n{notes_section}\n\nHomebrew installation detected. Upgrading via Homebrew keeps your Cask state in sync, or you can update directly in-app.",
+                    manifest.version
+                ),
+            };
+            alert.setInformativeText(&NSString::from_str(&info));
+            alert.addButtonWithTitle(&NSString::from_str(lang.pick(
+                "复制 Homebrew 升级命令",
+                "Copy Homebrew Command",
             )));
-            alert.addButtonWithTitle(&NSString::from_str("复制 Homebrew 升级命令"));
-            alert.addButtonWithTitle(&NSString::from_str("直接应用内更新"));
-            let later_btn = alert.addButtonWithTitle(&NSString::from_str("稍后"));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("直接应用内更新", "Update In-App"),
+            ));
+            let later_btn =
+                alert.addButtonWithTitle(&NSString::from_str(lang.pick("稍后", "Later")));
             later_btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));
 
             let shown = present_sheet_alert(alert, mtm, move |resp, mtm| {
                 if resp == NSAlertFirstButtonReturn {
                     let _ = copy_text_to_pasteboard(HOMEBREW_UPGRADE_CMD);
                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                    let lang = i18n::active_lang();
+                    let body = match lang {
+                        Lang::Zh => format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
+                        Lang::En => format!("Paste and run in Terminal:\n\n{HOMEBREW_UPGRADE_CMD}"),
+                    };
                     show_info_sheet(
-                        "已复制升级命令",
-                        &format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
+                        lang.pick("已复制升级命令", "Command Copied"),
+                        &body,
                         mtm,
                     );
                 } else if resp == NSAlertSecondButtonReturn {
@@ -501,17 +588,36 @@ fn prompt_for_update(
         }
         InstallOrigin::ReadOnly | InstallOrigin::Development => {
             let reason = if origin == InstallOrigin::Development {
-                "当前处于开发运行环境，无法直接覆盖安装包。"
+                lang.pick(
+                    "当前处于开发运行环境，无法直接覆盖安装包。",
+                    "Running from a development build — in-place replacement is disabled.",
+                )
             } else {
-                "当前 Pano 位于只读目录或无写权限位置，无法直接原地替换。"
+                lang.pick(
+                    "当前 Pano 位于只读目录或无写权限位置，无法直接原地替换。",
+                    "Pano is located on a read-only or non-writable volume and cannot replace itself in place.",
+                )
             };
-            alert.setInformativeText(&NSString::from_str(&format!(
-                "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n{reason}",
-                manifest.version
+            let info = match lang {
+                Lang::Zh => format!(
+                    "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n{reason}",
+                    manifest.version
+                ),
+                Lang::En => format!(
+                    "Current: v{current_version}  →  Latest: v{} ({size_mb:.1} MB)\n\nRelease Notes:\n{notes_section}\n\n{reason}",
+                    manifest.version
+                ),
+            };
+            alert.setInformativeText(&NSString::from_str(&info));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("前往发布页", "Open Releases"),
+            ));
+            alert.addButtonWithTitle(&NSString::from_str(lang.pick(
+                "复制 Homebrew 升级命令",
+                "Copy Homebrew Command",
             )));
-            alert.addButtonWithTitle(&NSString::from_str("前往发布页"));
-            alert.addButtonWithTitle(&NSString::from_str("复制 Homebrew 升级命令"));
-            let later_btn = alert.addButtonWithTitle(&NSString::from_str("稍后"));
+            let later_btn =
+                alert.addButtonWithTitle(&NSString::from_str(lang.pick("稍后", "Later")));
             later_btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));
 
             let shown = present_sheet_alert(alert, mtm, move |resp, mtm| {
@@ -520,9 +626,14 @@ fn prompt_for_update(
                     open_external_url(RELEASES_PAGE_URL);
                 } else if resp == NSAlertSecondButtonReturn {
                     let _ = copy_text_to_pasteboard(HOMEBREW_UPGRADE_CMD);
+                    let lang = i18n::active_lang();
+                    let body = match lang {
+                        Lang::Zh => format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
+                        Lang::En => format!("Paste and run in Terminal:\n\n{HOMEBREW_UPGRADE_CMD}"),
+                    };
                     show_info_sheet(
-                        "已复制升级命令",
-                        &format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
+                        lang.pick("已复制升级命令", "Command Copied"),
+                        &body,
                         mtm,
                     );
                 }
@@ -613,9 +724,6 @@ impl UpdateProgressController {
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(true);
-        if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-            window.setAppearance(Some(&dark));
-        }
         unsafe {
             window.setReleasedWhenClosed(false);
         }
@@ -642,7 +750,9 @@ impl UpdateProgressController {
             layer.setCornerRadius(corner_radius);
             layer.setMasksToBounds(true);
             layer.setBorderWidth(1.0);
-            layer.setBorderColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.22)));
+            layer.setBorderColor(Some(&tile_layer::rgba_tuple_cgcolor(
+                theme::active_theme().palette().card_border,
+            )));
         }
 
         // Left Pano app icon CALayer with pure-GPU gentle breathing animation (0.0% CPU)
@@ -734,7 +844,7 @@ impl UpdateProgressController {
             ),
         );
         cancel_btn.setBezelStyle(NSBezelStyle::Push);
-        cancel_btn.setTitle(&NSString::from_str("取消"));
+        cancel_btn.setTitle(&NSString::from_str(i18n::t("取消", "Cancel")));
         content.addSubview(&cancel_btn);
 
         window.setContentView(Some(&content));
@@ -867,6 +977,18 @@ impl UpdateProgressController {
 
     fn set_cancel_enabled(&self, enabled: bool) {
         self.ivars().cancel_btn.setEnabled(enabled);
+    }
+
+    fn apply_theme(&self, resolved: ResolvedTheme) {
+        if let Some(layer) = self.ivars().content_view.layer() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.setBorderColor(Some(&tile_layer::rgba_tuple_cgcolor(
+                resolved.palette().card_border,
+            )));
+            CATransaction::commit();
+        }
+        self.ivars().window.invalidateShadow();
     }
 
     fn close_animated(&self) {
@@ -1139,7 +1261,12 @@ fn download_and_apply_update(
     let Some(url) = NSURL::URLWithString(&ns_url_str) else {
         UPDATE_APPLYING.store(false, Ordering::SeqCst);
         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-        show_error_with_releases_button("自动更新失败", "无效的更新地址", mtm);
+        let lang = i18n::active_lang();
+        show_error_with_releases_button(
+            lang.pick("自动更新失败", "Update Failed"),
+            lang.pick("无效的更新地址", "Invalid update URL."),
+            mtm,
+        );
         return;
     };
 
@@ -1154,9 +1281,14 @@ fn download_and_apply_update(
 
     let cancel_session = Rc::clone(&session_slot);
     let cancel_flag_ui = Arc::clone(&cancelled_flag);
+    let lang = i18n::active_lang();
+    let hud_title = match lang {
+        Lang::Zh => format!("正在更新 Pano v{}", manifest.version),
+        Lang::En => format!("Updating Pano to v{}", manifest.version),
+    };
     let progress_ctrl = UpdateProgressController::new(
-        &format!("正在更新 Pano v{}", manifest.version),
-        "正在连接更新服务器…",
+        &hud_title,
+        lang.pick("正在连接更新服务器…", "Connecting to update server…"),
         move || {
             cancel_flag_ui.store(true, Ordering::SeqCst);
             if let Some(s) = cancel_session.borrow_mut().take() {
@@ -1192,9 +1324,14 @@ fn download_and_apply_update(
                     UPDATE_APPLYING.store(false, Ordering::SeqCst);
                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                     if let Some(mtm) = MainThreadMarker::new() {
+                        let lang = i18n::active_lang();
+                        let body = match lang {
+                            Lang::Zh => format!("下载更新包失败：{err}"),
+                            Lang::En => format!("Download failed: {err}"),
+                        };
                         show_error_with_releases_button(
-                            "自动更新失败",
-                            &format!("下载更新包失败：{err}"),
+                            lang.pick("自动更新失败", "Update Failed"),
+                            &body,
                             mtm,
                         );
                     }
@@ -1202,7 +1339,13 @@ fn download_and_apply_update(
             }
             DownloadOutcome::Ok(zip_bytes) => {
                 run_on_main_thread(|| {
-                    update_active_progress_stage("正在校验 Ed25519 数字签名与 SHA-256…", false);
+                    update_active_progress_stage(
+                        i18n::t(
+                            "正在校验 Ed25519 数字签名与 SHA-256…",
+                            "Verifying Ed25519 signature & SHA-256…",
+                        ),
+                        false,
+                    );
                 });
                 let staged = stage_verified_update(&zip_bytes, &manifest, &target_app);
                 run_on_main_thread(move || {
@@ -1218,10 +1361,17 @@ fn download_and_apply_update(
                             close_active_progress();
                             UPDATE_APPLYING.store(false, Ordering::SeqCst);
                             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                            show_error_with_releases_button("自动更新失败", &err, mtm);
+                            show_error_with_releases_button(
+                                i18n::t("自动更新失败", "Update Failed"),
+                                &err,
+                                mtm,
+                            );
                         }
                         Ok(plan) => {
-                            update_active_progress_stage("正在替换并重启 Pano…", false);
+                            update_active_progress_stage(
+                                i18n::t("正在替换并重启 Pano…", "Replacing & restarting Pano…"),
+                                false,
+                            );
                             match spawn_atomic_swap_helper(&plan) {
                                 Ok(()) => {
                                     close_active_progress_immediately();
@@ -1234,7 +1384,11 @@ fn download_and_apply_update(
                                     close_active_progress();
                                     UPDATE_APPLYING.store(false, Ordering::SeqCst);
                                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                                    show_error_with_releases_button("启动更新器失败", &err, mtm);
+                                    show_error_with_releases_button(
+                                        i18n::t("启动更新器失败", "Failed to Launch Updater"),
+                                        &err,
+                                        mtm,
+                                    );
                                 }
                             }
                         }
@@ -1278,7 +1432,10 @@ fn stage_verified_update(
     verify_archive_bytes(zip_bytes, manifest)?;
 
     run_on_main_thread(|| {
-        update_active_progress_stage("正在解压并校验应用签名…", false);
+        update_active_progress_stage(
+            i18n::t("正在解压并校验应用签名…", "Extracting & verifying code signature…"),
+            false,
+        );
     });
 
     let parent_dir = target_app
@@ -1359,7 +1516,10 @@ fn stage_verified_update(
     }
 
     run_on_main_thread(|| {
-        update_active_progress_stage("正在准备原子替换并重启…", false);
+        update_active_progress_stage(
+            i18n::t("正在准备原子替换并重启…", "Preparing atomic swap & restart…"),
+            false,
+        );
     });
 
     // Stage into a hidden sibling inside target_app.parent() BEFORE terminating Pano,
@@ -1504,18 +1664,21 @@ fn show_info_sheet(title: &str, body: &str, mtm: MainThreadMarker) {
     alert.setAlertStyle(NSAlertStyle::Informational);
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(body));
-    let ok_btn = alert.addButtonWithTitle(&NSString::from_str("好"));
+    let ok_btn = alert.addButtonWithTitle(&NSString::from_str(i18n::t("好", "OK")));
     ok_btn.setKeyEquivalent(&NSString::from_str("\r"));
     let _ = present_sheet_alert(alert, mtm, |_resp, _mtm| {});
 }
 
 fn show_error_with_releases_button(title: &str, body: &str, mtm: MainThreadMarker) {
+    let lang = i18n::active_lang();
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str("前往发布页"));
-    let close_btn = alert.addButtonWithTitle(&NSString::from_str("关闭"));
+    alert.addButtonWithTitle(&NSString::from_str(
+        lang.pick("前往发布页", "Open Releases"),
+    ));
+    let close_btn = alert.addButtonWithTitle(&NSString::from_str(lang.pick("关闭", "Close")));
     close_btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));
     let _ = present_sheet_alert(alert, mtm, |resp, _mtm| {
         if resp == NSAlertFirstButtonReturn {

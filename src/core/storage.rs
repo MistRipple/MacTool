@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::core::i18n::{self, Lang};
 use crate::core::model::{AppSettings, LayoutData};
 
 pub fn app_support_dir() -> PathBuf {
@@ -52,7 +53,10 @@ impl LayoutStore {
             meta = fs::metadata(&self.path)?;
         }
         if !meta.is_file() {
-            return Err(io::Error::other("布局路径不是普通文件。"));
+            return Err(io::Error::other(i18n::t(
+                "布局路径不是普通文件。",
+                "Layout path is not a regular file.",
+            )));
         }
         fs::read(&self.path).map(Some)
     }
@@ -67,7 +71,10 @@ impl LayoutStore {
 
     pub fn save(&self, layout: &LayoutData) -> io::Result<()> {
         if self.is_protected() {
-            return Err(io::Error::other("原布局处于保护状态。"));
+            return Err(io::Error::other(i18n::t(
+                "原布局处于保护状态。",
+                "Original layout file is protected from auto-overwrite.",
+            )));
         }
         // A file may also have become unreadable since the last refresh.
         self.load()?;
@@ -112,7 +119,10 @@ impl LayoutStore {
             || same_inode(fs::symlink_metadata(path), fs::symlink_metadata(&self.path))?
             || same_inode(fs::metadata(path), fs::metadata(&self.path))?
         {
-            return Err(io::Error::other("请选择原布局文件以外的备份位置。"));
+            return Err(io::Error::other(i18n::t(
+                "请选择原布局文件以外的备份位置。",
+                "Please choose a backup location other than the active layout file.",
+            )));
         }
         write_json_atomic(path, layout)
     }
@@ -151,8 +161,13 @@ pub fn import_layout_from(path: &Path) -> io::Result<LayoutData> {
 }
 
 fn parse_layout(bytes: &[u8]) -> io::Result<LayoutData> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("布局文件格式无效：{e}")))
+    serde_json::from_slice(bytes).map_err(|e| {
+        let msg = match i18n::active_lang() {
+            Lang::Zh => format!("布局文件格式无效：{e}"),
+            Lang::En => format!("Invalid layout file format: {e}"),
+        };
+        io::Error::new(io::ErrorKind::InvalidData, msg)
+    })
 }
 
 fn timestamp() -> u128 {

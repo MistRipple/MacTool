@@ -8,8 +8,30 @@ pub mod window;
 
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSEvent, NSPasteboard, NSPasteboardTypeString, NSScreen, NSWorkspace};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSEvent,
+    NSPasteboard, NSPasteboardTypeString, NSScreen, NSWorkspace,
+};
 use objc2_foundation::{NSString, NSURL};
+
+use crate::core::theme::{self, ResolvedTheme};
+
+/// Syncs `NSApplication` to automatic macOS System Appearance (`setAppearance(None)`) and
+/// refreshes Pano's lock-free resolved theme cache (`Light` / `Dark`).
+pub fn sync_system_appearance(mtm: MainThreadMarker) -> ResolvedTheme {
+    let app = NSApplication::sharedApplication(mtm);
+    app.setAppearance(None);
+    theme::refresh_system_theme()
+}
+
+/// Returns the concrete `NSAppearance` matching the current macOS System Appearance (`Aqua` or
+/// `DarkAqua`) so Sheets attached to the dark-canvas `PanoWindow` still follow system Light/Dark!
+pub fn system_ns_appearance() -> Option<Retained<NSAppearance>> {
+    match theme::active_theme() {
+        ResolvedTheme::Light => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }),
+        ResolvedTheme::Dark => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }),
+    }
+}
 
 /// Opens an `https://` URL in the user's default web browser.
 pub fn open_external_url(url_str: &str) {

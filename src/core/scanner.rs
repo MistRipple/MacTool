@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use objc2::rc::autoreleasepool;
 use objc2_foundation::{NSBundle, NSFileManager, NSString};
 
 use crate::core::model::AppEntry;
@@ -133,7 +134,7 @@ fn collect_apps_in_dir(
         if path.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
             && path.is_dir()
         {
-            if let Some(entry) = inspect_app_bundle(&path) {
+            if let Some(entry) = autoreleasepool(|_| inspect_app_bundle(&path)) {
                 if entry.bundle_id == SELF_BUNDLE_ID || file_name.eq_ignore_ascii_case("Pano.app") {
                     continue;
                 }

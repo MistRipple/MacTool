@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{
     define_class, msg_send, sel, AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly,
@@ -26,7 +26,9 @@ use objc2_quartz_core::{
     CAMediaTimingFunction, CATransaction, CATransform3D,
 };
 
+use crate::core::i18n::{self, AppLanguage, Lang};
 use crate::core::model::{AppEntry, AppSettings, GridItem, HotCorner, LayoutData};
+use crate::core::theme::FALLBACK_SCRIM_RGBA;
 use crate::platform::icons::{self, IconCache};
 use crate::ui::glass::{self, GlassStyle, PassThroughView, PassThroughVisualEffectView};
 use crate::ui::tile_layer::{self, LabelWeight, SearchGlyph, TileNode};
@@ -1353,6 +1355,21 @@ define_class!(
             self.emit(LaunchpadAction::SettingsQuickChanged(next));
         }
 
+        #[unsafe(method(ctxLanguage:))]
+        fn ctx_language(&self, sender: Option<&NSMenuItem>) {
+            let Some(item) = sender else {
+                return;
+            };
+            let lang = match item.tag() {
+                1 => AppLanguage::Zh,
+                2 => AppLanguage::En,
+                _ => AppLanguage::Auto,
+            };
+            let mut next = self.ivars().state.borrow().settings.clone();
+            next.language = lang;
+            self.emit(LaunchpadAction::SettingsQuickChanged(next));
+        }
+
         #[unsafe(method(ctxOpenSettings:))]
         fn ctx_open_settings(&self, _sender: Option<&AnyObject>) {
             self.emit(LaunchpadAction::OpenSettings);
@@ -1738,21 +1755,6 @@ impl PanoLaunchpadView {
         sf.setDrawsBackground(false);
         sf.setFocusRingType(NSFocusRingType::None);
         sf.setFont(Some(&NSFont::systemFontOfSize(13.0)));
-        sf.setTextColor(Some(&NSColor::whiteColor()));
-        // Explicit high-legibility attributed placeholder so "搜索应用" reads cleanly on Light & Dark wallpapers
-        let ph_font = NSFont::systemFontOfSize(13.0);
-        let ph_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.78);
-        let ph_keys: [&NSString; 2] = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
-        let ph_vals: [&AnyObject; 2] = [ph_font.as_ref(), ph_color.as_ref()];
-        let ph_attrs = NSDictionary::from_slices(&ph_keys, &ph_vals);
-        let attr_ph = unsafe {
-            NSAttributedString::initWithString_attributes(
-                NSAttributedString::alloc(),
-                &NSString::from_str("搜索应用"),
-                Some(&ph_attrs),
-            )
-        };
-        sf.setPlaceholderAttributedString(Some(&attr_ph));
         if let Some(cell) = sf.cell() {
             cell.setUsesSingleLineMode(true);
             cell.setScrollable(true);
@@ -1778,7 +1780,6 @@ impl PanoLaunchpadView {
         tf.setFont(Some(&NSFont::systemFontOfSize_weight(26.0, unsafe {
             NSFontWeightMedium
         })));
-        tf.setTextColor(Some(&NSColor::whiteColor()));
         if let Some(cell) = tf.cell() {
             cell.setUsesSingleLineMode(true);
             cell.setScrollable(true);
@@ -1789,6 +1790,31 @@ impl PanoLaunchpadView {
         }
         self.addSubview(&tf);
         *self.ivars().folder_title_field.borrow_mut() = Some(tf);
+        self.apply_language(i18n::active_lang());
+    }
+
+    /// Updates search placeholder text live when the user switches UI language (zero grid rebuild!).
+    pub fn apply_language(&self, lang: Lang) {
+        if let Some(ref sf) = *self.ivars().search_field.borrow() {
+            sf.setTextColor(Some(&NSColor::whiteColor()));
+            let ph_font = NSFont::systemFontOfSize(13.0);
+            let ph_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.78);
+            let ph_keys: [&NSString; 2] =
+                unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+            let ph_vals: [&AnyObject; 2] = [ph_font.as_ref(), ph_color.as_ref()];
+            let ph_attrs = NSDictionary::from_slices(&ph_keys, &ph_vals);
+            let attr_ph = unsafe {
+                NSAttributedString::initWithString_attributes(
+                    NSAttributedString::alloc(),
+                    &NSString::from_str(lang.pick("搜索应用", "Search Apps")),
+                    Some(&ph_attrs),
+                )
+            };
+            sf.setPlaceholderAttributedString(Some(&attr_ph));
+        }
+        if let Some(ref tf) = *self.ivars().folder_title_field.borrow() {
+            tf.setTextColor(Some(&NSColor::whiteColor()));
+        }
     }
 
     // ---- Public API called by PanoAppDelegate ----
@@ -1821,7 +1847,12 @@ impl PanoLaunchpadView {
         self.ensure_anim_timer();
     }
 
-    pub fn set_data(&self, apps: Vec<AppEntry>, layout: LayoutData, settings: AppSettings) {
+    pub fn set_data(
+        &self,
+        apps: impl AsRef<[AppEntry]>,
+        layout: LayoutData,
+        settings: AppSettings,
+    ) {
         let should_animate = self.ivars().state.borrow().present_progress > 0.5;
         let (prev_page, prev_main, prev_folder) = if should_animate {
             let (p, m) = self.capture_main_tile_positions();
@@ -1833,7 +1864,12 @@ impl PanoLaunchpadView {
         let (has_search, has_folder) = {
             let mut st_guard = self.ivars().state.borrow_mut();
             let st = &mut *st_guard;
-            st.apps = apps.into_iter().map(|a| (a.path.clone(), a)).collect();
+            let apps_slice = apps.as_ref();
+            st.apps.clear();
+            st.apps.reserve(apps_slice.len());
+            for a in apps_slice {
+                st.apps.insert(a.path.clone(), a.clone());
+            }
             let valid_paths: HashSet<&str> = st.apps.keys().map(|k| k.as_str()).collect();
             st.icon_cache.retain_paths(&valid_paths);
             st.layout = layout;
@@ -2145,10 +2181,9 @@ impl PanoLaunchpadView {
             layers
                 .fallback_blur_view
                 .setAlphaValue(layers.scrim_layer.opacity() as f64);
-            let (r, g, b, a) = crate::ui::window::FALLBACK_SCRIM_RGBA;
             layers
                 .scrim_layer
-                .setBackgroundColor(Some(&tile_layer::rgba_cgcolor(r, g, b, a)));
+                .setBackgroundColor(Some(&tile_layer::rgba_tuple_cgcolor(FALLBACK_SCRIM_RGBA)));
         }
         CATransaction::commit();
     }
@@ -2255,6 +2290,10 @@ impl PanoLaunchpadView {
 
     /// Rebuilds the GPU `CALayer` + native `NSGlassEffectView` tree for all pages.
     fn rebuild_all_grid_layers(&self) {
+        autoreleasepool(|_| self.rebuild_all_grid_layers_inner());
+    }
+
+    fn rebuild_all_grid_layers_inner(&self) {
         let mtm = MainThreadMarker::from(self);
         let bounds = self.bounds();
         let mut st = self.ivars().state.borrow_mut();
@@ -2456,7 +2495,7 @@ impl PanoLaunchpadView {
                     CGSize::new(b.size.width, 32.0),
                 );
                 let msg = tile_layer::make_label_layer(
-                    "未找到匹配的应用",
+                    i18n::t("未找到匹配的应用", "No matching apps"),
                     empty_rect,
                     18.0,
                     LabelWeight::Regular,
@@ -3088,8 +3127,10 @@ impl PanoLaunchpadView {
         let show_pull = matches!(intent, Some(DropIntent::PullOutOfFolder));
         if show_pull {
             let hint_text = match &drag_src {
-                Some(DragSource::MainIntoOpenFolder { .. }) => "返回桌面网格",
-                _ => "移出至桌面网格",
+                Some(DragSource::MainIntoOpenFolder { .. }) => {
+                    i18n::t("返回桌面网格", "Back to Grid")
+                }
+                _ => i18n::t("移出至桌面网格", "Move Out to Grid"),
             };
             let hint_rect = CGRect::new(
                 CGPoint::new(pt.x - 66.0, pt.y + gm.icon_size * 0.62),
@@ -5655,72 +5696,84 @@ impl PanoLaunchpadView {
 
         self.ivars().state.borrow_mut().context_subject = Some(subject.clone());
 
+        let lang = settings.language.resolve();
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Pano"));
         match subject {
             ContextSubject::App { in_folder, .. } => {
-                self.add_menu_item(&menu, "打开", sel!(ctxOpenApp:), 0, false, mtm);
-                self.add_menu_item(&menu, "在访达中显示", sel!(ctxRevealApp:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("打开", "Open"), sel!(ctxOpenApp:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("在访达中显示", "Show in Finder"), sel!(ctxRevealApp:), 0, false, mtm);
                 if in_folder.is_some() {
-                    self.add_menu_item(&menu, "移出文件夹", sel!(ctxRemoveFromFolder:), 0, false, mtm);
+                    self.add_menu_item(&menu, lang.pick("移出文件夹", "Remove from Folder"), sel!(ctxRemoveFromFolder:), 0, false, mtm);
                 }
-                self.add_menu_item(&menu, "隐藏此应用", sel!(ctxHideApp:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("隐藏此应用", "Hide App"), sel!(ctxHideApp:), 0, false, mtm);
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
-                self.add_menu_item(&menu, "移到废纸篓…", sel!(ctxTrashApp:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("移到废纸篓…", "Move to Trash…"), sel!(ctxTrashApp:), 0, false, mtm);
             }
             ContextSubject::Folder { .. } => {
-                self.add_menu_item(&menu, "打开文件夹", sel!(ctxOpenFolder:), 0, false, mtm);
-                self.add_menu_item(&menu, "重命名文件夹", sel!(ctxRenameFolder:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("打开文件夹", "Open Folder"), sel!(ctxOpenFolder:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("重命名文件夹", "Rename Folder"), sel!(ctxRenameFolder:), 0, false, mtm);
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
-                self.add_menu_item(&menu, "解散文件夹", sel!(ctxDissolveFolder:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("解散文件夹", "Dissolve Folder"), sel!(ctxDissolveFolder:), 0, false, mtm);
             }
             ContextSubject::Background => {
                 let can_undo = self.ivars().state.borrow().can_undo_optimize;
-                self.add_menu_item(&menu, "刷新应用列表", sel!(ctxRefreshApps:), 0, false, mtm);
-                self.add_menu_item(&menu, "一键优化排版…", sel!(ctxOptimizeLayout:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("刷新应用列表", "Refresh Apps"), sel!(ctxRefreshApps:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("一键优化排版…", "Smart Organize…"), sel!(ctxOptimizeLayout:), 0, false, mtm);
                 if can_undo {
-                    self.add_menu_item(&menu, "撤销上次整理", sel!(ctxUndoOptimize:), 0, false, mtm);
+                    self.add_menu_item(&menu, lang.pick("撤销上次整理", "Undo Last Organize"), sel!(ctxUndoOptimize:), 0, false, mtm);
                 }
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-                let grid_item = self.add_menu_item(&menu, "网格布局", sel!(ctxNoop:), 0, false, mtm);
-                let grid_sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("网格布局"));
-                self.add_menu_item(&grid_sub, "6 × 4（大图标）", sel!(ctxGridPreset:), 0, settings.cols == 6 && settings.rows == 4, mtm);
-                self.add_menu_item(&grid_sub, "7 × 5（经典默认）", sel!(ctxGridPreset:), 1, settings.cols == 7 && settings.rows == 5, mtm);
-                self.add_menu_item(&grid_sub, "8 × 5（宽屏推荐）", sel!(ctxGridPreset:), 2, settings.cols == 8 && settings.rows == 5, mtm);
-                self.add_menu_item(&grid_sub, "8 × 6（高密度）", sel!(ctxGridPreset:), 3, settings.cols == 8 && settings.rows == 6, mtm);
+                let grid_title = lang.pick("网格布局", "Grid Layout");
+                let grid_item = self.add_menu_item(&menu, grid_title, sel!(ctxNoop:), 0, false, mtm);
+                let grid_sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(grid_title));
+                self.add_menu_item(&grid_sub, lang.pick("6 × 4（大图标）", "6 × 4 (Large Icons)"), sel!(ctxGridPreset:), 0, settings.cols == 6 && settings.rows == 4, mtm);
+                self.add_menu_item(&grid_sub, lang.pick("7 × 5（经典默认）", "7 × 5 (Classic Default)"), sel!(ctxGridPreset:), 1, settings.cols == 7 && settings.rows == 5, mtm);
+                self.add_menu_item(&grid_sub, lang.pick("8 × 5（宽屏推荐）", "8 × 5 (Widescreen)"), sel!(ctxGridPreset:), 2, settings.cols == 8 && settings.rows == 5, mtm);
+                self.add_menu_item(&grid_sub, lang.pick("8 × 6（高密度）", "8 × 6 (Compact)"), sel!(ctxGridPreset:), 3, settings.cols == 8 && settings.rows == 6, mtm);
                 grid_item.setSubmenu(Some(&grid_sub));
 
-                let corner_item = self.add_menu_item(&menu, "屏幕触发角", sel!(ctxNoop:), 0, false, mtm);
-                let corner_sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("屏幕触发角"));
-                self.add_menu_item(&corner_sub, "关闭", sel!(ctxHotCorner:), 0, settings.hot_corner == HotCorner::None, mtm);
-                self.add_menu_item(&corner_sub, "左上角", sel!(ctxHotCorner:), 1, settings.hot_corner == HotCorner::TopLeft, mtm);
-                self.add_menu_item(&corner_sub, "右上角", sel!(ctxHotCorner:), 2, settings.hot_corner == HotCorner::TopRight, mtm);
-                self.add_menu_item(&corner_sub, "左下角", sel!(ctxHotCorner:), 3, settings.hot_corner == HotCorner::BottomLeft, mtm);
-                self.add_menu_item(&corner_sub, "右下角", sel!(ctxHotCorner:), 4, settings.hot_corner == HotCorner::BottomRight, mtm);
+                let corner_title = lang.pick("屏幕触发角", "Hot Corner");
+                let corner_item = self.add_menu_item(&menu, corner_title, sel!(ctxNoop:), 0, false, mtm);
+                let corner_sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(corner_title));
+                self.add_menu_item(&corner_sub, lang.pick("关闭", "Off"), sel!(ctxHotCorner:), 0, settings.hot_corner == HotCorner::None, mtm);
+                self.add_menu_item(&corner_sub, lang.pick("左上角", "Top Left"), sel!(ctxHotCorner:), 1, settings.hot_corner == HotCorner::TopLeft, mtm);
+                self.add_menu_item(&corner_sub, lang.pick("右上角", "Top Right"), sel!(ctxHotCorner:), 2, settings.hot_corner == HotCorner::TopRight, mtm);
+                self.add_menu_item(&corner_sub, lang.pick("左下角", "Bottom Left"), sel!(ctxHotCorner:), 3, settings.hot_corner == HotCorner::BottomLeft, mtm);
+                self.add_menu_item(&corner_sub, lang.pick("右下角", "Bottom Right"), sel!(ctxHotCorner:), 4, settings.hot_corner == HotCorner::BottomRight, mtm);
                 corner_item.setSubmenu(Some(&corner_sub));
 
+                let lang_title = lang.pick("界面语言", "Language");
+                let lang_item = self.add_menu_item(&menu, lang_title, sel!(ctxNoop:), 0, false, mtm);
+                let lang_sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(lang_title));
+                self.add_menu_item(&lang_sub, lang.pick("跟随系统（自动）", "Auto (Follow System)"), sel!(ctxLanguage:), 0, settings.language == AppLanguage::Auto, mtm);
+                self.add_menu_item(&lang_sub, "简体中文", sel!(ctxLanguage:), 1, settings.language == AppLanguage::Zh, mtm);
+                self.add_menu_item(&lang_sub, "English", sel!(ctxLanguage:), 2, settings.language == AppLanguage::En, mtm);
+                lang_item.setSubmenu(Some(&lang_sub));
+
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
-                self.add_menu_item(&menu, "偏好设置…", sel!(ctxOpenSettings:), 0, false, mtm);
-                self.add_menu_item(&menu, "导入原版启动台布局", sel!(ctxImportLegacy:), 0, false, mtm);
-                self.add_menu_item(&menu, "恢复默认布局", sel!(ctxResetLayout:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("偏好设置…", "Settings…"), sel!(ctxOpenSettings:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("导入原版启动台布局", "Import Classic Launchpad Layout"), sel!(ctxImportLegacy:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("恢复默认布局", "Reset to Default Layout"), sel!(ctxResetLayout:), 0, false, mtm);
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
-                self.add_menu_item(&menu, "检查更新…", sel!(ctxCheckForUpdates:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("检查更新…", "Check for Updates…"), sel!(ctxCheckForUpdates:), 0, false, mtm);
                 let auto_check_on = crate::ui::updater_ui::load_auto_check_pref();
                 self.add_menu_item(
                     &menu,
-                    "自动检查更新（每天）",
+                    lang.pick("自动检查更新（每天）", "Check for Updates Automatically (Daily)"),
                     sel!(ctxToggleAutoCheckUpdates:),
                     0,
                     auto_check_on,
                     mtm,
                 );
-                let about_title = format!(
-                    "关于 Pano (v{})…",
-                    crate::ui::updater_ui::app_short_version()
-                );
+                let ver = crate::ui::updater_ui::app_short_version();
+                let about_title = match lang {
+                    Lang::Zh => format!("关于 Pano (v{ver})…"),
+                    Lang::En => format!("About Pano (v{ver})…"),
+                };
                 self.add_menu_item(&menu, &about_title, sel!(ctxAboutPano:), 0, false, mtm);
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
-                self.add_menu_item(&menu, "退出 Pano", sel!(ctxQuit:), 0, false, mtm);
+                self.add_menu_item(&menu, lang.pick("退出 Pano", "Quit Pano"), sel!(ctxQuit:), 0, false, mtm);
             }
         }
 
