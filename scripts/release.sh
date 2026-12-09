@@ -95,7 +95,7 @@ cask "velo" do
   ]
 
   caveats <<~EOS
-    Velo is currently ad-hoc signed (not Apple-notarized).
+    Velo is currently not Apple-notarized (signed with MistRipple self-signed certificate).
     After installing or upgrading, clear macOS quarantine before first launch:
       xattr -dr com.apple.quarantine /Applications/Velo.app
 

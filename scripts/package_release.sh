@@ -23,13 +23,23 @@ echo "==> Bundling Velo.app (v${VERSION}, ${ARCH})..."
 
 # Sync Info.plist version in the built bundle and re-sign inside-out
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP_DIR/Contents/Info.plist"
-SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
-SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
-if [[ "$SIGN_IDENTITY" != "-" ]]; then
+DEFAULT_SELF_SIGNED_ID="MistRipple Code Signing"
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+    SIGN_IDENTITY="$CODESIGN_IDENTITY"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"${DEFAULT_SELF_SIGNED_ID}\""; then
+    SIGN_IDENTITY="$DEFAULT_SELF_SIGNED_ID"
+else
+    SIGN_IDENTITY="-"
+fi
+SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --identifier "dev.velo.viewer")
+if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* ]]; then
     SIGN_ARGS+=(--options runtime --timestamp)
+elif [[ "$SIGN_IDENTITY" != "-" ]]; then
+    SIGN_ARGS+=(--timestamp=none)
 fi
 codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/velo"
 codesign "${SIGN_ARGS[@]}" "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 
 echo "==> Creating ZIP archive ($ZIP_NAME)..."
 rm -f "$DIST_DIR"/Velo-v*.zip "$DIST_DIR"/Velo-v*.dmg "$SUMS_PATH"
