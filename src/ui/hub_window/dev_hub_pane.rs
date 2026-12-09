@@ -274,12 +274,12 @@ impl HubWindowController {
 
                 let auth_desc = make_wrapped_label(
                     lang.pick(
-                        "普通用户下载、更新和卸载软件完全免登录。\n开发者授权登录后，MistHub 会自动加载你名下已上架的作品以及公开 Rust 仓库，选定仓库即可一键自动填表（仅申请最小只读权限 read:user）。",
-                        "Downloading, updating, and uninstalling apps never requires sign-in.\nSigning in with GitHub loads your listed apps and public Rust repos for one-click submission (read-only read:user scope).",
+                        "普通用户下载、更新和卸载软件完全免登录。\n开发者授权登录后，MistHub 会自动加载你名下已上架的作品与公开 Rust 仓库，支持选定仓库自动填表并在客户端内一键直接提交上架申请或 PR（需 read:user + public_repo 权限）。",
+                        "Downloading, updating, and uninstalling apps never requires sign-in.\nSigning in with GitHub loads your listed apps & public Rust repos and enables one-click direct Issue/PR submission inside MistHub (read:user + public_repo).",
                     ),
                     12.5,
                     true,
-                    CGRect::new(CGPoint::new(98.0, 58.0), CGSize::new(card_w - 126.0, 60.0)),
+                    CGRect::new(CGPoint::new(98.0, 58.0), CGSize::new(card_w - 126.0, 68.0)),
                     mtm,
                 );
                 auth_card.addSubview(&auth_desc);
@@ -687,6 +687,14 @@ impl HubWindowController {
             return y + h + 16.0;
         };
 
+        // If user is upgrading an older read-only session to public_repo, keep their filled form
+        // intact below while showing the Device Flow code card at the top.
+        if !matches!(*self.ivars().github_auth_flow.borrow(), GitHubAuthFlow::Idle) {
+            let (card, h) = self.build_dev_auth_card(pad_x, y, card_w, true, mtm);
+            doc.addSubview(&card);
+            y += h + 18.0;
+        }
+
         let draft = self.ivars().submit_draft.borrow().clone();
         let repos = self.ivars().github_repos.borrow().clone();
         let is_loading_repos = self.ivars().github_loading_repos.get();
@@ -958,7 +966,10 @@ impl HubWindowController {
         add_row_label(&info_card, r7, lang.pick("图标链接（可选）", "Icon URL (Optional)"));
         let f_icon = make_inline_form_field(
             &draft.icon_url,
-            "https://raw.githubusercontent.com/.../icon.png",
+            lang.pick(
+                "留空则自动从仓库或安装包提取 .app 原生图标",
+                "Leave blank to auto-extract from repo or .app archive",
+            ),
             CGRect::new(CGPoint::new(field_x, r7 + 11.0), CGSize::new(field_w, 20.0)),
             mtm,
         );
@@ -1096,12 +1107,89 @@ impl HubWindowController {
             CGPoint::new(pad_x + 12.0, y),
             CGSize::new(card_w - 24.0, 16.0),
         ));
+        self.register_feedback_subtitle(
+            "submit_issue",
+            &footer_lbl,
+            mode_footer.to_string(),
+            lang.pick(
+                "正在直接向 MistRipple/misthub-registry 提交上架申请…",
+                "Submitting listing Issue directly to MistRipple/misthub-registry…",
+            )
+            .to_string(),
+        );
+        self.register_feedback_subtitle(
+            "submit_pr",
+            &footer_lbl,
+            mode_footer.to_string(),
+            lang.pick(
+                "正在自动建分支、写入 apps/<id>.json 并发起 PR…",
+                "Creating branch, writing apps/<id>.json, and opening PR…",
+            )
+            .to_string(),
+        );
         doc.addSubview(&footer_lbl);
-        y += 30.0;
+        y += 28.0;
+
+        // Inline success strip when an in-app direct submission has completed (zero modal alert)
+        if let Some(res) = self.ivars().last_submission_result.borrow().clone() {
+            let banner = HubCardView::new(
+                CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, 44.0)),
+                SurfaceStyle::Pill {
+                    r: 0.16,
+                    g: 0.72,
+                    b: 0.36,
+                    alpha: 0.11,
+                },
+                false,
+                mtm,
+            );
+            let done_msg = match (lang, res.is_pr) {
+                (Lang::Zh, true) => {
+                    format!("✓ 已在客户端直接创建 PR #{}（无需网页操作，等待 CI 自动校验）", res.number)
+                }
+                (Lang::Zh, false) => {
+                    format!("✓ 已在客户端直接提交上架申请 #{}（无需网页操作）", res.number)
+                }
+                (Lang::En, true) => {
+                    format!("✓ Pull Request #{} created directly from MistHub (CI validating)", res.number)
+                }
+                (Lang::En, false) => {
+                    format!("✓ Submission Issue #{} created directly from MistHub", res.number)
+                }
+            };
+            let done_lbl = make_colored_label(
+                &done_msg,
+                12.5,
+                true,
+                &NSColor::systemGreenColor(),
+                mtm,
+            );
+            done_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            done_lbl.setFrame(CGRect::new(
+                CGPoint::new(14.0, 13.0),
+                CGSize::new(card_w - 134.0, 18.0),
+            ));
+            banner.addSubview(&done_lbl);
+
+            let open_btn = HubCapsuleButton::new(
+                lang.pick("查看进度 ↗", "View ↗"),
+                CGRect::new(CGPoint::new(card_w - 110.0, 8.0), CGSize::new(96.0, 28.0)),
+                CapsuleTone::SoftNeutral,
+                12.0,
+                0,
+                target,
+                objc2::sel!(hubOpenLastSubmission:),
+                mtm,
+            );
+            banner.addSubview(&open_btn);
+            doc.addSubview(&banner);
+            y += 56.0;
+        }
 
         // -------------------------------------------------------------------
-        // Native macOS Bottom Action Row (secondary left, primary CTA right)
+        // Native macOS Bottom Action Row (secondary left, direct in-app CTAs right)
         // -------------------------------------------------------------------
+        let is_submitting = self.ivars().is_submitting_app.get();
         self.mount_three_state_capsule(
             doc,
             "copy_submission",
@@ -1116,34 +1204,38 @@ impl HubWindowController {
             mtm,
         );
 
-        let submit_w = 148.0;
-        let pr_w = 132.0;
+        let submit_w = 136.0;
+        let pr_w = 118.0;
         let submit_x = pad_x + card_w - submit_w;
         let pr_x = submit_x - 10.0 - pr_w;
 
-        let pr_btn = HubCapsuleButton::new(
-            lang.pick("直接提 PR ↗", "Open PR ↗"),
+        self.mount_three_state_capsule(
+            doc,
+            "submit_pr",
+            lang.pick("一键提 PR", "Create PR"),
             CGRect::new(CGPoint::new(pr_x, y), CGSize::new(pr_w, 30.0)),
             CapsuleTone::SoftNeutral,
             12.0,
             0,
+            !is_submitting,
             target,
             objc2::sel!(hubSubmitViaPr:),
             mtm,
         );
-        doc.addSubview(&pr_btn);
 
-        let issue_btn = HubCapsuleButton::new(
-            lang.pick("提交上架申请 ↗", "Submit App ↗"),
+        self.mount_three_state_capsule(
+            doc,
+            "submit_issue",
+            lang.pick("提交上架申请", "Submit App"),
             CGRect::new(CGPoint::new(submit_x, y), CGSize::new(submit_w, 30.0)),
             CapsuleTone::PrimaryAccent,
             12.0,
             0,
+            !is_submitting,
             target,
             objc2::sel!(hubSubmitViaIssue:),
             mtm,
         );
-        doc.addSubview(&issue_btn);
 
         *self.ivars().submit_form_refs.borrow_mut() = Some(SubmitFormRefs {
             name: f_name,

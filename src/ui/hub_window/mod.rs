@@ -43,10 +43,11 @@ use misthub::core::{
 
 use crate::platform::actions::{execute_audited_script, fetch_and_verify_audited_script};
 use crate::platform::github_auth::{
-    DevicePollOutcome, GitHubDeviceCode, GitHubRepoItem, GitHubSession, clear_github_session,
-    fetch_authenticated_session, fetch_avatar_to_cache, fetch_latest_release_probe,
-    fetch_user_public_repos, load_github_session, poll_device_token, request_device_code,
-    save_github_session,
+    DevicePollOutcome, DirectSubmissionResult, DirectSubmitError, GitHubDeviceCode,
+    GitHubRepoItem, GitHubSession, clear_github_session, fetch_authenticated_session,
+    fetch_avatar_to_cache, fetch_latest_release_probe, fetch_user_public_repos,
+    load_github_session, poll_device_token, probe_repo_icon_url, request_device_code,
+    save_github_session, submit_registry_issue_direct, submit_registry_pr_direct,
 };
 use crate::platform::installer::{
     InstallStage, SelfUpdateCheckResult, check_misthub_self_update_blocking,
@@ -189,6 +190,8 @@ pub struct HubWindowIvars {
     selected_repo_idx: Cell<Option<usize>>,
     last_inspected_app: RefCell<Option<String>>,
     last_release_probe: RefCell<Option<String>>,
+    is_submitting_app: Cell<bool>,
+    last_submission_result: RefCell<Option<DirectSubmissionResult>>,
     health_reports: RefCell<Vec<AppHealthReport>>,
     is_scanning_health: Cell<bool>,
     selected_detail_app_id: RefCell<Option<String>>,
@@ -858,6 +861,7 @@ define_class!(
             self.ivars().github_loading_repos.set(false);
             self.ivars().selected_repo_idx.set(None);
             *self.ivars().last_release_probe.borrow_mut() = None;
+            *self.ivars().last_submission_result.borrow_mut() = None;
             self.ivars().submit_draft.borrow_mut().github_handle.clear();
             self.rebuild_ui();
             self.show_toast(
@@ -1073,6 +1077,7 @@ define_class!(
             draft.github_handle = session.login.clone();
             draft.bundle_id = repo.suggested_bundle_id();
             draft.repo_url = repo.html_url.clone();
+            draft.icon_url.clear();
             if !repo.description.is_empty() {
                 draft.tagline = repo.description.clone();
             }
@@ -1080,24 +1085,34 @@ define_class!(
                 draft.rust_stack = "Rust · macOS Native".to_string();
             }
             *self.ivars().submit_draft.borrow_mut() = draft;
+            *self.ivars().last_submission_result.borrow_mut() = None;
             self.ivars().selected_repo_idx.set(Some(repo_idx));
             *self.ivars().last_release_probe.borrow_mut() = Some(
                 match lang {
-                    Lang::Zh => format!("正在探测 {} 的最新 GitHub Release…", repo.full_name),
-                    Lang::En => format!("Probing latest GitHub Release for {}…", repo.full_name),
+                    Lang::Zh => format!("正在探测 {} 的最新 GitHub Release 与图标…", repo.full_name),
+                    Lang::En => format!("Probing latest Release & icon for {}…", repo.full_name),
                 },
             );
             self.rebuild_ui();
 
             let full_name = repo.full_name.clone();
+            let default_branch = repo.default_branch.clone();
             let app_name = repo.suggested_app_name();
             let token = session.access_token.clone();
 
             std::thread::spawn(move || {
                 let probe = fetch_latest_release_probe(&token, &full_name);
+                let discovered_icon = probe_repo_icon_url(&token, &full_name, &default_branch);
                 DispatchQueue::main().exec_async(move || {
                     ACTIVE_CONTROLLER.with(|cell| {
                         if let Some(ref ctrl) = *cell.borrow() {
+                            if let Some(icon_url) = discovered_icon {
+                                let mut d = ctrl.capture_submit_draft();
+                                if d.icon_url.trim().is_empty() {
+                                    d.icon_url = icon_url;
+                                    *ctrl.ivars().submit_draft.borrow_mut() = d;
+                                }
+                            }
                             let lang = ctrl.ivars().lang.get();
                             let (status_line, tone) = match probe {
                                 Some(p) => match (&p.asset_name, lang) {
@@ -1336,70 +1351,19 @@ define_class!(
 
         #[unsafe(method(hubSubmitViaIssue:))]
         fn act_submit_via_issue(&self, _sender: Option<&AnyObject>) {
-            let lang = self.ivars().lang.get();
-            if !self.ensure_github_signed_in_for_submit(lang) {
-                return;
-            }
-            let draft = self.capture_submit_draft();
-            if let Err(err) = draft.validate(lang) {
-                self.show_toast(&err, ToastTone::Warning);
-                return;
-            }
-            if let Err(dup) = draft.check_duplicates(&self.ivars().catalog.borrow(), lang) {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    show_alert(
-                        lang.pick("已阻止重复上架", "Duplicate Submission Blocked"),
-                        &dup,
-                        NSAlertStyle::Warning,
-                        lang.pick("知道了", "OK"),
-                        mtm,
-                    );
-                }
-                return;
-            }
-            let url = draft.build_github_issue_url();
-            let _ = open_external_url(&url);
-            self.show_toast(
-                lang.pick(
-                    "已通过 5 维防重校验，正在打开预填上架表单",
-                    "Passed 5-way dedupe check; opened pre-filled submission form",
-                ),
-                ToastTone::Success,
-            );
+            self.submit_app_direct_async(false);
         }
 
         #[unsafe(method(hubSubmitViaPr:))]
         fn act_submit_via_pr(&self, _sender: Option<&AnyObject>) {
-            let lang = self.ivars().lang.get();
-            if !self.ensure_github_signed_in_for_submit(lang) {
-                return;
+            self.submit_app_direct_async(true);
+        }
+
+        #[unsafe(method(hubOpenLastSubmission:))]
+        fn act_open_last_submission(&self, _sender: Option<&AnyObject>) {
+            if let Some(res) = self.ivars().last_submission_result.borrow().as_ref() {
+                let _ = open_external_url(&res.html_url);
             }
-            let draft = self.capture_submit_draft();
-            if let Err(err) = draft.validate(lang) {
-                self.show_toast(&err, ToastTone::Warning);
-                return;
-            }
-            if let Err(dup) = draft.check_duplicates(&self.ivars().catalog.borrow(), lang) {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    show_alert(
-                        lang.pick("已阻止重复上架", "Duplicate Submission Blocked"),
-                        &dup,
-                        NSAlertStyle::Warning,
-                        lang.pick("知道了", "OK"),
-                        mtm,
-                    );
-                }
-                return;
-            }
-            let url = draft.build_github_new_pr_file_url();
-            let _ = open_external_url(&url);
-            self.show_toast(
-                lang.pick(
-                    "已通过 5 维防重校验，正在打开 GitHub PR 清单创建页",
-                    "Passed 5-way dedupe check; opened GitHub PR file editor",
-                ),
-                ToastTone::Success,
-            );
         }
 
         #[unsafe(method(hubCopyScriptExample:))]
@@ -1935,6 +1899,8 @@ impl HubWindowController {
             selected_repo_idx: Cell::new(None),
             last_inspected_app: RefCell::new(None),
             last_release_probe: RefCell::new(None),
+            is_submitting_app: Cell::new(false),
+            last_submission_result: RefCell::new(None),
             health_reports: RefCell::new(Vec::new()),
             is_scanning_health: Cell::new(false),
             selected_detail_app_id: RefCell::new(None),

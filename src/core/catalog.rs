@@ -1114,9 +1114,75 @@ impl SubmissionDraft {
         serde_json::to_string_pretty(&payload).expect("serialize submission draft")
     }
 
+    pub fn build_github_issue_title(&self) -> String {
+        let id = self.normalized_id();
+        format!("[Submit] {} ({})", self.name.trim(), id)
+    }
+
+    pub fn build_github_issue_body(&self) -> String {
+        let id = self.normalized_id();
+        let cat_opt = match self.category {
+            AppCategory::System => "system (系统工具)",
+            AppCategory::Media => "media (媒体影像)",
+            AppCategory::Developer => "developer (编程开发)",
+        };
+        let mode_opt = match self.mode {
+            SubmissionMode::GithubReleases => {
+                "github-releases (推荐：每 6 小时自动追踪 GitHub Releases，上架后免维护)"
+            }
+            SubmissionMode::Ed25519Manifest => {
+                "ed25519-manifest (自托管 Ed25519 签名 latest.json，发布即刻可见)"
+            }
+            SubmissionMode::VerifiedArchive => "verified-archive (单版本固定安装包链接 + SHA-256)",
+        };
+        let dl_field = match self.mode {
+            SubmissionMode::GithubReleases => {
+                if self.asset_regex.trim().is_empty() {
+                    DEFAULT_GITHUB_ASSET_REGEX
+                } else {
+                    self.asset_regex.trim()
+                }
+            }
+            _ => self.download_url.trim(),
+        };
+        let sha_field = match self.mode {
+            SubmissionMode::GithubReleases => "（自动追踪模式，由注册表 CI 自动计算）",
+            _ => self.sha256.trim(),
+        };
+        let maintainer = self.effective_maintainer_handle();
+        let manifest_json = self.to_manifest_json();
+
+        format!(
+            "### 更新获取方式\n\n{mode_opt}\n\n### 应用名称\n\n{}\n\n### 应用 ID\n\n`{id}`\n\n### 商店分类\n\n{cat_opt}\n\n### 开发者 / 组织\n\n{}\n\n### 维护者 GitHub 账号\n\n@{maintainer}\n\n### 仓库或主页链接\n\n{}\n\n### Bundle ID\n\n`{}`\n\n### Rust 技术栈\n\n{}\n\n### 资产正则 / 安装包或清单链接\n\n`{dl_field}`\n\n### SHA-256 / Ed25519 公钥\n\n`{sha_field}`\n\n### 生成的注册表清单 (`apps/{id}.json`)\n\n```json\n{manifest_json}\n```\n\n---\n_Submitted directly from MistHub macOS client._",
+            self.name.trim(),
+            self.author.trim(),
+            self.repo_url.trim(),
+            self.bundle_id.trim(),
+            self.rust_stack.trim(),
+        )
+    }
+
+    pub fn build_github_pr_title(&self) -> String {
+        let id = self.normalized_id();
+        format!("feat(registry): add {} ({})", self.name.trim(), id)
+    }
+
+    pub fn build_github_pr_body(&self) -> String {
+        let id = self.normalized_id();
+        let maintainer = self.effective_maintainer_handle();
+        format!(
+            "Add **{}** (`{id}`) to the MistHub registry.\n\n- **Author**: {}\n- **Maintainer**: @{maintainer}\n- **Bundle ID**: `{}`\n- **Repository**: {}\n- **Rust Stack**: {}\n- **Manifest**: `apps/{id}.json`\n\n---\n_Created directly from MistHub macOS client._",
+            self.name.trim(),
+            self.author.trim(),
+            self.bundle_id.trim(),
+            self.repo_url.trim(),
+            self.rust_stack.trim(),
+        )
+    }
+
     pub fn build_github_issue_url(&self) -> String {
         let id = self.normalized_id();
-        let title = format!("[Submit] {} ({})", self.name.trim(), id);
+        let title = self.build_github_issue_title();
         let cat_opt = match self.category {
             AppCategory::System => "system (系统工具)",
             AppCategory::Media => "media (媒体影像)",
