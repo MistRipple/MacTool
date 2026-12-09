@@ -106,12 +106,13 @@ cask "capo" do
   ]
 
   caveats <<~EOS
-    Capo is currently ad-hoc signed (not Apple-notarized).
+    Capo is currently not Apple-notarized (signed with MistRipple self-signed certificate).
     After installing or upgrading, clear macOS quarantine before first launch:
       xattr -dr com.apple.quarantine /Applications/Capo.app
 
-    If macOS Screen Recording permission stops working after an ad-hoc upgrade,
-    uncheck and re-check Capo in System Settings > Privacy & Security > Screen & System Audio Recording.
+    If upgrading from an older ad-hoc build and Screen Recording stops working,
+    uncheck and re-check Capo once in System Settings > Privacy & Security > Screen & System Audio Recording
+    (subsequent updates signed with the same certificate preserve permissions).
   EOS
 end
 EOF

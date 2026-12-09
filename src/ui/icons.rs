@@ -43,9 +43,13 @@ pub enum CapoIcon {
     DotSmall = 18,
     DotMedium = 19,
     DotLarge = 20,
+    Pen = 21,
+    Brush = 22,
+    Ocr = 23,
+    Spotlight = 24,
 }
 
-const ICON_COUNT: usize = 21;
+const ICON_COUNT: usize = 25;
 
 thread_local! {
     /// Zero-hash O(1) process-lifetime cache for all 21 Retina template icons (~100 KB total RAM).
@@ -362,6 +366,84 @@ fn draw_icon_geometry(cg: &CGContext, icon: CapoIcon) {
         CapoIcon::DotLarge => {
             fill_circle(cg, 9.0, 9.0, 5.8);
         }
+        CapoIcon::Pen => {
+            // Crisp diagonal drafting pen inside the 13x13 optical core
+            CGContext::begin_path(Some(cg));
+            CGContext::move_to_point(Some(cg), 3.4, 14.6);
+            CGContext::add_line_to_point(Some(cg), 4.4, 10.6);
+            CGContext::add_line_to_point(Some(cg), 11.8, 3.2);
+            CGContext::add_line_to_point(Some(cg), 14.8, 6.2);
+            CGContext::add_line_to_point(Some(cg), 7.4, 13.6);
+            CGContext::close_path(Some(cg));
+            CGContext::move_to_point(Some(cg), 10.0, 5.0);
+            CGContext::add_line_to_point(Some(cg), 13.0, 8.0);
+            CGContext::stroke_path(Some(cg));
+        }
+        CapoIcon::Brush => {
+            // Smooth S-curve brush stroke for freehand mosaic/blur mode
+            CGContext::set_line_width(Some(cg), 2.2);
+            CGContext::begin_path(Some(cg));
+            CGContext::move_to_point(Some(cg), 3.6, 13.4);
+            CGContext::add_curve_to_point(Some(cg), 6.2, 4.6, 11.8, 13.4, 14.4, 4.6);
+            CGContext::stroke_path(Some(cg));
+        }
+        CapoIcon::Ocr => {
+            // Viewfinder brackets + 3 crisp text lines (Apple Live Text optical aesthetic)
+            CGContext::set_line_width(Some(cg), 1.55);
+            CGContext::begin_path(Some(cg));
+            // Top-left corner
+            CGContext::move_to_point(Some(cg), 2.8, 6.0);
+            CGContext::add_line_to_point(Some(cg), 2.8, 4.0);
+            CGContext::add_arc_to_point(Some(cg), 2.8, 2.8, 4.0, 2.8, 1.2);
+            CGContext::add_line_to_point(Some(cg), 6.0, 2.8);
+            // Top-right corner
+            CGContext::move_to_point(Some(cg), 12.0, 2.8);
+            CGContext::add_line_to_point(Some(cg), 14.0, 2.8);
+            CGContext::add_arc_to_point(Some(cg), 15.2, 2.8, 15.2, 4.0, 1.2);
+            CGContext::add_line_to_point(Some(cg), 15.2, 6.0);
+            // Bottom-left corner
+            CGContext::move_to_point(Some(cg), 2.8, 12.0);
+            CGContext::add_line_to_point(Some(cg), 2.8, 14.0);
+            CGContext::add_arc_to_point(Some(cg), 2.8, 15.2, 4.0, 15.2, 1.2);
+            CGContext::add_line_to_point(Some(cg), 6.0, 15.2);
+            // Bottom-right corner
+            CGContext::move_to_point(Some(cg), 12.0, 15.2);
+            CGContext::add_line_to_point(Some(cg), 14.0, 15.2);
+            CGContext::add_arc_to_point(Some(cg), 15.2, 15.2, 15.2, 14.0, 1.2);
+            CGContext::add_line_to_point(Some(cg), 15.2, 12.0);
+            // 3 centered text lines
+            CGContext::move_to_point(Some(cg), 5.6, 6.4);
+            CGContext::add_line_to_point(Some(cg), 12.4, 6.4);
+            CGContext::move_to_point(Some(cg), 5.6, 9.0);
+            CGContext::add_line_to_point(Some(cg), 12.4, 9.0);
+            CGContext::move_to_point(Some(cg), 5.6, 11.6);
+            CGContext::add_line_to_point(Some(cg), 10.2, 11.6);
+            CGContext::stroke_path(Some(cg));
+        }
+        CapoIcon::Spotlight => {
+            // Soft outer dimmed frame + bright crisp centered focus cutout (classic spotlight icon)
+            let soft = CGColor::new_srgb(1.0, 1.0, 1.0, 0.42);
+            CGContext::set_stroke_color_with_color(Some(cg), Some(&soft));
+            CGContext::set_line_width(Some(cg), 1.4);
+            stroke_rounded_rect(cg, 2.3, 2.8, 13.4, 12.4, 2.4);
+
+            let solid = CGColor::new_srgb(1.0, 1.0, 1.0, 1.0);
+            CGContext::set_fill_color_with_color(Some(cg), Some(&solid));
+            CGContext::set_stroke_color_with_color(Some(cg), Some(&solid));
+            CGContext::set_line_width(Some(cg), 1.65);
+            // Bright centered focus circle + 4 subtle focus ticks
+            fill_circle(cg, 9.0, 9.0, 3.0);
+            CGContext::begin_path(Some(cg));
+            CGContext::move_to_point(Some(cg), 9.0, 4.3);
+            CGContext::add_line_to_point(Some(cg), 9.0, 5.1);
+            CGContext::move_to_point(Some(cg), 9.0, 12.9);
+            CGContext::add_line_to_point(Some(cg), 9.0, 13.7);
+            CGContext::move_to_point(Some(cg), 4.3, 9.0);
+            CGContext::add_line_to_point(Some(cg), 5.1, 9.0);
+            CGContext::move_to_point(Some(cg), 12.9, 9.0);
+            CGContext::add_line_to_point(Some(cg), 13.7, 9.0);
+            CGContext::stroke_path(Some(cg));
+        }
     }
 }
 
@@ -551,6 +633,11 @@ define_class!(
     unsafe impl NSObjectProtocol for CapoIconButton {}
 
     impl CapoIconButton {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
         #[unsafe(method(updateTrackingAreas))]
         fn update_tracking_areas(&self) {
             let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
@@ -652,6 +739,15 @@ impl CapoIconButton {
         self.update_appearance();
     }
 
+    pub fn set_enabled(&self, enabled: bool) {
+        self.setEnabled(enabled);
+        if !enabled {
+            self.ivars().hovered.set(false);
+        }
+        self.setAlphaValue(if enabled { 1.0 } else { 0.34 });
+        self.update_appearance();
+    }
+
     fn update_appearance(&self) {
         let selected = self.ivars().selected.get();
         let hovered = self.ivars().hovered.get();
@@ -729,9 +825,13 @@ impl CapoIconButton {
     }
 }
 
-/// Color swatch button with hover tooltip support (`红色`, `橙色`, etc.).
+/// Color swatch button with custom anti-aliased `drawRect:` rendering (immune to AppKit
+/// `NSButton` layer resets), crisp selection halo, and instant `level = 1005` hover tooltip.
 pub struct ColorSwatchIvars {
+    color: crate::core::annotation::RgbaColor,
     tooltip_text: String,
+    selected: Cell<bool>,
+    hovered: Cell<bool>,
     has_tracking: Cell<bool>,
     mtm: MainThreadMarker,
 }
@@ -745,6 +845,11 @@ define_class!(
     unsafe impl NSObjectProtocol for CapoColorSwatchButton {}
 
     impl CapoColorSwatchButton {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
         #[unsafe(method(updateTrackingAreas))]
         fn update_tracking_areas(&self) {
             let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
@@ -768,12 +873,84 @@ define_class!(
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(true);
+            NSView::setNeedsDisplay(self, true);
             show_tooltip_for_view(self, &self.ivars().tooltip_text, self.ivars().mtm);
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(false);
+            NSView::setNeedsDisplay(self, true);
             hide_tooltip();
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: CGRect) {
+            let Some(ns_ctx) = NSGraphicsContext::currentContext() else {
+                return;
+            };
+            let cg = ns_ctx.CGContext();
+            let b = self.bounds();
+            let cx = b.origin.x + b.size.width * 0.5;
+            let cy = b.origin.y + b.size.height * 0.5;
+            let selected = self.ivars().selected.get();
+            let hovered = self.ivars().hovered.get();
+            let col = self.ivars().color;
+            let dark = is_dark_view(self);
+
+            CGContext::save_g_state(Some(&cg));
+            // Selection / hover outer ring
+            if selected {
+                let ring_r = 9.8;
+                let ring_rect = CGRect::new(
+                    CGPoint::new(cx - ring_r, cy - ring_r),
+                    CGSize::new(ring_r * 2.0, ring_r * 2.0),
+                );
+                let ring_col = if dark {
+                    CGColor::new_srgb(1.0, 1.0, 1.0, 0.96)
+                } else {
+                    CGColor::new_srgb(0.06, 0.52, 1.0, 0.96)
+                };
+                CGContext::set_stroke_color_with_color(Some(&cg), Some(&ring_col));
+                CGContext::set_line_width(Some(&cg), 2.0);
+                CGContext::stroke_ellipse_in_rect(Some(&cg), ring_rect);
+            } else if hovered {
+                let ring_r = 9.5;
+                let ring_rect = CGRect::new(
+                    CGPoint::new(cx - ring_r, cy - ring_r),
+                    CGSize::new(ring_r * 2.0, ring_r * 2.0),
+                );
+                let ring_col = if dark {
+                    CGColor::new_srgb(1.0, 1.0, 1.0, 0.45)
+                } else {
+                    CGColor::new_srgb(0.0, 0.0, 0.0, 0.28)
+                };
+                CGContext::set_stroke_color_with_color(Some(&cg), Some(&ring_col));
+                CGContext::set_line_width(Some(&cg), 1.4);
+                CGContext::stroke_ellipse_in_rect(Some(&cg), ring_rect);
+            }
+
+            // Inner filled color circle
+            let dot_r = if selected { 6.8 } else { 7.5 };
+            let dot_rect = CGRect::new(
+                CGPoint::new(cx - dot_r, cy - dot_r),
+                CGSize::new(dot_r * 2.0, dot_r * 2.0),
+            );
+            let fill = CGColor::new_srgb(col.r, col.g, col.b, 1.0);
+            CGContext::set_fill_color_with_color(Some(&cg), Some(&fill));
+            CGContext::fill_ellipse_in_rect(Some(&cg), dot_rect);
+
+            // Subtle contrast border so white/black swatches stand out on light/dark glass
+            let rim = if dark {
+                CGColor::new_srgb(1.0, 1.0, 1.0, 0.35)
+            } else {
+                CGColor::new_srgb(0.0, 0.0, 0.0, 0.22)
+            };
+            CGContext::set_stroke_color_with_color(Some(&cg), Some(&rim));
+            CGContext::set_line_width(Some(&cg), 0.9);
+            CGContext::stroke_ellipse_in_rect(Some(&cg), dot_rect);
+            CGContext::restore_g_state(Some(&cg));
         }
     }
 );
@@ -789,7 +966,10 @@ impl CapoColorSwatchButton {
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(ColorSwatchIvars {
+            color,
             tooltip_text: tooltip.to_string(),
+            selected: Cell::new(false),
+            hovered: Cell::new(false),
             has_tracking: Cell::new(false),
             mtm,
         });
@@ -801,15 +981,11 @@ impl CapoColorSwatchButton {
             btn.setTarget(Some(target));
             btn.setAction(Some(action));
         }
-        btn.setWantsLayer(true);
-        if let Some(layer) = btn.layer() {
-            layer.setCornerRadius(9.0);
-            let cg = CGColor::new_srgb(color.r, color.g, color.b, 1.0);
-            layer.setBackgroundColor(Some(&cg));
-            layer.setBorderWidth(1.5);
-            let border = CGColor::new_srgb(1.0, 1.0, 1.0, 0.45);
-            layer.setBorderColor(Some(&border));
-        }
         btn
+    }
+
+    pub fn set_selected(&self, selected: bool) {
+        self.ivars().selected.set(selected);
+        NSView::setNeedsDisplay(self, true);
     }
 }

@@ -16,7 +16,7 @@
 - **Public Release & Feedback Repo (Public)**: `MistRipple/capo-releases`
 - **Homebrew Tap Repo (Public, Pure Index)**: `MistRipple/homebrew-tap` (`Casks/capo.rb`)
 - **Bundle Identifier**: `dev.capo.app` (permanent)
-- **Signing**: Inside-out ad-hoc (`codesign --force --sign - --identifier dev.capo.app`, no deprecated `--deep`). Set `CODESIGN_IDENTITY="Developer ID Application: ..."` when upgrading to official Apple signing + Hardened Runtime + Notarization.
+- **Signing**: Inside-out signing (no deprecated `--deep`). Automatically prefers the dedicated 10-year self-signed `"MistRipple Code Signing"` certificate with `--identifier dev.capo.app --timestamp=none` (backed up at `/Users/xie/Documents/AppleID授权文件/MistRipple-CodeSigning/`) so the Designated Requirement binds to `identifier + certificate root` instead of `cdhash` and macOS TCC permissions persist across rebuilds/updates; falls back to ad-hoc `"-"` in CI/environments without the cert. Never wildcard-match third-party `Developer ID Application` certs. Set `CODESIGN_IDENTITY="Developer ID Application: ..."` when upgrading to official Apple signing + Hardened Runtime (`--options runtime --timestamp`) + Notarization (notarized apps like MistHub keep their independent Apple Developer ID flow). Keep `xattr -dr com.apple.quarantine /Applications/Capo.app` in Homebrew Cask caveats & README until notarized.
 
 ## Daily Dev & Local Install Commands
 

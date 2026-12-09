@@ -47,8 +47,10 @@ pub enum AnnotationTool {
     Rect,
     Ellipse,
     Arrow,
+    Pen,
     Mosaic,
     Blur,
+    Spotlight,
     StepCounter,
     Text,
 }
@@ -57,6 +59,18 @@ pub enum AnnotationTool {
 pub enum RedactStyle {
     Mosaic,
     Blur,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedactMode {
+    Brush,
+    Rect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotlightShape {
+    Rect,
+    Ellipse,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +86,9 @@ pub enum AnnotationKind {
         start: Point,
         end: Point,
     },
+    Freehand {
+        points: Vec<Point>,
+    },
     Redact {
         style: RedactStyle,
         /// Optional freehand stroke points; when empty, `bounds` acts as a rectangular redaction block.
@@ -79,6 +96,12 @@ pub enum AnnotationKind {
         bounds: Rect,
         brush_radius: f64,
         intensity: u32,
+    },
+    Spotlight {
+        shape: SpotlightShape,
+        rect: Rect,
+        /// Background veil dim opacity (`0.36` / `0.54` / `0.72`).
+        dim_opacity: f64,
     },
     StepCounter {
         center: Point,
@@ -105,7 +128,9 @@ pub struct AnnotationItem {
 impl AnnotationItem {
     pub fn bounding_box(&self) -> Rect {
         match &self.kind {
-            AnnotationKind::Rect { rect, .. } | AnnotationKind::Ellipse { rect } => *rect,
+            AnnotationKind::Rect { rect, .. }
+            | AnnotationKind::Ellipse { rect }
+            | AnnotationKind::Spotlight { rect, .. } => *rect,
             AnnotationKind::Arrow { start, end } => {
                 let pad = (self.stroke_width * 3.0).max(10.0);
                 let base = Rect::from_points(*start, *end);
@@ -115,6 +140,29 @@ impl AnnotationItem {
                     base.width + pad * 2.0,
                     base.height + pad * 2.0,
                 )
+            }
+            AnnotationKind::Freehand { points } => {
+                if points.is_empty() {
+                    Rect::new(0.0, 0.0, 0.0, 0.0)
+                } else {
+                    let pad = (self.stroke_width * 0.75).max(4.0);
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for p in points {
+                        min_x = min_x.min(p.x);
+                        min_y = min_y.min(p.y);
+                        max_x = max_x.max(p.x);
+                        max_y = max_y.max(p.y);
+                    }
+                    Rect::new(
+                        min_x - pad,
+                        min_y - pad,
+                        (max_x - min_x) + pad * 2.0,
+                        (max_y - min_y) + pad * 2.0,
+                    )
+                }
             }
             AnnotationKind::Redact {
                 points,
@@ -196,6 +244,17 @@ impl AnnotationItem {
             AnnotationKind::Arrow { start, end } => {
                 point_to_segment_distance(pt, *start, *end) <= tol.max(10.0)
             }
+            AnnotationKind::Freehand { points } => {
+                if points.is_empty() {
+                    false
+                } else {
+                    let r = tol.max(self.stroke_width + 4.0);
+                    (points[0].x - pt.x).hypot(points[0].y - pt.y) <= r
+                        || points
+                            .windows(2)
+                            .any(|pair| point_to_segment_distance(pt, pair[0], pair[1]) <= r)
+                }
+            }
             AnnotationKind::Redact {
                 points,
                 bounds,
@@ -210,6 +269,16 @@ impl AnnotationItem {
                         || points.windows(2).any(|pair| point_to_segment_distance(pt, pair[0], pair[1]) <= r)
                 }
             }
+            AnnotationKind::Spotlight { shape, rect, .. } => match shape {
+                SpotlightShape::Rect => rect.contains(pt),
+                SpotlightShape::Ellipse => {
+                    let rx = (rect.width * 0.5).max(1.0);
+                    let ry = (rect.height * 0.5).max(1.0);
+                    let nx = (pt.x - rect.mid_x()) / rx;
+                    let ny = (pt.y - rect.mid_y()) / ry;
+                    nx * nx + ny * ny <= 1.05
+                }
+            },
             AnnotationKind::StepCounter { center, radius, .. } => {
                 (pt.x - center.x).hypot(pt.y - center.y) <= *radius + 4.0
             }
@@ -219,7 +288,9 @@ impl AnnotationItem {
 
     pub fn translate(&mut self, dx: f64, dy: f64) {
         match &mut self.kind {
-            AnnotationKind::Rect { rect, .. } | AnnotationKind::Ellipse { rect } => {
+            AnnotationKind::Rect { rect, .. }
+            | AnnotationKind::Ellipse { rect }
+            | AnnotationKind::Spotlight { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
             }
@@ -228,6 +299,12 @@ impl AnnotationItem {
                 start.y += dy;
                 end.x += dx;
                 end.y += dy;
+            }
+            AnnotationKind::Freehand { points } => {
+                for p in points {
+                    p.x += dx;
+                    p.y += dy;
+                }
             }
             AnnotationKind::Redact { points, bounds, .. } => {
                 bounds.x += dx;

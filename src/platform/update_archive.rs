@@ -29,11 +29,17 @@ pub(crate) struct UpdateStage {
 
 impl UpdateStage {
     pub(crate) fn create(parent: &Path) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_nanos();
-        let dir = parent.join(format!(".Capo.app.update-{}-{nonce}", std::process::id()));
+        let dir = parent.join(format!(
+            ".Capo.app.update-{}-{nonce}-{seq}",
+            std::process::id()
+        ));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)

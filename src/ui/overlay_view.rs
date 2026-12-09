@@ -21,14 +21,14 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGContext, CGDirectDisplayID, CGImage, CGInterpolationQuality,
+    CGContext, CGDirectDisplayID, CGImage, CGInterpolationQuality, CGLineCap, CGLineJoin,
 };
-use objc2_foundation::{NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSString, NSTimer};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResize};
 
 use crate::core::annotation::{
-    AnnotationDocument, AnnotationItem, AnnotationKind, AnnotationTool, RedactStyle, RgbaColor,
-    constrain_square,
+    AnnotationDocument, AnnotationItem, AnnotationKind, AnnotationTool, RedactMode, RedactStyle,
+    RgbaColor, SpotlightShape, constrain_square,
 };
 use crate::core::geometry::{
     Point, Rect, ResizeHandle, Size, apply_resize_handle, display_flipped_rect_to_global_appkit,
@@ -37,8 +37,13 @@ use crate::core::geometry::{
 use crate::core::pixel_ops::{ColorFormat, Rgb8, RgbaBuffer};
 use crate::core::settings::current_lang;
 use crate::platform::capture::DisplayCapture;
+use crate::platform::ocr::{
+    OcrResult, OcrSelection, point_hits_ocr_text, recognize_text_async, select_all_ocr,
+    select_ocr_by_drag, select_ocr_line_at,
+};
 use crate::platform::pasteboard::{
-    draw_vector_annotation, loupe_color_space, render_annotated_crop, rgba_to_cgimage, sample_loupe_in_space,
+    draw_spotlight_veil, draw_vector_annotation, loupe_color_space, render_annotated_crop,
+    render_live_redact_preview, rgba_to_cgimage, sample_loupe_in_space,
 };
 use crate::platform::window_snap::{SnapCandidate, pick_snap_rect};
 use crate::ui::toolbar::{CapoToolbarView, TOOLBAR_WIDTH, ToolbarEvent};
@@ -53,6 +58,8 @@ pub enum OverlayInitialMode {
 pub enum OverlayAction {
     Copy(CFRetained<CGImage>),
     Save(CFRetained<CGImage>),
+    CopyText(String),
+    OpenOcrPanel(OcrResult),
     Pin {
         image: CFRetained<CGImage>,
         global_appkit_rect: Rect,
@@ -101,6 +108,11 @@ enum DragOperation {
         start_rel: Point,
         before: AnnotationItem,
     },
+    SelectingOcrText {
+        start: Point,
+        current: Point,
+        moved: bool,
+    },
 }
 
 struct SharedOverlayState {
@@ -125,12 +137,25 @@ struct SharedOverlayState {
     active_tool: AnnotationTool,
     active_color: RgbaColor,
     active_stroke_width: f64,
+    active_redact_mode: RedactMode,
+    active_spotlight_shape: SpotlightShape,
     doc: AnnotationDocument,
     drag: DragOperation,
 
-    /// Cached composited selection preview (including pixel mosaic/blur + vectors) to keep 120Hz redraws smooth.
-    cached_selection_preview: Option<(Rect, CFRetained<CGImage>)>,
+    /// Cached pixel-redaction-only (`Mosaic` / `Blur`) bitmap for `sel`.
+    /// Spotlights and all vector annotations (`Rect`, `Ellipse`, `Arrow`, `Freehand`,
+    /// `StepCounter`, `Text`) are rendered live directly on `ChromeCanvasView` every frame.
+    cached_redacted_preview: Option<(Rect, CFRetained<CGImage>)>,
+    /// Pre-filtered full-selection mosaic/blur image generated once on `mouseDown` for 120fps live redaction dragging.
+    draft_filtered_preview: Option<(Rect, CFRetained<CGImage>)>,
     preview_dirty: bool,
+
+    /// In-screenshot Live-Text OCR state.
+    ocr_active: bool,
+    ocr_loading: bool,
+    ocr_result: Option<OcrResult>,
+    ocr_selection: OcrSelection,
+    ocr_status_hint: Option<String>,
 
     /// Active text edit anchor in selection-relative logical points.
     active_text_origin_rel: Option<Point>,
@@ -163,10 +188,18 @@ impl SharedOverlayState {
             active_tool: AnnotationTool::Select,
             active_color: RgbaColor::RED,
             active_stroke_width: 3.5,
+            active_redact_mode: RedactMode::Brush,
+            active_spotlight_shape: SpotlightShape::Rect,
             doc: AnnotationDocument::new(),
             drag: DragOperation::None,
-            cached_selection_preview: None,
+            cached_redacted_preview: None,
+            draft_filtered_preview: None,
             preview_dirty: false,
+            ocr_active: false,
+            ocr_loading: false,
+            ocr_result: None,
+            ocr_selection: OcrSelection::default(),
+            ocr_status_hint: None,
             active_text_origin_rel: None,
         }
     }
@@ -239,27 +272,74 @@ impl SharedOverlayState {
 
     fn refresh_preview_if_needed(&mut self) {
         let Some(sel) = self.selection else {
-            self.cached_selection_preview = None;
+            self.cached_redacted_preview = None;
             self.preview_dirty = false;
             return;
         };
-        if self.doc.is_empty() {
-            self.cached_selection_preview = None;
+        let redacts: Vec<AnnotationItem> = self
+            .doc
+            .items()
+            .iter()
+            .filter(|it| matches!(it.kind, AnnotationKind::Redact { .. }))
+            .cloned()
+            .collect();
+        if redacts.is_empty() {
+            self.cached_redacted_preview = None;
             self.preview_dirty = false;
             return;
         }
         if !self.preview_dirty
             && self
-                .cached_selection_preview
+                .cached_redacted_preview
                 .as_ref()
                 .is_some_and(|(r, _)| *r == sel)
         {
             return;
         }
-        if let Some(img) = self.render_crop(sel) {
-            self.cached_selection_preview = Some((sel, img));
+        if let Some(img) = render_annotated_crop(
+            &self.source_image,
+            sel,
+            self.backing_scale,
+            &redacts,
+        ) {
+            self.cached_redacted_preview = Some((sel, img));
         }
         self.preview_dirty = false;
+    }
+
+    fn clear_ocr_state(&mut self) {
+        self.ocr_active = false;
+        self.ocr_loading = false;
+        self.ocr_result = None;
+        self.ocr_selection = OcrSelection::default();
+        self.ocr_status_hint = None;
+    }
+
+    fn spotlight_dim_opacity(&self) -> f64 {
+        if self.active_stroke_width <= 2.5 {
+            0.36
+        } else if self.active_stroke_width <= 4.5 {
+            0.54
+        } else {
+            0.72
+        }
+    }
+
+    fn redact_params(&self, tool: AnnotationTool) -> (f64, u32) {
+        let w = self.active_stroke_width;
+        let tier = if w <= 2.5 {
+            0
+        } else if w <= 4.5 {
+            1
+        } else {
+            2
+        };
+        let brush_radius = [12.0, 20.0, 32.0][tier];
+        let intensity = match tool {
+            AnnotationTool::Blur => [6, 12, 20][tier],
+            _ => [8, 14, 22][tier],
+        };
+        (brush_radius, intensity)
     }
 
     fn build_draft_annotation(&self) -> Option<AnnotationItem> {
@@ -275,7 +355,7 @@ impl SharedOverlayState {
         let end = if shift
             && matches!(
                 self.active_tool,
-                AnnotationTool::Rect | AnnotationTool::Ellipse
+                AnnotationTool::Rect | AnnotationTool::Ellipse | AnnotationTool::Spotlight
             ) {
             constrain_square(*start_rel, *current_rel)
         } else {
@@ -293,19 +373,37 @@ impl SharedOverlayState {
                 start: *start_rel,
                 end,
             },
-            AnnotationTool::Mosaic => AnnotationKind::Redact {
-                style: RedactStyle::Mosaic,
-                points: freehand_rel.clone(),
-                bounds: rect,
-                brush_radius: (self.active_stroke_width * 4.0).max(12.0),
-                intensity: (self.active_stroke_width * 3.0).round() as u32,
+            AnnotationTool::Pen => AnnotationKind::Freehand {
+                points: if freehand_rel.is_empty() {
+                    vec![*start_rel, end]
+                } else {
+                    freehand_rel.clone()
+                },
             },
-            AnnotationTool::Blur => AnnotationKind::Redact {
-                style: RedactStyle::Blur,
-                points: freehand_rel.clone(),
-                bounds: rect,
-                brush_radius: (self.active_stroke_width * 4.5).max(14.0),
-                intensity: (self.active_stroke_width * 2.5).round() as u32,
+            AnnotationTool::Mosaic => {
+                let (brush_radius, intensity) = self.redact_params(AnnotationTool::Mosaic);
+                AnnotationKind::Redact {
+                    style: RedactStyle::Mosaic,
+                    points: freehand_rel.clone(),
+                    bounds: rect,
+                    brush_radius,
+                    intensity,
+                }
+            }
+            AnnotationTool::Blur => {
+                let (brush_radius, intensity) = self.redact_params(AnnotationTool::Blur);
+                AnnotationKind::Redact {
+                    style: RedactStyle::Blur,
+                    points: freehand_rel.clone(),
+                    bounds: rect,
+                    brush_radius,
+                    intensity,
+                }
+            }
+            AnnotationTool::Spotlight => AnnotationKind::Spotlight {
+                shape: self.active_spotlight_shape,
+                rect,
+                dim_opacity: self.spotlight_dim_opacity(),
             },
             _ => return None,
         };
@@ -423,12 +521,16 @@ define_class!(
             }
             if command_selector == objc2::sel!(insertNewline:) {
                 let mods = NSEvent::modifierFlags_class();
-                if mods.contains(NSEventModifierFlags::Command) {
-                    if let Some(ref cb) = *self.ivars().on_commit.borrow() {
-                        cb();
-                    }
-                    return objc2::runtime::Bool::YES;
+                // Shift+Enter or Option+Enter inserts a newline; plain Enter or Cmd+Enter commits.
+                if mods.contains(NSEventModifierFlags::Shift)
+                    || mods.contains(NSEventModifierFlags::Option)
+                {
+                    return objc2::runtime::Bool::NO;
                 }
+                if let Some(ref cb) = *self.ivars().on_commit.borrow() {
+                    cb();
+                }
+                return objc2::runtime::Bool::YES;
             }
             objc2::runtime::Bool::NO
         }
@@ -461,6 +563,7 @@ pub struct OverlayViewIvars {
     toolbar_view: RefCell<Option<Retained<CapoToolbarView>>>,
     text_view: RefCell<Option<Retained<NSTextView>>>,
     text_delegate: RefCell<Option<Retained<TextEditorDelegate>>>,
+    ocr_poll_timer: RefCell<Option<Retained<NSTimer>>>,
     mtm: MainThreadMarker,
     has_tracking: Cell<bool>,
 }
@@ -561,18 +664,58 @@ define_class!(
             let pt = self.local_point_from_event(event);
 
             // If a text editor is open and user clicked outside it, commit the text first.
+            // If still in Text mode and clicking a new spot inside selection, immediately open a new text box there!
             if self.ivars().text_view.borrow().is_some() {
+                let old_frame = self.ivars().text_view.borrow().as_ref().map(|tv| tv.frame());
                 self.commit_active_text_editor();
+                let (sel_opt, tool) = {
+                    let st = self.ivars().state.borrow();
+                    (st.selection, st.active_tool)
+                };
+                if tool == AnnotationTool::Text
+                    && let Some(sel) = sel_opt
+                    && sel.contains(pt)
+                {
+                    let clicked_near_old = old_frame.is_some_and(|f| {
+                        pt.x >= f.origin.x - 8.0
+                            && pt.x <= f.origin.x + f.size.width + 8.0
+                            && pt.y >= f.origin.y - 8.0
+                            && pt.y <= f.origin.y + f.size.height + 8.0
+                    });
+                    if !clicked_near_old {
+                        let rel = Point::new(pt.x - sel.x, pt.y - sel.y);
+                        self.begin_text_editor(rel, sel);
+                    }
+                }
+                self.redraw_chrome();
                 return;
             }
 
-            // Double-click inside selection -> execute configured quick action (default: Copy & exit)
+            // Double-click inside selection -> OCR selects all text; otherwise execute configured quick action
             if event.clickCount() == 2 {
-                let (sel_opt, tool, dc_copies) = {
+                let (sel_opt, tool, dc_copies, ocr_active) = {
                     let st = self.ivars().state.borrow();
-                    (st.selection, st.active_tool, st.double_click_copies)
+                    (st.selection, st.active_tool, st.double_click_copies, st.ocr_active)
                 };
+                if ocr_active
+                    && let Some(sel) = sel_opt
+                    && sel.contains(pt)
+                {
+                    let has_sel = {
+                        let mut st = self.ivars().state.borrow_mut();
+                        if let Some(ref ocr) = st.ocr_result {
+                            st.ocr_selection = select_all_ocr(&ocr.lines, sel);
+                        }
+                        !st.ocr_selection.is_empty()
+                    };
+                    if let Some(ref tb) = *self.ivars().toolbar_view.borrow() {
+                        tb.set_ocr_active(true, has_sel);
+                    }
+                    self.redraw_chrome();
+                    return;
+                }
                 if tool == AnnotationTool::Select
+                    && !ocr_active
                     && let Some(sel) = sel_opt
                     && sel.contains(pt)
                 {
@@ -591,6 +734,19 @@ define_class!(
                 st.cursor = pt;
 
                 if let Some(sel) = st.selection {
+                    if st.ocr_active {
+                        if sel.contains(pt) && !st.ocr_loading {
+                            st.drag = DragOperation::SelectingOcrText {
+                                start: pt,
+                                current: pt,
+                                moved: false,
+                            };
+                        }
+                        drop(st);
+                        self.redraw_chrome();
+                        return;
+                    }
+
                     let rel = Point::new(pt.x - sel.x, pt.y - sel.y);
 
                     // 1. Check resize handles first (when not mid-drawing)
@@ -642,6 +798,7 @@ define_class!(
                                         radius: (11.0 + sw * 0.8).clamp(11.0, 17.0),
                                     },
                                 });
+                                st.doc.selected_id = None;
                                 st.invalidate_preview();
                             }
                             AnnotationTool::Text => {
@@ -650,31 +807,67 @@ define_class!(
                             AnnotationTool::Rect
                             | AnnotationTool::Ellipse
                             | AnnotationTool::Arrow
+                            | AnnotationTool::Pen
                             | AnnotationTool::Mosaic
-                            | AnnotationTool::Blur => {
+                            | AnnotationTool::Blur
+                            | AnnotationTool::Spotlight => {
+                                let tool = st.active_tool;
+                                let is_redact =
+                                    matches!(tool, AnnotationTool::Mosaic | AnnotationTool::Blur);
+                                let shift_held =
+                                    event.modifierFlags().contains(NSEventModifierFlags::Shift);
+                                let use_brush = if tool == AnnotationTool::Pen {
+                                    true
+                                } else if is_redact {
+                                    match st.active_redact_mode {
+                                        RedactMode::Brush => !shift_held,
+                                        RedactMode::Rect => shift_held,
+                                    }
+                                } else {
+                                    false
+                                };
+
+                                if is_redact {
+                                    let style = if tool == AnnotationTool::Blur {
+                                        RedactStyle::Blur
+                                    } else {
+                                        RedactStyle::Mosaic
+                                    };
+                                    let (_, intensity) = st.redact_params(tool);
+                                    st.draft_filtered_preview = render_live_redact_preview(
+                                        &st.source_image,
+                                        sel,
+                                        st.backing_scale,
+                                        st.doc.items(),
+                                        style,
+                                        intensity,
+                                    )
+                                    .map(|img| (sel, img));
+                                } else {
+                                    st.draft_filtered_preview = None;
+                                }
+
                                 st.drag = DragOperation::DrawingAnnotation {
                                     start_rel: rel,
                                     current_rel: rel,
-                                    freehand_rel: if matches!(st.active_tool, AnnotationTool::Mosaic | AnnotationTool::Blur)
-                                        && event.modifierFlags().contains(NSEventModifierFlags::Shift)
-                                    {
-                                        vec![rel]
-                                    } else {
-                                        Vec::new()
-                                    },
+                                    freehand_rel: if use_brush { vec![rel] } else { Vec::new() },
                                 };
                             }
                         }
                     } else if st.active_tool == AnnotationTool::Select {
-                        // Clicking outside selection starts a brand-new selection
-                        st.selection = None;
-                        st.doc.clear();
-                        st.invalidate_preview();
-                        st.drag = DragOperation::Selecting {
-                            origin: pt,
-                            moved: false,
-                        };
-                        self.hide_toolbar();
+                        if st.doc.is_empty() {
+                            // Clicking outside selection starts a brand-new selection when no annotations exist
+                            st.selection = None;
+                            st.invalidate_preview();
+                            st.drag = DragOperation::Selecting {
+                                origin: pt,
+                                moved: false,
+                            };
+                            self.hide_toolbar();
+                        } else {
+                            // Preserve existing annotations instead of accidentally wiping them!
+                            st.doc.selected_id = None;
+                        }
                     }
                 } else {
                     st.drag = DragOperation::Selecting {
@@ -687,6 +880,7 @@ define_class!(
             if let Some((rel, sel)) = open_text_at {
                 self.begin_text_editor(rel, sel);
             }
+            self.sync_toolbar_undo_redo();
             self.redraw_chrome();
         }
 
@@ -736,7 +930,7 @@ define_class!(
                             );
                             if freehand_rel
                                 .last()
-                                .is_some_and(|last| (last.x - rel.x).hypot(last.y - rel.y) >= 3.0)
+                                .is_some_and(|last| (last.x - rel.x).hypot(last.y - rel.y) >= 2.0)
                             {
                                 freehand_rel.push(rel);
                             }
@@ -763,7 +957,29 @@ define_class!(
                             }
                         }
                     }
+                    DragOperation::SelectingOcrText { start, .. } => {
+                        let moved = (pt.x - start.x).hypot(pt.y - start.y) >= 3.0;
+                        st.drag = DragOperation::SelectingOcrText {
+                            start,
+                            current: pt,
+                            moved,
+                        };
+                        if moved
+                            && let Some(sel) = st.selection
+                            && let Some(ref ocr) = st.ocr_result
+                        {
+                            st.ocr_selection = select_ocr_by_drag(&ocr.lines, sel, start, pt);
+                        }
+                    }
                     DragOperation::None => {}
+                }
+            }
+            {
+                let st = self.ivars().state.borrow();
+                if st.ocr_active
+                    && let Some(ref tb) = *self.ivars().toolbar_view.borrow()
+                {
+                    tb.set_ocr_active(true, !st.ocr_selection.is_empty());
                 }
             }
             self.redraw_chrome();
@@ -802,6 +1018,7 @@ define_class!(
                         }
                     }
                     DragOperation::DrawingAnnotation { start_rel, mut freehand_rel, .. } => {
+                        st.draft_filtered_preview = None;
                         let Some(sel) = st.selection else { return };
                         let end = Point::new((pt.x - sel.x).clamp(0.0, sel.width), (pt.y - sel.y).clamp(0.0, sel.height));
                         if freehand_rel.last().is_some_and(|p| *p != end) {
@@ -810,8 +1027,12 @@ define_class!(
                         st.drag = DragOperation::DrawingAnnotation { start_rel, current_rel: end, freehand_rel };
                         if let Some(item) = st.build_draft_annotation() {
                             let bb = item.bounding_box();
-                            if bb.width >= 4.0 || bb.height >= 4.0 {
+                            let keep = matches!(item.kind, AnnotationKind::Freehand { .. })
+                                || bb.width >= 4.0
+                                || bb.height >= 4.0;
+                            if keep {
                                 st.doc.push(item);
+                                st.doc.selected_id = None;
                                 st.invalidate_preview();
                             }
                         }
@@ -821,6 +1042,18 @@ define_class!(
                         if let Some(after) = st.doc.get_by_id(id).cloned() {
                             st.doc.commit_modify(id, before, after);
                             st.invalidate_preview();
+                        }
+                    }
+                    DragOperation::SelectingOcrText { start, moved, .. } => {
+                        if let Some(sel) = st.selection
+                            && let Some(ref ocr) = st.ocr_result
+                        {
+                            if moved {
+                                st.ocr_selection = select_ocr_by_drag(&ocr.lines, sel, start, pt);
+                            } else {
+                                st.ocr_selection =
+                                    select_ocr_line_at(&ocr.lines, sel, pt).unwrap_or_default();
+                            }
                         }
                     }
                     _ => {}
@@ -836,6 +1069,15 @@ define_class!(
                 return;
             }
 
+            {
+                let st = self.ivars().state.borrow();
+                if st.ocr_active
+                    && let Some(ref tb) = *self.ivars().toolbar_view.borrow()
+                {
+                    tb.set_ocr_active(true, !st.ocr_selection.is_empty());
+                }
+            }
+            self.sync_toolbar_undo_redo();
             self.layout_toolbar();
             self.redraw_chrome();
         }
@@ -844,6 +1086,10 @@ define_class!(
         fn right_mouse_down(&self, _event: &NSEvent) {
             if self.ivars().text_view.borrow().is_some() {
                 self.cancel_active_text_editor();
+                return;
+            }
+            if self.ivars().state.borrow().ocr_active {
+                self.exit_ocr_mode();
                 return;
             }
             let had_selection = {
@@ -862,6 +1108,7 @@ define_class!(
                 if let Some(ref tb) = *self.ivars().toolbar_view.borrow() {
                     tb.set_active_tool(AnnotationTool::Select);
                 }
+                self.sync_toolbar_undo_redo();
                 self.hide_toolbar();
                 self.redraw_chrome();
             } else {
@@ -892,21 +1139,46 @@ define_class!(
             let code = event.keyCode();
 
             match code {
-                // Escape -> cancel text / exit capture
+                // Escape -> cancel text / exit OCR mode / exit capture
                 53 => {
                     if self.ivars().text_view.borrow().is_some() {
                         self.cancel_active_text_editor();
+                    } else if self.ivars().state.borrow().ocr_active {
+                        self.exit_ocr_mode();
                     } else {
                         self.emit_action(OverlayAction::Cancel);
                     }
                 }
-                // Return / Enter -> copy & exit (or launch scroll/record)
+                // Return / Enter -> copy OCR text if in OCR mode, else copy & exit (or launch scroll/record)
                 36 | 76 => {
+                    if self.ivars().state.borrow().ocr_active {
+                        self.copy_ocr_selection_and_finish();
+                        return;
+                    }
                     let mode = self.ivars().state.borrow().mode;
                     match mode {
                         OverlayInitialMode::Snapshot => self.trigger_export_action(ExportVerb::Copy),
                         OverlayInitialMode::ScrollPick => self.trigger_mode_handoff(true),
                         OverlayInitialMode::RecordPick => self.trigger_mode_handoff(false),
+                    }
+                }
+                // Cmd+A -> Select all recognized text in OCR mode
+                0 if cmd => {
+                    let st_ocr = self.ivars().state.borrow().ocr_active;
+                    if st_ocr {
+                        let has_sel = {
+                            let mut st = self.ivars().state.borrow_mut();
+                            if let Some(sel) = st.selection
+                                && let Some(ref ocr) = st.ocr_result
+                            {
+                                st.ocr_selection = select_all_ocr(&ocr.lines, sel);
+                            }
+                            !st.ocr_selection.is_empty()
+                        };
+                        if let Some(ref tb) = *self.ivars().toolbar_view.borrow() {
+                            tb.set_ocr_active(true, has_sel);
+                        }
+                        self.redraw_chrome();
                     }
                 }
                 // Tab -> cycle overlapping snapped windows / full display
@@ -919,10 +1191,14 @@ define_class!(
                     drop(st);
                     self.redraw_chrome();
                 }
-                // C -> copy pixel color under cursor (when no Cmd) or Cmd+C copy cropped image
+                // C -> copy pixel color under cursor (when no Cmd) or Cmd+C copy OCR text / cropped image
                 8 => {
                     if cmd {
-                        self.trigger_export_action(ExportVerb::Copy);
+                        if self.ivars().state.borrow().ocr_active {
+                            self.copy_ocr_selection_and_finish();
+                        } else {
+                            self.trigger_export_action(ExportVerb::Copy);
+                        }
                     } else {
                         let color_str = {
                             let st = self.ivars().state.borrow();
@@ -942,6 +1218,11 @@ define_class!(
                 35 if cmd => {
                     self.trigger_export_action(ExportVerb::Pin);
                 }
+                // Cmd+O -> Toggle in-screenshot Live-Text Vision OCR
+                31 if cmd => {
+                    self.commit_active_text_editor();
+                    self.toggle_ocr_mode();
+                }
                 // Cmd+Z / Shift+Cmd+Z -> Undo / Redo
                 6 if cmd => {
                     let mut st = self.ivars().state.borrow_mut();
@@ -950,6 +1231,7 @@ define_class!(
                         st.invalidate_preview();
                     }
                     drop(st);
+                    self.sync_toolbar_undo_redo();
                     self.redraw_chrome();
                 }
                 // Backspace / Delete -> remove selected annotation
@@ -961,6 +1243,7 @@ define_class!(
                         st.invalidate_preview();
                     }
                     drop(st);
+                    self.sync_toolbar_undo_redo();
                     self.redraw_chrome();
                 }
                 // Arrow keys -> 1px / 10px selection nudge
@@ -983,20 +1266,26 @@ define_class!(
                     self.layout_toolbar();
                     self.redraw_chrome();
                 }
-                // Number keys 1..7 quick tool selection when selection exists
-                18 | 19 | 20 | 21 | 23 | 22 | 26 if !cmd => {
+                // Number keys 1..9 quick tool selection when selection exists
+                18 | 19 | 20 | 21 | 23 | 22 | 26 | 28 | 25 if !cmd => {
                     let tool = match code {
                         18 => AnnotationTool::Rect,
                         19 => AnnotationTool::Ellipse,
                         20 => AnnotationTool::Arrow,
-                        21 => AnnotationTool::Mosaic,
-                        23 => AnnotationTool::Blur,
-                        22 => AnnotationTool::StepCounter,
-                        26 => AnnotationTool::Text,
+                        21 => AnnotationTool::Pen,
+                        23 => AnnotationTool::Mosaic,
+                        22 => AnnotationTool::Blur,
+                        26 => AnnotationTool::Spotlight,
+                        28 => AnnotationTool::StepCounter,
+                        25 => AnnotationTool::Text,
                         _ => AnnotationTool::Select,
                     };
                     let has_sel = self.ivars().state.borrow().selection.is_some();
                     if has_sel {
+                        if self.ivars().state.borrow().ocr_active {
+                            self.cancel_ocr_timer();
+                            self.ivars().state.borrow_mut().clear_ocr_state();
+                        }
                         let next = {
                             let mut st = self.ivars().state.borrow_mut();
                             let n = if st.active_tool == tool {
@@ -1092,6 +1381,7 @@ impl CapoOverlayView {
             toolbar_view: RefCell::new(None),
             text_view: RefCell::new(None),
             text_delegate: RefCell::new(None),
+            ocr_poll_timer: RefCell::new(None),
             mtm,
             has_tracking: Cell::new(false),
         });
@@ -1141,6 +1431,14 @@ impl CapoOverlayView {
 
     fn desired_cursor_kind(&self, st: &SharedOverlayState, pt: Point) -> CursorKind {
         if let Some(sel) = st.selection {
+            if st.ocr_active {
+                if let Some(ref ocr) = st.ocr_result
+                    && point_hits_ocr_text(&ocr.lines, sel, pt)
+                {
+                    return CursorKind::IBeam;
+                }
+                return CursorKind::Crosshair;
+            }
             if st.active_tool == AnnotationTool::Text && sel.contains(pt) {
                 return CursorKind::IBeam;
             }
@@ -1162,64 +1460,289 @@ impl CapoOverlayView {
         match ev {
             ToolbarEvent::SelectTool(t) => {
                 self.commit_active_text_editor();
-                self.ivars().state.borrow_mut().active_tool = t;
+                self.cancel_ocr_timer();
+                {
+                    let mut st = self.ivars().state.borrow_mut();
+                    st.clear_ocr_state();
+                    st.active_tool = t;
+                    if t != AnnotationTool::Select {
+                        st.doc.selected_id = None;
+                    }
+                }
                 self.layout_toolbar();
                 self.redraw_chrome();
             }
             ToolbarEvent::SelectColor(c) => {
-                self.ivars().state.borrow_mut().active_color = c;
+                let mut modified = false;
+                {
+                    let mut st = self.ivars().state.borrow_mut();
+                    st.active_color = c;
+                    if st.active_tool == AnnotationTool::Select
+                        && let Some(id) = st.doc.selected_id
+                        && let Some(before) = st.doc.get_by_id(id).cloned()
+                    {
+                        let mut after = before.clone();
+                        after.color = c;
+                        st.doc.commit_modify(id, before, after);
+                        st.invalidate_preview();
+                        modified = true;
+                    }
+                }
                 if let Some(ref tv) = *self.ivars().text_view.borrow() {
                     let ns_col = NSColor::colorWithSRGBRed_green_blue_alpha(c.r, c.g, c.b, 1.0);
                     tv.setTextColor(Some(&ns_col));
                 }
+                if modified {
+                    self.sync_toolbar_undo_redo();
+                    self.redraw_chrome();
+                }
             }
             ToolbarEvent::SelectStrokeWidth(w) => {
-                self.ivars().state.borrow_mut().active_stroke_width = w;
+                let mut modified = false;
+                {
+                    let mut st = self.ivars().state.borrow_mut();
+                    st.active_stroke_width = w;
+                    if st.active_tool == AnnotationTool::Select
+                        && let Some(id) = st.doc.selected_id
+                        && let Some(before) = st.doc.get_by_id(id).cloned()
+                    {
+                        let mut after = before.clone();
+                        after.stroke_width = w;
+                        if let AnnotationKind::Spotlight {
+                            ref mut dim_opacity,
+                            ..
+                        } = after.kind
+                        {
+                            *dim_opacity = st.spotlight_dim_opacity();
+                        }
+                        st.doc.commit_modify(id, before, after);
+                        st.invalidate_preview();
+                        modified = true;
+                    }
+                }
                 if let Some(ref tv) = *self.ivars().text_view.borrow() {
                     let sz = (12.0 + w * 2.5).clamp(14.0, 32.0);
                     tv.setFont(Some(&NSFont::systemFontOfSize(sz)));
                 }
+                if modified {
+                    self.sync_toolbar_undo_redo();
+                }
+                self.redraw_chrome();
+            }
+            ToolbarEvent::SelectRedactMode(mode) => {
+                self.ivars().state.borrow_mut().active_redact_mode = mode;
+                self.redraw_chrome();
+            }
+            ToolbarEvent::SelectSpotlightShape(shape) => {
+                self.ivars().state.borrow_mut().active_spotlight_shape = shape;
+                self.redraw_chrome();
             }
             ToolbarEvent::Undo => {
+                self.commit_active_text_editor();
                 let mut st = self.ivars().state.borrow_mut();
                 if st.doc.undo() {
                     st.invalidate_preview();
                 }
                 drop(st);
+                self.sync_toolbar_undo_redo();
                 self.redraw_chrome();
             }
             ToolbarEvent::Redo => {
+                self.commit_active_text_editor();
                 let mut st = self.ivars().state.borrow_mut();
                 if st.doc.redo() {
                     st.invalidate_preview();
                 }
                 drop(st);
+                self.sync_toolbar_undo_redo();
                 self.redraw_chrome();
+            }
+            ToolbarEvent::ToggleOcr => {
+                self.commit_active_text_editor();
+                self.toggle_ocr_mode();
+            }
+            ToolbarEvent::OcrCopy => {
+                self.copy_ocr_selection_and_finish();
+            }
+            ToolbarEvent::OcrSelectAll => {
+                let has_sel = {
+                    let mut st = self.ivars().state.borrow_mut();
+                    if let Some(sel) = st.selection
+                        && let Some(ref ocr) = st.ocr_result
+                    {
+                        st.ocr_selection = select_all_ocr(&ocr.lines, sel);
+                    }
+                    !st.ocr_selection.is_empty()
+                };
+                if let Some(ref tb) = *self.ivars().toolbar_view.borrow() {
+                    tb.set_ocr_active(true, has_sel);
+                }
+                self.redraw_chrome();
+            }
+            ToolbarEvent::OcrOpenPanel => {
+                let ocr_opt = self.ivars().state.borrow().ocr_result.clone();
+                if let Some(ocr) = ocr_opt {
+                    self.cancel_ocr_timer();
+                    self.emit_action(OverlayAction::OpenOcrPanel(ocr));
+                }
             }
             ToolbarEvent::StartScrollCapture => {
                 self.commit_active_text_editor();
+                self.cancel_ocr_timer();
                 self.trigger_mode_handoff(true);
             }
             ToolbarEvent::StartRecording => {
                 self.commit_active_text_editor();
+                self.cancel_ocr_timer();
                 self.trigger_mode_handoff(false);
             }
             ToolbarEvent::Pin => {
                 self.commit_active_text_editor();
+                self.cancel_ocr_timer();
                 self.trigger_export_action(ExportVerb::Pin);
             }
             ToolbarEvent::Save => {
                 self.commit_active_text_editor();
+                self.cancel_ocr_timer();
                 self.trigger_export_action(ExportVerb::Save);
             }
             ToolbarEvent::Copy => {
                 self.commit_active_text_editor();
+                self.cancel_ocr_timer();
                 self.trigger_export_action(ExportVerb::Copy);
             }
             ToolbarEvent::Cancel => {
                 self.cancel_active_text_editor();
+                self.cancel_ocr_timer();
                 self.emit_action(OverlayAction::Cancel);
             }
+        }
+    }
+
+    fn cancel_ocr_timer(&self) {
+        if let Some(timer) = self.ivars().ocr_poll_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+    }
+
+    fn exit_ocr_mode(&self) {
+        self.cancel_ocr_timer();
+        self.ivars().state.borrow_mut().clear_ocr_state();
+        if let Some(ref tb) = *self.ivars().toolbar_view.borrow() {
+            tb.set_ocr_active(false, false);
+        }
+        self.layout_toolbar();
+        self.redraw_chrome();
+    }
+
+    fn toggle_ocr_mode(&self) {
+        if self.ivars().state.borrow().ocr_active {
+            self.exit_ocr_mode();
+            return;
+        }
+        let img = {
+            let mut st = self.ivars().state.borrow_mut();
+            let rect = st.capture_rect();
+            if st.selection.is_none() {
+                st.selection = Some(rect);
+            }
+            st.active_tool = AnnotationTool::Select;
+            st.doc.selected_id = None;
+            st.ocr_active = true;
+            st.ocr_loading = true;
+            st.ocr_result = None;
+            st.ocr_selection = OcrSelection::default();
+            st.ocr_status_hint = None;
+            st.render_crop(rect)
+        };
+        let Some(img) = img else {
+            self.exit_ocr_mode();
+            return;
+        };
+        if let Some(ref tb) = *self.ivars().toolbar_view.borrow() {
+            tb.set_ocr_active(true, false);
+        }
+        self.layout_toolbar();
+        self.redraw_chrome();
+
+        self.cancel_ocr_timer();
+        let rx = recognize_text_async(img);
+        let owner = Weak::new(self);
+        let block = RcBlock::new(move |timer: std::ptr::NonNull<NSTimer>| {
+            let Some(view) = owner.load() else {
+                unsafe { timer.as_ref() }.invalidate();
+                return;
+            };
+            let outcome = match rx.try_recv() {
+                Ok(res) => res,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("文字识别任务异常中断".to_string())
+                }
+            };
+            unsafe { timer.as_ref() }.invalidate();
+            view.ivars().ocr_poll_timer.borrow_mut().take();
+            let lang = current_lang();
+            {
+                let mut st = view.ivars().state.borrow_mut();
+                if !st.ocr_active {
+                    return;
+                }
+                st.ocr_loading = false;
+                match outcome {
+                    Ok(ocr) if !ocr.lines.is_empty() => {
+                        st.ocr_result = Some(ocr);
+                        st.ocr_status_hint = None;
+                    }
+                    Ok(_) => {
+                        st.ocr_result = None;
+                        st.ocr_status_hint = Some(
+                            lang.pick("选区内未识别到文字", "No text recognized in selection")
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        st.ocr_result = None;
+                        st.ocr_status_hint = Some(e);
+                    }
+                }
+            }
+            if let Some(ref tb) = *view.ivars().toolbar_view.borrow() {
+                tb.set_ocr_active(true, false);
+            }
+            view.redraw_chrome();
+        });
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.04, true, &block)
+        };
+        *self.ivars().ocr_poll_timer.borrow_mut() = Some(timer);
+    }
+
+    fn copy_ocr_selection_and_finish(&self) {
+        let text = {
+            let st = self.ivars().state.borrow();
+            if !st.ocr_selection.is_empty() {
+                Some(st.ocr_selection.text.clone())
+            } else {
+                st.ocr_result
+                    .as_ref()
+                    .filter(|r| !r.full_text.trim().is_empty())
+                    .map(|r| r.full_text.clone())
+            }
+        };
+        if let Some(t) = text {
+            self.cancel_ocr_timer();
+            self.emit_action(OverlayAction::CopyText(t));
+        }
+    }
+
+    fn sync_toolbar_undo_redo(&self) {
+        let (can_undo, can_redo) = {
+            let st = self.ivars().state.borrow();
+            (st.doc.can_undo(), st.doc.can_redo())
+        };
+        if let Some(ref tb) = *self.ivars().toolbar_view.borrow() {
+            tb.set_undo_redo_enabled(can_undo, can_redo);
         }
     }
 
@@ -1249,10 +1772,12 @@ impl CapoOverlayView {
         tv.setInsertionPointColor(Some(&ns_col));
         tv.setWantsLayer(true);
         if let Some(layer) = tv.layer() {
-            layer.setBorderWidth(1.0);
-            let border = objc2_core_graphics::CGColor::new_srgb(1.0, 1.0, 1.0, 0.75);
+            layer.setBorderWidth(1.5);
+            let border = objc2_core_graphics::CGColor::new_srgb(0.18, 0.68, 1.0, 0.92);
             layer.setBorderColor(Some(&border));
-            layer.setCornerRadius(4.0);
+            let bg = objc2_core_graphics::CGColor::new_srgb(0.08, 0.10, 0.14, 0.24);
+            layer.setBackgroundColor(Some(&bg));
+            layer.setCornerRadius(5.0);
         }
 
         let owner = Weak::new(self);
@@ -1332,11 +1857,13 @@ impl CapoOverlayView {
                         measured_size: (frame.size.width, frame.size.height),
                     },
                 });
+                st.doc.selected_id = None;
                 st.invalidate_preview();
             }
         } else {
             self.ivars().state.borrow_mut().active_text_origin_rel = None;
         }
+        self.sync_toolbar_undo_redo();
         self.redraw_chrome();
     }
 
@@ -1457,13 +1984,19 @@ fn draw_overlay_chrome(ctx: &CGContext, st: &mut SharedOverlayState) {
     CGContext::eo_fill_path(Some(ctx));
     CGContext::restore_g_state(Some(ctx));
 
-    // 2. Render cached annotated selection preview (includes mosaic/blur redactions) + live draft item
+    // 2. Render selection layers directly & reliably:
+    //    (a) Committed pixel redactions (Mosaic/Blur) + live 120fps redaction draft
+    //    (b) Unified EvenOdd Spotlight focus veil (committed + live draft, zero double-dimming)
+    //    (c) ALL committed vector annotations (Rect, Ellipse, Arrow, Freehand, StepCounter, Text)
+    //    (d) Live vector draft annotation
     if let Some(sel) = st.selection {
-        if let Some((cached_rect, ref img)) = st.cached_selection_preview
+        let draft = st.build_draft_annotation();
+
+        // (a) Committed pixel redactions (`Mosaic` / `Blur`)
+        if let Some((cached_rect, ref img)) = st.cached_redacted_preview
             && cached_rect == sel
         {
             CGContext::save_g_state(Some(ctx));
-            // Flip locally to draw CGImage right-side-up in flipped NSView context
             CGContext::translate_ctm(Some(ctx), sel.x, sel.y + sel.height);
             CGContext::scale_ctm(Some(ctx), 1.0, -1.0);
             CGContext::draw_image(
@@ -1474,31 +2007,251 @@ fn draw_overlay_chrome(ctx: &CGContext, st: &mut SharedOverlayState) {
             CGContext::restore_g_state(Some(ctx));
         }
 
-        // Draw live draft annotation while dragging
-        if let Some(draft) = st.build_draft_annotation() {
+        // (a2) Live 120fps Mosaic / Gaussian Blur stroke or rectangle preview while dragging
+        if let Some(ref d) = draft
+            && let AnnotationKind::Redact {
+                ref points,
+                bounds: r_bounds,
+                brush_radius,
+                ..
+            } = d.kind
+        {
             CGContext::save_g_state(Some(ctx));
             CGContext::clip_to_rect(
                 Some(ctx),
                 CGRect::new(CGPoint::new(sel.x, sel.y), CGSize::new(sel.width, sel.height)),
             );
-            CGContext::translate_ctm(Some(ctx), sel.x, sel.y);
-            if matches!(draft.kind, AnnotationKind::Redact { .. }) {
-                let bb = draft.bounding_box();
-                let dash = objc2_core_graphics::CGColor::new_srgb(1.0, 1.0, 1.0, 0.85);
-                CGContext::set_stroke_color_with_color(Some(ctx), Some(&dash));
-                CGContext::set_line_width(Some(ctx), 1.5);
+            if let Some((filt_rect, ref filt_img)) = st.draft_filtered_preview
+                && filt_rect == sel
+            {
+                CGContext::save_g_state(Some(ctx));
+                if points.is_empty() {
+                    CGContext::clip_to_rect(
+                        Some(ctx),
+                        CGRect::new(
+                            CGPoint::new(sel.x + r_bounds.x, sel.y + r_bounds.y),
+                            CGSize::new(r_bounds.width, r_bounds.height),
+                        ),
+                    );
+                } else if points.len() == 1 {
+                    let p = points[0];
+                    CGContext::begin_path(Some(ctx));
+                    CGContext::add_ellipse_in_rect(
+                        Some(ctx),
+                        CGRect::new(
+                            CGPoint::new(sel.x + p.x - brush_radius, sel.y + p.y - brush_radius),
+                            CGSize::new(brush_radius * 2.0, brush_radius * 2.0),
+                        ),
+                    );
+                    CGContext::clip(Some(ctx));
+                } else {
+                    CGContext::set_line_width(Some(ctx), brush_radius * 2.0);
+                    CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
+                    CGContext::set_line_join(Some(ctx), CGLineJoin::Round);
+                    CGContext::begin_path(Some(ctx));
+                    CGContext::move_to_point(Some(ctx), sel.x + points[0].x, sel.y + points[0].y);
+                    for p in &points[1..] {
+                        CGContext::add_line_to_point(Some(ctx), sel.x + p.x, sel.y + p.y);
+                    }
+                    CGContext::replace_path_with_stroked_path(Some(ctx));
+                    CGContext::clip(Some(ctx));
+                }
+                CGContext::translate_ctm(Some(ctx), sel.x, sel.y + sel.height);
+                CGContext::scale_ctm(Some(ctx), 1.0, -1.0);
+                CGContext::draw_image(
+                    Some(ctx),
+                    CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(sel.width, sel.height)),
+                    Some(filt_img),
+                );
+                CGContext::restore_g_state(Some(ctx));
+            }
+            if points.is_empty() {
+                let outline = objc2_core_graphics::CGColor::new_srgb(1.0, 1.0, 1.0, 0.88);
+                CGContext::set_stroke_color_with_color(Some(ctx), Some(&outline));
+                CGContext::set_line_width(Some(ctx), 1.4);
                 CGContext::stroke_rect(
                     Some(ctx),
-                    CGRect::new(CGPoint::new(bb.x, bb.y), CGSize::new(bb.width, bb.height)),
+                    CGRect::new(
+                        CGPoint::new(sel.x + r_bounds.x, sel.y + r_bounds.y),
+                        CGSize::new(r_bounds.width, r_bounds.height),
+                    ),
                 );
-            } else {
-                draw_vector_annotation(ctx, &draft);
+            } else if let Some(&tip) = points.last() {
+                draw_brush_cursor_ring(ctx, sel.x + tip.x, sel.y + tip.y, brush_radius);
             }
             CGContext::restore_g_state(Some(ctx));
         }
 
-        // Highlight selected existing annotation box
-        if let Some(sel_id) = st.doc.selected_id
+        // (b) Unified Spotlight veil (all committed spotlights + live draft spotlight)
+        let mut all_spotlights: Vec<(SpotlightShape, Rect, f64)> = st
+            .doc
+            .items()
+            .iter()
+            .filter_map(|it| match it.kind {
+                AnnotationKind::Spotlight {
+                    shape,
+                    rect,
+                    dim_opacity,
+                } => Some((shape, rect, dim_opacity)),
+                _ => None,
+            })
+            .collect();
+        if let Some(ref d) = draft
+            && let AnnotationKind::Spotlight {
+                shape,
+                rect,
+                dim_opacity,
+            } = d.kind
+        {
+            all_spotlights.push((shape, rect, dim_opacity));
+        }
+
+        // (c) & (d) Clip to selection, draw unified spotlight veil, then ALL committed vector annotations + live vector draft
+        CGContext::save_g_state(Some(ctx));
+        CGContext::clip_to_rect(
+            Some(ctx),
+            CGRect::new(CGPoint::new(sel.x, sel.y), CGSize::new(sel.width, sel.height)),
+        );
+        CGContext::translate_ctm(Some(ctx), sel.x, sel.y);
+        if !all_spotlights.is_empty() {
+            draw_spotlight_veil(ctx, Rect::new(0.0, 0.0, sel.width, sel.height), &all_spotlights);
+        }
+        for item in st.doc.items() {
+            draw_vector_annotation(ctx, item);
+        }
+        if let Some(ref d) = draft
+            && !matches!(
+                d.kind,
+                AnnotationKind::Redact { .. } | AnnotationKind::Spotlight { .. }
+            )
+        {
+            draw_vector_annotation(ctx, d);
+        }
+        CGContext::restore_g_state(Some(ctx));
+
+        // Hover brush-size cursor preview for Mosaic / Blur in Brush mode
+        if draft.is_none()
+            && st.mouse_inside
+            && sel.contains(st.cursor)
+            && matches!(st.active_tool, AnnotationTool::Mosaic | AnnotationTool::Blur)
+        {
+            let shift = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Shift);
+            let is_brush = match st.active_redact_mode {
+                RedactMode::Brush => !shift,
+                RedactMode::Rect => shift,
+            };
+            if is_brush {
+                let (brush_radius, _) = st.redact_params(st.active_tool);
+                CGContext::save_g_state(Some(ctx));
+                CGContext::clip_to_rect(
+                    Some(ctx),
+                    CGRect::new(CGPoint::new(sel.x, sel.y), CGSize::new(sel.width, sel.height)),
+                );
+                draw_brush_cursor_ring(ctx, st.cursor.x, st.cursor.y, brush_radius);
+                CGContext::restore_g_state(Some(ctx));
+            }
+        }
+
+        // In-Screenshot Live-Text OCR interactive highlights & drag selection overlay
+        if st.ocr_active {
+            let lang = current_lang();
+            if st.ocr_loading {
+                draw_pill_label(
+                    lang.pick("正在识别选区文字…", "Recognizing text…"),
+                    Point::new(sel.x + 8.0, sel.y + 8.0),
+                );
+            } else if let Some(ref hint) = st.ocr_status_hint {
+                draw_pill_label(hint, Point::new(sel.x + 8.0, sel.y + 8.0));
+            } else if let Some(ref ocr) = st.ocr_result {
+                CGContext::save_g_state(Some(ctx));
+                CGContext::clip_to_rect(
+                    Some(ctx),
+                    CGRect::new(CGPoint::new(sel.x, sel.y), CGSize::new(sel.width, sel.height)),
+                );
+                let line_fill = objc2_core_graphics::CGColor::new_srgb(0.18, 0.68, 1.0, 0.13);
+                let line_stroke = objc2_core_graphics::CGColor::new_srgb(0.18, 0.68, 1.0, 0.42);
+                for line in &ocr.lines {
+                    let lr = line.local_rect(sel);
+                    let cgr = CGRect::new(
+                        CGPoint::new(lr.x - 1.5, lr.y - 1.0),
+                        CGSize::new(lr.width + 3.0, lr.height + 2.0),
+                    );
+                    let path = unsafe {
+                        objc2_core_graphics::CGPath::with_rounded_rect(cgr, 3.0, 3.0, std::ptr::null())
+                    };
+                    CGContext::set_fill_color_with_color(Some(ctx), Some(&line_fill));
+                    CGContext::add_path(Some(ctx), Some(&path));
+                    CGContext::fill_path(Some(ctx));
+                    CGContext::set_stroke_color_with_color(Some(ctx), Some(&line_stroke));
+                    CGContext::set_line_width(Some(ctx), 1.0);
+                    CGContext::add_path(Some(ctx), Some(&path));
+                    CGContext::stroke_path(Some(ctx));
+                }
+
+                let sel_fill = objc2_core_graphics::CGColor::new_srgb(0.06, 0.52, 1.0, 0.42);
+                let sel_stroke = objc2_core_graphics::CGColor::new_srgb(0.24, 0.76, 1.0, 0.92);
+                for hr in &st.ocr_selection.highlight_rects {
+                    let cgr = CGRect::new(
+                        CGPoint::new(hr.x - 1.0, hr.y - 1.0),
+                        CGSize::new(hr.width + 2.0, hr.height + 2.0),
+                    );
+                    let path = unsafe {
+                        objc2_core_graphics::CGPath::with_rounded_rect(cgr, 3.0, 3.0, std::ptr::null())
+                    };
+                    CGContext::set_fill_color_with_color(Some(ctx), Some(&sel_fill));
+                    CGContext::add_path(Some(ctx), Some(&path));
+                    CGContext::fill_path(Some(ctx));
+                    CGContext::set_stroke_color_with_color(Some(ctx), Some(&sel_stroke));
+                    CGContext::set_line_width(Some(ctx), 1.2);
+                    CGContext::add_path(Some(ctx), Some(&path));
+                    CGContext::stroke_path(Some(ctx));
+                }
+
+                if let DragOperation::SelectingOcrText {
+                    start,
+                    current,
+                    moved: true,
+                } = st.drag
+                    && !point_hits_ocr_text(&ocr.lines, sel, start)
+                {
+                    let br = Rect::from_points(start, current);
+                    let box_fill = objc2_core_graphics::CGColor::new_srgb(0.06, 0.52, 1.0, 0.12);
+                    let box_stroke = objc2_core_graphics::CGColor::new_srgb(0.24, 0.76, 1.0, 0.85);
+                    let cgr = CGRect::new(
+                        CGPoint::new(br.x, br.y),
+                        CGSize::new(br.width, br.height),
+                    );
+                    CGContext::set_fill_color_with_color(Some(ctx), Some(&box_fill));
+                    CGContext::fill_rect(Some(ctx), cgr);
+                    CGContext::set_stroke_color_with_color(Some(ctx), Some(&box_stroke));
+                    CGContext::set_line_width(Some(ctx), 1.1);
+                    CGContext::stroke_rect(Some(ctx), cgr);
+                }
+                CGContext::restore_g_state(Some(ctx));
+
+                let hint_text = if st.ocr_selection.is_empty() {
+                    format!(
+                        "{} {} {}",
+                        lang.pick("已识别", "Recognized"),
+                        ocr.lines.len(),
+                        lang.pick("行 · 划选或点击文字 · ⌘C / Enter 复制", "lines · Swipe or click text · ⌘C / Enter to copy")
+                    )
+                } else {
+                    let count = st.ocr_selection.text.chars().count();
+                    format!(
+                        "{} {count} {}",
+                        lang.pick("已选中", "Selected"),
+                        lang.pick("字 · ⌘C / Enter 复制", "chars · ⌘C / Enter to copy")
+                    )
+                };
+                draw_pill_label(&hint_text, Point::new(sel.x + 8.0, sel.y + 8.0));
+            }
+        }
+
+        // Highlight selected existing annotation box ONLY when in Select mode (and not in OCR mode)
+        if !st.ocr_active
+            && st.active_tool == AnnotationTool::Select
+            && let Some(sel_id) = st.doc.selected_id
             && let Some(item) = st.doc.get_by_id(sel_id)
         {
             let bb = item.bounding_box();
@@ -1593,6 +2346,22 @@ fn draw_overlay_chrome(ctx: &CGContext, st: &mut SharedOverlayState) {
     if show_loupe && let Some((px_x, px_y, rgb, patch)) = st.sample_cursor_color() {
         draw_color_loupe(ctx, st.cursor, bounds, px_x, px_y, rgb, &patch, st.color_format);
     }
+}
+
+fn draw_brush_cursor_ring(ctx: &CGContext, cx: f64, cy: f64, radius: f64) {
+    let r = CGRect::new(
+        CGPoint::new(cx - radius, cy - radius),
+        CGSize::new(radius * 2.0, radius * 2.0),
+    );
+    let outer = objc2_core_graphics::CGColor::new_srgb(0.0, 0.0, 0.0, 0.45);
+    CGContext::set_stroke_color_with_color(Some(ctx), Some(&outer));
+    CGContext::set_line_width(Some(ctx), 2.4);
+    CGContext::stroke_ellipse_in_rect(Some(ctx), r);
+
+    let inner = objc2_core_graphics::CGColor::new_srgb(1.0, 1.0, 1.0, 0.92);
+    CGContext::set_stroke_color_with_color(Some(ctx), Some(&inner));
+    CGContext::set_line_width(Some(ctx), 1.2);
+    CGContext::stroke_ellipse_in_rect(Some(ctx), r);
 }
 
 fn draw_pill_label(text: &str, origin: Point) {

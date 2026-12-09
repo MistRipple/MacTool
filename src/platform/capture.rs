@@ -285,6 +285,13 @@ fn try_capture_macos26(
         let _: () = msg_send![&*cfg, setWidth: px_w as isize];
         let _: () = msg_send![&*cfg, setHeight: px_h as isize];
         let _: () = msg_send![&*cfg, setShowsCursor: false];
+        if !preserve_hdr {
+            let sel_cs = objc2::sel!(setColorSpaceName:);
+            let has_cs: bool = msg_send![&*cfg, respondsToSelector: sel_cs];
+            if has_cs {
+                let _: () = msg_send![&*cfg, setColorSpaceName: kCGColorSpaceDisplayP3];
+            }
+        }
         // dynamicRange: 0 = SDR, 1 = HDR, 2 = BothSDRAndHDR
         let dyn_range: isize = if preserve_hdr { 1 } else { 0 };
         let sel_dr = objc2::sel!(setDynamicRange:);

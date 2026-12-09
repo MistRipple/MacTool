@@ -315,3 +315,310 @@ fn resizing_preserves_visible_redacted_pixels_and_restores_cropped_content() {
         }
     }
 }
+
+#[test]
+fn extended_colorspace_and_all_tools_render_real_pixels() {
+    use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedDisplayP3};
+
+    let mut state = overlay(2);
+    // Replace source_image with an ExtendedDisplayP3-tagged CGImage (where raw 8-bit
+    // CGBitmapContextCreate returns NULL unless our Display P3 fallback runs).
+    let ext_cs = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedDisplayP3 })).unwrap();
+    let base_rgba = cgimage_to_rgba(&state.source_image).unwrap();
+    state.source_image = rgba_to_cgimage(&base_rgba, Some(&ext_cs)).unwrap();
+    let sel = Rect::new(0.0, 0.0, 64.0, 56.0);
+    state.selection = Some(sel);
+    let plain = copied(&state);
+
+    // 1. Live redact preview must succeed on ExtendedDisplayP3 for both Mosaic and Blur
+    for style in [RedactStyle::Mosaic, RedactStyle::Blur] {
+        let live = render_live_redact_preview(&state.source_image, sel, 2.0, &[], style, 10)
+            .expect("live redact preview must succeed on ExtendedDisplayP3");
+        let live_rgba = cgimage_to_rgba(&live).unwrap();
+        assert_ne!(live_rgba.data, plain.data, "live {style:?} must alter pixels");
+    }
+
+    // 2. Every annotation tool (Rect, Ellipse, Arrow, Freehand Pen, Mosaic, Blur, StepCounter, Text)
+    // must produce visible pixel changes and revert cleanly on Undo.
+    let samples = [
+        AnnotationKind::Rect {
+            rect: Rect::new(6.0, 6.0, 24.0, 18.0),
+            corner_radius: 4.0,
+        },
+        AnnotationKind::Ellipse {
+            rect: Rect::new(8.0, 8.0, 26.0, 20.0),
+        },
+        AnnotationKind::Arrow {
+            start: Point::new(8.0, 8.0),
+            end: Point::new(48.0, 42.0),
+        },
+        AnnotationKind::Freehand {
+            points: vec![Point::new(8.0, 10.0), Point::new(26.0, 20.0), Point::new(48.0, 34.0)],
+        },
+        AnnotationKind::Redact {
+            style: RedactStyle::Mosaic,
+            points: vec![],
+            bounds: Rect::new(6.0, 6.0, 32.0, 24.0),
+            brush_radius: 16.0,
+            intensity: 12,
+        },
+        AnnotationKind::Redact {
+            style: RedactStyle::Blur,
+            points: vec![Point::new(10.0, 12.0), Point::new(44.0, 36.0)],
+            bounds: Rect::new(10.0, 12.0, 34.0, 24.0),
+            brush_radius: 14.0,
+            intensity: 10,
+        },
+        AnnotationKind::StepCounter {
+            center: Point::new(30.0, 28.0),
+            number: 1,
+            radius: 13.0,
+        },
+        AnnotationKind::Text {
+            origin: Point::new(6.0, 8.0),
+            text: "标注测试".to_string(),
+            font_size: 18.0,
+            measured_size: (96.0, 28.0),
+        },
+        AnnotationKind::Spotlight {
+            shape: SpotlightShape::Rect,
+            rect: Rect::new(10.0, 10.0, 24.0, 20.0),
+            dim_opacity: 0.54,
+        },
+        AnnotationKind::Spotlight {
+            shape: SpotlightShape::Ellipse,
+            rect: Rect::new(14.0, 12.0, 24.0, 20.0),
+            dim_opacity: 0.54,
+        },
+    ];
+
+    for kind in samples {
+        state.doc.clear();
+        state.doc.push(AnnotationItem {
+            id: 0,
+            color: RgbaColor::RED,
+            stroke_width: 3.5,
+            kind: kind.clone(),
+        });
+        let rendered = copied(&state);
+        assert_ne!(rendered.data, plain.data, "tool {kind:?} must render visible pixels");
+        assert!(state.doc.undo());
+        let undone = copied(&state);
+        assert_eq!(undone.data, plain.data, "undo for {kind:?} must restore original pixels");
+    }
+}
+
+#[test]
+fn multiple_spotlights_keep_both_cutouts_bright_without_double_dimming() {
+    let mut state = overlay(1);
+    // Solid bright white canvas so dimming math is exact and verifiable.
+    let mut white = RgbaBuffer::new(64, 56);
+    for px in white.data.chunks_exact_mut(4) {
+        px.copy_from_slice(&[240, 240, 240, 255]);
+    }
+    state.source_image = rgba_to_cgimage(&white, None).unwrap();
+    state.selection = Some(Rect::new(0.0, 0.0, 64.0, 56.0));
+
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::WHITE,
+        stroke_width: 3.5,
+        kind: AnnotationKind::Spotlight {
+            shape: SpotlightShape::Rect,
+            rect: Rect::new(6.0, 6.0, 18.0, 18.0),
+            dim_opacity: 0.50,
+        },
+    });
+    let one = copied(&state);
+    let outside_one = one.get_rgb(56, 48).r;
+    let inside_first = one.get_rgb(15, 15).r;
+    assert_eq!(inside_first, 240, "inside rect spotlight must stay full brightness");
+    assert!(outside_one < 140 && outside_one > 100, "outside must be dimmed ~50% (got {outside_one})");
+
+    // Adding a second Ellipse spotlight must keep BOTH spotlights at 240 and NOT double-dim outside!
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::WHITE,
+        stroke_width: 3.5,
+        kind: AnnotationKind::Spotlight {
+            shape: SpotlightShape::Ellipse,
+            rect: Rect::new(34.0, 8.0, 20.0, 20.0),
+            dim_opacity: 0.50,
+        },
+    });
+    let two = copied(&state);
+    assert_eq!(two.get_rgb(15, 15).r, 240, "first spotlight must remain full brightness");
+    assert_eq!(two.get_rgb(44, 18).r, 240, "second spotlight must be full brightness");
+    assert_eq!(
+        two.get_rgb(56, 48).r,
+        outside_one,
+        "multiple spotlights must NEVER double-dim the background"
+    );
+}
+
+#[test]
+fn stacked_multicolor_annotations_all_persist_together() {
+    use crate::core::settings::ExportImageFormat;
+    use crate::platform::pasteboard::encode_cgimage;
+
+    let w = 480u32;
+    let h = 320u32;
+    let mut bg = RgbaBuffer::new(w * 2, h * 2);
+    for y in 0..(h * 2) {
+        for x in 0..(w * 2) {
+            let i = ((y * (w * 2) + x) * 4) as usize;
+            let checker = ((x / 16) + (y / 16)) % 2 == 0;
+            let v = if checker { 235u8 } else { 205u8 };
+            bg.data[i] = v;
+            bg.data[i + 1] = v;
+            bg.data[i + 2] = v.saturating_add(10);
+            bg.data[i + 3] = 255;
+        }
+    }
+    let capture = DisplayCapture {
+        display_id: 99,
+        cg_bounds: Rect::new(0.0, 0.0, w as f64, h as f64),
+        pixel_width: (w * 2) as usize,
+        pixel_height: (h * 2) as usize,
+        backing_scale: 2.0,
+        image: rgba_to_cgimage(&bg, None).unwrap(),
+    };
+    let mut state = SharedOverlayState::new(
+        &capture,
+        Rect::new(0.0, 0.0, w as f64, h as f64),
+        Vec::new(),
+        OverlayInitialMode::Snapshot,
+        true,
+    );
+    state.selection = Some(Rect::new(0.0, 0.0, w as f64, h as f64));
+
+    // Stack EVERY tool simultaneously in distinct colors
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::BLUE,
+        stroke_width: 4.0,
+        kind: AnnotationKind::Rect {
+            rect: Rect::new(24.0, 24.0, 120.0, 76.0),
+            corner_radius: 4.0,
+        },
+    });
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::GREEN,
+        stroke_width: 4.0,
+        kind: AnnotationKind::Ellipse {
+            rect: Rect::new(170.0, 24.0, 120.0, 76.0),
+        },
+    });
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::ORANGE,
+        stroke_width: 4.0,
+        kind: AnnotationKind::Arrow {
+            start: Point::new(320.0, 90.0),
+            end: Point::new(445.0, 30.0),
+        },
+    });
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::PURPLE,
+        stroke_width: 4.5,
+        kind: AnnotationKind::Freehand {
+            points: vec![
+                Point::new(30.0, 140.0),
+                Point::new(80.0, 120.0),
+                Point::new(130.0, 165.0),
+                Point::new(180.0, 130.0),
+            ],
+        },
+    });
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::RED,
+        stroke_width: 3.5,
+        kind: AnnotationKind::StepCounter {
+            center: Point::new(240.0, 150.0),
+            number: 1,
+            radius: 15.0,
+        },
+    });
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::BLUE,
+        stroke_width: 3.5,
+        kind: AnnotationKind::StepCounter {
+            center: Point::new(290.0, 150.0),
+            number: 2,
+            radius: 15.0,
+        },
+    });
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::GREEN,
+        stroke_width: 4.0,
+        kind: AnnotationKind::Text {
+            origin: Point::new(325.0, 132.0),
+            text: "中文标注 OK".to_string(),
+            font_size: 22.0,
+            measured_size: (140.0, 36.0),
+        },
+    });
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::WHITE,
+        stroke_width: 3.5,
+        kind: AnnotationKind::Redact {
+            style: RedactStyle::Mosaic,
+            points: vec![],
+            bounds: Rect::new(24.0, 200.0, 120.0, 88.0),
+            brush_radius: 16.0,
+            intensity: 14,
+        },
+    });
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::WHITE,
+        stroke_width: 3.5,
+        kind: AnnotationKind::Redact {
+            style: RedactStyle::Blur,
+            points: vec![Point::new(180.0, 240.0), Point::new(290.0, 240.0)],
+            bounds: Rect::new(180.0, 240.0, 110.0, 1.0),
+            brush_radius: 24.0,
+            intensity: 12,
+        },
+    });
+    state.doc.push(AnnotationItem {
+        id: 0,
+        color: RgbaColor::WHITE,
+        stroke_width: 3.5,
+        kind: AnnotationKind::Spotlight {
+            shape: SpotlightShape::Rect,
+            rect: Rect::new(320.0, 195.0, 135.0, 95.0),
+            dim_opacity: 0.45,
+        },
+    });
+
+    let OverlayAction::Copy(img) = state.export_action(ExportVerb::Copy) else {
+        panic!("expected Copy image");
+    };
+    let rgba = cgimage_to_rgba(&img).unwrap();
+
+    // Verify Blue Rect top edge has strong blue (b > r + 100)
+    let blue_edge = rgba.get_rgb(160, 48);
+    assert!(blue_edge.b > blue_edge.r.saturating_add(100), "blue rect edge: {blue_edge:?}");
+
+    // Verify Green Ellipse top edge has strong green (g > r + 80)
+    let green_edge = rgba.get_rgb(460, 48);
+    assert!(green_edge.g > green_edge.r.saturating_add(80), "green ellipse edge: {green_edge:?}");
+
+    // Verify StepCounter 1 (Red) & StepCounter 2 (Blue) both persist
+    let step1_bg = rgba.get_rgb(464, 300);
+    assert!(step1_bg.r > step1_bg.b.saturating_add(80), "red step 1: {step1_bg:?}");
+    let step2_bg = rgba.get_rgb(564, 300);
+    assert!(step2_bg.b > step2_bg.r.saturating_add(80), "blue step 2: {step2_bg:?}");
+
+    if let Ok(out) = std::env::var("CAPO_TEST_RENDER_OUT") {
+        let png = encode_cgimage(&img, ExportImageFormat::Png, 1.0).unwrap();
+        std::fs::write(out, png).unwrap();
+    }
+}

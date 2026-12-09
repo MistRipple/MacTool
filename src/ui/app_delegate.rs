@@ -609,6 +609,21 @@ impl CapoAppDelegate {
             OverlayAction::Save(img) => {
                 self.save_image_with_settings(&img, "Capo");
             }
+            OverlayAction::CopyText(text) => {
+                if copy_string_to_pasteboard(&text) {
+                    let count = text.chars().count();
+                    self.show_toast(&format!(
+                        "{} ({count} {})",
+                        lang.pick("已复制识别文字", "Copied recognized text"),
+                        lang.pick("字", "chars")
+                    ));
+                } else {
+                    self.show_toast(lang.pick("复制文字失败", "Failed to copy text"));
+                }
+            }
+            OverlayAction::OpenOcrPanel(ocr) => {
+                crate::ui::pin_window::show_ocr_result_panel(&ocr, self.ivars().mtm);
+            }
             OverlayAction::Pin {
                 image,
                 global_appkit_rect,
