@@ -1,0 +1,44 @@
+name: Release Capo
+
+# Manual cloud fallback only: primary releases run locally via ./scripts/release.sh
+# to avoid consuming 10x private-repo macOS runner minutes on every pushed tag.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version number without leading v (defaults to Cargo.toml version)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Resolve version
+        id: meta
+        run: |
+          VER="${{ github.event.inputs.version }}"
+          if [[ -z "$VER" ]]; then
+            VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          fi
+          echo "version=${VER#v}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER#v}" >> "$GITHUB_OUTPUT"
+      - name: Run checks & package
+        run: |
+          chmod +x scripts/bundle_app.sh scripts/package_release.sh
+          ./scripts/package_release.sh "${{ steps.meta.outputs.version }}"
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Capo ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/Capo-v${{ steps.meta.outputs.version }}-arm64.zip
+            dist/Capo-v${{ steps.meta.outputs.version }}-arm64.dmg
+            dist/SHA256SUMS.txt

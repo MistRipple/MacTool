@@ -1,0 +1,260 @@
+[package]
+name = "capo"
+version = "0.1.0"
+edition = "2024"
+default-run = "capo"
+description = "Capo — Native macOS screenshot, annotation, pin, scrolling capture & screen recorder in pure Rust"
+
+[[bin]]
+name = "capo"
+path = "src/main.rs"
+
+[[bin]]
+name = "capo-sign"
+path = "src/bin/capo-sign.rs"
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+libc = "0.2"
+serde_json = "1"
+sha2 = "0.10"
+objc2 = "0.6.5"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSAttributedString",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSDistributedNotificationCenter",
+    "NSEnumerator",
+    "NSError",
+    "NSFileManager",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSRange",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSUserDefaults",
+    "NSValue",
+] }
+
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "libc",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSAlert",
+    "NSAnimation",
+    "NSAnimationContext",
+    "NSAppearance",
+    "NSApplication",
+    "NSAttributedString",
+    "NSBezierPath",
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSColor",
+    "NSColorSpace",
+    "NSControl",
+    "NSCursor",
+    "NSDragging",
+    "NSDraggingItem",
+    "NSDraggingSession",
+    "NSEvent",
+    "NSFilePromiseProvider",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSImageView",
+    "NSLayoutManager",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSPopUpButton",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSScreen",
+    "NSScrollView",
+    "NSSegmentedControl",
+    "NSShadow",
+    "NSSlider",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSStringDrawing",
+    "NSText",
+    "NSTextContainer",
+    "NSTextField",
+    "NSTextStorage",
+    "NSTextView",
+    "NSTrackingArea",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "CALayer",
+    "CAShapeLayer",
+    "CATransaction",
+    "CATransform3D",
+] }
+
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+    "CFURL",
+] }
+
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CGBitmapContext",
+    "CGColor",
+    "CGColorSpace",
+    "CGContext",
+    "CGDataConsumer",
+    "CGDataProvider",
+    "CGDirectDisplay",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGImage",
+    "CGPath",
+    "CGWindow",
+    "CGWindowLevel",
+] }
+
+objc2-image-io = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-graphics",
+    "CGImageDestination",
+    "CGImageProperties",
+    "CGImageSource",
+] }
+
+objc2-core-text = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-graphics",
+    "CTFont",
+    "CTFrame",
+    "CTFramesetter",
+    "CTLine",
+    "CTStringAttributes",
+] }
+
+objc2-core-media = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "objc2-core-video",
+    "CMAttachment",
+    "CMBlockBuffer",
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMTime",
+] }
+
+objc2-core-video = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVReturn",
+] }
+
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "dispatch2",
+    "libc",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+    "SCError",
+    "SCShareableContent",
+    "SCStream",
+] }
+
+objc2-vision = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "alloc",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "VNObservation",
+    "VNRecognizeTextRequest",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNTypes",
+] }
+
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-media",
+    "objc2-core-video",
+    "objc2-quartz-core",
+    "AVAnimation",
+    "AVAsset",
+    "AVAssetWriter",
+    "AVAssetWriterInput",
+    "AVAudioSettings",
+    "AVMediaFormat",
+    "AVPlayer",
+    "AVPlayerItem",
+    "AVPlayerLayer",
+    "AVVideoSettings",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.build-override]
+strip = false

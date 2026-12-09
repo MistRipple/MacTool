@@ -1,0 +1,24 @@
+name: 问题反馈 (Bug Report)
+description: 反馈截图、标注、贴图、滚动长截图、录屏或快捷键相关 Bug
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰描述你遇到的异常现象
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 按下 ⌥A 启动截图 / ⌥L 滚动截图 / ⌥R 录屏
+        2. 执行某操作（如框选、中文文字标注、贴图 OCR、导出 MP4/GIF）
+        3. 出现的问题是...
+  - type: input
+    id: env
+    attributes:
+      label: 系统与显示器环境
+      placeholder: 例如：macOS 15.x / 26.x (Apple Silicon)，外接 4K/5K 双屏

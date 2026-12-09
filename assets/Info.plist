@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>Capo</string>
+    <key>CFBundleExecutable</key>
+    <string>capo</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.capo.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Capo</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSRequiresAquaSystemAppearance</key>
+    <false/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Capo. All rights reserved.</string>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Capo 需要「屏幕与系统音频录制」权限以执行极速截图、滚动长截图、屏幕录制与系统内录音频。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Capo 在您开启录屏麦克风选项时，需要访问麦克风以录制解说声音。</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Capo 需要写入您保存到桌面的截图、长图或录屏文件。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Capo 需要写入您保存到文稿目录的截图或录屏文件。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Capo 需要写入您保存到下载目录的截图或录屏文件。</string>
+</dict>
+</plist>
