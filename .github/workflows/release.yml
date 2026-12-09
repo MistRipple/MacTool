@@ -1,0 +1,33 @@
+name: Release Reko
+
+# Manual cloud fallback only: primary releases run locally via ./scripts/release.sh
+# to avoid consuming 10x private-repo macOS runner minutes on every pushed tag.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version number without leading v (defaults to Cargo.toml version)"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Package release
+        env:
+          PACKAGE_VERSION: ${{ inputs.version }}
+        run: ./scripts/package_release.sh "$PACKAGE_VERSION"
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: reko-macos-arm64
+          path: |
+            dist/Reko-v*.zip
+            dist/Reko-v*.dmg
+            dist/SHA256SUMS.txt
