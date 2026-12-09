@@ -6,7 +6,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -43,7 +43,7 @@ fn read_signing_key(path: &PathBuf) -> SigningKey {
     SigningKey::from_bytes(&arr)
 }
 
-fn cmd_keygen(out_path: PathBuf) {
+fn cmd_keygen(out_path: &Path) {
     if out_path.exists() {
         eprintln!(
             "Refusing to overwrite existing key file: {}\nUse `velo-sign pubkey --key {}` to inspect its public key.",
@@ -68,11 +68,11 @@ fn cmd_keygen(out_path: PathBuf) {
 
     let signing_key = SigningKey::from_bytes(&secret);
     let secret_hex = format!("{}\n", bytes_to_hex(&signing_key.to_bytes()));
-    fs::write(&out_path, secret_hex).unwrap_or_else(|e| {
+    fs::write(out_path, secret_hex).unwrap_or_else(|e| {
         eprintln!("Failed to write key {}: {e}", out_path.display());
         process::exit(1);
     });
-    fs::set_permissions(&out_path, fs::Permissions::from_mode(0o600))
+    fs::set_permissions(out_path, fs::Permissions::from_mode(0o600))
         .expect("failed to chmod 600 private key");
 
     let pub_hex = bytes_to_hex(signing_key.verifying_key().as_bytes());
@@ -98,7 +98,7 @@ fn main() {
                     }
                 }
             }
-            cmd_keygen(out.unwrap_or_else(|| usage()));
+            cmd_keygen(&out.unwrap_or_else(|| usage()));
         }
         "pubkey" => {
             let mut key: Option<PathBuf> = None;

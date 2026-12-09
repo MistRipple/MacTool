@@ -286,12 +286,11 @@ impl VeloAppDelegate {
             });
         }
 
-        // Propagate immediately to every open window & progress window
+        // Propagate immediately to every open window (progress window uses dynamic semantic colors)
         let windows = self.ivars().windows.borrow().clone();
         for entry in &windows {
             entry.canvas.apply_appearance();
         }
-        updater::refresh_progress_appearance();
     }
 
     fn set_lang_pref(&self, pref: LangPref) {

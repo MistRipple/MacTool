@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +19,6 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURLSession, NSURL
 
 use crate::core::formats::format_file_size;
 use crate::core::i18n::{Lang, current_lang};
-use crate::ui::prefs_store::is_dark_appearance;
 
 use super::{
     UPDATE_DOWNLOADING, UPDATE_IN_PROGRESS, close_progress_window, terminate_if_no_visible_windows,
@@ -27,7 +26,6 @@ use super::{
 
 pub(super) struct ProgressControllerIvars {
     window: Retained<NSWindow>,
-    vfx: Retained<NSVisualEffectView>,
     spinner: Retained<NSProgressIndicator>,
     status_badge: Retained<NSImageView>,
     title_label: Retained<NSTextField>,
@@ -38,7 +36,6 @@ pub(super) struct ProgressControllerIvars {
     active_session: RefCell<Option<Retained<NSURLSession>>>,
     manifest_task: RefCell<Option<Retained<NSURLSessionDataTask>>>,
     cancelled: Arc<AtomicBool>,
-    is_green_stage: Cell<bool>,
 }
 
 define_class!(
@@ -152,6 +149,7 @@ impl VeloUpdateProgressController {
             )
         };
         window.setTitle(&NSString::from_str(window_title));
+        window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
         unsafe { window.setReleasedWhenClosed(false) };
 
         let content = window
@@ -204,6 +202,7 @@ impl VeloUpdateProgressController {
             objc2_app_kit::NSFontWeightSemibold
         });
         title_label.setFont(Some(&title_font));
+        title_label.setTextColor(Some(&NSColor::labelColor()));
         title_label.setAlignment(NSTextAlignment::Left);
         title_label.setFrame(CGRect::new(
             CGPoint::new(117.0, 121.0),
@@ -216,6 +215,7 @@ impl VeloUpdateProgressController {
             objc2_app_kit::NSFontWeightMedium
         });
         stage_label.setFont(Some(&stage_font));
+        stage_label.setTextColor(Some(&NSColor::controlAccentColor()));
         stage_label.setAlignment(NSTextAlignment::Left);
         stage_label.setFrame(CGRect::new(
             CGPoint::new(94.0, 99.0),
@@ -243,6 +243,7 @@ impl VeloUpdateProgressController {
             objc2_app_kit::NSFontWeightRegular
         });
         detail_label.setFont(Some(&detail_font));
+        detail_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         detail_label.setAlignment(NSTextAlignment::Left);
         detail_label.setFrame(CGRect::new(
             CGPoint::new(94.0, 48.0),
@@ -267,7 +268,6 @@ impl VeloUpdateProgressController {
 
         let this = mtm.alloc::<Self>().set_ivars(ProgressControllerIvars {
             window,
-            vfx,
             spinner,
             status_badge,
             title_label,
@@ -278,7 +278,6 @@ impl VeloUpdateProgressController {
             active_session: RefCell::new(None),
             manifest_task: RefCell::new(None),
             cancelled: Arc::new(AtomicBool::new(false)),
-            is_green_stage: Cell::new(false),
         });
         let ctrl: Retained<Self> = unsafe { msg_send![super(this), init] };
 
@@ -290,34 +289,9 @@ impl VeloUpdateProgressController {
                 .setAction(Some(objc2::sel!(veloActionButton:)));
         }
 
-        ctrl.apply_appearance();
         ctrl.ivars().window.makeKeyAndOrderFront(None);
         animate_window_alpha(&ctrl.ivars().window, 1.0, 0.18, None);
         ctrl
-    }
-
-    pub(super) fn apply_appearance(&self) {
-        let is_dark = is_dark_appearance(&self.ivars().vfx);
-        let bg = if is_dark {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.10, 0.105, 0.12, 0.96)
-        } else {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.96, 0.97, 0.96)
-        };
-        self.ivars().window.setBackgroundColor(Some(&bg));
-
-        self.ivars()
-            .title_label
-            .setTextColor(Some(&NSColor::labelColor()));
-        self.ivars()
-            .detail_label
-            .setTextColor(Some(&NSColor::secondaryLabelColor()));
-
-        let stage_color = if self.ivars().is_green_stage.get() {
-            NSColor::systemGreenColor()
-        } else {
-            NSColor::controlAccentColor()
-        };
-        self.ivars().stage_label.setTextColor(Some(&stage_color));
     }
 
     pub(super) fn set_session(&self, session: Retained<NSURLSession>) {
@@ -409,7 +383,6 @@ impl VeloUpdateProgressController {
         let lang = current_lang();
         unsafe { self.ivars().spinner.stopAnimation(None) };
         self.show_green_checkmark();
-        self.ivars().is_green_stage.set(true);
         self.ivars()
             .stage_label
             .setTextColor(Some(&NSColor::systemGreenColor()));
@@ -444,7 +417,6 @@ impl VeloUpdateProgressController {
             self.ivars().progress_bar.stopAnimation(None);
         }
         self.show_green_checkmark();
-        self.ivars().is_green_stage.set(true);
         self.ivars().progress_bar.setIndeterminate(false);
         self.ivars().progress_bar.setDoubleValue(100.0);
         self.ivars().title_label.setStringValue(&NSString::from_str(

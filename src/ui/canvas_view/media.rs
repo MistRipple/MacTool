@@ -372,11 +372,12 @@ impl VeloCanvasView {
     pub(super) fn apply_decoded_image(&self, img: Arc<DecodedImage>) {
         self.stop_animation_timer();
 
+        let is_animated = img.is_animated();
         let (should_fit_window, display_px) = {
             let mut st = self.ivars().state.borrow_mut();
             st.viewport = Viewport::new(img.raw_width as f64, img.raw_height as f64, img.exif);
             st.animation_frame = 0;
-            st.presented = PresentedMedia::Image(Arc::clone(&img));
+            st.presented = PresentedMedia::Image(img);
             if let Some(ref hud) = st.hud {
                 hud.set_empty_state(false, None);
                 hud.set_media_mode(false);
@@ -389,21 +390,26 @@ impl VeloCanvasView {
             self.fit_window_to_image(display_px.0, display_px.1);
         }
 
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        self.ivars().image_host_view.setHidden(false);
-        unsafe {
-            self.ivars()
-                .image_layer
-                .setContents(Some(DecodedImage::cg_image_as_any_object(img.first_image())));
+        {
+            let st = self.ivars().state.borrow();
+            if let Some(presented_img) = st.presented.image() {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                self.ivars().image_host_view.setHidden(false);
+                unsafe {
+                    self.ivars().image_layer.setContents(Some(
+                        DecodedImage::cg_image_as_any_object(presented_img.first_image()),
+                    ));
+                }
+                CATransaction::commit();
+            }
         }
-        CATransaction::commit();
 
         self.sync_layer_geometry();
         self.refresh_hud_info();
         self.flash_top_pill();
 
-        if img.is_animated() {
+        if is_animated {
             self.schedule_next_animation_frame();
         }
     }

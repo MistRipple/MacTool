@@ -423,8 +423,10 @@ fn stage_verified_update(
     manifest: &UpdateManifest,
     target_app: &Path,
 ) -> Result<StagedUpdatePlan, String> {
-    verify_manifest_with_pubkey(manifest, UPDATE_PUBLIC_KEY_HEX, current_release_arch())?;
-    verify_archive_bytes(zip_bytes, manifest)?;
+    let is_en = current_lang() == Lang::En;
+    verify_manifest_with_pubkey(manifest, UPDATE_PUBLIC_KEY_HEX, current_release_arch())
+        .map_err(|e| e.localized(is_en))?;
+    verify_archive_bytes(zip_bytes, manifest).map_err(|e| e.localized(is_en))?;
 
     let parent_dir = target_app
         .parent()

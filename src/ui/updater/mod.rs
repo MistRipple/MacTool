@@ -84,15 +84,6 @@ pub(super) fn read_bundle_string(bundle: &NSBundle, key: &str) -> Option<String>
     val.downcast::<NSString>().ok().map(|s| s.to_string())
 }
 
-/// Refreshes any currently visible update progress window when theme changes.
-pub fn refresh_progress_appearance() {
-    ACTIVE_PROGRESS.with(|cell| {
-        if let Some(ref ctrl) = *cell.borrow() {
-            ctrl.apply_appearance();
-        }
-    });
-}
-
 /// Shows a clean native About Velo dialog with one-click version copy and issue reporting.
 pub fn show_about_dialog(mtm: MainThreadMarker) {
     let lang = current_lang();
@@ -239,7 +230,7 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
                             if interactive {
                                 show_error_with_releases_button(
                                     lang.pick("更新校验失败", "Update Verification Failed"),
-                                    &err,
+                                    &err.localized(lang == Lang::En),
                                     mtm,
                                 );
                             }
