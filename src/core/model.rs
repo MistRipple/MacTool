@@ -288,6 +288,48 @@ impl LayoutData {
         }
     }
 
+    /// Returns `true` when every currently installed app is accounted for (either placed on a page
+    /// or explicitly hidden) and no uninstalled/duplicate apps remain in the layout.
+    pub fn is_synced_with_installed(&self, installed: &[AppEntry]) -> bool {
+        let installed_set: HashSet<&str> = installed.iter().map(|a| a.path.as_str()).collect();
+        let mut hidden_set: HashSet<&str> = HashSet::with_capacity(self.hidden_apps.len());
+        for p in &self.hidden_apps {
+            if !installed_set.contains(p.as_str()) {
+                return false;
+            }
+            hidden_set.insert(p.as_str());
+        }
+
+        let mut placed: HashSet<&str> = HashSet::with_capacity(installed.len());
+        for page in &self.pages {
+            for item in page {
+                match item {
+                    GridItem::App { path } => {
+                        let p = path.as_str();
+                        if !installed_set.contains(p) || hidden_set.contains(p) || !placed.insert(p) {
+                            return false;
+                        }
+                    }
+                    GridItem::Folder(folder) => {
+                        if folder.apps.is_empty() {
+                            return false;
+                        }
+                        for path in &folder.apps {
+                            let p = path.as_str();
+                            if !installed_set.contains(p) || hidden_set.contains(p) || !placed.insert(p) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        installed
+            .iter()
+            .all(|a| placed.contains(a.path.as_str()) || hidden_set.contains(a.path.as_str()))
+    }
+
     /// Reconciles persisted layout against the currently installed applications.
     /// Removes uninstalled apps, drops empty folders, and appends newly installed apps.
     pub fn reconcile_with_installed(&mut self, installed: &[AppEntry], per_page: usize) {

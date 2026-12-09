@@ -5,8 +5,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use objc2_app_kit::NSRunningApplication;
-use objc2_foundation::{NSBundle, NSString};
+use objc2_foundation::NSString;
 
+use crate::core::scanner;
 use crate::platform::icons;
 
 /// A single user-scoped residual file/directory associated with an application.
@@ -62,10 +63,7 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 fn read_bundle_id(bundle_dir: &Path) -> Option<String> {
-    let s = bundle_dir.to_str()?;
-    let ns = NSString::from_str(s);
-    let bundle = NSBundle::bundleWithPath(&ns)?;
-    let bid = bundle.bundleIdentifier()?.to_string();
+    let bid = scanner::read_bundle_identifier_fresh(bundle_dir)?;
     let trimmed = bid.trim();
     if is_safe_third_party_bundle_id(trimmed) {
         Some(trimmed.to_string())
