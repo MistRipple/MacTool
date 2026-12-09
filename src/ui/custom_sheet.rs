@@ -14,6 +14,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 
 use meno::core::config::{EntrySource, FileTypeEntry, TemplateKind, custom_templates_dir};
+use meno::core::i18n::{Lang, current_lang};
 use meno::core::naming::normalize_extension;
 
 use crate::ui::widgets::{
@@ -53,14 +54,18 @@ define_class!(
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
+            let lang = current_lang();
             let open = NSOpenPanel::openPanel(mtm);
             open.setCanChooseFiles(true);
             open.setCanChooseDirectories(false);
             open.setAllowsMultipleSelection(false);
-            open.setPrompt(Some(&NSString::from_str("选择模板")));
-            open.setMessage(Some(&NSString::from_str(
-                "选择一个空白文档作为该后缀的新建模板",
+            open.setPrompt(Some(&NSString::from_str(
+                lang.pick("选择模板", "Choose Template"),
             )));
+            open.setMessage(Some(&NSString::from_str(lang.pick(
+                "选择一个空白文档作为该后缀的新建模板",
+                "Choose a starter file to use as the template for this extension",
+            ))));
 
             if open.runModal() == NSModalResponseOK
                 && let Some(url) = open.URL()
@@ -70,7 +75,7 @@ define_class!(
                 let filename = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("已选择模板")
+                    .unwrap_or(lang.pick("已选择模板", "Template selected"))
                     .to_string();
                 self.ivars()
                     .template_label
@@ -101,12 +106,14 @@ define_class!(
                         .trim()
                         .is_empty()
                     {
+                        let upper = norm.to_ascii_uppercase();
+                        let default_label = match lang {
+                            Lang::Zh => format!("{upper} 文件"),
+                            Lang::En => format!("{upper} File"),
+                        };
                         self.ivars()
                             .name_field
-                            .setStringValue(&NSString::from_str(&format!(
-                                "{} 文件",
-                                norm.to_ascii_uppercase()
-                            )));
+                            .setStringValue(&NSString::from_str(&default_label));
                     }
                 }
 
@@ -117,10 +124,14 @@ define_class!(
 
         #[unsafe(method(menoSheetClearTemplate:))]
         fn act_clear_template(&self, _sender: Option<&AnyObject>) {
+            let lang = current_lang();
             *self.ivars().selected_template.borrow_mut() = None;
             self.ivars()
                 .template_label
-                .setStringValue(&NSString::from_str("默认创建纯文本空白文件"));
+                .setStringValue(&NSString::from_str(lang.pick(
+                    "默认创建纯文本空白文件",
+                    "Creates an empty plain file by default",
+                )));
             self.ivars()
                 .template_label
                 .setTextColor(Some(&NSColor::secondaryLabelColor()));
@@ -134,6 +145,7 @@ define_class!(
 
         #[unsafe(method(menoSheetConfirm:))]
         fn act_confirm(&self, _sender: Option<&AnyObject>) {
+            let lang = current_lang();
             let ext = normalize_extension(&self.ivars().ext_field.stringValue().to_string());
             if ext.is_empty()
                 || !ext
@@ -141,7 +153,10 @@ define_class!(
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             {
                 self.ivars().error_label.setStringValue(&NSString::from_str(
-                    "请输入合法的字母或数字后缀（例如 toml、pages）",
+                    lang.pick(
+                        "请输入合法的字母或数字后缀（例如 toml、pages）",
+                        "Enter a valid alphanumeric extension (e.g. toml, pages)",
+                    ),
                 ));
                 let _ = self
                     .ivars()
@@ -152,7 +167,11 @@ define_class!(
 
             let raw_name = self.ivars().name_field.stringValue().to_string();
             let display_name = if raw_name.trim().is_empty() {
-                format!("{} 文件", ext.to_ascii_uppercase())
+                let upper = ext.to_ascii_uppercase();
+                match lang {
+                    Lang::Zh => format!("{upper} 文件"),
+                    Lang::En => format!("{upper} File"),
+                }
             } else {
                 raw_name.trim().to_string()
             };
@@ -167,17 +186,25 @@ define_class!(
                 if let Some(src_path) = self.ivars().selected_template.borrow().clone() {
                     let tpl_dir = custom_templates_dir();
                     if let Err(e) = fs::create_dir_all(&tpl_dir) {
+                        let msg = match lang {
+                            Lang::Zh => format!("创建模板目录失败：{e}"),
+                            Lang::En => format!("Failed to create templates directory: {e}"),
+                        };
                         self.ivars()
                             .error_label
-                            .setStringValue(&NSString::from_str(&format!("创建模板目录失败：{e}")));
+                            .setStringValue(&NSString::from_str(&msg));
                         return;
                     }
                     let filename = format!("{id}.{ext}");
                     let dest = tpl_dir.join(&filename);
                     if let Err(e) = fs::copy(&src_path, &dest) {
+                        let msg = match lang {
+                            Lang::Zh => format!("复制模板失败：{e}"),
+                            Lang::En => format!("Failed to copy template: {e}"),
+                        };
                         self.ivars()
                             .error_label
-                            .setStringValue(&NSString::from_str(&format!("复制模板失败：{e}")));
+                            .setStringValue(&NSString::from_str(&msg));
                         return;
                     }
                     (TemplateKind::CustomFile, Some(filename))
@@ -185,13 +212,17 @@ define_class!(
                     (TemplateKind::Empty, None)
                 };
 
+            let windows_stem = match lang {
+                Lang::Zh => format!("新建 {display_name}"),
+                Lang::En => format!("New {display_name}"),
+            };
             let entry = FileTypeEntry {
                 id,
                 extension: ext,
-                display_name: display_name.clone(),
-                windows_stem: format!("新建 {display_name}"),
+                display_name,
+                windows_stem,
                 enabled: true,
-                app_name: Some("自定义类型".to_string()),
+                app_name: Some(lang.pick("自定义类型", "Custom Type").to_string()),
                 app_bundle_id: None,
                 source: EntrySource::Custom,
                 template_kind,
@@ -212,7 +243,8 @@ pub fn present_custom_type_sheet(
     mtm: MainThreadMarker,
     on_add: impl FnOnce(FileTypeEntry) + 'static,
 ) {
-    let w = 428.0;
+    let lang = current_lang();
+    let w = 440.0;
     let h = 248.0;
 
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -227,12 +259,21 @@ pub fn present_custom_type_sheet(
     let root = MenoFlippedView::new(CGRect::new(CGPoint::ZERO, CGSize::new(w, h)), mtm);
     panel.setContentView(Some(&root));
 
-    let heading = make_label("添加自定义文件类型", 14.5, true, false, mtm);
+    let heading = make_label(
+        lang.pick("添加自定义文件类型", "Add Custom File Type"),
+        14.5,
+        true,
+        false,
+        mtm,
+    );
     heading.setFrame(CGRect::new(CGPoint::new(22.0, 18.0), CGSize::new(w - 44.0, 20.0)));
     root.addSubview(&heading);
 
     let sub = make_label(
-        "输入后缀即可创建纯文本文件；专有格式（如 .pages / .xmind）可导入空白模板。",
+        lang.pick(
+            "输入后缀即可创建纯文本文件；专有格式（如 .pages / .xmind）可导入空白模板。",
+            "Enter an extension for an empty file, or pick a starter template for rich formats.",
+        ),
         11.5,
         false,
         true,
@@ -242,63 +283,73 @@ pub fn present_custom_type_sheet(
     root.addSubview(&sub);
 
     // Right-aligned macOS form labels
-    let ext_lbl = make_label("文件后缀：", 12.5, false, false, mtm);
+    let ext_lbl = make_label(lang.pick("文件后缀：", "Extension:"), 12.5, false, false, mtm);
     ext_lbl.setAlignment(NSTextAlignment::Right);
-    ext_lbl.setFrame(CGRect::new(CGPoint::new(22.0, 74.0), CGSize::new(76.0, 18.0)));
+    ext_lbl.setFrame(CGRect::new(CGPoint::new(22.0, 74.0), CGSize::new(82.0, 18.0)));
     root.addSubview(&ext_lbl);
 
     let ext_field = NSTextField::initWithFrame(
         NSTextField::alloc(mtm),
-        CGRect::new(CGPoint::new(104.0, 70.0), CGSize::new(300.0, 24.0)),
+        CGRect::new(CGPoint::new(110.0, 70.0), CGSize::new(306.0, 24.0)),
     );
     ext_field.setBezeled(true);
-    ext_field.setPlaceholderString(Some(&NSString::from_str("例如 toml、pages、xmind")));
+    ext_field.setPlaceholderString(Some(&NSString::from_str(
+        lang.pick("例如 toml、pages、xmind", "e.g. toml, pages, xmind"),
+    )));
     root.addSubview(&ext_field);
 
-    let name_lbl = make_label("菜单名称：", 12.5, false, false, mtm);
+    let name_lbl = make_label(lang.pick("菜单名称：", "Menu Name:"), 12.5, false, false, mtm);
     name_lbl.setAlignment(NSTextAlignment::Right);
-    name_lbl.setFrame(CGRect::new(CGPoint::new(22.0, 110.0), CGSize::new(76.0, 18.0)));
+    name_lbl.setFrame(CGRect::new(CGPoint::new(22.0, 110.0), CGSize::new(82.0, 18.0)));
     root.addSubview(&name_lbl);
 
     let name_field = NSTextField::initWithFrame(
         NSTextField::alloc(mtm),
-        CGRect::new(CGPoint::new(104.0, 106.0), CGSize::new(300.0, 24.0)),
+        CGRect::new(CGPoint::new(110.0, 106.0), CGSize::new(306.0, 24.0)),
     );
     name_field.setBezeled(true);
-    name_field.setPlaceholderString(Some(&NSString::from_str("例如 Pages 文稿")));
+    name_field.setPlaceholderString(Some(&NSString::from_str(
+        lang.pick("例如 Pages 文稿", "e.g. Pages Document"),
+    )));
     root.addSubview(&name_field);
 
-    let tpl_lbl = make_label("空白模板：", 12.5, false, false, mtm);
+    let tpl_lbl = make_label(lang.pick("空白模板：", "Template:"), 12.5, false, false, mtm);
     tpl_lbl.setAlignment(NSTextAlignment::Right);
-    tpl_lbl.setFrame(CGRect::new(CGPoint::new(22.0, 147.0), CGSize::new(76.0, 18.0)));
+    tpl_lbl.setFrame(CGRect::new(CGPoint::new(22.0, 147.0), CGSize::new(82.0, 18.0)));
     root.addSubview(&tpl_lbl);
 
     let pick_btn = make_push_button(
-        "选择文件…",
-        CGRect::new(CGPoint::new(102.0, 141.0), CGSize::new(92.0, 28.0)),
+        lang.pick("选择文件…", "Choose…"),
+        CGRect::new(CGPoint::new(108.0, 141.0), CGSize::new(92.0, 28.0)),
         mtm,
     );
     root.addSubview(&pick_btn);
 
-    let template_label = make_label("默认创建纯文本空白文件", 11.5, false, true, mtm);
+    let template_label = make_label(
+        lang.pick("默认创建纯文本空白文件", "Creates an empty plain file by default"),
+        11.5,
+        false,
+        true,
+        mtm,
+    );
     template_label.setFrame(CGRect::new(
-        CGPoint::new(202.0, 147.0),
-        CGSize::new(178.0, 16.0),
+        CGPoint::new(208.0, 147.0),
+        CGSize::new(182.0, 16.0),
     ));
     root.addSubview(&template_label);
 
     let error_label = make_label("", 11.5, false, false, mtm);
     error_label.setTextColor(Some(&NSColor::systemRedColor()));
     error_label.setFrame(CGRect::new(
-        CGPoint::new(104.0, 175.0),
-        CGSize::new(300.0, 16.0),
+        CGPoint::new(110.0, 175.0),
+        CGSize::new(306.0, 16.0),
     ));
     root.addSubview(&error_label);
 
     root.addSubview(&make_inset_separator(196.0, w, mtm));
 
     let cancel_btn = make_push_button(
-        "取消",
+        lang.pick("取消", "Cancel"),
         CGRect::new(CGPoint::new(w - 178.0, 206.0), CGSize::new(74.0, 28.0)),
         mtm,
     );
@@ -306,7 +357,7 @@ pub fn present_custom_type_sheet(
     root.addSubview(&cancel_btn);
 
     let confirm_btn = make_push_button(
-        "添加",
+        lang.pick("添加", "Add"),
         CGRect::new(CGPoint::new(w - 96.0, 206.0), CGSize::new(74.0, 28.0)),
         mtm,
     );
@@ -315,11 +366,13 @@ pub fn present_custom_type_sheet(
 
     let clear_tpl_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
-        CGRect::new(CGPoint::new(384.0, 145.0), CGSize::new(20.0, 20.0)),
+        CGRect::new(CGPoint::new(394.0, 145.0), CGSize::new(20.0, 20.0)),
     );
     clear_tpl_btn.setTitle(&NSString::from_str(""));
     clear_tpl_btn.setBordered(false);
-    clear_tpl_btn.setToolTip(Some(&NSString::from_str("清除已选模板")));
+    clear_tpl_btn.setToolTip(Some(&NSString::from_str(
+        lang.pick("清除已选模板", "Clear selected template"),
+    )));
     if let Some(img) = crate::ui::widgets::sf_symbol("xmark.circle.fill", 13.0, false) {
         clear_tpl_btn.setImage(Some(&img));
         clear_tpl_btn.setContentTintColor(Some(&NSColor::secondaryLabelColor()));

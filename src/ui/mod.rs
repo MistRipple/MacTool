@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{
@@ -21,6 +22,15 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSBundle, NSDistributedNotificationCenter, NSString, NSURL};
 
 use meno::core::config::CONFIG_CHANGED_NOTIFICATION;
+use meno::core::i18n::current_lang;
+
+/// Schedules a one-shot callback on the macOS main queue via GCD (`dispatch_after`)
+/// without spawning an ephemeral OS thread just to sleep.
+pub fn dispatch_main_after(delay_ms: u64, f: impl FnOnce() + Send + 'static) {
+    let delta_ns = (delay_ms as i64).saturating_mul(1_000_000);
+    let when = DispatchTime::NOW.time(delta_ns);
+    let _ = DispatchQueue::main().after(when, f);
+}
 
 pub const EXTENSION_BUNDLE_ID: &str = "dev.meno.app.finder-sync";
 
@@ -198,7 +208,14 @@ fn configure_extension_registration(request_enable: bool) -> Result<(), String> 
             .find(|reg| reg.path.starts_with("/Applications/"))
             .or_else(|| regs.first())
             .map(|reg| reg.path.as_str())
-            .ok_or_else(|| "未检测到访达扩展，请从打包后的 Meno.app 启动。".to_string())?
+            .ok_or_else(|| {
+                current_lang()
+                    .pick(
+                        "未检测到访达扩展，请从打包后的 Meno.app 启动。",
+                        "Finder Sync extension not found. Please launch Meno from the bundled Meno.app.",
+                    )
+                    .to_string()
+            })?
     };
 
     let actions = registration_actions(&regs, target, request_enable);
@@ -273,7 +290,12 @@ pub fn enable_finder_extension() -> Result<ExtensionStatus, String> {
     if status == ExtensionStatus::Enabled {
         Ok(status)
     } else {
-        Err("无法确认访达扩展已启用。请打开系统设置中的「访达扩展」，确认已勾选「Meno 新建文件」，再刷新状态。".to_string())
+        Err(current_lang()
+            .pick(
+                "无法确认访达扩展已启用。请打开系统设置中的「访达扩展」，确认已勾选「Meno 新建文件」，再刷新状态。",
+                "Could not confirm that the Finder extension is enabled. Open System Settings -> Finder Extensions, ensure Meno is checked, then refresh.",
+            )
+            .to_string())
     }
 }
 

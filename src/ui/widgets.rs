@@ -6,15 +6,45 @@ use objc2::{
     AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlSize, NSEvent,
-    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
-    NSImageSymbolConfiguration, NSImageView, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow,
+    NSAlert, NSAlertStyle, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
+    NSAppearanceNameDarkAqua, NSApplication, NSBezelStyle, NSButton, NSButtonType, NSColor,
+    NSControlSize, NSEvent, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
+    NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSTextAlignment, NSTextField,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSDictionary, NSMutableAttributedString, NSObjectProtocol, NSRange, NSString,
 };
+
+use meno::core::i18n::{ThemePref, current_lang};
+
+/// Detects whether `view` is currently rendering in macOS Dark Mode (MistHub HIG pattern).
+pub fn is_dark_appearance(view: &NSView) -> bool {
+    let appearance: Retained<NSAppearance> = view.effectiveAppearance();
+    let name = appearance.name();
+    let is_dark_aqua = unsafe { name.isEqualToString(NSAppearanceNameDarkAqua) };
+    is_dark_aqua || name.to_string().to_ascii_lowercase().contains("dark")
+}
+
+/// Applies the user's `ThemePref` (`Auto` / `Light` / `Dark`) to `NSApplication` immediately.
+/// Every open window, sheet, alert, and `MenoCardView` updates instantaneously via AppKit.
+pub fn apply_app_appearance(theme: ThemePref, mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    match theme {
+        ThemePref::Auto => app.setAppearance(None),
+        ThemePref::Light => {
+            if let Some(aqua) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }) {
+                app.setAppearance(Some(&aqua));
+            }
+        }
+        ThemePref::Dark => {
+            if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
+                app.setAppearance(Some(&dark));
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Flipped container NSView for clean top-down coordinates
@@ -87,6 +117,10 @@ pub enum CardStyle {
     Hairline,
     /// Colored status dot.
     StatusDot(DotTone),
+    /// Apple-style soft-gray segmented control track (aligned with MistHub).
+    SegmentedTrack,
+    /// Elevated thumb pill inside a segmented control track.
+    SegmentedThumb,
 }
 
 pub struct CardViewIvars {
@@ -157,42 +191,64 @@ impl MenoCardView {
             layer.setMasksToBounds(true);
         }
 
+        let dark = is_dark_appearance(self);
         match self.ivars().style.get() {
             CardStyle::GroupedCard => {
-                // Authentic macOS System Settings tonal group: subtle fill + barely-there 0.5pt border.
+                // Authentic macOS System Settings tonal group with calibrated Light/Dark contrast.
                 layer.setCornerRadius(10.0);
                 layer.setBorderWidth(0.5);
-                let fill = NSColor::labelColor().colorWithAlphaComponent(0.032);
-                let border = NSColor::labelColor().colorWithAlphaComponent(0.075);
+                let fill = if dark {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.055)
+                } else {
+                    NSColor::labelColor().colorWithAlphaComponent(0.032)
+                };
+                let border = if dark {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.11)
+                } else {
+                    NSColor::labelColor().colorWithAlphaComponent(0.075)
+                };
                 layer.setBackgroundColor(Some(&fill.CGColor()));
                 layer.setBorderColor(Some(&border.CGColor()));
             }
             CardStyle::WarningBanner => {
                 layer.setCornerRadius(10.0);
                 layer.setBorderWidth(0.5);
-                let fill = NSColor::systemOrangeColor().colorWithAlphaComponent(0.11);
-                let border = NSColor::systemOrangeColor().colorWithAlphaComponent(0.32);
+                let fill = NSColor::systemOrangeColor()
+                    .colorWithAlphaComponent(if dark { 0.16 } else { 0.11 });
+                let border = NSColor::systemOrangeColor()
+                    .colorWithAlphaComponent(if dark { 0.38 } else { 0.32 });
                 layer.setBackgroundColor(Some(&fill.CGColor()));
                 layer.setBorderColor(Some(&border.CGColor()));
             }
             CardStyle::InfoBanner => {
                 layer.setCornerRadius(10.0);
                 layer.setBorderWidth(0.5);
-                let fill = NSColor::systemBlueColor().colorWithAlphaComponent(0.09);
-                let border = NSColor::systemBlueColor().colorWithAlphaComponent(0.28);
+                let fill = NSColor::systemBlueColor()
+                    .colorWithAlphaComponent(if dark { 0.16 } else { 0.09 });
+                let border = NSColor::systemBlueColor()
+                    .colorWithAlphaComponent(if dark { 0.36 } else { 0.28 });
                 layer.setBackgroundColor(Some(&fill.CGColor()));
                 layer.setBorderColor(Some(&border.CGColor()));
             }
             CardStyle::SelectableCard { selected } => {
                 layer.setCornerRadius(10.0);
                 if selected {
-                    let fill = NSColor::controlAccentColor().colorWithAlphaComponent(0.055);
+                    let fill = NSColor::controlAccentColor()
+                        .colorWithAlphaComponent(if dark { 0.12 } else { 0.055 });
                     layer.setBackgroundColor(Some(&fill.CGColor()));
                     layer.setBorderWidth(1.5);
                     layer.setBorderColor(Some(&NSColor::controlAccentColor().CGColor()));
                 } else {
-                    let fill = NSColor::labelColor().colorWithAlphaComponent(0.032);
-                    let border = NSColor::labelColor().colorWithAlphaComponent(0.075);
+                    let fill = if dark {
+                        NSColor::whiteColor().colorWithAlphaComponent(0.055)
+                    } else {
+                        NSColor::labelColor().colorWithAlphaComponent(0.032)
+                    };
+                    let border = if dark {
+                        NSColor::whiteColor().colorWithAlphaComponent(0.11)
+                    } else {
+                        NSColor::labelColor().colorWithAlphaComponent(0.075)
+                    };
                     layer.setBackgroundColor(Some(&fill.CGColor()));
                     layer.setBorderWidth(0.5);
                     layer.setBorderColor(Some(&border.CGColor()));
@@ -201,16 +257,29 @@ impl MenoCardView {
             CardStyle::PreviewStage => {
                 layer.setCornerRadius(7.0);
                 layer.setBorderWidth(0.0);
-                let fill = NSColor::labelColor().colorWithAlphaComponent(0.035);
+                let fill = if dark {
+                    NSColor::blackColor().colorWithAlphaComponent(0.24)
+                } else {
+                    NSColor::labelColor().colorWithAlphaComponent(0.035)
+                };
                 layer.setBackgroundColor(Some(&fill.CGColor()));
             }
             CardStyle::MiniMenuBox => {
                 layer.setCornerRadius(6.0);
                 layer.setBorderWidth(0.5);
-                layer.setBackgroundColor(Some(&NSColor::controlBackgroundColor().CGColor()));
-                let border = NSColor::labelColor().colorWithAlphaComponent(0.12);
+                let fill = if dark {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.19, 0.19, 0.21, 0.98)
+                } else {
+                    NSColor::controlBackgroundColor()
+                };
+                layer.setBackgroundColor(Some(&fill.CGColor()));
+                let border = if dark {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.16)
+                } else {
+                    NSColor::labelColor().colorWithAlphaComponent(0.12)
+                };
                 layer.setBorderColor(Some(&border.CGColor()));
-                layer.setShadowOpacity(0.12);
+                layer.setShadowOpacity(if dark { 0.32 } else { 0.12 });
                 layer.setShadowRadius(5.0);
                 layer.setShadowOffset(CGSize::new(0.0, -2.0));
             }
@@ -222,14 +291,16 @@ impl MenoCardView {
             CardStyle::MiniPlaceholderBar => {
                 layer.setCornerRadius(2.5);
                 layer.setBorderWidth(0.0);
-                let col = NSColor::tertiaryLabelColor().colorWithAlphaComponent(0.32);
+                let col = NSColor::tertiaryLabelColor()
+                    .colorWithAlphaComponent(if dark { 0.42 } else { 0.32 });
                 layer.setBackgroundColor(Some(&col.CGColor()));
             }
             CardStyle::NavRow { selected } => {
                 layer.setCornerRadius(7.0);
                 layer.setBorderWidth(0.0);
                 let bg = if selected {
-                    NSColor::controlAccentColor().colorWithAlphaComponent(0.15)
+                    NSColor::controlAccentColor()
+                        .colorWithAlphaComponent(if dark { 0.22 } else { 0.15 })
                 } else {
                     NSColor::clearColor()
                 };
@@ -254,7 +325,11 @@ impl MenoCardView {
             CardStyle::Hairline => {
                 layer.setCornerRadius(0.0);
                 layer.setBorderWidth(0.0);
-                let col = NSColor::labelColor().colorWithAlphaComponent(0.08);
+                let col = if dark {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.10)
+                } else {
+                    NSColor::labelColor().colorWithAlphaComponent(0.08)
+                };
                 layer.setBackgroundColor(Some(&col.CGColor()));
             }
             CardStyle::StatusDot(tone) => {
@@ -267,6 +342,41 @@ impl MenoCardView {
                     DotTone::Red => NSColor::systemRedColor(),
                 };
                 layer.setBackgroundColor(Some(&col.CGColor()));
+            }
+            CardStyle::SegmentedTrack => {
+                layer.setCornerRadius(7.0);
+                layer.setBorderWidth(0.5);
+                let fill = if dark {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.08)
+                } else {
+                    NSColor::labelColor().colorWithAlphaComponent(0.065)
+                };
+                let border = if dark {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.10)
+                } else {
+                    NSColor::labelColor().colorWithAlphaComponent(0.06)
+                };
+                layer.setBackgroundColor(Some(&fill.CGColor()));
+                layer.setBorderColor(Some(&border.CGColor()));
+            }
+            CardStyle::SegmentedThumb => {
+                layer.setCornerRadius(5.5);
+                layer.setBorderWidth(0.5);
+                let fill = if dark {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.32, 0.32, 0.35, 1.0)
+                } else {
+                    NSColor::whiteColor()
+                };
+                let border = if dark {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.16)
+                } else {
+                    NSColor::blackColor().colorWithAlphaComponent(0.08)
+                };
+                layer.setBackgroundColor(Some(&fill.CGColor()));
+                layer.setBorderColor(Some(&border.CGColor()));
+                layer.setShadowOpacity(if dark { 0.25 } else { 0.10 });
+                layer.setShadowRadius(2.0);
+                layer.setShadowOffset(CGSize::new(0.0, -0.5));
             }
         }
     }
@@ -649,11 +759,119 @@ pub fn make_symbol_icon_button(
     btn
 }
 
+/// Reusable 3-segment Apple-style pill switcher (MistHub track + elevated thumb design).
+/// Supports live label updates and zero-rebuild selection changes.
+pub struct AppleSegmentedPill {
+    pub track: Retained<MenoCardView>,
+    thumb: Retained<MenoCardView>,
+    labels: [Retained<NSTextField>; 3],
+    hits: [Retained<NSButton>; 3],
+    seg_w: f64,
+    seg_h: f64,
+}
+
+impl AppleSegmentedPill {
+    pub fn new(
+        titles: [&str; 3],
+        selected_idx: usize,
+        frame: CGRect,
+        mtm: MainThreadMarker,
+    ) -> Self {
+        let track = MenoCardView::new(frame, CardStyle::SegmentedTrack, false, mtm);
+        let pad = 2.0;
+        let inner_w = (frame.size.width - pad * 2.0).max(3.0);
+        let seg_w = inner_w / 3.0;
+        let seg_h = (frame.size.height - pad * 2.0).max(1.0);
+        let clamped = selected_idx.min(2);
+
+        let thumb = MenoCardView::new(
+            CGRect::new(
+                CGPoint::new(pad + (clamped as f64) * seg_w, pad),
+                CGSize::new(seg_w, seg_h),
+            ),
+            CardStyle::SegmentedThumb,
+            false,
+            mtm,
+        );
+        track.addSubview(&thumb);
+
+        let mut lbl_vec = Vec::with_capacity(3);
+        let mut hit_vec = Vec::with_capacity(3);
+        for (idx, text) in titles.iter().enumerate() {
+            let x = pad + (idx as f64) * seg_w;
+            let lbl = make_label(text, 11.5, idx == clamped, idx != clamped, mtm);
+            lbl.setAlignment(NSTextAlignment::Center);
+            lbl.setFrame(CGRect::new(
+                CGPoint::new(x, pad + (seg_h - 15.0) * 0.5),
+                CGSize::new(seg_w, 15.0),
+            ));
+            track.addSubview(&lbl);
+            lbl_vec.push(lbl);
+
+            let hit = make_transparent_hit_button(
+                CGRect::new(CGPoint::new(x, pad), CGSize::new(seg_w, seg_h)),
+                idx as isize,
+                mtm,
+            );
+            track.addSubview(&hit);
+            hit_vec.push(hit);
+        }
+
+        let labels: [Retained<NSTextField>; 3] = lbl_vec.try_into().ok().unwrap();
+        let hits: [Retained<NSButton>; 3] = hit_vec.try_into().ok().unwrap();
+        Self {
+            track,
+            thumb,
+            labels,
+            hits,
+            seg_w,
+            seg_h,
+        }
+    }
+
+    pub fn set_target_action(&self, target: &AnyObject, action: objc2::runtime::Sel) {
+        unsafe {
+            for hit in &self.hits {
+                hit.setTarget(Some(target));
+                hit.setAction(Some(action));
+            }
+        }
+    }
+
+    pub fn set_selected(&self, idx: usize) {
+        let clamped = idx.min(2);
+        let pad = 2.0;
+        self.thumb.setFrame(CGRect::new(
+            CGPoint::new(pad + (clamped as f64) * self.seg_w, pad),
+            CGSize::new(self.seg_w, self.seg_h),
+        ));
+        let semi = NSFont::systemFontOfSize_weight(11.5, unsafe {
+            objc2_app_kit::NSFontWeightSemibold
+        });
+        let reg = NSFont::systemFontOfSize_weight(11.5, unsafe {
+            objc2_app_kit::NSFontWeightRegular
+        });
+        let active_col = NSColor::labelColor();
+        let idle_col = NSColor::secondaryLabelColor();
+        for (i, lbl) in self.labels.iter().enumerate() {
+            let active = i == clamped;
+            lbl.setFont(Some(if active { &semi } else { &reg }));
+            lbl.setTextColor(Some(if active { &active_col } else { &idle_col }));
+        }
+    }
+
+    pub fn set_titles(&self, titles: [&str; 3]) {
+        for (lbl, title) in self.labels.iter().zip(titles.iter()) {
+            lbl.setStringValue(&NSString::from_str(title));
+        }
+    }
+}
+
 pub fn show_alert(title: &str, body: &str, style: NSAlertStyle, mtm: MainThreadMarker) {
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(style);
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str("好"));
+    alert.addButtonWithTitle(&NSString::from_str(current_lang().pick("好", "OK")));
     let _ = alert.runModal();
 }

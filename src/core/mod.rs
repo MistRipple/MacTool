@@ -1,4 +1,5 @@
 pub mod config;
+pub mod i18n;
 pub mod naming;
 pub mod scanner;
 pub mod templates;

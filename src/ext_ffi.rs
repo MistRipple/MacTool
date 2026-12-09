@@ -6,7 +6,8 @@ use serde_json::json;
 use crate::core::config::{
     EntrySource, FileTypeEntry, MenoConfig, TemplateKind, custom_templates_dir, load_config,
 };
-use crate::core::templates::create_file_in_dir;
+use crate::core::i18n::{detect_system_lang, localized_submenu_title, localized_type_name};
+use crate::core::templates::create_file_in_dir_with_lang;
 
 fn fallback_default_config() -> MenoConfig {
     MenoConfig {
@@ -59,6 +60,7 @@ fn to_c_string(s: &str) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn meno_ext_menu_config_json() -> *mut c_char {
     let cfg = load_effective_config();
+    let lang = cfg.language.resolve(detect_system_lang());
     let items: Vec<_> = cfg
         .enabled_file_types()
         .into_iter()
@@ -66,14 +68,19 @@ pub extern "C" fn meno_ext_menu_config_json() -> *mut c_char {
             json!({
                 "id": entry.id,
                 "extension": entry.extension,
-                "display_name": entry.display_name,
+                "display_name": localized_type_name(entry, lang),
             })
         })
         .collect();
 
     let payload = json!({
         "menu_layout": cfg.menu_layout.as_str(),
-        "submenu_title": cfg.submenu_title,
+        "submenu_title": localized_submenu_title(&cfg.submenu_title, lang),
+        "flat_prefix": lang.pick("新建 ", "New "),
+        "toolbar_title": lang.pick("新建文件", "New File"),
+        "toolbar_tooltip": lang.pick("在当前目录快速新建文件", "Quickly create a new file here"),
+        "readonly_msg": lang.pick("当前目录为只读，无法新建文件", "This folder is read-only"),
+        "no_dir_msg": lang.pick("当前视图没有可新建文件的目录", "No writable folder in this view"),
         "watched_paths": cfg.effective_watched_paths(),
         "items": items,
     });
@@ -134,10 +141,12 @@ pub unsafe extern "C" fn meno_ext_create_file(
         return std::ptr::null_mut();
     };
 
-    match create_file_in_dir(
+    let lang = cfg.language.resolve(detect_system_lang());
+    match create_file_in_dir_with_lang(
         Path::new(dir_str),
         entry,
         cfg.naming_style,
+        lang,
         &custom_templates_dir(),
     ) {
         Ok(created_path) => to_c_string(&created_path.to_string_lossy()),

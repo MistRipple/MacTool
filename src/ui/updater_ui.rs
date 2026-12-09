@@ -31,6 +31,7 @@ use objc2_foundation::{
 };
 
 use meno::core::format_file_size;
+use meno::core::i18n::{Lang, current_lang};
 use meno::core::updater::{
     EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, InstallOrigin, LATEST_MANIFEST_URL,
     MAX_UPDATE_ARCHIVE_BYTES, RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome,
@@ -39,7 +40,7 @@ use meno::core::updater::{
 };
 
 use crate::ui::widgets::show_alert;
-use crate::ui::{copy_text_to_pasteboard, open_external_url};
+use crate::ui::{copy_text_to_pasteboard, dispatch_main_after, open_external_url};
 
 const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
 const PREF_LAST_UPDATE_CHECK_TS: &str = "lastUpdateCheckTimestamp";
@@ -124,11 +125,8 @@ pub fn maybe_schedule_daily_auto_check() {
     if !should_run_auto_check_now() {
         return;
     }
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        DispatchQueue::main().exec_async(move || {
-            start_update_check(false);
-        });
+    dispatch_main_after(3000, || {
+        start_update_check(false);
     });
 }
 
@@ -147,9 +145,13 @@ pub fn start_update_check(interactive: bool) {
                 }
             });
             if !brought_progress {
+                let lang = current_lang();
                 show_alert(
-                    "正在检查或下载更新",
-                    "已有更新任务正在进行中，请稍候片刻。",
+                    lang.pick("正在检查或下载更新", "Update Already in Progress"),
+                    lang.pick(
+                        "已有更新任务正在进行中，请稍候片刻。",
+                        "An update check or download is already running. Please wait a moment.",
+                    ),
                     NSAlertStyle::Informational,
                     mtm,
                 );
@@ -196,9 +198,14 @@ pub fn start_update_check(interactive: bool) {
                     close_progress_window(false);
                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                     if interactive {
+                        let lang = current_lang();
+                        let msg = match lang {
+                            Lang::Zh => format!("无法连接 GitHub Releases 获取版本信息：{err}"),
+                            Lang::En => format!("Could not reach GitHub Releases: {err}"),
+                        };
                         show_error_with_releases_button(
-                            "检查更新失败",
-                            &format!("无法连接 GitHub Releases 获取版本信息：{err}"),
+                            lang.pick("检查更新失败", "Update Check Failed"),
+                            &msg,
                             mtm,
                         );
                     }
@@ -215,7 +222,12 @@ pub fn start_update_check(interactive: bool) {
                             close_progress_window(false);
                             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                             if interactive {
-                                show_error_with_releases_button("更新校验失败", &err, mtm);
+                                let lang = current_lang();
+                                show_error_with_releases_button(
+                                    lang.pick("更新校验失败", "Update Verification Failed"),
+                                    &err,
+                                    mtm,
+                                );
                             }
                         }
                         Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
@@ -230,9 +242,14 @@ pub fn start_update_check(interactive: bool) {
                                 });
                                 if !morphed {
                                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                                    let lang = current_lang();
+                                    let body = match lang {
+                                        Lang::Zh => format!("Meno v{current_version} 已经是最新版本。"),
+                                        Lang::En => format!("Meno v{current_version} is already up to date."),
+                                    };
                                     show_alert(
-                                        "当前已是最新版本",
-                                        &format!("Meno v{current_version} 已经是最新版本。"),
+                                        lang.pick("当前已是最新版本", "You’re Up to Date"),
+                                        &body,
                                         NSAlertStyle::Informational,
                                         mtm,
                                     );
@@ -269,30 +286,44 @@ fn prompt_for_update(
     bundle_path: PathBuf,
     mtm: MainThreadMarker,
 ) {
+    let lang = current_lang();
     let origin = detect_install_origin(&bundle_path);
     let size_mb = manifest.size as f64 / (1024.0 * 1024.0);
     let notes_section = if manifest.notes.trim().is_empty() {
-        "包含性能改进与问题修复。".to_string()
+        lang.pick("包含性能改进与问题修复。", "Includes performance improvements and bug fixes.")
+            .to_string()
     } else {
         manifest.notes.trim().to_string()
     };
 
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Informational);
-    alert.setMessageText(&NSString::from_str(&format!(
-        "发现新版本 Meno v{}",
-        manifest.version
-    )));
+    let msg_title = match lang {
+        Lang::Zh => format!("发现新版本 Meno v{}", manifest.version),
+        Lang::En => format!("Meno v{} Available", manifest.version),
+    };
+    alert.setMessageText(&NSString::from_str(&msg_title));
 
     match origin {
         InstallOrigin::StandaloneWritable => {
-            alert.setInformativeText(&NSString::from_str(&format!(
-                "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n应用内升级将自动完成 Ed25519 数字签名与 SHA-256 校验，并在替换完成后刷新访达扩展并重启 Meno。",
-                manifest.version
-            )));
-            alert.addButtonWithTitle(&NSString::from_str("立即更新并重启"));
-            alert.addButtonWithTitle(&NSString::from_str("前往发布页"));
-            alert.addButtonWithTitle(&NSString::from_str("稍后"));
+            let body = match lang {
+                Lang::Zh => format!(
+                    "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n应用内升级将自动完成 Ed25519 数字签名与 SHA-256 校验，并在替换完成后刷新访达扩展并重启 Meno。",
+                    manifest.version
+                ),
+                Lang::En => format!(
+                    "Current: v{current_version}  →  Latest: v{} (~{size_mb:.1} MB)\n\nRelease Notes:\n{notes_section}\n\nMeno will verify Ed25519 & SHA-256 signatures, swap the app atomically, refresh the Finder extension, and relaunch.",
+                    manifest.version
+                ),
+            };
+            alert.setInformativeText(&NSString::from_str(&body));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("立即更新并重启", "Update & Relaunch"),
+            ));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("前往发布页", "Open Releases"),
+            ));
+            alert.addButtonWithTitle(&NSString::from_str(lang.pick("稍后", "Later")));
 
             let resp = alert.runModal();
             if resp == NSAlertFirstButtonReturn {
@@ -305,21 +336,36 @@ fn prompt_for_update(
             }
         }
         InstallOrigin::Homebrew => {
-            alert.setInformativeText(&NSString::from_str(&format!(
-                "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n检测到你通过 Homebrew 安装了 Meno。推荐使用 Homebrew 升级以保持版本记录同步；也可以直接执行应用内一键替换升级。",
-                manifest.version
-            )));
-            alert.addButtonWithTitle(&NSString::from_str("复制 Homebrew 升级命令"));
-            alert.addButtonWithTitle(&NSString::from_str("直接应用内更新"));
-            alert.addButtonWithTitle(&NSString::from_str("稍后"));
+            let body = match lang {
+                Lang::Zh => format!(
+                    "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n检测到你通过 Homebrew 安装了 Meno。推荐使用 Homebrew 升级以保持版本记录同步；也可以直接执行应用内一键替换升级。",
+                    manifest.version
+                ),
+                Lang::En => format!(
+                    "Current: v{current_version}  →  Latest: v{} (~{size_mb:.1} MB)\n\nRelease Notes:\n{notes_section}\n\nMeno was installed via Homebrew. Upgrading via Homebrew keeps cask records in sync, or you can update directly in-app.",
+                    manifest.version
+                ),
+            };
+            alert.setInformativeText(&NSString::from_str(&body));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("复制 Homebrew 升级命令", "Copy Homebrew Command"),
+            ));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("直接应用内更新", "Update In-App"),
+            ));
+            alert.addButtonWithTitle(&NSString::from_str(lang.pick("稍后", "Later")));
 
             let resp = alert.runModal();
             if resp == NSAlertFirstButtonReturn {
                 let _ = copy_text_to_pasteboard(HOMEBREW_UPGRADE_CMD);
                 UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                let copied_body = match lang {
+                    Lang::Zh => format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
+                    Lang::En => format!("Paste and run in Terminal:\n\n{HOMEBREW_UPGRADE_CMD}"),
+                };
                 show_alert(
-                    "已复制升级命令",
-                    &format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
+                    lang.pick("已复制升级命令", "Upgrade Command Copied"),
+                    &copied_body,
                     NSAlertStyle::Informational,
                     mtm,
                 );
@@ -331,17 +377,34 @@ fn prompt_for_update(
         }
         InstallOrigin::ReadOnly | InstallOrigin::Development => {
             let reason = if origin == InstallOrigin::Development {
-                "当前处于开发运行环境，无法直接覆盖安装包。"
+                lang.pick(
+                    "当前处于开发运行环境，无法直接覆盖安装包。",
+                    "Running from a development build; in-app replacement is disabled.",
+                )
             } else {
-                "当前 Meno 位于只读目录或无写权限位置，无法直接原地替换。"
+                lang.pick(
+                    "当前 Meno 位于只读目录或无写权限位置，无法直接原地替换。",
+                    "Meno is in a read-only location and cannot be replaced in place.",
+                )
             };
-            alert.setInformativeText(&NSString::from_str(&format!(
-                "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n{reason}",
-                manifest.version
-            )));
-            alert.addButtonWithTitle(&NSString::from_str("前往发布页"));
-            alert.addButtonWithTitle(&NSString::from_str("复制 Homebrew 升级命令"));
-            alert.addButtonWithTitle(&NSString::from_str("稍后"));
+            let body = match lang {
+                Lang::Zh => format!(
+                    "当前版本：v{current_version}  →  最新版本：v{}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes_section}\n\n{reason}",
+                    manifest.version
+                ),
+                Lang::En => format!(
+                    "Current: v{current_version}  →  Latest: v{} (~{size_mb:.1} MB)\n\nRelease Notes:\n{notes_section}\n\n{reason}",
+                    manifest.version
+                ),
+            };
+            alert.setInformativeText(&NSString::from_str(&body));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("前往发布页", "Open Releases"),
+            ));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("复制 Homebrew 升级命令", "Copy Homebrew Command"),
+            ));
+            alert.addButtonWithTitle(&NSString::from_str(lang.pick("稍后", "Later")));
 
             let resp = alert.runModal();
             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -349,9 +412,13 @@ fn prompt_for_update(
                 open_external_url(RELEASES_PAGE_URL);
             } else if resp == NSAlertSecondButtonReturn {
                 let _ = copy_text_to_pasteboard(HOMEBREW_UPGRADE_CMD);
+                let copied_body = match lang {
+                    Lang::Zh => format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
+                    Lang::En => format!("Paste and run in Terminal:\n\n{HOMEBREW_UPGRADE_CMD}"),
+                };
                 show_alert(
-                    "已复制升级命令",
-                    &format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
+                    lang.pick("已复制升级命令", "Upgrade Command Copied"),
+                    &copied_body,
                     NSAlertStyle::Informational,
                     mtm,
                 );
@@ -407,29 +474,43 @@ define_class!(
 
 impl MenoUpdateProgressController {
     fn new_checking(current_version: &str, mtm: MainThreadMarker) -> Retained<Self> {
+        let lang = current_lang();
+        let detail = match lang {
+            Lang::Zh => format!("当前版本 v{current_version}  ·  正在连接 GitHub Releases…"),
+            Lang::En => format!("Current v{current_version}  ·  Connecting to GitHub Releases…"),
+        };
         Self::build(
-            "检查更新",
-            "正在检查更新…",
+            lang.pick("检查更新", "Check for Updates"),
+            lang.pick("正在检查更新…", "Checking for updates…"),
             "",
-            &format!("当前版本 v{current_version}  ·  正在连接 GitHub Releases…"),
+            &detail,
             false,
             mtm,
         )
     }
 
     fn new_downloading(version: &str, total_bytes: u64, mtm: MainThreadMarker) -> Retained<Self> {
+        let lang = current_lang();
         let detail = if total_bytes > 0 {
-            format!(
-                "正在连接下载服务器…（共 {}）",
-                format_file_size(total_bytes)
-            )
+            match lang {
+                Lang::Zh => format!("正在连接下载服务器…（共 {}）", format_file_size(total_bytes)),
+                Lang::En => format!("Connecting to server… ({})", format_file_size(total_bytes)),
+            }
         } else {
-            "正在连接下载服务器…".to_string()
+            lang.pick("正在连接下载服务器…", "Connecting to download server…")
+                .to_string()
+        };
+        let heading = match lang {
+            Lang::Zh => format!("正在下载 Meno v{version}…"),
+            Lang::En => format!("Downloading Meno v{version}…"),
         };
         Self::build(
-            "正在更新 Meno",
-            &format!("正在下载 Meno v{version}…"),
-            "● 下载更新   ›   校验签名   ›   重启安装",
+            lang.pick("正在更新 Meno", "Updating Meno"),
+            &heading,
+            lang.pick(
+                "● 下载更新   ›   校验签名   ›   重启安装",
+                "● Download   ›   Verify   ›   Relaunch",
+            ),
             &detail,
             true,
             mtm,
@@ -559,7 +640,7 @@ impl MenoUpdateProgressController {
 
         // Native right-aligned Cancel / OK action button (`Esc` cancels during check/download)
         let action_button = unsafe {
-            let title = NSString::from_str("取消");
+            let title = NSString::from_str(current_lang().pick("取消", "Cancel"));
             let btn = NSButton::buttonWithTitle_target_action(&title, None, None, mtm);
             btn.setBezelStyle(NSBezelStyle::Push);
             btn.setControlSize(NSControlSize::Regular);
@@ -651,7 +732,10 @@ impl MenoUpdateProgressController {
                 .detail_label
                 .setStringValue(&NSString::from_str(&detail));
         } else {
-            let detail = format!("已下载 {}…", format_file_size(received));
+            let detail = match current_lang() {
+                Lang::Zh => format!("已下载 {}…", format_file_size(received)),
+                Lang::En => format!("Downloaded {}…", format_file_size(received)),
+            };
             self.ivars()
                 .detail_label
                 .setStringValue(&NSString::from_str(&detail));
@@ -659,19 +743,26 @@ impl MenoUpdateProgressController {
     }
 
     fn set_phase_verifying(&self) {
+        let lang = current_lang();
         self.clear_session();
         self.ivars()
             .title_label
-            .setStringValue(&NSString::from_str("正在校验签名并准备安装…"));
+            .setStringValue(&NSString::from_str(
+                lang.pick("正在校验签名并准备安装…", "Verifying signature & staging…"),
+            ));
         self.ivars().stage_label.setHidden(false);
         self.ivars()
             .stage_label
-            .setStringValue(&NSString::from_str("✓ 下载更新   ›   ● 校验签名   ›   重启安装"));
+            .setStringValue(&NSString::from_str(lang.pick(
+                "✓ 下载更新   ›   ● 校验签名   ›   重启安装",
+                "✓ Download   ›   ● Verify   ›   Relaunch",
+            )));
         self.ivars()
             .detail_label
-            .setStringValue(&NSString::from_str(
+            .setStringValue(&NSString::from_str(lang.pick(
                 "正在校验 Ed25519 数字签名、SHA-256 与应用完整性…",
-            ));
+                "Verifying Ed25519 signature, SHA-256 checksum & bundle integrity…",
+            )));
         let bar = &self.ivars().progress_bar;
         bar.setIndeterminate(true);
         unsafe { bar.startAnimation(None) };
@@ -679,20 +770,30 @@ impl MenoUpdateProgressController {
     }
 
     fn set_phase_ready_to_restart(&self) {
+        let lang = current_lang();
         self.show_green_checkmark();
         self.ivars()
             .title_label
-            .setStringValue(&NSString::from_str("更新准备就绪，即将重启 Meno…"));
+            .setStringValue(&NSString::from_str(lang.pick(
+                "更新准备就绪，即将重启 Meno…",
+                "Update ready — relaunching Meno…",
+            )));
         self.ivars().stage_label.setHidden(false);
         self.ivars()
             .stage_label
             .setTextColor(Some(&NSColor::systemGreenColor()));
         self.ivars()
             .stage_label
-            .setStringValue(&NSString::from_str("✓ 下载更新   ›   ✓ 校验签名   ›   ● 重启安装"));
+            .setStringValue(&NSString::from_str(lang.pick(
+                "✓ 下载更新   ›   ✓ 校验签名   ›   ● 重启安装",
+                "✓ Download   ›   ✓ Verify   ›   ● Relaunch",
+            )));
         self.ivars()
             .detail_label
-            .setStringValue(&NSString::from_str("正在原子替换应用并刷新访达扩展…"));
+            .setStringValue(&NSString::from_str(lang.pick(
+                "正在原子替换应用并刷新访达扩展…",
+                "Swapping app atomically and refreshing Finder extension…",
+            )));
         let bar = &self.ivars().progress_bar;
         unsafe { bar.stopAnimation(None) };
         bar.setIndeterminate(false);
@@ -701,6 +802,7 @@ impl MenoUpdateProgressController {
     }
 
     fn show_up_to_date(&self, version: &str, build: u32) {
+        let lang = current_lang();
         let _ = self.ivars().manifest_task.borrow_mut().take();
         unsafe {
             self.ivars().progress_bar.stopAnimation(None);
@@ -710,22 +812,29 @@ impl MenoUpdateProgressController {
         self.ivars().progress_bar.setDoubleValue(100.0);
         self.ivars()
             .title_label
-            .setStringValue(&NSString::from_str("当前已是最新版本"));
+            .setStringValue(&NSString::from_str(
+                lang.pick("当前已是最新版本", "You’re Up to Date"),
+            ));
         self.ivars().stage_label.setHidden(false);
         self.ivars()
             .stage_label
             .setTextColor(Some(&NSColor::systemGreenColor()));
         self.ivars()
             .stage_label
-            .setStringValue(&NSString::from_str("✓ 已完成 Ed25519 签名清单校验"));
+            .setStringValue(&NSString::from_str(lang.pick(
+                "✓ 已完成 Ed25519 签名清单校验",
+                "✓ Verified signed Ed25519 manifest",
+            )));
+        let detail = match lang {
+            Lang::Zh => format!("Meno v{version} (Build {build}) 已经是最新版本。"),
+            Lang::En => format!("Meno v{version} (Build {build}) is the latest version."),
+        };
         self.ivars()
             .detail_label
-            .setStringValue(&NSString::from_str(&format!(
-                "Meno v{version} (Build {build}) 已经是最新版本。"
-            )));
+            .setStringValue(&NSString::from_str(&detail));
         self.ivars()
             .action_button
-            .setTitle(&NSString::from_str("好"));
+            .setTitle(&NSString::from_str(lang.pick("好", "OK")));
         self.ivars().action_button.setEnabled(true);
         self.ivars()
             .action_button
@@ -912,7 +1021,11 @@ define_class!(
                             close_progress_window(false);
                             UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                            show_error_with_releases_button("自动更新失败", &err, mtm);
+                            show_error_with_releases_button(
+                                current_lang().pick("自动更新失败", "Update Failed"),
+                                &err,
+                                mtm,
+                            );
                             terminate_if_no_visible_windows(mtm);
                         }
                         Ok(plan) => {
@@ -921,35 +1034,35 @@ define_class!(
                                     ctrl.set_phase_ready_to_restart();
                                 }
                             });
-                            std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_millis(350));
-                                DispatchQueue::main().exec_async(move || {
-                                    let Some(mtm) = MainThreadMarker::new() else {
+                            dispatch_main_after(350, move || {
+                                let Some(mtm) = MainThreadMarker::new() else {
+                                    cleanup_staged_plan(&plan);
+                                    UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+                                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                                    return;
+                                };
+                                match spawn_atomic_swap_helper(&plan) {
+                                    Ok(()) => {
+                                        close_progress_window(false);
+                                        UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
+                                        NSApplication::sharedApplication(mtm).terminate(None);
+                                    }
+                                    Err(err) => {
                                         cleanup_staged_plan(&plan);
+                                        close_progress_window(false);
                                         UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                                         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                                        return;
-                                    };
-                                    match spawn_atomic_swap_helper(&plan) {
-                                        Ok(()) => {
-                                            close_progress_window(false);
-                                            UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
-                                            NSApplication::sharedApplication(mtm).terminate(None);
-                                        }
-                                        Err(err) => {
-                                            cleanup_staged_plan(&plan);
-                                            close_progress_window(false);
-                                            UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
-                                            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                                            show_error_with_releases_button(
+                                        show_error_with_releases_button(
+                                            current_lang().pick(
                                                 "启动更新器失败",
-                                                &err,
-                                                mtm,
-                                            );
-                                            terminate_if_no_visible_windows(mtm);
-                                        }
+                                                "Failed to Launch Updater",
+                                            ),
+                                            &err,
+                                            mtm,
+                                        );
+                                        terminate_if_no_visible_windows(mtm);
                                     }
-                                });
+                                }
                             });
                         }
                     }
@@ -1057,7 +1170,11 @@ fn finish_download_with_error(err: String) {
         UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
         if let Some(mtm) = MainThreadMarker::new() {
-            show_error_with_releases_button("自动更新失败", &err, mtm);
+            show_error_with_releases_button(
+                current_lang().pick("自动更新失败", "Update Failed"),
+                &err,
+                mtm,
+            );
             terminate_if_no_visible_windows(mtm);
         }
     });
@@ -1071,7 +1188,12 @@ fn download_and_apply_update(
     let ns_url_str = NSString::from_str(&manifest.url);
     let Some(url) = NSURL::URLWithString(&ns_url_str) else {
         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-        show_error_with_releases_button("自动更新失败", "无效的更新包下载地址。", mtm);
+        let lang = current_lang();
+        show_error_with_releases_button(
+            lang.pick("自动更新失败", "Update Failed"),
+            lang.pick("无效的更新包下载地址。", "Invalid update package download URL."),
+            mtm,
+        );
         return;
     };
 
@@ -1397,12 +1519,15 @@ fn fetch_manifest_bytes(
 }
 
 fn show_error_with_releases_button(title: &str, body: &str, mtm: MainThreadMarker) {
+    let lang = current_lang();
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str("前往发布页"));
-    alert.addButtonWithTitle(&NSString::from_str("关闭"));
+    alert.addButtonWithTitle(&NSString::from_str(
+        lang.pick("前往发布页", "Open Releases"),
+    ));
+    alert.addButtonWithTitle(&NSString::from_str(lang.pick("关闭", "Close")));
     if alert.runModal() == NSAlertFirstButtonReturn {
         open_external_url(RELEASES_PAGE_URL);
     }

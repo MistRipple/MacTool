@@ -4,18 +4,23 @@ use objc2_app_kit::{NSButton, NSColor, NSImageScaling, NSImageView, NSTextField}
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 
+use meno::core::i18n::Lang;
+
 use crate::ui::icon_for_extension;
 use crate::ui::widgets::{
     CardStyle, MenoCardView, make_inset_separator, make_label, make_transparent_hit_button,
     sf_symbol,
 };
 
-/// Visual miniature macOS Finder menu preview card used on the "通用" pane.
+/// Visual miniature macOS Finder menu preview card used on the General pane.
 /// Uses real 12×12 Retina document icons and live top enabled file types.
 pub struct LayoutPreviewCard {
     pub card: Retained<MenoCardView>,
     pub check_iv: Retained<NSImageView>,
     pub hit: Retained<NSButton>,
+    highlight_lbl: Option<Retained<NSTextField>>,
+    title_lbl: Retained<NSTextField>,
+    sub_lbl: Retained<NSTextField>,
     row_icons: [Retained<NSImageView>; 3],
     row_labels: [Retained<NSTextField>; 3],
     is_submenu: bool,
@@ -44,6 +49,7 @@ impl LayoutPreviewCard {
 
         let mut icons_vec = Vec::with_capacity(3);
         let mut labels_vec = Vec::with_capacity(3);
+        let mut highlight_lbl = None;
 
         if is_submenu {
             let m1_w = 88.0;
@@ -84,6 +90,7 @@ impl LayoutPreviewCard {
                 CGSize::new(m1_w - 18.0, 14.0),
             ));
             hl.addSubview(&hl_lbl);
+            highlight_lbl = Some(hl_lbl);
             m1.addSubview(&hl);
 
             let m2 = MenoCardView::new(
@@ -206,10 +213,41 @@ impl LayoutPreviewCard {
             card,
             check_iv,
             hit,
+            highlight_lbl,
+            title_lbl,
+            sub_lbl,
             row_icons,
             row_labels,
             is_submenu,
         }
+    }
+
+    pub fn apply_language(&self, lang: Lang) {
+        if let Some(ref hl) = self.highlight_lbl {
+            hl.setStringValue(&NSString::from_str(lang.pick("新建文件  ›", "New File  ›")));
+        }
+        let (title, sub, tip) = if self.is_submenu {
+            (
+                lang.pick("折叠到二级菜单", "Submenu"),
+                lang.pick("收起为「新建文件 ▶」", "Grouped under “New File ▶”"),
+                lang.pick(
+                    "将所有新建类型收起为「新建文件 ▶」二级菜单",
+                    "Group all enabled types inside a “New File ▶” submenu",
+                ),
+            )
+        } else {
+            (
+                lang.pick("一级菜单平铺", "Flat Menu"),
+                lang.pick("直接展示在右键首页", "Shown directly at top level"),
+                lang.pick(
+                    "将启用的新建类型直接平铺展示在访达右键一级菜单",
+                    "Show enabled types directly in the top-level Finder context menu",
+                ),
+            )
+        };
+        self.title_lbl.setStringValue(&NSString::from_str(title));
+        self.sub_lbl.setStringValue(&NSString::from_str(sub));
+        self.hit.setToolTip(Some(&NSString::from_str(tip)));
     }
 
     pub fn set_selected(&self, selected: bool) {
@@ -218,12 +256,13 @@ impl LayoutPreviewCard {
     }
 
     /// Updates miniature menu rows with the user's real top enabled `(display_name, extension)` pairs.
-    pub fn update_sample_items(&self, enabled_items: &[(String, String)]) {
+    pub fn update_sample_items(&self, enabled_items: &[(String, String)], lang: Lang) {
         let fallback = [
-            ("纯文本文档", "txt"),
-            ("Word 文档", "docx"),
-            ("Excel 工作簿", "xlsx"),
+            (lang.pick("纯文本文档", "Plain Text"), "txt"),
+            (lang.pick("Word 文档", "Word Document"), "docx"),
+            (lang.pick("Excel 工作簿", "Excel Workbook"), "xlsx"),
         ];
+        let flat_prefix = lang.pick("新建 ", "New ");
         for (i, &(fb_name, fb_ext)) in fallback.iter().enumerate() {
             let (name, ext) = enabled_items
                 .get(i)
@@ -232,7 +271,7 @@ impl LayoutPreviewCard {
             let text = if self.is_submenu {
                 name.to_string()
             } else {
-                format!("新建 {name}")
+                format!("{flat_prefix}{name}")
             };
             self.row_labels[i].setStringValue(&NSString::from_str(&text));
             let icon = icon_for_extension(ext, 12.0);

@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::core::i18n::{LanguagePref, ThemePref};
+
 /// Distributed notification posted whenever Meno's config changes on disk.
 pub const CONFIG_CHANGED_NOTIFICATION: &str = "dev.meno.app.configChanged";
 
@@ -186,6 +188,8 @@ pub struct MenoConfig {
     pub naming_style: NamingStyle,
     pub submenu_title: String,
     pub watch_scope: WatchScope,
+    pub language: LanguagePref,
+    pub theme: ThemePref,
     pub custom_watched_paths: Vec<String>,
     pub file_types: Vec<FileTypeEntry>,
 }
@@ -198,6 +202,8 @@ impl Default for MenoConfig {
             naming_style: NamingStyle::MacOS,
             submenu_title: "新建文件".to_string(),
             watch_scope: WatchScope::AllLocal,
+            language: LanguagePref::Auto,
+            theme: ThemePref::Auto,
             custom_watched_paths: Vec::new(),
             file_types: Vec::new(),
         }
@@ -278,6 +284,8 @@ impl MenoConfig {
             "naming_style": self.naming_style.as_str(),
             "submenu_title": self.submenu_title,
             "watch_scope": self.watch_scope.as_str(),
+            "language": self.language.as_str(),
+            "theme": self.theme.as_str(),
             "custom_watched_paths": self.custom_watched_paths,
             "file_types": items,
         })
@@ -325,6 +333,18 @@ impl MenoConfig {
             .and_then(Value::as_str)
             .map(WatchScope::from_str_lossy)
             .unwrap_or(WatchScope::AllLocal);
+
+        let language = obj
+            .get("language")
+            .and_then(Value::as_str)
+            .map(LanguagePref::from_str_lossy)
+            .unwrap_or(LanguagePref::Auto);
+
+        let theme = obj
+            .get("theme")
+            .and_then(Value::as_str)
+            .map(ThemePref::from_str_lossy)
+            .unwrap_or(ThemePref::Auto);
 
         let custom_watched_paths = obj
             .get("custom_watched_paths")
@@ -411,6 +431,8 @@ impl MenoConfig {
             naming_style,
             submenu_title,
             watch_scope,
+            language,
+            theme,
             custom_watched_paths,
             file_types,
         })
@@ -591,6 +613,27 @@ mod tests {
         assert_eq!(cfg.menu_layout, MenuLayout::Submenu);
         assert_eq!(cfg.naming_style, NamingStyle::MacOS);
         assert_eq!(cfg.watch_scope, WatchScope::AllLocal);
+        assert_eq!(cfg.language, LanguagePref::Auto);
+        assert_eq!(cfg.theme, ThemePref::Auto);
+    }
+
+    #[test]
+    fn language_and_theme_roundtrip_and_legacy_defaults() {
+        let cfg = MenoConfig {
+            language: LanguagePref::En,
+            theme: ThemePref::Dark,
+            ..Default::default()
+        };
+        let json = cfg.to_pretty_json();
+        let parsed = MenoConfig::from_json_bytes(json.as_bytes()).unwrap();
+        assert_eq!(parsed.language, LanguagePref::En);
+        assert_eq!(parsed.theme, ThemePref::Dark);
+
+        // Legacy config without `language` or `theme` fields must default cleanly to Auto.
+        let legacy = br#"{"schema_version":1,"menu_layout":"submenu","naming_style":"macos","file_types":[]}"#;
+        let legacy_parsed = MenoConfig::from_json_bytes(legacy).unwrap();
+        assert_eq!(legacy_parsed.language, LanguagePref::Auto);
+        assert_eq!(legacy_parsed.theme, ThemePref::Auto);
     }
 
     #[test]

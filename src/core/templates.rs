@@ -3,7 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::core::config::{FileTypeEntry, NamingStyle, TemplateKind};
-use crate::core::naming::{base_stem, candidate_filename};
+use crate::core::i18n::Lang;
+use crate::core::naming::{base_stem_for_lang, candidate_filename};
 
 /// Generate the valid initial byte payload for a newly created file.
 pub fn template_bytes(
@@ -37,19 +38,19 @@ pub fn template_bytes(
     }
 }
 
-/// Atomically create a new file inside `dir` using `create_new(true)` so existing files
-/// are never overwritten even under concurrent invocations. Returns the created file path.
-pub fn create_file_in_dir(
+/// Atomically create a new file inside `dir` using `create_new(true)` with language-aware default naming.
+pub fn create_file_in_dir_with_lang(
     dir: &Path,
     entry: &FileTypeEntry,
     naming_style: NamingStyle,
+    lang: Lang,
     custom_templates_dir: &Path,
 ) -> Result<PathBuf, String> {
     if !dir.is_dir() {
         return Err(format!("目标目录不存在: {}", dir.display()));
     }
     let payload = template_bytes(entry, custom_templates_dir)?;
-    let stem = base_stem(entry, naming_style);
+    let stem = base_stem_for_lang(entry, naming_style, lang);
 
     for attempt in 0..10_000u32 {
         let filename = candidate_filename(&stem, &entry.extension, naming_style, attempt);
@@ -68,6 +69,16 @@ pub fn create_file_in_dir(
     }
 
     Err("无法生成不重名的文件名（重名次数过多）".to_string())
+}
+
+/// Atomically create a new file inside `dir` using Chinese defaults (backwards compatible).
+pub fn create_file_in_dir(
+    dir: &Path,
+    entry: &FileTypeEntry,
+    naming_style: NamingStyle,
+    custom_templates_dir: &Path,
+) -> Result<PathBuf, String> {
+    create_file_in_dir_with_lang(dir, entry, naming_style, Lang::Zh, custom_templates_dir)
 }
 
 // ---------------------------------------------------------------------------

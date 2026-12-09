@@ -437,11 +437,15 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
 }
 
 - (NSString *)toolbarItemName {
-    return @"新建文件";
+    NSDictionary *cfg = [self loadMenuConfigForce:NO];
+    NSString *title = [cfg[@"toolbar_title"] isKindOfClass:[NSString class]] ? cfg[@"toolbar_title"] : nil;
+    return title.length > 0 ? title : @"新建文件";
 }
 
 - (NSString *)toolbarItemToolTip {
-    return @"在当前目录快速新建文件";
+    NSDictionary *cfg = [self loadMenuConfigForce:NO];
+    NSString *tip = [cfg[@"toolbar_tooltip"] isKindOfClass:[NSString class]] ? cfg[@"toolbar_tooltip"] : nil;
+    return tip.length > 0 ? tip : @"在当前目录快速新建文件";
 }
 
 - (NSImage *)toolbarItemImage {
@@ -467,8 +471,13 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
                         (long)menuKind,
                         targetDir.path ?: @"(nil)");
             if (isToolbar) {
+                NSDictionary *cfg = [self loadMenuConfigForce:NO];
+                NSString *roMsg = [cfg[@"readonly_msg"] isKindOfClass:[NSString class]] ? cfg[@"readonly_msg"] : nil;
+                NSString *noDirMsg = [cfg[@"no_dir_msg"] isKindOfClass:[NSString class]] ? cfg[@"no_dir_msg"] : nil;
                 NSMenu *roMenu = [[NSMenu alloc] initWithTitle:@""];
-                NSString *reason = targetDir ? @"当前目录为只读，无法新建文件" : @"当前视图没有可新建文件的目录";
+                NSString *reason = targetDir
+                                       ? (roMsg.length > 0 ? roMsg : @"当前目录为只读，无法新建文件")
+                                       : (noDirMsg.length > 0 ? noDirMsg : @"当前视图没有可新建文件的目录");
                 NSMenuItem *roItem = [[NSMenuItem alloc] initWithTitle:reason
                                                                 action:nil
                                                          keyEquivalent:@""];
@@ -492,6 +501,11 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
             submenuTitle = @"新建文件";
         }
 
+        NSString *flatPrefix = [cfg[@"flat_prefix"] isKindOfClass:[NSString class]] ? cfg[@"flat_prefix"] : @"新建 ";
+        if (flatPrefix.length == 0) {
+            flatPrefix = @"新建 ";
+        }
+
         _lastMenuKind = menuKind;
         NSMenu *rootMenu = [[NSMenu alloc] initWithTitle:@""];
         NSMutableArray<NSDictionary<NSString *, NSString *> *> *menuActions = [NSMutableArray array];
@@ -512,7 +526,7 @@ static NSString *const kMenoConfigChangedNotification = @"dev.meno.app.configCha
 
                 NSString *title = isToolbar
                                       ? displayName
-                                      : [NSString stringWithFormat:@"新建 %@", displayName];
+                                      : [NSString stringWithFormat:@"%@%@", flatPrefix, displayName];
                 [menuActions addObject:@{
                     @"id": typeId,
                     @"dir": targetDir.path,

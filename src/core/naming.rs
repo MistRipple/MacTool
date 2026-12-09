@@ -1,20 +1,19 @@
 use std::path::{Path, PathBuf};
 
 use crate::core::config::{FileTypeEntry, NamingStyle};
+use crate::core::i18n::{Lang, localized_windows_stem};
 
-/// Compute the initial filename (without collision suffix) for a given file type and naming style.
-pub fn base_stem(entry: &FileTypeEntry, style: NamingStyle) -> String {
+/// Compute the initial filename (without collision suffix) for a given file type, naming style, and language.
+pub fn base_stem_for_lang(entry: &FileTypeEntry, style: NamingStyle, lang: Lang) -> String {
     match style {
-        NamingStyle::MacOS => "未命名".to_string(),
-        NamingStyle::Windows => {
-            let trimmed = entry.windows_stem.trim();
-            if !trimmed.is_empty() {
-                trimmed.to_string()
-            } else {
-                format!("新建{}", entry.display_name.trim())
-            }
-        }
+        NamingStyle::MacOS => lang.pick("未命名", "Untitled").to_string(),
+        NamingStyle::Windows => localized_windows_stem(entry, lang).into_owned(),
     }
+}
+
+/// Compute the initial filename (without collision suffix) using Chinese defaults (backwards compatible).
+pub fn base_stem(entry: &FileTypeEntry, style: NamingStyle) -> String {
+    base_stem_for_lang(entry, style, Lang::Zh)
 }
 
 /// Normalize an extension by trimming whitespace, leading dots, and lowercasing.
@@ -60,9 +59,14 @@ pub fn candidate_filename(stem: &str, ext: &str, style: NamingStyle, attempt: u3
     }
 }
 
-/// Resolve a non-colliding file path inside `dir` using the configured naming style.
-pub fn next_available_path(dir: &Path, entry: &FileTypeEntry, style: NamingStyle) -> PathBuf {
-    let stem = base_stem(entry, style);
+/// Resolve a non-colliding file path inside `dir` using the configured naming style and language.
+pub fn next_available_path_for_lang(
+    dir: &Path,
+    entry: &FileTypeEntry,
+    style: NamingStyle,
+    lang: Lang,
+) -> PathBuf {
+    let stem = base_stem_for_lang(entry, style, lang);
     for attempt in 0..10_000u32 {
         let name = candidate_filename(&stem, &entry.extension, style, attempt);
         let candidate = dir.join(name);
@@ -76,6 +80,11 @@ pub fn next_available_path(dir: &Path, entry: &FileTypeEntry, style: NamingStyle
         .unwrap_or(0);
     let fallback = candidate_filename(&format!("{stem}-{ts}"), &entry.extension, style, 0);
     dir.join(fallback)
+}
+
+/// Resolve a non-colliding file path inside `dir` using the configured naming style.
+pub fn next_available_path(dir: &Path, entry: &FileTypeEntry, style: NamingStyle) -> PathBuf {
+    next_available_path_for_lang(dir, entry, style, Lang::Zh)
 }
 
 #[cfg(test)]
@@ -135,6 +144,16 @@ mod tests {
 
         let p3 = next_available_path(&tmp, &entry, NamingStyle::MacOS);
         assert_eq!(p3.file_name().unwrap(), "未命名 3.txt");
+
+        let p_en1 = next_available_path_for_lang(&tmp, &entry, NamingStyle::MacOS, Lang::En);
+        assert_eq!(p_en1.file_name().unwrap(), "Untitled.txt");
+        std::fs::write(&p_en1, b"").unwrap();
+
+        let p_en2 = next_available_path_for_lang(&tmp, &entry, NamingStyle::MacOS, Lang::En);
+        assert_eq!(p_en2.file_name().unwrap(), "Untitled 2.txt");
+
+        let p_win_en = next_available_path_for_lang(&tmp, &entry, NamingStyle::Windows, Lang::En);
+        assert_eq!(p_win_en.file_name().unwrap(), "New Text Document.txt");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
