@@ -2,7 +2,17 @@
 
 极致轻量、100% 纯 Rust 编写的原生 macOS 截图、贴图、滚动长截图与录屏套件。
 
-无 Electron、无 WebView、无 Swift 运行时、无 FFmpeg 冗余依赖，原生调用 `ScreenCaptureKit`、`CoreAnimation`、`ImageIO`、`Vision` 与 `AVFoundation`：约 **1.3 MB** 原生二进制，集极速智能框选、像素级取色放大镜、中文输入法友好的矢量标注、桌面置顶贴图（Pin）+ 本地文字识别（OCR）、通用滚动长截图与硬件加速 MP4/GIF 录屏于一体，内置简体中文 / English 双语与自动浅色 / 深色外观切换。
+无 Electron、无 WebView、无 Swift 运行时、无 FFmpeg 冗余依赖，原生调用 `ScreenCaptureKit`、`CoreAnimation`、`ImageIO`、`Vision` 与 `AVFoundation`：约 **1.4 MB** 原生二进制，集极速智能框选、像素级取色放大镜、中文输入法友好的矢量标注、局部高亮、截图内离线 OCR 划字取词、桌面置顶贴图（Pin）、通用滚动长截图与硬件加速 MP4/GIF 录屏于一体，内置简体中文 / English 双语与自动浅色 / 深色外观切换。
+
+## 产品截图
+
+| 窗口自动吸附与 15×15 取色放大镜 | 矢量标注、局部高亮与打码（Liquid Glass 工具条） |
+| :---: | :---: |
+| ![窗口自动吸附与取色放大镜](assets/screenshots/01-smart-snap-loupe.png) | ![矢量标注、局部高亮与打码](assets/screenshots/02-annotations-spotlight.png) |
+
+| 截图内离线 Vision 划字 OCR | 桌面置顶贴图（Pin）与原生偏好设置 |
+| :---: | :---: |
+| ![截图内离线 Vision 划字 OCR](assets/screenshots/03-live-text-ocr.png) | ![桌面置顶贴图与偏好设置](assets/screenshots/04-pin-and-settings.png) |
 
 ## 核心亮点
 

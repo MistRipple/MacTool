@@ -34,8 +34,12 @@ use objc2_screen_capture_kit::{
 
 use crate::core::geometry::Rect;
 use crate::core::pixel_ops::RgbaBuffer;
+use crate::core::settings::current_lang;
 use crate::platform::ocr::SendCGImage;
-use crate::platform::pasteboard::display_p3_colorspace;
+use crate::platform::pasteboard::{cgimage_to_rgba, display_p3_colorspace};
+use crate::platform::window_snap::{
+    SnappableWindow, TRANSPARENT_CANVAS_BUNDLE_IDS, extract_alpha_islands,
+};
 
 /// FourCC `'BGRA'` (`kCVPixelFormatType_32BGRA`).
 pub const PIXEL_FORMAT_BGRA32: u32 = u32::from_be_bytes(*b"BGRA");
@@ -84,8 +88,15 @@ pub struct DisplayCapture {
     pub image: CFRetained<CGImage>,
 }
 
-/// Send wrapper for passing `Vec<DisplayCapture>` back from background capture threads.
-pub struct SendDisplayCaptures(pub Vec<DisplayCapture>);
+/// Combined still-frame display captures and tightly extracted transparent-canvas UI islands
+/// (Dock pill, individual Notification banners) collected in parallel on the same ScreenCaptureKit pass.
+pub struct CaptureBatch {
+    pub displays: Vec<DisplayCapture>,
+    pub overlay_windows: Vec<SnappableWindow>,
+}
+
+/// Send wrapper for passing `CaptureBatch` back from background capture threads.
+pub struct SendDisplayCaptures(pub CaptureBatch);
 unsafe impl Send for SendDisplayCaptures {}
 
 /// Captures every online display asynchronously on a background thread (never blocks main thread,
@@ -104,8 +115,12 @@ pub fn capture_all_displays_async(
 struct SendShareableContent(Retained<SCShareableContent>);
 unsafe impl Send for SendShareableContent {}
 
-/// Captures all online displays via ScreenCaptureKit, excluding Capo's own windows.
-pub fn capture_all_displays_blocking(preserve_hdr: bool) -> Result<Vec<DisplayCapture>, String> {
+struct SendSCWindow(Retained<SCWindow>);
+unsafe impl Send for SendSCWindow {}
+
+/// Captures all online displays via ScreenCaptureKit, excluding Capo's own windows,
+/// while extracting exact opaque bounds of Dock & Notification Center overlays in parallel.
+pub fn capture_all_displays_blocking(preserve_hdr: bool) -> Result<CaptureBatch, String> {
     let (content_tx, content_rx) = mpsc::channel::<Result<SendShareableContent, String>>();
     let content_tx = Arc::new(Mutex::new(Some(content_tx)));
 
@@ -149,41 +164,233 @@ pub fn capture_all_displays_blocking(preserve_hdr: bool) -> Result<Vec<DisplayCa
         return Err("未检测到可用显示器".to_string());
     }
 
-    let mut out = Vec::with_capacity(displays.len());
-    for display in displays.iter() {
-        let display_id = unsafe { display.displayID() };
-        let cg_raw = CGDisplayBounds(display_id);
-        let cg_bounds = Rect::new(
-            cg_raw.origin.x,
-            cg_raw.origin.y,
-            cg_raw.size.width,
-            cg_raw.size.height,
-        );
-        let scale = display_backing_scale(display_id, cg_bounds.width);
-        let px_w = (cg_bounds.width * scale).round().max(1.0) as usize;
-        let px_h = (cg_bounds.height * scale).round().max(1.0) as usize;
+    // Identify visible transparent-canvas system windows (Dock & Notification Center) to probe
+    // in parallel alongside the full display captures so they add negligible wall-clock latency.
+    let probe_targets = collect_transparent_canvas_targets(&content);
 
-        let filter = filter_excluding_capo(&content, &display, false)?;
-        let image = capture_single_display(&filter, px_w, px_h, preserve_hdr)?;
-        let actual_w = CGImage::width(Some(&image));
-        let actual_h = CGImage::height(Some(&image));
-        let eff_scale = if cg_bounds.width > 1.0 {
-            (actual_w as f64 / cg_bounds.width).max(1.0)
-        } else {
-            scale
+    let (display_res, overlay_windows) = std::thread::scope(|scope| {
+        let probe_handles: Vec<_> = probe_targets
+            .into_iter()
+            .map(|target| scope.spawn(move || extract_windows_from_canvas_target(target)))
+            .collect();
+
+        let mut out = Vec::with_capacity(displays.len());
+        let mut cap_err: Option<String> = None;
+        for display in displays.iter() {
+            let display_id = unsafe { display.displayID() };
+            let cg_raw = CGDisplayBounds(display_id);
+            let cg_bounds = Rect::new(
+                cg_raw.origin.x,
+                cg_raw.origin.y,
+                cg_raw.size.width,
+                cg_raw.size.height,
+            );
+            let scale = display_backing_scale(display_id, cg_bounds.width);
+            let px_w = (cg_bounds.width * scale).round().max(1.0) as usize;
+            let px_h = (cg_bounds.height * scale).round().max(1.0) as usize;
+
+            let filter = match filter_excluding_capo(&content, &display, false) {
+                Ok(f) => f,
+                Err(e) => {
+                    cap_err = Some(e);
+                    break;
+                }
+            };
+            let image = match capture_single_display(&filter, px_w, px_h, preserve_hdr) {
+                Ok(img) => img,
+                Err(e) => {
+                    cap_err = Some(e);
+                    break;
+                }
+            };
+            let actual_w = CGImage::width(Some(&image));
+            let actual_h = CGImage::height(Some(&image));
+            let eff_scale = if cg_bounds.width > 1.0 {
+                (actual_w as f64 / cg_bounds.width).max(1.0)
+            } else {
+                scale
+            };
+
+            out.push(DisplayCapture {
+                display_id,
+                cg_bounds,
+                pixel_width: actual_w,
+                pixel_height: actual_h,
+                backing_scale: eff_scale,
+                image,
+            });
+        }
+
+        let mut extracted = Vec::new();
+        for handle in probe_handles {
+            if let Ok(mut items) = handle.join() {
+                extracted.append(&mut items);
+            }
+        }
+
+        let res = match cap_err {
+            Some(e) => Err(e),
+            None => Ok(out),
         };
+        (res, extracted)
+    });
 
-        out.push(DisplayCapture {
-            display_id,
-            cg_bounds,
-            pixel_width: actual_w,
-            pixel_height: actual_h,
-            backing_scale: eff_scale,
-            image,
+    Ok(CaptureBatch {
+        displays: display_res?,
+        overlay_windows,
+    })
+}
+
+struct CanvasProbeTarget {
+    window: SendSCWindow,
+    bundle_id: String,
+    window_id: u32,
+    owner_pid: i32,
+    layer: i32,
+    cg_bounds: Rect,
+}
+
+fn collect_transparent_canvas_targets(content: &SCShareableContent) -> Vec<CanvasProbeTarget> {
+    let sc_windows = unsafe { content.windows() };
+    let mut targets = Vec::new();
+    for w in sc_windows.iter() {
+        let on_screen = unsafe { w.isOnScreen() };
+        if !on_screen {
+            continue;
+        }
+        let layer = unsafe { w.windowLayer() } as i32;
+        if layer < 20 {
+            continue;
+        }
+        let Some(app) = (unsafe { w.owningApplication() }) else {
+            continue;
+        };
+        let bundle_id = unsafe { app.bundleIdentifier() }.to_string();
+        if !TRANSPARENT_CANVAS_BUNDLE_IDS.contains(&bundle_id.as_str()) {
+            continue;
+        }
+        let f = unsafe { w.frame() };
+        if f.size.width < 300.0 || f.size.height < 200.0 {
+            continue;
+        }
+        let window_id = unsafe { w.windowID() };
+        let owner_pid = unsafe { app.processID() };
+        targets.push(CanvasProbeTarget {
+            window: SendSCWindow(w),
+            bundle_id,
+            window_id,
+            owner_pid,
+            layer,
+            cg_bounds: Rect::new(f.origin.x, f.origin.y, f.size.width, f.size.height),
         });
     }
+    targets
+}
 
-    Ok(out)
+fn extract_windows_from_canvas_target(target: CanvasProbeTarget) -> Vec<SnappableWindow> {
+    // Capture at half logical resolution (capped to 1440px max side) for 2pt precision and <2ms scan.
+    let max_side = target.cg_bounds.width.max(target.cg_bounds.height).max(1.0);
+    let downscale = (max_side / 1440.0).max(2.0);
+    let probe_w = (target.cg_bounds.width / downscale).round().max(1.0) as usize;
+    let probe_h = (target.cg_bounds.height / downscale).round().max(1.0) as usize;
+
+    let Some(img) = capture_single_window_alpha_probe(&target.window.0, probe_w, probe_h) else {
+        return Vec::new();
+    };
+    let Some(rgba) = cgimage_to_rgba(&img) else {
+        return Vec::new();
+    };
+    let islands = extract_alpha_islands(
+        &rgba.data,
+        rgba.width as usize,
+        rgba.height as usize,
+        target.cg_bounds,
+    );
+
+    let lang = current_lang();
+    let label = if target.bundle_id == "com.apple.dock" {
+        lang.pick("程序坞", "Dock")
+    } else {
+        lang.pick("通知", "Notification")
+    };
+
+    islands
+        .into_iter()
+        .enumerate()
+        .map(|(idx, rect)| SnappableWindow {
+            window_id: target.window_id.wrapping_mul(31).wrapping_add(idx as u32 + 1),
+            owner_pid: target.owner_pid,
+            owner_name: label.to_string(),
+            title: String::new(),
+            layer: target.layer,
+            cg_bounds: rect,
+            is_extracted_chrome: true,
+        })
+        .collect()
+}
+
+/// Captures a single `SCWindow` on a transparent background (with shadows stripped) via
+/// `SCScreenshotManager::captureImageWithFilter:configuration:completionHandler:` (macOS 14+).
+/// Returns `None` cleanly on macOS 13 or timeout so capture latency is never impacted.
+fn capture_single_window_alpha_probe(
+    window: &SCWindow,
+    px_w: usize,
+    px_h: usize,
+) -> Option<CFRetained<CGImage>> {
+    let mgr_cls = AnyClass::get(c"SCScreenshotManager")?;
+    let sel = objc2::sel!(captureImageWithFilter:configuration:completionHandler:);
+    let responds: bool = unsafe { msg_send![mgr_cls, respondsToSelector: sel] };
+    if !responds {
+        return None;
+    }
+
+    let filter = unsafe {
+        SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), window)
+    };
+    let cfg = unsafe { SCStreamConfiguration::new() };
+    unsafe {
+        cfg.setWidth(px_w);
+        cfg.setHeight(px_h);
+        cfg.setShowsCursor(false);
+        cfg.setPixelFormat(PIXEL_FORMAT_BGRA32);
+        let sel_shadow = objc2::sel!(setIgnoreShadowsSingleWindow:);
+        let has_shadow: bool = msg_send![&*cfg, respondsToSelector: sel_shadow];
+        if has_shadow {
+            let _: () = msg_send![&*cfg, setIgnoreShadowsSingleWindow: true];
+        }
+    }
+
+    let (tx, rx) = mpsc::channel::<Option<SendCGImage>>();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let block = {
+        let tx = Arc::clone(&tx);
+        RcBlock::new(move |img_ptr: *mut CGImage, err: *mut NSError| {
+            let res = if !err.is_null() {
+                None
+            } else {
+                NonNull::new(img_ptr).map(|nn| SendCGImage(unsafe { CFRetained::retain(nn) }))
+            };
+            if let Ok(mut g) = tx.lock()
+                && let Some(sender) = g.take()
+            {
+                let _ = sender.send(res);
+            }
+        })
+    };
+
+    unsafe {
+        let _: () = msg_send![
+            mgr_cls,
+            captureImageWithFilter: &*filter,
+            configuration: &*cfg,
+            completionHandler: &*block
+        ];
+    }
+
+    rx.recv_timeout(Duration::from_millis(600))
+        .ok()
+        .flatten()
+        .map(|w| w.0)
 }
 
 fn filter_excluding_capo(

@@ -488,9 +488,10 @@ impl CapoAppDelegate {
             let this = unsafe { &*self_ptr };
             this.ivars().capture_poll_timer.borrow_mut().take();
             match outcome {
-                Ok(SendDisplayCaptures(captures)) => {
-                    let snap = snap.borrow_mut().take().unwrap_or_default();
-                    this.present_overlays(captures, snap, this.ivars().capture_mode.get());
+                Ok(SendDisplayCaptures(batch)) => {
+                    let mut snap = snap.borrow_mut().take().unwrap_or_default();
+                    snap.merge_overlay_windows(batch.overlay_windows);
+                    this.present_overlays(batch.displays, snap, this.ivars().capture_mode.get());
                 }
                 Err(err) => {
                     this.show_toast(&err);
@@ -510,13 +511,71 @@ impl CapoAppDelegate {
     fn present_overlays(
         &self,
         captures: Vec<crate::platform::capture::DisplayCapture>,
-        snap: WindowSnapSnapshot,
+        mut snap: WindowSnapSnapshot,
         mode: OverlayInitialMode,
     ) {
         let mtm = self.ivars().mtm;
         let screens = NSScreen::screens(mtm);
         let mouse_global = NSEvent::mouseLocation();
         let dc_copies = self.ivars().settings.borrow().double_click_selection_copies;
+
+        // macOS 13 fallback (where SCScreenshotManager single-window alpha probing is unavailable):
+        // derive the Dock strip from NSScreen.frame vs NSScreen.visibleFrame if no Dock island exists.
+        let mut fallback_docks = Vec::new();
+        for cap in &captures {
+            if snap.has_dock_for_display(cap.cg_bounds) {
+                continue;
+            }
+            if let Some(screen) = screens
+                .iter()
+                .find(|s| screen_display_id(s) == Some(cap.display_id))
+            {
+                let f = screen.frame();
+                let vf = screen.visibleFrame();
+                let bottom_inset = (vf.origin.y - f.origin.y).max(0.0);
+                let left_inset = (vf.origin.x - f.origin.x).max(0.0);
+                let right_inset = ((f.origin.x + f.size.width) - (vf.origin.x + vf.size.width)).max(0.0);
+                let top_inset = ((f.origin.y + f.size.height) - (vf.origin.y + vf.size.height)).max(0.0);
+                let dock_rect = if bottom_inset >= 28.0 {
+                    Some(Rect::new(
+                        cap.cg_bounds.x,
+                        cap.cg_bounds.max_y() - bottom_inset,
+                        cap.cg_bounds.width,
+                        bottom_inset,
+                    ))
+                } else if left_inset >= 28.0 {
+                    Some(Rect::new(
+                        cap.cg_bounds.x,
+                        cap.cg_bounds.y + top_inset,
+                        left_inset,
+                        (cap.cg_bounds.height - top_inset).max(28.0),
+                    ))
+                } else if right_inset >= 28.0 {
+                    Some(Rect::new(
+                        cap.cg_bounds.max_x() - right_inset,
+                        cap.cg_bounds.y + top_inset,
+                        right_inset,
+                        (cap.cg_bounds.height - top_inset).max(28.0),
+                    ))
+                } else {
+                    None
+                };
+                if let Some(cg_bounds) = dock_rect {
+                    fallback_docks.push(crate::platform::window_snap::SnappableWindow {
+                        window_id: 0xD0C0_0000u32.wrapping_add(cap.display_id),
+                        owner_pid: 0,
+                        owner_name: current_lang().pick("程序坞", "Dock").to_string(),
+                        title: String::new(),
+                        layer: 20,
+                        cg_bounds,
+                        is_extracted_chrome: true,
+                    });
+                }
+            }
+        }
+        if !fallback_docks.is_empty() {
+            snap.merge_overlay_windows(fallback_docks);
+        }
 
         let self_ptr: *const Self = self;
         let shared_cb: crate::ui::overlay_view::OverlayActionCallback =

@@ -22,6 +22,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGContext, CGDirectDisplayID, CGImage, CGInterpolationQuality, CGLineCap, CGLineJoin,
+    CGWindowID,
 };
 use objc2_foundation::{NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSString, NSTimer};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResize};
@@ -115,6 +116,8 @@ enum DragOperation {
     },
 }
 
+const CLICK_DRAG_THRESHOLD: f64 = 6.0;
+
 struct SharedOverlayState {
     display_id: CGDirectDisplayID,
     screen_appkit_frame: Rect,
@@ -127,6 +130,8 @@ struct SharedOverlayState {
 
     snap_candidates: Vec<SnapCandidate>,
     snap_cycle_index: usize,
+    last_top_snap_window_id: Option<CGWindowID>,
+    snap_match_count: usize,
     hovered_snap: Option<(Rect, Option<String>)>,
 
     selection: Option<Rect>,
@@ -180,6 +185,8 @@ impl SharedOverlayState {
             source_image: capture.image.clone(),
             snap_candidates,
             snap_cycle_index: 0,
+            last_top_snap_window_id: None,
+            snap_match_count: 0,
             hovered_snap: None,
             selection: None,
             cursor: Point::new(bounds.mid_x(), bounds.mid_y()),
@@ -215,7 +222,34 @@ impl SharedOverlayState {
     }
 
     fn update_hover_snap(&mut self) {
-        let (r, candidate) = pick_snap_rect(&self.snap_candidates, self.cursor, self.display_local_bounds, self.snap_cycle_index);
+        let top_id = self
+            .snap_candidates
+            .iter()
+            .find(|c| c.local_rect.contains(self.cursor))
+            .map(|c| c.window_id);
+        if top_id != self.last_top_snap_window_id {
+            self.last_top_snap_window_id = top_id;
+            self.snap_cycle_index = 0;
+        }
+        let (r, candidate, match_count) = pick_snap_rect(
+            &self.snap_candidates,
+            self.cursor,
+            self.display_local_bounds,
+            self.snap_cycle_index,
+        );
+        self.snap_match_count = match_count;
+        self.hovered_snap = Some((r, candidate.map(|c| c.label.clone())));
+    }
+
+    fn cycle_hover_snap(&mut self) {
+        self.snap_cycle_index = self.snap_cycle_index.wrapping_add(1);
+        let (r, candidate, match_count) = pick_snap_rect(
+            &self.snap_candidates,
+            self.cursor,
+            self.display_local_bounds,
+            self.snap_cycle_index,
+        );
+        self.snap_match_count = match_count;
         self.hovered_snap = Some((r, candidate.map(|c| c.label.clone())));
     }
 
@@ -427,6 +461,32 @@ impl SharedOverlayState {
     }
 }
 
+// Passive layer-hosting view for the frozen display backdrop `CGImage`.
+// Returns `None` from `hitTest:` so `CapoOverlayView` handles `acceptsFirstMouse:` and all
+// mouse events directly across multi-monitor setups while keeping strict layer-hosting separation.
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    struct BackdropHostView;
+
+    unsafe impl NSObjectProtocol for BackdropHostView {}
+
+    impl BackdropHostView {
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, _pt: CGPoint) -> Option<Retained<NSView>> {
+            None
+        }
+    }
+);
+
+impl BackdropHostView {
+    fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(());
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
 /// Transparent flipped canvas drawing dim mask, selection border, handles, annotations, and loupe.
 /// Separated from `backdrop_host_view` to preserve strict Velo layer-hosting separation.
 pub struct ChromeCanvasIvars {
@@ -558,7 +618,7 @@ pub type OverlayActionCallback = Rc<RefCell<Option<Box<dyn Fn(OverlayAction)>>>>
 pub struct OverlayViewIvars {
     state: Rc<RefCell<SharedOverlayState>>,
     on_action: OverlayActionCallback,
-    backdrop_host_view: Retained<NSView>,
+    backdrop_host_view: Retained<BackdropHostView>,
     chrome_view: Retained<ChromeCanvasView>,
     toolbar_view: RefCell<Option<Retained<CapoToolbarView>>>,
     text_view: RefCell<Option<Retained<NSTextView>>>,
@@ -621,7 +681,10 @@ define_class!(
                 let mut st = self.ivars().state.borrow_mut();
                 st.mouse_inside = true;
                 st.cursor = pt;
-                st.update_hover_snap();
+                if st.selection.is_none() {
+                    st.snap_cycle_index = 0;
+                    st.update_hover_snap();
+                }
             }
             if let Some(win) = self.window() {
                 win.makeKeyAndOrderFront(None);
@@ -639,6 +702,10 @@ define_class!(
             {
                 let mut st = self.ivars().state.borrow_mut();
                 st.mouse_inside = false;
+                if st.selection.is_none() {
+                    st.hovered_snap = None;
+                    st.snap_match_count = 0;
+                }
             }
             self.redraw_chrome();
         }
@@ -856,8 +923,10 @@ define_class!(
                         }
                     } else if st.active_tool == AnnotationTool::Select {
                         if st.doc.is_empty() {
-                            // Clicking outside selection starts a brand-new selection when no annotations exist
+                            // Clicking outside selection starts a brand-new window click or drag selection
                             st.selection = None;
+                            st.snap_cycle_index = 0;
+                            st.update_hover_snap();
                             st.invalidate_preview();
                             st.drag = DragOperation::Selecting {
                                 origin: pt,
@@ -870,6 +939,8 @@ define_class!(
                         }
                     }
                 } else {
+                    st.mouse_inside = true;
+                    st.update_hover_snap();
                     st.drag = DragOperation::Selecting {
                         origin: pt,
                         moved: false,
@@ -893,9 +964,12 @@ define_class!(
                 let bounds = st.display_local_bounds;
 
                 match st.drag.clone() {
-                    DragOperation::Selecting { origin, .. } => {
+                    DragOperation::Selecting {
+                        origin,
+                        moved: prev_moved,
+                    } => {
                         let dist = (pt.x - origin.x).hypot(pt.y - origin.y);
-                        let moved = dist >= 4.0;
+                        let moved = prev_moved || dist >= CLICK_DRAG_THRESHOLD;
                         st.drag = DragOperation::Selecting { origin, moved };
                         if moved {
                             let r = Rect::from_points(origin, pt).clamp_within(bounds);
@@ -998,15 +1072,18 @@ define_class!(
                 match drag {
                     DragOperation::Selecting { moved, .. } => {
                         if !moved {
-                            // Mouse-up can arrive without an intervening tracking-area event.
-                            st.update_hover_snap();
+                            // Single click: lock directly onto the snapped window under cursor.
+                            if st.hovered_snap.is_none() {
+                                st.update_hover_snap();
+                            }
                             if let Some((snap_rect, _)) = st.hovered_snap.clone() {
                                 st.selection = Some(snap_rect);
                             }
                         } else if let Some(sel) = st.selection
-                            && (sel.width < 6.0 || sel.height < 6.0)
+                            && (sel.width < CLICK_DRAG_THRESHOLD || sel.height < CLICK_DRAG_THRESHOLD)
                         {
                             st.selection = None;
+                            st.update_hover_snap();
                         }
                         if st.selection.is_some()
                             && matches!(
@@ -1083,7 +1160,7 @@ define_class!(
         }
 
         #[unsafe(method(rightMouseDown:))]
-        fn right_mouse_down(&self, _event: &NSEvent) {
+        fn right_mouse_down(&self, event: &NSEvent) {
             if self.ivars().text_view.borrow().is_some() {
                 self.cancel_active_text_editor();
                 return;
@@ -1092,12 +1169,17 @@ define_class!(
                 self.exit_ocr_mode();
                 return;
             }
+            let pt = self.local_point_from_event(event);
             let had_selection = {
                 let mut st = self.ivars().state.borrow_mut();
                 if st.selection.is_some() {
                     st.selection = None;
                     st.doc.clear();
                     st.active_tool = AnnotationTool::Select;
+                    st.cursor = pt;
+                    st.mouse_inside = true;
+                    st.snap_cycle_index = 0;
+                    st.update_hover_snap();
                     st.invalidate_preview();
                     true
                 } else {
@@ -1185,8 +1267,7 @@ define_class!(
                 48 => {
                     let mut st = self.ivars().state.borrow_mut();
                     if st.selection.is_none() {
-                        st.snap_cycle_index = st.snap_cycle_index.wrapping_add(1);
-                        st.update_hover_snap();
+                        st.cycle_hover_snap();
                     }
                     drop(st);
                     self.redraw_chrome();
@@ -1349,7 +1430,7 @@ impl CapoOverlayView {
         );
 
         // 1. Strict Velo Layer-Hosting Separation for frozen screen image
-        let backdrop_host_view = NSView::initWithFrame(mtm.alloc::<NSView>(), frame);
+        let backdrop_host_view = BackdropHostView::new(frame, mtm);
         let backdrop_layer = CALayer::layer();
         CATransaction::begin();
         CATransaction::setDisableActions(true);
@@ -2285,10 +2366,15 @@ fn draw_overlay_chrome(ctx: &CGContext, st: &mut SharedOverlayState) {
         };
         CGContext::save_g_state(Some(ctx));
         CGContext::set_stroke_color_with_color(Some(ctx), Some(&accent));
-        CGContext::set_line_width(Some(ctx), if st.selection.is_some() { 1.5 } else { 2.0 });
+        let stroke_w = if st.selection.is_some() { 1.5 } else { 2.0 };
+        let inset = stroke_w * 0.5;
+        CGContext::set_line_width(Some(ctx), stroke_w);
         CGContext::stroke_rect(
             Some(ctx),
-            CGRect::new(CGPoint::new(r.x, r.y), CGSize::new(r.width, r.height)),
+            CGRect::new(
+                CGPoint::new(r.x + inset, r.y + inset),
+                CGSize::new((r.width - stroke_w).max(1.0), (r.height - stroke_w).max(1.0)),
+            ),
         );
 
         if st.selection.is_some() {
@@ -2305,7 +2391,7 @@ fn draw_overlay_chrome(ctx: &CGContext, st: &mut SharedOverlayState) {
         }
         CGContext::restore_g_state(Some(ctx));
 
-        // Top dimension pill
+        // Top dimension pill (clamped inside display bounds so long window titles never clip off-screen)
         let px_w = (r.width * st.backing_scale).round() as u32;
         let px_h = (r.height * st.backing_scale).round() as u32;
         let label = if st.selection.is_none()
@@ -2316,24 +2402,36 @@ fn draw_overlay_chrome(ctx: &CGContext, st: &mut SharedOverlayState) {
             format!("{px_w} × {px_h}")
         };
         let badge_y = if r.y >= 30.0 { r.y - 26.0 } else { r.y + 8.0 };
-        draw_pill_label(&label, Point::new(r.x + 2.0, badge_y));
+        draw_pill_label_clamped(&label, Point::new(r.x + 2.0, badge_y), bounds);
     }
 
-    // 4. Mode instruction banner when entering direct ScrollPick or RecordPick
-    if st.selection.is_none() && st.mode != OverlayInitialMode::Snapshot {
+    // 4. Concise top-center instruction pill while hovering (vanishes as soon as selection/drag starts)
+    if st.selection.is_none() && st.mouse_inside {
         let lang = current_lang();
         let banner = match st.mode {
+            OverlayInitialMode::Snapshot => {
+                if st.snap_match_count > 1 {
+                    lang.pick(
+                        "单击选中窗口 · 拖动自由框选 · Tab 切换重叠窗口 · Esc 取消",
+                        "Click window · Drag custom area · Tab to cycle · Esc to cancel",
+                    )
+                } else {
+                    lang.pick(
+                        "单击选中窗口 · 拖动自由框选 · Esc 取消",
+                        "Click window · Drag custom area · Esc to cancel",
+                    )
+                }
+            }
             OverlayInitialMode::ScrollPick => lang.pick(
-                "滚动长截图：点击窗口或框选可滚动区域 · Esc 取消",
+                "滚动长截图：单击窗口或拖动框选可滚动区域 · Esc 取消",
                 "Scrolling Capture: Click a window or drag a scrollable area · Esc to cancel",
             ),
             OverlayInitialMode::RecordPick => lang.pick(
-                "屏幕录制：点击窗口或框选录制区域 · Esc 取消",
+                "屏幕录制：单击窗口或拖动框选录制区域 · Esc 取消",
                 "Screen Recording: Click a window or drag an area · Esc to cancel",
             ),
-            OverlayInitialMode::Snapshot => "",
         };
-        draw_pill_label(banner, Point::new((bounds.width - 360.0) * 0.5, 44.0));
+        draw_centered_pill_banner(banner, 44.0, bounds);
     }
 
     // 5. Pixel-sharp 15x15 Color Loupe (shown while hovering or resizing selection, hidden during annotation drawing)
@@ -2365,6 +2463,20 @@ fn draw_brush_cursor_ring(ctx: &CGContext, cx: f64, cy: f64, radius: f64) {
 }
 
 fn draw_pill_label(text: &str, origin: Point) {
+    draw_pill_label_with_bounds(text, origin, None);
+}
+
+fn draw_pill_label_clamped(text: &str, origin: Point, bounds: Rect) {
+    draw_pill_label_with_bounds(text, origin, Some(bounds));
+}
+
+fn draw_centered_pill_banner(text: &str, y: f64, bounds: Rect) {
+    let (_, _, pill_w) = measure_pill_label(text);
+    let x = bounds.min_x() + (bounds.width - pill_w) * 0.5;
+    draw_pill_label_with_bounds(text, Point::new(x, y), Some(bounds));
+}
+
+fn measure_pill_label(text: &str) -> (Retained<NSString>, Retained<NSDictionary<NSString, AnyObject>>, f64) {
     let font = NSFont::monospacedDigitSystemFontOfSize_weight(11.5, 0.23);
     let fg = NSColor::whiteColor();
     let k_font = unsafe { objc2_app_kit::NSFontAttributeName };
@@ -2376,16 +2488,29 @@ fn draw_pill_label(text: &str, origin: Point) {
     let ns_str = NSString::from_str(text);
     let sz = unsafe {
         ns_str.boundingRectWithSize_options_attributes_context(
-            CGSize::new(420.0, 22.0),
+            CGSize::new(560.0, 22.0),
             objc2_app_kit::NSStringDrawingOptions::UsesLineFragmentOrigin,
             Some(&attrs),
             None,
         )
     };
-    let pill = CGRect::new(
-        CGPoint::new(origin.x, origin.y),
-        CGSize::new(sz.size.width.ceil() + 16.0, 22.0),
-    );
+    let pill_w = sz.size.width.ceil() + 16.0;
+    (ns_str, attrs, pill_w)
+}
+
+fn draw_pill_label_with_bounds(text: &str, origin: Point, bounds: Option<Rect>) {
+    let (ns_str, attrs, pill_w) = measure_pill_label(text);
+    let pill_h = 22.0;
+    let (x, y) = if let Some(b) = bounds {
+        let min_x = b.min_x() + 6.0;
+        let max_x = (b.max_x() - pill_w - 6.0).max(min_x);
+        let min_y = b.min_y() + 6.0;
+        let max_y = (b.max_y() - pill_h - 6.0).max(min_y);
+        (origin.x.clamp(min_x, max_x), origin.y.clamp(min_y, max_y))
+    } else {
+        (origin.x, origin.y)
+    };
+    let pill = CGRect::new(CGPoint::new(x, y), CGSize::new(pill_w, pill_h));
     let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(pill, 6.0, 6.0);
     NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.09, 0.12, 0.84).setFill();
     path.fill();

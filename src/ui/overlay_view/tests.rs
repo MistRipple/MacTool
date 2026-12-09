@@ -622,3 +622,48 @@ fn stacked_multicolor_annotations_all_persist_together() {
         std::fs::write(out, png).unwrap();
     }
 }
+
+#[test]
+fn tab_cycling_resets_when_moving_to_a_different_window() {
+    let mut state = overlay(2);
+    let front = Rect::new(10.0, 10.0, 20.0, 20.0);
+    let back = Rect::new(5.0, 5.0, 40.0, 40.0);
+    let side = Rect::new(48.0, 8.0, 14.0, 30.0);
+    state.snap_candidates = vec![
+        SnapCandidate {
+            window_id: 1,
+            label: "Front".into(),
+            local_rect: front,
+        },
+        SnapCandidate {
+            window_id: 2,
+            label: "Back".into(),
+            local_rect: back,
+        },
+        SnapCandidate {
+            window_id: 3,
+            label: "Side".into(),
+            local_rect: side,
+        },
+    ];
+
+    state.cursor = Point::new(15.0, 15.0);
+    state.update_hover_snap();
+    assert_eq!(state.capture_rect(), front);
+    assert_eq!(state.snap_match_count, 2);
+
+    // Tab cycles to the occluded background window
+    state.cycle_hover_snap();
+    assert_eq!(state.capture_rect(), back);
+
+    // Moving slightly within the same top window keeps the Tab-cycled background window
+    state.cursor = Point::new(18.0, 18.0);
+    state.update_hover_snap();
+    assert_eq!(state.capture_rect(), back);
+
+    // Moving onto a different window resets Tab cycle back to index 0 (the new window!)
+    state.cursor = Point::new(52.0, 20.0);
+    state.update_hover_snap();
+    assert_eq!(state.capture_rect(), side);
+    assert_eq!(state.snap_cycle_index, 0);
+}
