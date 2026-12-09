@@ -17,11 +17,11 @@
 - **Bundle Identifiers**:
   - Main App: `dev.meno.app`
   - Finder Sync Extension: `dev.meno.app.finder-sync`
-- **Code Signing**: Always sign **inside-out** (never `codesign --deep`):
-  1. `MenoFinderSync.appex/Contents/MacOS/MenoFinderSync` (with `assets/Extension.entitlements`)
-  2. `MenoFinderSync.appex` (with `assets/Extension.entitlements`)
-  3. `Meno.app/Contents/MacOS/meno`
-  4. `Meno.app`
+- **Code Signing**: Always sign **inside-out** (never `codesign --deep`). Automatically prefers the dedicated 10-year self-signed `"MistRipple Code Signing"` certificate with `--timestamp=none` (backed up at `/Users/xie/Documents/AppleID授权文件/MistRipple-CodeSigning/`) so the Designated Requirement binds to `identifier + certificate root` instead of `cdhash` and permissions persist across rebuilds/updates; falls back to ad-hoc `"-"` in CI/environments without the cert. Never wildcard-match third-party `Developer ID Application` certs. Set `CODESIGN_IDENTITY="Developer ID Application: ..."` when upgrading to official Apple signing + Hardened Runtime (`--options runtime --timestamp`) + Notarization (notarized apps like MistHub keep their independent Apple Developer ID flow). Keep `xattr -dr com.apple.quarantine /Applications/Meno.app` in Homebrew Cask caveats & README until notarized.
+  1. `MenoFinderSync.appex/Contents/MacOS/MenoFinderSync` (`--identifier dev.meno.app.finder-sync`, with `assets/Extension.entitlements`)
+  2. `MenoFinderSync.appex` (`--identifier dev.meno.app.finder-sync`, with `assets/Extension.entitlements`)
+  3. `Meno.app/Contents/MacOS/meno` (`--identifier dev.meno.app`)
+  4. `Meno.app` (`--identifier dev.meno.app`)
 
 ## Daily Dev & Local Install Commands
 

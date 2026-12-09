@@ -49,21 +49,33 @@ strip -x "$APPEX_DIR/Contents/MacOS/MenoFinderSync"
 chmod +x "$APPEX_DIR/Contents/MacOS/MenoFinderSync"
 cp "$ROOT_DIR/assets/Extension-Info.plist" "$APPEX_DIR/Contents/Info.plist"
 
-echo "==> Code signing $APP_DIR (inside-out: .appex first, outer .app last)..."
-SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
-SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
-if [[ "$SIGN_IDENTITY" != "-" ]]; then
-    SIGN_ARGS+=(--options runtime --timestamp)
+DEFAULT_SELF_SIGNED_ID="MistRipple Code Signing"
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+    SIGN_IDENTITY="$CODESIGN_IDENTITY"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"${DEFAULT_SELF_SIGNED_ID}\""; then
+    SIGN_IDENTITY="$DEFAULT_SELF_SIGNED_ID"
+else
+    SIGN_IDENTITY="-"
+fi
+BASE_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* ]]; then
+    BASE_SIGN_ARGS+=(--options runtime --timestamp)
+elif [[ "$SIGN_IDENTITY" != "-" ]]; then
+    BASE_SIGN_ARGS+=(--timestamp=none)
 fi
 
-codesign "${SIGN_ARGS[@]}" \
+echo "==> Code signing $APP_DIR (inside-out: .appex first, outer .app last, identity: $SIGN_IDENTITY)..."
+codesign "${BASE_SIGN_ARGS[@]}" \
+    --identifier "dev.meno.app.finder-sync" \
     --entitlements "$ROOT_DIR/assets/Extension.entitlements" \
     "$APPEX_DIR/Contents/MacOS/MenoFinderSync"
-codesign "${SIGN_ARGS[@]}" \
+codesign "${BASE_SIGN_ARGS[@]}" \
+    --identifier "dev.meno.app.finder-sync" \
     --entitlements "$ROOT_DIR/assets/Extension.entitlements" \
     "$APPEX_DIR"
-codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/meno"
-codesign "${SIGN_ARGS[@]}" "$APP_DIR"
+codesign "${BASE_SIGN_ARGS[@]}" --identifier "dev.meno.app" "$APP_DIR/Contents/MacOS/meno"
+codesign "${BASE_SIGN_ARGS[@]}" --identifier "dev.meno.app" "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 
 BIN_SIZE=$(du -sh "$APP_DIR/Contents/MacOS/meno" | awk '{print $1}')
 EXT_SIZE=$(du -sh "$APPEX_DIR/Contents/MacOS/MenoFinderSync" | awk '{print $1}')

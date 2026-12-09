@@ -97,7 +97,7 @@ cask "meno" do
   ]
 
   caveats <<~EOS
-    Meno is currently ad-hoc signed (not Apple-notarized).
+    Meno is currently not Apple-notarized (signed with MistRipple self-signed certificate).
     After installing or upgrading, clear macOS quarantine and launch Meno once
     so macOS registers the updated Finder Sync extension:
       xattr -dr com.apple.quarantine /Applications/Meno.app && open -a Meno

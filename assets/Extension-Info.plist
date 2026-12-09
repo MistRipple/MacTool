@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.0</string>
+	<string>0.3.1</string>
 	<key>CFBundleVersion</key>
-	<string>13</string>
+	<string>14</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>
@@ -30,8 +30,6 @@
 	<string>Meno 访达扩展需要访问文稿目录以在文稿目录新建文件。</string>
 	<key>NSDownloadsFolderUsageDescription</key>
 	<string>Meno 访达扩展需要访问下载目录以在下载目录新建文件。</string>
-	<key>NSRemovableVolumesUsageDescription</key>
-	<string>Meno 访达扩展需要访问外接存储设备以在外接磁盘新建文件。</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionAttributes</key>
@@ -41,5 +39,7 @@
 		<key>NSExtensionPrincipalClass</key>
 		<string>MenoFinderSync</string>
 	</dict>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Meno 访达扩展需要访问外接存储设备以在外接磁盘新建文件。</string>
 </dict>
 </plist>
