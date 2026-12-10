@@ -20,7 +20,11 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 echo "==> Building MistHub release binary for $ARCH (MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET})..."
 cargo build --locked --release --target "$RUST_TARGET" --target-dir "$TARGET_DIR" --bin misthub
 BINARY="$TARGET_DIR/$RUST_TARGET/release/misthub"
-xcrun lipo -verify_arch "$ARCH" "$BINARY"
+ACTUAL_ARCH="$(xcrun lipo -archs "$BINARY")"
+if [[ "$ACTUAL_ARCH" != "$ARCH" ]]; then
+    printf 'Expected %s, found %s in %s\n' "$ARCH" "$ACTUAL_ARCH" "$BINARY" >&2
+    exit 1
+fi
 
 echo "==> Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
