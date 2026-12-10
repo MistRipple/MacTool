@@ -130,6 +130,15 @@ xattr -dr com.apple.quarantine /Applications/Zipo.app && open -a Zipo
 
 ---
 
+## Local Intel packaging
+
+```bash
+rustup target add x86_64-apple-darwin
+MACOS_ARCH=x86_64 CODESIGN_IDENTITY=- ./scripts/package_release.sh
+```
+
+Intel artifacts go in `dist/x86_64`. Both packaging scripts default to `uname -m`, use `dist` for arm64, and accept an optional version argument. Relative `CARGO_TARGET_DIR` paths are resolved from the worktree root.
+
 ## 问题反馈与建议
 
 欢迎在 [Issues](https://github.com/MistRipple/zipo-releases/issues) 提交 Bug 反馈或功能建议。

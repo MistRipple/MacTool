@@ -4,8 +4,11 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub const UPDATE_MANIFEST_URL: &str =
-    "https://github.com/MistRipple/zipo-releases/releases/latest/download/latest.json";
+pub const UPDATE_MANIFEST_URL: &str = if cfg!(target_arch = "x86_64") {
+    "https://github.com/MistRipple/zipo-releases/releases/latest/download/latest-x86_64.json"
+} else {
+    "https://github.com/MistRipple/zipo-releases/releases/latest/download/latest.json"
+};
 pub const OFFICIAL_DOWNLOAD_PREFIX: &str =
     "https://github.com/MistRipple/zipo-releases/releases/download/";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/MistRipple/zipo-releases/releases/latest";

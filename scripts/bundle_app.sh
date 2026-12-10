@@ -2,26 +2,40 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="Zipo.app"
-DIST_DIR="$ROOT_DIR/dist"
-APP_DIR="$DIST_DIR/$APP_NAME"
-APPEX_DIR="$APP_DIR/Contents/PlugIns/ZipoFinderSync.appex"
-ICON_PATH="$ROOT_DIR/assets/AppIcon.icns"
-
 cd "$ROOT_DIR"
+source "$ROOT_DIR/scripts/macos_build_config.sh"
 
-# Guarantee macOS 13 (Ventura)+ compatibility even when building on newer macOS SDKs
-export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+APP_DIR="$DIST_DIR/Zipo.app"
+APPEX_DIR="$APP_DIR/Contents/PlugIns/ZipoFinderSync.appex"
+APPEX_BIN="$APPEX_DIR/Contents/MacOS/ZipoFinderSync"
+ICON_PATH="$ROOT_DIR/assets/AppIcon.icns"
+RUST_RELEASE_DIR="$CARGO_TARGET_DIR/$RUST_TARGET/release"
 
-echo "==> Building Zipo main binary & Rust extension staticlib (release, MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET})..."
-cargo build --release --lib --bin zipo
+verify_executable() {
+    local binary="$1" arch min_macos
+    arch="$(lipo -archs "$binary")"
+    if [[ "$arch" != "$MACOS_ARCH" ]]; then
+        printf 'Expected %s, found %s in %s\n' "$MACOS_ARCH" "$arch" "$binary" >&2
+        exit 1
+    fi
+    min_macos="$(otool -l "$binary" | awk '$1 == "minos" { print $2 }')"
+    if [[ "$min_macos" != "$MACOSX_DEPLOYMENT_TARGET" ]]; then
+        printf 'Expected macOS deployment target %s, found %s in %s\n' \
+            "$MACOSX_DEPLOYMENT_TARGET" "$min_macos" "$binary" >&2
+        exit 1
+    fi
+}
+
+echo "==> Building Zipo main binary & Rust extension staticlib ($RUST_TARGET, macOS ${MACOSX_DEPLOYMENT_TARGET}+)..."
+cargo build --locked --release --target "$RUST_TARGET" --lib --bin zipo
+verify_executable "$RUST_RELEASE_DIR/zipo"
 
 echo "==> Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 mkdir -p "$APPEX_DIR/Contents/MacOS"
 
-cp "$ROOT_DIR/target/release/zipo" "$APP_DIR/Contents/MacOS/zipo"
+cp "$RUST_RELEASE_DIR/zipo" "$APP_DIR/Contents/MacOS/zipo"
 chmod +x "$APP_DIR/Contents/MacOS/zipo"
 cp "$ROOT_DIR/assets/Info.plist" "$APP_DIR/Contents/Info.plist"
 
@@ -35,19 +49,20 @@ if [[ -f "$ICON_PATH" ]]; then
 fi
 
 echo "==> Compiling standalone ZipoFinderSync.appex (MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET})..."
-clang -O2 -fobjc-arc -fapplication-extension \
+clang -arch "$MACOS_ARCH" -O2 -fobjc-arc -fapplication-extension \
     -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
     -I"$ROOT_DIR/extension" \
     "$ROOT_DIR/extension/ZipoFinderSync.m" \
-    "$ROOT_DIR/target/release/libzipo.a" \
+    "$RUST_RELEASE_DIR/libzipo.a" \
     -lc++ \
     -framework Foundation \
     -framework AppKit \
     -framework FinderSync \
     -Wl,-dead_strip \
-    -o "$APPEX_DIR/Contents/MacOS/ZipoFinderSync"
-strip -x "$APPEX_DIR/Contents/MacOS/ZipoFinderSync"
-chmod +x "$APPEX_DIR/Contents/MacOS/ZipoFinderSync"
+    -o "$APPEX_BIN"
+strip -x "$APPEX_BIN"
+chmod +x "$APPEX_BIN"
+verify_executable "$APPEX_BIN"
 cp "$ROOT_DIR/assets/Extension-Info.plist" "$APPEX_DIR/Contents/Info.plist"
 
 if [[ -n "${1:-}" ]]; then
