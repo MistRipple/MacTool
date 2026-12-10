@@ -55,15 +55,14 @@ pub fn sf_symbol(
         &NSString::from_str(name),
         None,
     )?;
-    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, weight);
-    let mut img = sym.imageWithSymbolConfiguration(&cfg).unwrap_or(sym);
-    if let Some(color) = tint {
+    let size_cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, weight);
+    let final_cfg = if let Some(color) = tint {
         let tint_cfg = NSImageSymbolConfiguration::configurationWithHierarchicalColor(color);
-        if let Some(tinted) = img.imageWithSymbolConfiguration(&tint_cfg) {
-            img = tinted;
-        }
-    }
-    Some(img)
+        size_cfg.configurationByApplyingConfiguration(&tint_cfg)
+    } else {
+        size_cfg
+    };
+    Some(sym.imageWithSymbolConfiguration(&final_cfg).unwrap_or(sym))
 }
 
 pub fn make_label(
@@ -131,7 +130,12 @@ pub fn make_toolbar_button(
     };
     if let Some(img) = sf_symbol(symbol_name, 13.5, 0.15, Some(&tint)) {
         btn.setImage(Some(&img));
-        btn.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+        if title.is_empty() {
+            btn.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageOnly);
+        } else {
+            btn.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeft);
+            btn.setImageHugsTitle(true);
+        }
     }
     if accent {
         btn.setBezelColor(Some(&NSColor::controlAccentColor()));
@@ -204,6 +208,8 @@ pub enum SurfaceStyle {
     RowSelected,
     PillBadge,
     LockBadge,
+    TagChip,
+    StatusDot { active: bool },
     Hairline,
     DropHighlight { active: bool },
 }
@@ -346,6 +352,32 @@ impl ZipoCardView {
                 let border = NSColor::systemOrangeColor().colorWithAlphaComponent(0.35);
                 layer.setBackgroundColor(Some(&bg.CGColor()));
                 layer.setBorderColor(Some(&border.CGColor()));
+            }
+            SurfaceStyle::TagChip => {
+                layer.setCornerRadius(7.0);
+                layer.setBorderWidth(0.5);
+                let bg = if dark {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.06)
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.04)
+                };
+                let border = if dark {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.09)
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.07)
+                };
+                layer.setBackgroundColor(Some(&bg.CGColor()));
+                layer.setBorderColor(Some(&border.CGColor()));
+            }
+            SurfaceStyle::StatusDot { active } => {
+                layer.setCornerRadius(4.0);
+                layer.setBorderWidth(0.0);
+                let dot = if active {
+                    NSColor::systemGreenColor()
+                } else {
+                    NSColor::systemOrangeColor()
+                };
+                layer.setBackgroundColor(Some(&dot.CGColor()));
             }
             SurfaceStyle::Hairline => {
                 layer.setCornerRadius(0.0);

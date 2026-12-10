@@ -7,7 +7,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
+    NSApplication, NSBackingStoreType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSFont, NSImageScaling, NSImageView, NSOpenPanel, NSScrollView,
     NSSearchField, NSTextAlignment, NSTextField, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate,
@@ -23,14 +23,16 @@ use zipo::core::model::{ArchiveEntry, ArchiveError, ArchiveListing, ExtractMode}
 
 use crate::ui::app_delegate::{
     handle_dropped_paths, notify_window_closed, open_archive_panel, open_new_compress_panel,
-    open_settings_window,
+    open_settings_window, with_settings_ctrl,
 };
+use crate::ui::settings_window::SettingsTab;
 use crate::ui::sheets::{PasswordDialog, run_extract_with_progress};
+use crate::ui::updater_ui::current_bundle_info;
 use crate::ui::widgets::{
     InlineFeedbackSlot, SurfaceStyle, ZipoCardView, ZipoDropView, ZipoFlippedView, make_label,
     make_push_button, make_toolbar_button, sf_symbol, show_alert,
 };
-use crate::ui::{open_with_default_app, preview_cache_root};
+use crate::ui::{ExtensionStatus, open_with_default_app, preview_cache_root, query_extension_status};
 
 #[derive(Clone, Debug)]
 struct DisplayRow {
@@ -55,6 +57,7 @@ pub struct ArchiveWindowIvars {
     search_field: RefCell<Option<Retained<NSSearchField>>>,
     status_slot: RefCell<Option<InlineFeedbackSlot>>,
     status_label: RefCell<Option<Retained<NSTextField>>>,
+    ext_enabled: Cell<Option<bool>>,
     is_closed: Cell<bool>,
 }
 
@@ -72,6 +75,15 @@ define_class!(
             self.ivars().is_closed.set(true);
             let addr = (&*self.ivars().window as *const NSWindow) as usize;
             notify_window_closed(addr);
+        }
+
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            if !self.ivars().is_closed.get()
+                && let Some(mtm) = MainThreadMarker::new()
+            {
+                self.rebuild_ui(mtm);
+            }
         }
     }
 
@@ -94,6 +106,14 @@ define_class!(
         fn act_open_settings(&self, _sender: Option<&AnyObject>) {
             if let Some(mtm) = MainThreadMarker::new() {
                 open_settings_window(mtm);
+            }
+        }
+
+        #[unsafe(method(zipoOpenFinderTabBtn:))]
+        fn act_open_finder_tab(&self, _sender: Option<&AnyObject>) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                open_settings_window(mtm);
+                with_settings_ctrl(|c| c.switch_tab(SettingsTab::Finder, mtm));
             }
         }
 
@@ -275,7 +295,7 @@ impl ZipoWindowController {
     }
 
     fn create_empty(mtm: MainThreadMarker) -> Retained<Self> {
-        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(860.0, 580.0));
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(740.0, 500.0));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::Miniaturizable
@@ -290,7 +310,7 @@ impl ZipoWindowController {
                 false,
             )
         };
-        window.setMinSize(CGSize::new(720.0, 480.0));
+        window.setMinSize(CGSize::new(660.0, 440.0));
         window.setTitle(&NSString::from_str("Zipo"));
         window.setTitlebarAppearsTransparent(true);
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
@@ -309,12 +329,28 @@ impl ZipoWindowController {
             search_field: RefCell::new(None),
             status_slot: RefCell::new(None),
             status_label: RefCell::new(None),
+            ext_enabled: Cell::new(None),
             is_closed: Cell::new(false),
         });
         let ctrl: Retained<Self> = unsafe { msg_send![super(this), init] };
         let delegate_proto: &objc2::runtime::ProtocolObject<dyn NSWindowDelegate> =
             objc2::runtime::ProtocolObject::from_ref(&*ctrl);
         window.setDelegate(Some(delegate_proto));
+        let win_addr = ctrl.window_addr();
+        std::thread::spawn(move || {
+            let enabled = query_extension_status() == ExtensionStatus::Enabled;
+            DispatchQueue::main().exec_async(move || {
+                let Some(mtm2) = MainThreadMarker::new() else {
+                    return;
+                };
+                crate::ui::app_delegate::with_window_by_addr(win_addr, |w| {
+                    w.ivars().ext_enabled.set(Some(enabled));
+                    if w.is_welcome_empty() && !w.ivars().is_closed.get() {
+                        w.rebuild_ui(mtm2);
+                    }
+                });
+            });
+        });
         ctrl
     }
 
@@ -520,9 +556,9 @@ impl ZipoWindowController {
     }
 
     fn rebuild_ui(&self, mtm: MainThreadMarker) {
-        let content_bounds = self.ivars().window.contentLayoutRect();
-        let w = content_bounds.size.width.max(720.0);
-        let h = content_bounds.size.height.max(480.0);
+        let win_size = self.ivars().window.frame().size;
+        let w = win_size.width.max(660.0);
+        let h = win_size.height.max(440.0);
         let full_rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h));
 
         let listing_opt = self.ivars().listing.borrow().clone();
@@ -537,100 +573,140 @@ impl ZipoWindowController {
         let lang = current_lang();
         let w = rect.size.width;
         let h = rect.size.height;
+        let (ver, _, _) = current_bundle_info();
 
         let root = ZipoCardView::new(rect, SurfaceStyle::Canvas, mtm);
 
-        let drop_card_rect = CGRect::new(
-            CGPoint::new(48.0, 54.0),
-            CGSize::new(w - 96.0, h - 104.0),
+        // Top subtle titlebar header (y: 0..42, clears macOS traffic lights cleanly)
+        let app_title = make_label(
+            "Zipo",
+            CGRect::new(CGPoint::new((w - 120.0) * 0.5, 11.0), CGSize::new(120.0, 20.0)),
+            &NSFont::systemFontOfSize_weight(13.5, 0.4),
+            &NSColor::secondaryLabelColor(),
+            NSTextAlignment::Center,
+            mtm,
         );
+        let gear_btn = make_toolbar_button(
+            "",
+            "gearshape",
+            lang.pick("偏好设置 (⌘,)", "Settings (⌘,)"),
+            CGRect::new(CGPoint::new(w - 46.0, 8.0), CGSize::new(30.0, 26.0)),
+            self,
+            objc2::sel!(zipoOpenSettingsBtn:),
+            false,
+            mtm,
+        );
+        root.addSubview(&app_title);
+        root.addSubview(&gear_btn);
+
+        // Main Elevated Drop Card (fills balanced center area with crisp margin)
+        let card_x = 24.0;
+        let card_y = 44.0;
+        let card_w = w - 48.0;
+        let card_h = (h - 44.0 - 44.0).max(300.0);
+        let drop_card_rect = CGRect::new(CGPoint::new(card_x, card_y), CGSize::new(card_w, card_h));
         let drop_card = ZipoCardView::new(
             drop_card_rect,
             SurfaceStyle::DropHighlight { active: false },
             mtm,
         );
 
-        let cx = drop_card_rect.size.width * 0.5;
-        let cy = drop_card_rect.size.height * 0.5;
+        let cx = card_w * 0.5;
+        let content_top = ((card_h - 270.0) * 0.5).max(26.0);
 
+        // 84x84 Liquid Glass Zipo App Icon (or merged 52pt SF Symbol fallback)
         let hero_icon = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(cx - 34.0, cy - 122.0), CGSize::new(68.0, 68.0)),
+            CGRect::new(CGPoint::new(cx - 42.0, content_top), CGSize::new(84.0, 84.0)),
         );
-        hero_icon.setImageScaling(NSImageScaling::ScaleProportionallyDown);
-        if let Some(img) = sf_symbol(
+        hero_icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        if let Some(app_icon) = NSApplication::sharedApplication(mtm).applicationIconImage() {
+            hero_icon.setImage(Some(&app_icon));
+        } else if let Some(img) = sf_symbol(
             "archivebox.fill",
-            48.0,
-            0.15,
+            52.0,
+            0.2,
             Some(&NSColor::controlAccentColor()),
         ) {
             hero_icon.setImage(Some(&img));
         }
 
         let title = make_label(
-            lang.pick("拖入压缩包预览，或拖入文件开始加密压缩", "Drop Archives to Preview, or Files to Compress"),
-            CGRect::new(CGPoint::new(36.0, cy - 38.0), CGSize::new(drop_card_rect.size.width - 72.0, 26.0)),
-            &NSFont::systemFontOfSize_weight(17.5, 0.45),
+            lang.pick(
+                "拖入压缩包预览，或拖入文件开始压缩",
+                "Drop Archives to Preview, or Files to Compress",
+            ),
+            CGRect::new(CGPoint::new(28.0, content_top + 98.0), CGSize::new(card_w - 56.0, 26.0)),
+            &NSFont::systemFontOfSize_weight(18.0, 0.5),
             &NSColor::labelColor(),
             NSTextAlignment::Center,
             mtm,
         );
         let subtitle = make_label(
             lang.pick(
-                "支持 ZIP (AES-256) · 7z (AES-256 + 隐藏文件名) · TAR.GZ / ZST / XZ / BZ2 · RAR 只读预览解压",
-                "Supports ZIP (AES-256) · 7z (AES-256 + Encrypted Filenames) · TAR.* · RAR Read-Only",
+                "不解压直接浏览内容 · 智能防套娃解压 · 自动修复 Windows 中文乱码",
+                "Preview without extracting · Smart extract · Automatic Windows GBK filename repair",
             ),
-            CGRect::new(CGPoint::new(36.0, cy - 6.0), CGSize::new(drop_card_rect.size.width - 72.0, 20.0)),
+            CGRect::new(CGPoint::new(28.0, content_top + 128.0), CGSize::new(card_w - 56.0, 20.0)),
             &NSFont::systemFontOfSize(12.5),
             &NSColor::secondaryLabelColor(),
             NSTextAlignment::Center,
             mtm,
         );
 
-        let btn_y = cy + 36.0;
+        // 4 Clean Format Capability Chips
+        let chips: [(&str, f64); 4] = [
+            ("ZIP · AES-256", 104.0),
+            (lang.pick("7z · 隐藏文件名", "7z · Hidden Names"), 118.0),
+            ("TAR.GZ / ZST / XZ", 128.0),
+            (lang.pick("RAR 只读预览", "RAR Read-Only"), 102.0),
+        ];
+        let chip_gap = 8.0;
+        let total_chips_w: f64 =
+            chips.iter().map(|(_, cw)| *cw).sum::<f64>() + chip_gap * ((chips.len() - 1) as f64);
+        let mut chip_x = cx - total_chips_w * 0.5;
+        let chip_y = content_top + 162.0;
+        for (label, cw) in chips {
+            let chip = ZipoCardView::new(
+                CGRect::new(CGPoint::new(chip_x, chip_y), CGSize::new(cw, 24.0)),
+                SurfaceStyle::TagChip,
+                mtm,
+            );
+            let chip_lbl = make_label(
+                label,
+                CGRect::new(CGPoint::new(4.0, 4.0), CGSize::new(cw - 8.0, 16.0)),
+                &NSFont::systemFontOfSize_weight(11.0, 0.2),
+                &NSColor::secondaryLabelColor(),
+                NSTextAlignment::Center,
+                mtm,
+            );
+            chip.addSubview(&chip_lbl);
+            drop_card.addSubview(&chip);
+            chip_x += cw + chip_gap;
+        }
+
+        // 2 Balanced Core Action Buttons (clear primary + secondary hierarchy)
+        let btn_w = 152.0;
+        let btn_gap = 14.0;
+        let btn_y = content_top + 210.0;
         let open_btn = make_toolbar_button(
             lang.pick("打开压缩包…", "Open Archive…"),
             "folder",
             lang.pick("选择压缩包进行预览或解压 (⌘O)", "Open an archive to preview or extract (⌘O)"),
-            CGRect::new(CGPoint::new(cx - 216.0, btn_y), CGSize::new(136.0, 34.0)),
+            CGRect::new(CGPoint::new(cx - btn_w - btn_gap * 0.5, btn_y), CGSize::new(btn_w, 34.0)),
             self,
             objc2::sel!(zipoOpenArchiveBtn:),
             true,
             mtm,
         );
         let compress_btn = make_toolbar_button(
-            lang.pick("加密压缩…", "New Archive…"),
+            lang.pick("新建加密压缩…", "New Archive…"),
             "lock.doc",
-            lang.pick("选择文件或文件夹创建加密压缩包 (⌘N)", "Compress files with optional AES-256 encryption (⌘N)"),
-            CGRect::new(CGPoint::new(cx - 68.0, btn_y), CGSize::new(136.0, 34.0)),
+            lang.pick("选择文件或文件夹创建加密压缩包 (⌘N)", "Compress files with AES-256 encryption (⌘N)"),
+            CGRect::new(CGPoint::new(cx + btn_gap * 0.5, btn_y), CGSize::new(btn_w, 34.0)),
             self,
             objc2::sel!(zipoNewCompressBtn:),
             false,
-            mtm,
-        );
-        let settings_btn = make_toolbar_button(
-            lang.pick("偏好设置", "Settings"),
-            "gearshape",
-            lang.pick("配置语言、主题与访达右键扩展 (⌘,)", "Configure language, theme, and Finder extension (⌘,)"),
-            CGRect::new(CGPoint::new(cx + 80.0, btn_y), CGSize::new(136.0, 34.0)),
-            self,
-            objc2::sel!(zipoOpenSettingsBtn:),
-            false,
-            mtm,
-        );
-
-        let tip = make_label(
-            lang.pick(
-                "提示：可在「偏好设置 → 访达扩展」启用 Finder 右键菜单，直接对任意文件一键压缩/智能解压",
-                "Tip: Enable the standalone Finder Extension in Settings for right-click compress & smart extract",
-            ),
-            CGRect::new(
-                CGPoint::new(36.0, drop_card_rect.size.height - 40.0),
-                CGSize::new(drop_card_rect.size.width - 72.0, 18.0),
-            ),
-            &NSFont::systemFontOfSize(11.5),
-            &NSColor::tertiaryLabelColor(),
-            NSTextAlignment::Center,
             mtm,
         );
 
@@ -639,10 +715,50 @@ impl ZipoWindowController {
         drop_card.addSubview(&subtitle);
         drop_card.addSubview(&open_btn);
         drop_card.addSubview(&compress_btn);
-        drop_card.addSubview(&settings_btn);
-        drop_card.addSubview(&tip);
-
         root.addSubview(&drop_card);
+
+        // Bottom Footer Bar (anchored cleanly to bottom edge — zero white gap!)
+        let ext_enabled = self.ivars().ext_enabled.get().unwrap_or(true);
+        let dot = ZipoCardView::new(
+            CGRect::new(CGPoint::new(28.0, h - 24.0), CGSize::new(8.0, 8.0)),
+            SurfaceStyle::StatusDot { active: ext_enabled },
+            mtm,
+        );
+        let ext_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            CGRect::new(CGPoint::new(42.0, h - 29.0), CGSize::new(w - 140.0, 18.0)),
+        );
+        ext_btn.setBordered(false);
+        ext_btn.setAlignment(NSTextAlignment::Left);
+        ext_btn.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        ext_btn.setTitle(&NSString::from_str(if ext_enabled {
+            lang.pick(
+                "访达右键扩展已启用 · 右键文件即可一键压缩或智能解压",
+                "Finder Extension Active · Right-click any file to compress or smart extract",
+            )
+        } else {
+            lang.pick(
+                "访达右键扩展未启用 · 点击此处前往一键启用 →",
+                "Finder Extension Inactive · Click here to enable →",
+            )
+        }));
+        unsafe {
+            ext_btn.setTarget(Some(self));
+            ext_btn.setAction(Some(objc2::sel!(zipoOpenFinderTabBtn:)));
+        }
+
+        let ver_lbl = make_label(
+            &format!("v{ver}"),
+            CGRect::new(CGPoint::new(w - 92.0, h - 28.0), CGSize::new(66.0, 16.0)),
+            &NSFont::monospacedDigitSystemFontOfSize_weight(11.0, 0.0),
+            &NSColor::tertiaryLabelColor(),
+            NSTextAlignment::Right,
+            mtm,
+        );
+
+        root.addSubview(&dot);
+        root.addSubview(&ext_btn);
+        root.addSubview(&ver_lbl);
 
         let drop_overlay = ZipoDropView::new(
             rect,
