@@ -147,6 +147,31 @@ pub fn make_toolbar_button(
     btn
 }
 
+/// Borderless native macOS toolbar/header icon button (15pt Medium secondaryLabelColor, zero box/shadow).
+pub fn make_icon_button(
+    symbol_name: &str,
+    tooltip: &str,
+    frame: CGRect,
+    target: &AnyObject,
+    action: objc2::runtime::Sel,
+    mtm: MainThreadMarker,
+) -> Retained<NSButton> {
+    let btn = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
+    btn.setTitle(&NSString::from_str(""));
+    btn.setToolTip(Some(&NSString::from_str(tooltip)));
+    btn.setBordered(false);
+    btn.setButtonType(NSButtonType::MomentaryChange);
+    btn.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageOnly);
+    if let Some(img) = sf_symbol(symbol_name, 15.0, 0.2, Some(&NSColor::secondaryLabelColor())) {
+        btn.setImage(Some(&img));
+    }
+    unsafe {
+        btn.setTarget(Some(target));
+        btn.setAction(Some(action));
+    }
+    btn
+}
+
 pub fn show_alert(
     window: Option<&NSWindow>,
     title: &str,

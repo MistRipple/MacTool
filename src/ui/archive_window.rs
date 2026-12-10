@@ -30,7 +30,8 @@ use crate::ui::sheets::{PasswordDialog, run_extract_with_progress};
 use crate::ui::updater_ui::current_bundle_info;
 use crate::ui::widgets::{
     InlineFeedbackSlot, SurfaceStyle, ZipoCardView, ZipoDropView, ZipoFlippedView,
-    is_dark_appearance, make_label, make_push_button, make_toolbar_button, sf_symbol, show_alert,
+    is_dark_appearance, make_icon_button, make_label, make_push_button, make_toolbar_button,
+    sf_symbol, show_alert,
 };
 use crate::ui::{ExtensionStatus, open_with_default_app, preview_cache_root, query_extension_status};
 
@@ -839,14 +840,12 @@ impl ZipoWindowController {
             NSTextAlignment::Center,
             mtm,
         );
-        let gear_btn = make_toolbar_button(
-            "",
+        let gear_btn = make_icon_button(
             "gearshape",
             lang.pick("偏好设置 (⌘,)", "Settings (⌘,)"),
-            CGRect::new(CGPoint::new(w - 46.0, 8.0), CGSize::new(30.0, 26.0)),
+            CGRect::new(CGPoint::new(w - 42.0, 8.0), CGSize::new(28.0, 26.0)),
             self,
             objc2::sel!(zipoOpenSettingsBtn:),
-            false,
             mtm,
         );
         root.addSubview(&app_title);
@@ -1180,14 +1179,12 @@ impl ZipoWindowController {
         }
         *self.ivars().search_field.borrow_mut() = Some(search_field.clone());
 
-        let gear_btn = make_toolbar_button(
-            "",
+        let gear_btn = make_icon_button(
             "gearshape",
             lang.pick("偏好设置 (⌘,)", "Settings (⌘,)"),
-            CGRect::new(CGPoint::new(w - 44.0, btn_y), CGSize::new(30.0, 30.0)),
+            CGRect::new(CGPoint::new(w - 42.0, btn_y + 1.0), CGSize::new(28.0, 28.0)),
             self,
             objc2::sel!(zipoOpenSettingsBtn:),
-            false,
             mtm,
         );
 
