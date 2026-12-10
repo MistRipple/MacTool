@@ -796,12 +796,14 @@ impl ZipoSettingsController {
                 "独立于其他应用运行：右键压缩包可预览/智能解压，右键文件/文件夹可快速 ZIP 或加密压缩。",
                 "Runs independently: right-click archives to preview/extract, or files/folders to compress with AES-256.",
             ),
-            CGRect::new(CGPoint::new(18.0, 44.0), CGSize::new(476.0, 36.0)),
+            CGRect::new(CGPoint::new(18.0, 44.0), CGSize::new(476.0, 38.0)),
             &NSFont::systemFontOfSize(12.0),
             &NSColor::secondaryLabelColor(),
             NSTextAlignment::Left,
             mtm,
         );
+        desc.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
+        desc.setMaximumNumberOfLines(0);
 
         let ext_slot = InlineFeedbackSlot::new(
             CGRect::new(CGPoint::new(18.0, 96.0), CGSize::new(18.0, 18.0)),
@@ -888,6 +890,8 @@ impl ZipoSettingsController {
             NSTextAlignment::Left,
             mtm,
         );
+        note.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
+        note.setMaximumNumberOfLines(0);
 
         card.addSubview(&title);
         card.addSubview(&desc);
@@ -927,12 +931,14 @@ impl ZipoSettingsController {
                 "纯 Rust 原生 macOS 归档预览、智能解压与 AES-256 加密压缩工具（ZIP / 7z / TAR.* / RAR 只读）",
                 "Pure-Rust native macOS archive viewer, smart extractor & AES-256 compressor",
             ),
-            CGRect::new(CGPoint::new(18.0, 50.0), CGSize::new(476.0, 34.0)),
+            CGRect::new(CGPoint::new(18.0, 50.0), CGSize::new(476.0, 38.0)),
             &NSFont::systemFontOfSize(12.0),
             &NSColor::secondaryLabelColor(),
             NSTextAlignment::Left,
             mtm,
         );
+        subtitle.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
+        subtitle.setMaximumNumberOfLines(0);
 
         let update_slot = InlineFeedbackSlot::new(
             CGRect::new(CGPoint::new(18.0, 108.0), CGSize::new(18.0, 18.0)),

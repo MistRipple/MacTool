@@ -350,7 +350,18 @@ define_class!(
             let mut file_paths = Vec::new();
             for url in urls.iter() {
                 let abs = url.absoluteString().map(|s| s.to_string()).unwrap_or_default();
-                if let Some(handoff_id) = parse_zipo_handoff_url(&abs) {
+                if abs.starts_with("zipo://settings") {
+                    open_settings_window(mtm);
+                    if abs.contains("tab=finder") {
+                        with_settings_ctrl(|c| c.switch_tab(SettingsTab::Finder, mtm));
+                    } else if abs.contains("tab=updates") {
+                        with_settings_ctrl(|c| c.switch_tab(SettingsTab::Updates, mtm));
+                    } else {
+                        with_settings_ctrl(|c| c.switch_tab(SettingsTab::General, mtm));
+                    }
+                    #[allow(deprecated)]
+                    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+                } else if let Some(handoff_id) = parse_zipo_handoff_url(&abs) {
                     execute_handoff_action(&handoff_id, mtm);
                 } else if url.isFileURL()
                     && let Some(path) = url.path()
@@ -364,6 +375,8 @@ define_class!(
             if !file_paths.is_empty() {
                 handle_dropped_paths(file_paths, mtm);
             }
+            #[allow(deprecated)]
+            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
