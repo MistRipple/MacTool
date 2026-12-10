@@ -6,8 +6,13 @@ use sha2::{Digest, Sha256};
 
 /// MistHub self-update constants (Scheme A: MistRipple/misthub-releases).
 pub const MISTHUB_SIGNING_PREFIX: &str = "misthub-update-v1";
-pub const MISTHUB_LATEST_MANIFEST_URL: &str =
-    "https://github.com/MistRipple/misthub-releases/releases/latest/download/latest.json";
+pub fn misthub_manifest_url(arch: &str) -> &'static str {
+    if arch == "x86_64" {
+        "https://github.com/MistRipple/misthub-releases/releases/latest/download/latest-x86_64.json"
+    } else {
+        "https://github.com/MistRipple/misthub-releases/releases/latest/download/latest.json"
+    }
+}
 pub const MISTHUB_RELEASES_PAGE_URL: &str =
     "https://github.com/MistRipple/misthub-releases/releases/latest";
 pub const MISTHUB_ALLOWED_PREFIXES: &[&str] = &[
@@ -127,6 +132,36 @@ pub fn canonical_signing_payload(prefix: &str, manifest: &UpdateManifest) -> Str
 }
 
 pub fn current_release_arch() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        use std::ffi::{c_char, c_int, c_void};
+
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const c_char,
+                old_value: *mut c_void,
+                old_value_size: *mut usize,
+                new_value: *mut c_void,
+                new_value_size: usize,
+            ) -> c_int;
+        }
+
+        let mut translated: c_int = 0;
+        let mut size = std::mem::size_of_val(&translated);
+        // Query the actual MistHub process so the choice also works under Rosetta.
+        let result = unsafe {
+            sysctlbyname(
+                c"sysctl.proc_translated".as_ptr(),
+                std::ptr::from_mut(&mut translated).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if result == 0 && translated == 1 {
+            return "arm64";
+        }
+    }
     match std::env::consts::ARCH {
         "aarch64" => "arm64",
         other => other,

@@ -122,6 +122,8 @@ pub enum InstallSource {
     },
     /// Fallback external website download only.
     ExternalOnly,
+    /// The registry has no install source for this Mac's architecture.
+    UnsupportedArchitecture,
 }
 
 #[derive(Debug, Clone)]
@@ -164,7 +166,14 @@ pub struct ManagedAppSpec {
 
 impl ManagedAppSpec {
     pub fn supports_verified_direct_install(&self) -> bool {
-        !matches!(self.install_source, InstallSource::ExternalOnly)
+        matches!(
+            self.install_source,
+            InstallSource::Ed25519Manifest { .. } | InstallSource::VerifiedArchive { .. }
+        )
+    }
+
+    pub fn architecture_unavailable(&self) -> bool {
+        self.install_source == InstallSource::UnsupportedArchitecture
     }
 
     /// Returns true if `github_handle` (with or without leading `@`) owns/maintains this app.
@@ -370,6 +379,10 @@ pub fn is_safe_residual_path(raw: &str) -> bool {
 
 /// Parses `MistRipple/misthub-registry` `registry.json` into validated `ManagedAppSpec` items.
 pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
+    parse_registry_json_for_arch(raw, crate::core::updater::current_release_arch())
+}
+
+fn parse_registry_json_for_arch(raw: &[u8], arch: &str) -> Result<Vec<ManagedAppSpec>, String> {
     let v: Value = serde_json::from_slice(raw).map_err(|e| format!("解析注册表失败: {e}"))?;
     let apps = v
         .get("apps")
@@ -409,7 +422,20 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
             _ => AppTrustTier::Community,
         };
 
-        let install_source = parse_install_source(obj.get("install"));
+        let legacy_arch = get_str("arch").unwrap_or_else(|| "arm64".to_string());
+        let (install_arch, install_source) = match obj
+            .get("installByArch")
+            .and_then(|variants| variants.get(arch))
+        {
+            Some(install) => (arch.to_string(), parse_install_source(Some(install))),
+            None if legacy_arch.eq_ignore_ascii_case(arch)
+                || legacy_arch.eq_ignore_ascii_case("universal")
+                || (arch == "arm64" && legacy_arch.eq_ignore_ascii_case("aarch64")) =>
+            {
+                (legacy_arch, parse_install_source(obj.get("install")))
+            }
+            None => (legacy_arch, InstallSource::UnsupportedArchitecture),
+        };
 
         let residual_paths: Vec<String> = obj
             .get("residualPaths")
@@ -481,7 +507,7 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
             bundle_id,
             app_bundle_name,
             min_macos: get_str("minMacOS").unwrap_or_else(|| "13.0".to_string()),
-            arch: get_str("arch").unwrap_or_else(|| "arm64".to_string()),
+            arch: install_arch,
             category_zh: get_str("categoryZh")
                 .unwrap_or_else(|| category.title(Lang::Zh).to_string()),
             category_en: get_str("categoryEn")
@@ -1358,7 +1384,49 @@ mod tests {
             }
           ]
         }"##;
-        parse_registry_json(sample.as_bytes()).unwrap()
+        parse_registry_json_for_arch(sample.as_bytes(), "arm64").unwrap()
+    }
+
+    #[test]
+    fn registry_selects_native_install_source_and_keeps_legacy_arm64() {
+        let app = |id: &str| {
+            json!({
+                "id": id,
+                "name": id,
+                "bundleId": format!("dev.{id}.app"),
+                "appBundleName": format!("{id}.app"),
+                "install": {
+                    "mode": "verified-archive",
+                    "version": "1.0.0",
+                    "downloadUrl": format!("https://example.com/{id}-arm64.zip"),
+                    "sha256": "a".repeat(64),
+                }
+            })
+        };
+        let mut meno = app("meno");
+        meno["installByArch"] = json!({
+            "x86_64": {
+                "mode": "ed25519-manifest",
+                "manifestUrl": "https://example.com/meno/latest-x86_64.json",
+                "signingPrefix": "meno-update-v1",
+                "ed25519PublicKey": "b".repeat(64),
+                "allowedDownloadPrefixes": ["https://example.com/meno/"],
+            }
+        });
+        let raw = serde_json::to_vec(&json!({"apps": [meno, app("arm-only")]})).unwrap();
+
+        let arm = parse_registry_json_for_arch(&raw, "arm64").unwrap();
+        assert_eq!(arm[0].arch, "arm64");
+        assert!(matches!(&arm[0].install_source, InstallSource::VerifiedArchive { download_url, .. }
+            if download_url.ends_with("/meno-arm64.zip")));
+        assert!(arm[1].supports_verified_direct_install());
+
+        let intel = parse_registry_json_for_arch(&raw, "x86_64").unwrap();
+        assert_eq!(intel[0].arch, "x86_64");
+        assert!(matches!(&intel[0].install_source, InstallSource::Ed25519Manifest { manifest_url, .. }
+            if manifest_url.ends_with("/latest-x86_64.json")));
+        assert!(intel[1].architecture_unavailable());
+        assert!(!intel[1].supports_verified_direct_install());
     }
 
     #[test]
@@ -1481,7 +1549,7 @@ mod tests {
             }
           ]
         }"##;
-        let apps = parse_registry_json(sample.as_bytes()).unwrap();
+        let apps = parse_registry_json_for_arch(sample.as_bytes(), "arm64").unwrap();
         assert_eq!(apps.len(), 2);
         assert!(apps[0].supports_verified_direct_install());
         assert_eq!(apps[0].fallback_version, "1.2.0");
@@ -1607,7 +1675,7 @@ mod tests {
             }
           ]
         }"##;
-        let apps = parse_registry_json(sample.as_bytes()).unwrap();
+        let apps = parse_registry_json_for_arch(sample.as_bytes(), "arm64").unwrap();
         assert_eq!(apps.len(), 1);
         // Only the registry-hosted SHA-256-pinned script passes; external URL is rejected!
         assert_eq!(apps[0].audited_scripts.len(), 1);

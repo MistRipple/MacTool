@@ -620,6 +620,9 @@ impl HubWindowController {
                     InstallSource::ExternalOnly => {
                         lang.pick("等待首次同步", "Pending Initial Sync")
                     }
+                    InstallSource::UnsupportedArchitecture => {
+                        lang.pick("暂无本机架构版本", "Unavailable for This Mac")
+                    }
                 };
                 let sub_lbl = make_label(
                     &format!("{} · {mode_txt}", spec.bundle_id),

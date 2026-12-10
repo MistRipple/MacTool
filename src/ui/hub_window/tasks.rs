@@ -1080,6 +1080,13 @@ impl HubWindowController {
             return;
         };
         let lang = self.ivars().lang.get();
+        if spec.architecture_unavailable() {
+            self.show_toast(
+                lang.pick("暂无适用于此 Mac 的版本", "No version for this Mac"),
+                ToastTone::Info,
+            );
+            return;
+        }
         if !spec.supports_verified_direct_install() {
             let _ = open_external_url(&spec.releases_url);
             self.show_toast(

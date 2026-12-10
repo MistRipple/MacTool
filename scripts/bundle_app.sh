@@ -3,7 +3,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MistHub.app"
-DIST_DIR="$ROOT_DIR/dist"
+ARCH="${MACOS_ARCH-$(uname -m)}"
+case "$ARCH" in
+    arm64) RUST_TARGET=aarch64-apple-darwin; DIST_DIR="$ROOT_DIR/dist" ;;
+    x86_64) RUST_TARGET=x86_64-apple-darwin; DIST_DIR="$ROOT_DIR/dist/x86_64" ;;
+    *) echo "Unsupported macOS architecture: $ARCH" >&2; exit 1 ;;
+esac
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
 APP_DIR="$DIST_DIR/$APP_NAME"
 ICON_PATH="$ROOT_DIR/assets/AppIcon.icns"
 
@@ -11,14 +17,16 @@ cd "$ROOT_DIR"
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
-echo "==> Building MistHub release binary (MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET})..."
-cargo build --release --bin misthub
+echo "==> Building MistHub release binary for $ARCH (MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET})..."
+cargo build --locked --release --target "$RUST_TARGET" --target-dir "$TARGET_DIR" --bin misthub
+BINARY="$TARGET_DIR/$RUST_TARGET/release/misthub"
+xcrun lipo -verify_arch "$ARCH" "$BINARY"
 
 echo "==> Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "$ROOT_DIR/target/release/misthub" "$APP_DIR/Contents/MacOS/misthub"
+cp "$BINARY" "$APP_DIR/Contents/MacOS/misthub"
 chmod +x "$APP_DIR/Contents/MacOS/misthub"
 cp "$ROOT_DIR/assets/Info.plist" "$APP_DIR/Contents/Info.plist"
 

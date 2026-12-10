@@ -6,8 +6,12 @@ cd "$ROOT_DIR"
 
 VERSION="${1:-$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)}"
 VERSION="${VERSION#v}"
-ARCH="$(uname -m)"
-DIST_DIR="$ROOT_DIR/dist"
+ARCH="${MACOS_ARCH-$(uname -m)}"
+case "$ARCH" in
+    arm64) DIST_DIR="$ROOT_DIR/dist" ;;
+    x86_64) DIST_DIR="$ROOT_DIR/dist/x86_64" ;;
+    *) echo "Unsupported macOS architecture: $ARCH" >&2; exit 1 ;;
+esac
 APP_DIR="$DIST_DIR/MistHub.app"
 ZIP_NAME="MistHub-v${VERSION}-${ARCH}.zip"
 DMG_NAME="MistHub-v${VERSION}-${ARCH}.dmg"
@@ -15,12 +19,13 @@ ZIP_PATH="$DIST_DIR/$ZIP_NAME"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 SUMS_PATH="$DIST_DIR/SHA256SUMS.txt"
 
-echo "==> Running strict clippy & unit tests..."
-cargo clippy --all-targets -- -D warnings
-cargo test
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+echo "==> Running native clippy & unit tests ($(uname -m))..."
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 
 echo "==> Bundling MistHub.app (v${VERSION}, ${ARCH})..."
-"$ROOT_DIR/scripts/bundle_app.sh"
+MACOS_ARCH="$ARCH" "$ROOT_DIR/scripts/bundle_app.sh"
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP_DIR/Contents/Info.plist"
 

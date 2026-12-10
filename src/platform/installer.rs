@@ -11,7 +11,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DeclaredClass, define_class, msg_send};
 use objc2_foundation::{
-    NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL, NSURLRequest,
+    NSBundle, NSBundleExecutableArchitectureARM64, NSBundleExecutableArchitectureX86_64, NSData,
+    NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL, NSURLRequest,
     NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
     NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
     NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
@@ -22,8 +23,8 @@ use misthub::core::catalog::{
 };
 use misthub::core::updater::{
     ArchiveFormat, MAX_ARCHIVE_BYTES, MISTHUB_ALLOWED_PREFIXES, MISTHUB_BUNDLE_ID,
-    MISTHUB_LATEST_MANIFEST_URL, MISTHUB_PUBLIC_KEY_HEX, MISTHUB_SIGNING_PREFIX, UpdateManifest,
-    current_release_arch, detect_archive_format, is_newer_version, sha256_hex,
+    MISTHUB_PUBLIC_KEY_HEX, MISTHUB_SIGNING_PREFIX, UpdateManifest, current_release_arch,
+    detect_archive_format, is_newer_version, misthub_manifest_url, sha256_hex,
     verify_archive_bytes, verify_manifest_with_pubkey,
 };
 
@@ -141,7 +142,8 @@ pub fn check_misthub_self_update_blocking(
     if MISTHUB_PUBLIC_KEY_HEX.chars().all(|c| c == '0') {
         return SelfUpdateCheckResult::NotConfiguredYet;
     }
-    let raw = match fetch_url_bytes_blocking(MISTHUB_LATEST_MANIFEST_URL, 10.0) {
+    let arch = current_release_arch();
+    let raw = match fetch_url_bytes_blocking(misthub_manifest_url(arch), 10.0) {
         Ok(b) => b,
         Err(e) => return SelfUpdateCheckResult::Failed(e),
     };
@@ -154,7 +156,7 @@ pub fn check_misthub_self_update_blocking(
         MISTHUB_SIGNING_PREFIX,
         MISTHUB_PUBLIC_KEY_HEX,
         MISTHUB_ALLOWED_PREFIXES,
-        current_release_arch(),
+        arch,
     ) {
         return SelfUpdateCheckResult::Failed(e);
     }
@@ -303,7 +305,7 @@ pub fn fetch_all_updates_concurrent(misthub_ver: String, misthub_build: u32) -> 
                         notes.clone(),
                     )),
                 )),
-                InstallSource::ExternalOnly => None,
+                InstallSource::ExternalOnly | InstallSource::UnsupportedArchitecture => None,
             }
         }));
     }
@@ -705,6 +707,10 @@ pub fn install_or_upgrade_app<F>(
             ));
             return;
         }
+        InstallSource::UnsupportedArchitecture => {
+            on_stage(InstallStage::Failed(format!("该应用暂无 {arch} 版本。")));
+            return;
+        }
     };
 
     if cancelled.load(Ordering::SeqCst) {
@@ -928,11 +934,50 @@ fn unpack_archive_to_app(
     }
 }
 
+fn verify_bundle_architecture(app: &Path, expected_arch: &str) -> Result<(), String> {
+    let expected = match expected_arch {
+        "arm64" => NSBundleExecutableArchitectureARM64,
+        "x86_64" => NSBundleExecutableArchitectureX86_64,
+        _ => return Err(format!("不支持的 Mac 架构：{expected_arch}")),
+    };
+    let check = |bundle_path: &Path| {
+        let matches = NSURL::from_file_path(bundle_path)
+            .and_then(|url| NSBundle::bundleWithURL(&url))
+            .and_then(|bundle| bundle.executableArchitectures())
+            .is_some_and(|slices| {
+                (0..slices.count())
+                    .any(|index| slices.objectAtIndex(index).unsignedIntValue() == expected)
+            });
+        if matches {
+            Ok(())
+        } else {
+            Err(format!(
+                "应用或扩展架构不匹配（需要 {expected_arch}）：{}",
+                bundle_path.display()
+            ))
+        }
+    };
+    check(app)?;
+    let entries = match fs::read_dir(app.join("Contents/PlugIns")) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("无法检查应用扩展：{err}")),
+    };
+    for entry in entries {
+        let path = entry.map_err(|err| format!("无法检查应用扩展：{err}"))?.path();
+        if path.extension().is_some_and(|ext| ext == "appex") {
+            check(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn extract_and_verify_bundle(
     archive_bytes: &[u8],
     format: ArchiveFormat,
     expected_bundle_id: &str,
     expected_version: Option<&str>,
+    expected_arch: &str,
     tag_prefix: &str,
 ) -> Result<(PathBuf, PathBuf, String), String> {
     let stamp = SystemTime::now()
@@ -970,6 +1015,11 @@ fn extract_and_verify_bundle(
         return Err(format!(
             "应用版本号与签名清单不一致（预期 {exp_ver}，实际 {ver}）"
         ));
+    }
+
+    if let Err(err) = verify_bundle_architecture(&staged_app, expected_arch) {
+        cleanup(&staging_root);
+        return Err(err);
     }
 
     let cs = Command::new("/usr/bin/codesign")
@@ -1045,8 +1095,14 @@ fn extract_and_atomic_install(
     let target_dir = resolve_install_target_dir(&spec.app_bundle_name)?;
     let target_app = target_dir.join(&spec.app_bundle_name);
     let expected_ver = plan.enforce_exact_version.then_some(plan.version.as_str());
-    let (staging_root, staged_app, actual_ver) =
-        extract_and_verify_bundle(archive_bytes, format, &spec.bundle_id, expected_ver, &spec.id)?;
+    let (staging_root, staged_app, actual_ver) = extract_and_verify_bundle(
+        archive_bytes,
+        format,
+        &spec.bundle_id,
+        expected_ver,
+        current_release_arch(),
+        &spec.id,
+    )?;
 
     let cleanup = |p: &Path| {
         let _ = fs::remove_dir_all(p);
@@ -1152,6 +1208,7 @@ pub fn stage_and_spawn_misthub_self_update(
         format,
         MISTHUB_BUNDLE_ID,
         Some(&manifest.version),
+        current_release_arch(),
         "self",
     )?;
 
@@ -1226,6 +1283,26 @@ exit 1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a locally built application archive"]
+    fn verify_pilot_archive() {
+        let archive_path = std::env::var("MISTHUB_TEST_ARCHIVE").expect("MISTHUB_TEST_ARCHIVE");
+        let bundle_id = std::env::var("MISTHUB_TEST_BUNDLE_ID").expect("MISTHUB_TEST_BUNDLE_ID");
+        let arch = std::env::var("MISTHUB_TEST_ARCH").expect("MISTHUB_TEST_ARCH");
+        let format = detect_archive_format(&archive_path).expect("ZIP or DMG archive");
+        let bytes = fs::read(&archive_path).expect("read packaged archive");
+        let (staging_root, _, _) =
+            extract_and_verify_bundle(&bytes, format, &bundle_id, None, &arch, "pilot-test")
+                .expect("validate archive, app architecture and signature");
+        fs::remove_dir_all(staging_root).expect("clean up staged pilot test archive");
+
+        let other_arch = if arch == "arm64" { "x86_64" } else { "arm64" };
+        let result = extract_and_verify_bundle(
+            &bytes, format, &bundle_id, None, other_arch, "pilot-test-reject",
+        );
+        assert!(matches!(result, Err(err) if err.contains("架构不匹配")));
+    }
 
     #[test]
     fn test_real_dmg_silent_mount_extract_and_detach() {

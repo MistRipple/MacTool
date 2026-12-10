@@ -22,3 +22,18 @@ open dist/MistHub.app
 # 正式发布（方案 A 三仓分离 + Homebrew 7 Cask + Ed25519 签名 latest.json）
 ./scripts/release.sh 0.1.0
 ```
+
+### Intel 试点
+
+```bash
+rustup target add x86_64-apple-darwin --toolchain 1.97.0
+RUSTUP_TOOLCHAIN=1.97.0 MACOS_ARCH=x86_64 CODESIGN_IDENTITY=- ./scripts/package_release.sh
+```
+
+试点 ZIP、DMG 和校验和输出到 `dist/x86_64`。本地打包在宿主架构运行测试。
+`Intel smoke test` 工作流在 Intel runner 上运行同一套测试和打包，并保存测试产物。
+
+共享目录中的 `install` 和 `arch` 继续为旧客户端提供原有安装来源。试点应用可新增
+`installByArch.x86_64`，复用现有 `install` 对象格式并将 Intel 签名清单设为
+`latest-x86_64.json`。MistHub 自更新也按此命名选择清单。公开目录应在 Intel 安装包
+和对应的签名清单可用后接入。

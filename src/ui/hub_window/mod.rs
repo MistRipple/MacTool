@@ -311,7 +311,12 @@ define_class!(
 
             match status {
                 AppStatus::NotInstalled | AppStatus::UpdateAvailable { .. } => {
-                    if spec.supports_verified_direct_install() {
+                    if spec.architecture_unavailable() {
+                        self.show_toast(
+                            lang.pick("暂无适用于此 Mac 的版本", "No version for this Mac"),
+                            ToastTone::Info,
+                        );
+                    } else if spec.supports_verified_direct_install() {
                         self.start_install_or_upgrade(spec);
                     } else {
                         let url = remote

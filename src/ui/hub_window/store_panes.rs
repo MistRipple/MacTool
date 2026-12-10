@@ -595,7 +595,14 @@ impl HubWindowController {
             card.addSubview(&more_btn);
 
             rx -= 8.0;
+            let unavailable =
+                !matches!(status, AppStatus::UpToDate) && spec.architecture_unavailable();
             let (primary_title, tone, primary_w) = match status {
+                _ if unavailable => (
+                    lang.pick("暂无版本", "Unavailable"),
+                    CapsuleTone::SoftAccent,
+                    102.0,
+                ),
                 AppStatus::NotInstalled if !spec.supports_verified_direct_install() => (
                     lang.pick("官网下载", "Website"),
                     CapsuleTone::PrimaryAccent,
@@ -625,7 +632,7 @@ impl HubWindowController {
                 tone,
                 13.0,
                 tag,
-                !is_busy,
+                !is_busy && !unavailable,
                 target,
                 objc2::sel!(hubPrimaryAppAction:),
                 mtm,
