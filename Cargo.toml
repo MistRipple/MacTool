@@ -1,0 +1,175 @@
+[package]
+name = "zipo"
+version = "0.1.0"
+edition = "2024"
+default-run = "zipo"
+description = "Zipo — Native macOS archive viewer, smart extractor & encrypted compressor in pure Rust"
+
+[lib]
+name = "zipo"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "zipo"
+path = "src/main.rs"
+
+[[bin]]
+name = "zipo-sign"
+path = "src/bin/zipo-sign.rs"
+
+[dependencies]
+# Core cryptography, updater & serialization (no serde_derive proc-macros)
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+serde_json = "1"
+sha2 = "0.10"
+
+# Pure-Rust archive engines (zero C dependencies for ZIP / 7z / TAR.*)
+zip = { version = "8.6.0", default-features = false, features = [
+    "aes-crypto",
+    "deflate-flate2-zlib-rs",
+    "deflate64",
+    "lzma",
+    "ppmd",
+    "xz",
+    "time",
+] }
+sevenz-rust2 = { version = "0.20.2", default-features = false, features = [
+    "aes256",
+    "compress",
+    "ppmd",
+    "util",
+    "deflate",
+] }
+tar = { version = "0.4.46", default-features = false }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+lzma-rust2 = { version = "0.26.0", default-features = false, features = [
+    "std",
+    "encoder",
+    "optimization",
+    "xz",
+] }
+bzip2-turbo-rs = { version = "0.1.1", features = ["std"] }
+ruzstd = "0.9.1"
+zstd-rs = "0.1.0"
+encoding_rs = "=0.8.35"
+natord = "1.0.9"
+time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
+
+# Read-only RAR4 / RAR5 preview & extraction (including password-protected RAR)
+unrar-ng = { version = "0.7.7", default-features = false }
+
+# Native macOS AppKit / Foundation bindings (minimal linked frameworks)
+objc2 = "0.6.5"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSAttributedString",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSDistributedNotificationCenter",
+    "NSEnumerator",
+    "NSError",
+    "NSFileManager",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSString",
+    "NSTimer",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSUserDefaults",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSAlert",
+    "NSAnimation",
+    "NSAnimationContext",
+    "NSAppearance",
+    "NSApplication",
+    "NSAttributedString",
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSDragging",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSPopUpButton",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSScreen",
+    "NSScrollView",
+    "NSScroller",
+    "NSSearchField",
+    "NSSecureTextField",
+    "NSSegmentedControl",
+    "NSSwitch",
+    "NSText",
+    "NSTextField",
+    "NSTrackingArea",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "CALayer",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CFCGTypes",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGColor",
+    "CGGeometry",
+] }
+
+[profile.dev.build-override]
+strip = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.build-override]
+strip = false

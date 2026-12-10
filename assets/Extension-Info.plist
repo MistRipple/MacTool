@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>Zipo 归档压缩</string>
+	<key>CFBundleExecutable</key>
+	<string>ZipoFinderSync</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.zipo.app.finder-sync</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Zipo 归档压缩</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Zipo 访达扩展需要访问桌面目录以快速压缩或解压文件。</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Zipo 访达扩展需要访问文稿目录以快速压缩或解压文件。</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Zipo 访达扩展需要访问下载目录以快速压缩或解压文件。</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionAttributes</key>
+		<dict/>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.FinderSync</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>ZipoFinderSync</string>
+	</dict>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Zipo 访达扩展需要访问外接存储设备以快速压缩或解压文件。</string>
+</dict>
+</plist>
