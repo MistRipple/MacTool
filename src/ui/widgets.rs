@@ -203,9 +203,6 @@ impl ZipoFlippedView {
 pub enum SurfaceStyle {
     Canvas,
     Card,
-    RowEven,
-    RowOdd,
-    RowSelected,
     PillBadge,
     LockBadge,
     TagChip,
@@ -303,31 +300,6 @@ impl ZipoCardView {
                 };
                 layer.setBackgroundColor(Some(&bg.CGColor()));
                 layer.setBorderColor(Some(&border.CGColor()));
-            }
-            SurfaceStyle::RowEven => {
-                layer.setCornerRadius(6.0);
-                layer.setBorderWidth(0.0);
-                layer.setBackgroundColor(Some(&NSColor::clearColor().CGColor()));
-            }
-            SurfaceStyle::RowOdd => {
-                layer.setCornerRadius(6.0);
-                layer.setBorderWidth(0.0);
-                let bg = if dark {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.025)
-                } else {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.022)
-                };
-                layer.setBackgroundColor(Some(&bg.CGColor()));
-            }
-            SurfaceStyle::RowSelected => {
-                layer.setCornerRadius(6.0);
-                layer.setBorderWidth(0.0);
-                let bg = NSColor::controlAccentColor().colorWithAlphaComponent(if dark {
-                    0.26
-                } else {
-                    0.14
-                });
-                layer.setBackgroundColor(Some(&bg.CGColor()));
             }
             SurfaceStyle::PillBadge => {
                 layer.setCornerRadius(9.0);

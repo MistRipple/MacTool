@@ -8,10 +8,10 @@ use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSFont, NSImageScaling, NSImageView, NSOpenPanel, NSScrollView,
-    NSSearchField, NSTextAlignment, NSTextField, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSImageScaling, NSImageView,
+    NSOpenPanel, NSScrollView, NSSearchField, NSTextAlignment, NSTextField, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
@@ -29,8 +29,8 @@ use crate::ui::settings_window::SettingsTab;
 use crate::ui::sheets::{PasswordDialog, run_extract_with_progress};
 use crate::ui::updater_ui::current_bundle_info;
 use crate::ui::widgets::{
-    InlineFeedbackSlot, SurfaceStyle, ZipoCardView, ZipoDropView, ZipoFlippedView, make_label,
-    make_push_button, make_toolbar_button, sf_symbol, show_alert,
+    InlineFeedbackSlot, SurfaceStyle, ZipoCardView, ZipoDropView, ZipoFlippedView,
+    is_dark_appearance, make_label, make_push_button, make_toolbar_button, sf_symbol, show_alert,
 };
 use crate::ui::{ExtensionStatus, open_with_default_app, preview_cache_root, query_extension_status};
 
@@ -46,6 +46,127 @@ struct DisplayRow {
     method: String,
 }
 
+// ---------------------------------------------------------------------------
+// Interactive Archive List Row (`ArchiveRowView`)
+// Single-click selects (with Cmd/Shift multi-select); double-click opens/previews.
+// ---------------------------------------------------------------------------
+
+pub struct ArchiveRowIvars {
+    window_addr: usize,
+    row_index: usize,
+    odd: bool,
+    selected: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ArchiveRowIvars]
+    pub struct ArchiveRowView;
+
+    unsafe impl NSObjectProtocol for ArchiveRowView {}
+
+    impl ArchiveRowView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            self.apply_row_style();
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn did_move_to_window(&self) {
+            self.apply_row_style();
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn did_change_effective_appearance(&self) {
+            self.setNeedsDisplay(true);
+            self.apply_row_style();
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let clicks = event.clickCount();
+            let mods = event.modifierFlags();
+            let win_addr = self.ivars().window_addr;
+            let row_idx = self.ivars().row_index;
+            crate::ui::app_delegate::with_window_by_addr(win_addr, |w| {
+                w.handle_row_mouse_down(row_idx, clicks, mods);
+            });
+        }
+    }
+);
+
+impl ArchiveRowView {
+    pub fn new(
+        frame: CGRect,
+        window_addr: usize,
+        row_index: usize,
+        odd: bool,
+        selected: bool,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(ArchiveRowIvars {
+            window_addr,
+            row_index,
+            odd,
+            selected: Cell::new(selected),
+        });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.setWantsLayer(true);
+        view.apply_row_style();
+        view
+    }
+
+    pub fn set_selected(&self, selected: bool) {
+        if self.ivars().selected.get() != selected {
+            self.ivars().selected.set(selected);
+            self.setNeedsDisplay(true);
+            self.apply_row_style();
+        }
+    }
+
+    fn apply_row_style(&self) {
+        let Some(layer) = self.layer() else {
+            return;
+        };
+        let dark = is_dark_appearance(self);
+        layer.setCornerRadius(6.0);
+        if self.ivars().selected.get() {
+            layer.setBorderWidth(0.5);
+            let bg = NSColor::controlAccentColor().colorWithAlphaComponent(if dark {
+                0.28
+            } else {
+                0.15
+            });
+            let border = NSColor::controlAccentColor().colorWithAlphaComponent(0.35);
+            layer.setBackgroundColor(Some(&bg.CGColor()));
+            layer.setBorderColor(Some(&border.CGColor()));
+        } else {
+            layer.setBorderWidth(0.0);
+            let bg = if self.ivars().odd {
+                if dark {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.025)
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.024)
+                }
+            } else {
+                NSColor::clearColor()
+            };
+            layer.setBackgroundColor(Some(&bg.CGColor()));
+        }
+    }
+}
+
 pub struct ArchiveWindowIvars {
     window: Retained<NSWindow>,
     listing: RefCell<Option<ArchiveListing>>,
@@ -53,7 +174,11 @@ pub struct ArchiveWindowIvars {
     current_dir: RefCell<String>,
     search_query: RefCell<String>,
     selected_paths: RefCell<HashSet<String>>,
+    anchor_row: Cell<Option<usize>>,
     rows: RefCell<Vec<DisplayRow>>,
+    row_controls: RefCell<Vec<(Retained<ArchiveRowView>, Retained<NSButton>)>>,
+    select_all_chk: RefCell<Option<Retained<NSButton>>>,
+    extract_sel_btn: RefCell<Option<Retained<NSButton>>>,
     search_field: RefCell<Option<Retained<NSSearchField>>>,
     status_slot: RefCell<Option<InlineFeedbackSlot>>,
     status_label: RefCell<Option<Retained<NSTextField>>>,
@@ -246,35 +371,40 @@ define_class!(
             let idx = btn.tag() as usize;
             let row_path = self.ivars().rows.borrow().get(idx).map(|r| r.full_path.clone());
             if let Some(path) = row_path {
-                let mut set = self.ivars().selected_paths.borrow_mut();
-                if btn.state() == NSControlStateValueOn {
-                    set.insert(path);
-                } else {
-                    set.remove(&path);
+                {
+                    let mut set = self.ivars().selected_paths.borrow_mut();
+                    if btn.state() == NSControlStateValueOn {
+                        set.insert(path);
+                    } else {
+                        set.remove(&path);
+                    }
                 }
+                self.ivars().anchor_row.set(Some(idx));
+                self.sync_selection_visuals();
             }
         }
 
-        #[unsafe(method(zipoOpenRowItem:))]
-        fn act_open_row(&self, sender: Option<&AnyObject>) {
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
+        #[unsafe(method(zipoToggleSelectAll:))]
+        fn act_toggle_select_all(&self, sender: Option<&AnyObject>) {
             let Some(obj) = sender else {
                 return;
             };
             let btn: &NSButton = unsafe { &*(obj as *const AnyObject as *const NSButton) };
-            let idx = btn.tag() as usize;
-            let Some(row) = self.ivars().rows.borrow().get(idx).cloned() else {
-                return;
-            };
-            if row.is_dir {
-                *self.ivars().current_dir.borrow_mut() = row.full_path;
-                *self.ivars().search_query.borrow_mut() = String::new();
-                self.rebuild_ui(mtm);
-            } else {
-                self.preview_entry(&row.full_path);
+            let select_all = btn.state() == NSControlStateValueOn;
+            {
+                let rows = self.ivars().rows.borrow();
+                let mut set = self.ivars().selected_paths.borrow_mut();
+                if select_all {
+                    for r in rows.iter() {
+                        set.insert(r.full_path.clone());
+                    }
+                } else {
+                    for r in rows.iter() {
+                        set.remove(&r.full_path);
+                    }
+                }
             }
+            self.sync_selection_visuals();
         }
     }
 );
@@ -325,7 +455,11 @@ impl ZipoWindowController {
             current_dir: RefCell::new(String::new()),
             search_query: RefCell::new(String::new()),
             selected_paths: RefCell::new(HashSet::new()),
+            anchor_row: Cell::new(None),
             rows: RefCell::new(Vec::new()),
+            row_controls: RefCell::new(Vec::new()),
+            select_all_chk: RefCell::new(None),
+            extract_sel_btn: RefCell::new(None),
             search_field: RefCell::new(None),
             status_slot: RefCell::new(None),
             status_label: RefCell::new(None),
@@ -388,6 +522,114 @@ impl ZipoWindowController {
     pub fn refresh_for_language(&self, mtm: MainThreadMarker) {
         if !self.ivars().is_closed.get() {
             self.rebuild_ui(mtm);
+        }
+    }
+
+    pub fn handle_row_mouse_down(
+        &self,
+        idx: usize,
+        click_count: isize,
+        mods: NSEventModifierFlags,
+    ) {
+        let Some(row) = self.ivars().rows.borrow().get(idx).cloned() else {
+            return;
+        };
+
+        if click_count >= 2 {
+            // Ensure double-clicked row is selected visually, then open folder or preview file
+            {
+                let mut set = self.ivars().selected_paths.borrow_mut();
+                if !set.contains(&row.full_path) {
+                    set.clear();
+                    set.insert(row.full_path.clone());
+                }
+            }
+            self.ivars().anchor_row.set(Some(idx));
+            self.sync_selection_visuals();
+
+            if row.is_dir {
+                *self.ivars().current_dir.borrow_mut() = row.full_path;
+                *self.ivars().search_query.borrow_mut() = String::new();
+                self.ivars().selected_paths.borrow_mut().clear();
+                self.ivars().anchor_row.set(None);
+                if let Some(mtm) = MainThreadMarker::new() {
+                    self.rebuild_ui(mtm);
+                }
+            } else {
+                self.preview_entry(&row.full_path);
+            }
+            return;
+        }
+
+        // Single click: Finder-native selection (plain single-select, Cmd toggle, Shift range)
+        let shift = mods.contains(NSEventModifierFlags::Shift);
+        let cmd = mods.contains(NSEventModifierFlags::Command);
+        {
+            let rows = self.ivars().rows.borrow();
+            let mut set = self.ivars().selected_paths.borrow_mut();
+            if shift && let Some(anchor) = self.ivars().anchor_row.get() {
+                if !cmd {
+                    set.clear();
+                }
+                let lo = anchor.min(idx);
+                let hi = anchor.max(idx).min(rows.len().saturating_sub(1));
+                for r in &rows[lo..=hi] {
+                    set.insert(r.full_path.clone());
+                }
+            } else if cmd {
+                if !set.insert(row.full_path.clone()) {
+                    set.remove(&row.full_path);
+                }
+                self.ivars().anchor_row.set(Some(idx));
+            } else {
+                set.clear();
+                set.insert(row.full_path.clone());
+                self.ivars().anchor_row.set(Some(idx));
+            }
+        }
+        self.sync_selection_visuals();
+    }
+
+    fn sync_selection_visuals(&self) {
+        let rows = self.ivars().rows.borrow();
+        let selected = self.ivars().selected_paths.borrow();
+        let controls = self.ivars().row_controls.borrow();
+
+        let mut visible_selected = 0usize;
+        for (i, (row_view, chk)) in controls.iter().enumerate() {
+            let is_sel = rows
+                .get(i)
+                .is_some_and(|r| selected.contains(&r.full_path));
+            if is_sel {
+                visible_selected += 1;
+            }
+            row_view.set_selected(is_sel);
+            chk.setState(if is_sel {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
+
+        if let Some(ref all_chk) = *self.ivars().select_all_chk.borrow() {
+            let all_selected = !rows.is_empty() && visible_selected == rows.len();
+            all_chk.setState(if all_selected {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
+
+        if let Some(ref btn) = *self.ivars().extract_sel_btn.borrow() {
+            let lang = current_lang();
+            let count = selected.len();
+            let label = if count > 0 {
+                format!("{} ({count})", lang.pick("提取选中", "Extract"))
+            } else {
+                lang.pick("提取选中", "Extract Selected").to_string()
+            };
+            btn.setTitle(&NSString::from_str(&label));
+            btn.setEnabled(count > 0);
         }
     }
 
@@ -786,6 +1028,9 @@ impl ZipoWindowController {
         *self.ivars().search_field.borrow_mut() = None;
         *self.ivars().status_slot.borrow_mut() = None;
         *self.ivars().status_label.borrow_mut() = None;
+        self.ivars().row_controls.borrow_mut().clear();
+        *self.ivars().select_all_chk.borrow_mut() = None;
+        *self.ivars().extract_sel_btn.borrow_mut() = None;
 
         self.ivars().window.setContentView(Some(&drop_overlay));
     }
@@ -891,21 +1136,29 @@ impl ZipoWindowController {
             false,
             mtm,
         );
+        let selected_count = self.ivars().selected_paths.borrow().len();
+        let sel_btn_title = if selected_count > 0 {
+            format!("{} ({selected_count})", lang.pick("提取选中", "Extract"))
+        } else {
+            lang.pick("提取选中", "Extract Selected").to_string()
+        };
         let extract_sel_btn = make_toolbar_button(
-            lang.pick("提取选中", "Extract Selected"),
+            &sel_btn_title,
             "checkmark.circle",
-            lang.pick("仅解压列表中已勾选的项目", "Extract only checked items"),
-            CGRect::new(CGPoint::new(242.0, btn_y), CGSize::new(108.0, 30.0)),
+            lang.pick("仅解压列表中已选中的项目", "Extract only selected items"),
+            CGRect::new(CGPoint::new(242.0, btn_y), CGSize::new(112.0, 30.0)),
             self,
             objc2::sel!(zipoExtractSelected:),
             false,
             mtm,
         );
+        extract_sel_btn.setEnabled(selected_count > 0);
+        *self.ivars().extract_sel_btn.borrow_mut() = Some(extract_sel_btn.clone());
         let new_btn = make_toolbar_button(
             lang.pick("加密压缩", "Compress"),
             "lock.doc",
             lang.pick("新建压缩包 (⌘N)", "Create new archive (⌘N)"),
-            CGRect::new(CGPoint::new(358.0, btn_y), CGSize::new(96.0, 30.0)),
+            CGRect::new(CGPoint::new(362.0, btn_y), CGSize::new(96.0, 30.0)),
             self,
             objc2::sel!(zipoNewCompressBtn:),
             false,
@@ -985,10 +1238,32 @@ impl ZipoWindowController {
             mtm,
         );
 
-        // Column header bar (y: 122..144)
+        // Shared pixel-aligned column layout between header bar and list rows
+        let list_w = w - 28.0;
+        let row_origin_x = 14.0; // scroll_view.x (10) + row_view.x (4)
+        let size_x_in_row = list_w - 332.0;
+        let method_x_in_row = list_w - 242.0;
+        let date_x_in_row = list_w - 140.0;
+
+        // Column header bar (y: 120..144) with Select-All checkbox
+        let select_all_chk = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            CGRect::new(CGPoint::new(row_origin_x + 8.0, 121.0), CGSize::new(18.0, 18.0)),
+        );
+        select_all_chk.setButtonType(NSButtonType::Switch);
+        select_all_chk.setTitle(&NSString::from_str(""));
+        select_all_chk.setToolTip(Some(&NSString::from_str(
+            lang.pick("全选 / 取消全选", "Select All / Deselect All"),
+        )));
+        unsafe {
+            select_all_chk.setTarget(Some(self));
+            select_all_chk.setAction(Some(objc2::sel!(zipoToggleSelectAll:)));
+        }
+        *self.ivars().select_all_chk.borrow_mut() = Some(select_all_chk.clone());
+
         let col_name = make_label(
             lang.pick("名称", "Name"),
-            CGRect::new(CGPoint::new(56.0, 122.0), CGSize::new(w - 390.0, 16.0)),
+            CGRect::new(CGPoint::new(row_origin_x + 50.0, 122.0), CGSize::new(w - 400.0, 16.0)),
             &NSFont::systemFontOfSize_weight(11.0, 0.3),
             &NSColor::tertiaryLabelColor(),
             NSTextAlignment::Left,
@@ -996,7 +1271,10 @@ impl ZipoWindowController {
         );
         let col_size = make_label(
             lang.pick("大小", "Size"),
-            CGRect::new(CGPoint::new(w - 320.0, 122.0), CGSize::new(82.0, 16.0)),
+            CGRect::new(
+                CGPoint::new(row_origin_x + size_x_in_row, 122.0),
+                CGSize::new(82.0, 16.0),
+            ),
             &NSFont::systemFontOfSize_weight(11.0, 0.3),
             &NSColor::tertiaryLabelColor(),
             NSTextAlignment::Right,
@@ -1004,7 +1282,10 @@ impl ZipoWindowController {
         );
         let col_method = make_label(
             lang.pick("算法", "Method"),
-            CGRect::new(CGPoint::new(w - 230.0, 122.0), CGSize::new(96.0, 16.0)),
+            CGRect::new(
+                CGPoint::new(row_origin_x + method_x_in_row, 122.0),
+                CGSize::new(96.0, 16.0),
+            ),
             &NSFont::systemFontOfSize_weight(11.0, 0.3),
             &NSColor::tertiaryLabelColor(),
             NSTextAlignment::Left,
@@ -1012,7 +1293,10 @@ impl ZipoWindowController {
         );
         let col_date = make_label(
             lang.pick("修改时间", "Modified"),
-            CGRect::new(CGPoint::new(w - 128.0, 122.0), CGSize::new(110.0, 16.0)),
+            CGRect::new(
+                CGPoint::new(row_origin_x + date_x_in_row, 122.0),
+                CGSize::new(112.0, 16.0),
+            ),
             &NSFont::systemFontOfSize_weight(11.0, 0.3),
             &NSColor::tertiaryLabelColor(),
             NSTextAlignment::Right,
@@ -1027,6 +1311,7 @@ impl ZipoWindowController {
         // 3. Scrollable Entries Table (y: 145 .. h - 38)
         let rows = build_display_rows(&listing.entries, &cur_dir, &query);
         *self.ivars().rows.borrow_mut() = rows.clone();
+        self.ivars().row_controls.borrow_mut().clear();
 
         let scroll_h = (h - 145.0 - 38.0).max(160.0);
         let scroll_view = NSScrollView::initWithFrame(
@@ -1037,14 +1322,15 @@ impl ZipoWindowController {
         scroll_view.setDrawsBackground(false);
 
         let row_h = 30.0;
-        let list_w = w - 28.0;
         let doc_h = ((rows.len() as f64) * row_h + 12.0).max(scroll_h);
         let doc_view = ZipoFlippedView::new(
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(list_w, doc_h)),
             mtm,
         );
 
+        let win_addr = self.window_addr();
         let selected_set = self.ivars().selected_paths.borrow().clone();
+        let mut new_controls = Vec::with_capacity(rows.len());
         if rows.is_empty() {
             let empty_lbl = make_label(
                 lang.pick("当前目录为空或无匹配项", "No matching items in this folder"),
@@ -1059,16 +1345,12 @@ impl ZipoWindowController {
             for (idx, row) in rows.iter().enumerate() {
                 let y = 4.0 + (idx as f64) * row_h;
                 let checked = selected_set.contains(&row.full_path);
-                let style = if checked {
-                    SurfaceStyle::RowSelected
-                } else if idx % 2 == 1 {
-                    SurfaceStyle::RowOdd
-                } else {
-                    SurfaceStyle::RowEven
-                };
-                let row_view = ZipoCardView::new(
+                let row_view = ArchiveRowView::new(
                     CGRect::new(CGPoint::new(4.0, y), CGSize::new(list_w - 8.0, row_h - 2.0)),
-                    style,
+                    win_addr,
+                    idx,
+                    idx % 2 == 1,
+                    checked,
                     mtm,
                 );
 
@@ -1114,29 +1396,16 @@ impl ZipoWindowController {
                     icon_iv.setImage(Some(&img));
                 }
 
-                // Clickable filename button (enters folder or previews file in Quick Look / default app)
+                // Filename label (row handles single-click select & double-click open/preview)
                 let name_w = (list_w - 386.0).max(160.0);
-                let name_btn = NSButton::initWithFrame(
-                    NSButton::alloc(mtm),
-                    CGRect::new(CGPoint::new(50.0, 4.0), CGSize::new(name_w, 20.0)),
+                let name_lbl = make_label(
+                    &row.name,
+                    CGRect::new(CGPoint::new(50.0, 6.0), CGSize::new(name_w, 17.0)),
+                    &NSFont::systemFontOfSize_weight(12.5, if row.is_dir { 0.25 } else { 0.0 }),
+                    &NSColor::labelColor(),
+                    NSTextAlignment::Left,
+                    mtm,
                 );
-                name_btn.setBordered(false);
-                name_btn.setAlignment(NSTextAlignment::Left);
-                name_btn.setTitle(&NSString::from_str(&row.name));
-                name_btn.setFont(Some(&NSFont::systemFontOfSize_weight(
-                    12.5,
-                    if row.is_dir { 0.25 } else { 0.0 },
-                )));
-                name_btn.setTag(idx as isize);
-                name_btn.setToolTip(Some(&NSString::from_str(if row.is_dir {
-                    lang.pick("点击进入目录", "Click to open folder")
-                } else {
-                    lang.pick("点击即时提取并预览此文件", "Click to extract and preview this file")
-                })));
-                unsafe {
-                    name_btn.setTarget(Some(self));
-                    name_btn.setAction(Some(objc2::sel!(zipoOpenRowItem:)));
-                }
 
                 let size_str = if row.is_dir {
                     "—".to_string()
@@ -1145,7 +1414,7 @@ impl ZipoWindowController {
                 };
                 let size_lbl = make_label(
                     &size_str,
-                    CGRect::new(CGPoint::new(list_w - 332.0, 6.0), CGSize::new(82.0, 16.0)),
+                    CGRect::new(CGPoint::new(size_x_in_row, 6.0), CGSize::new(82.0, 16.0)),
                     &NSFont::monospacedDigitSystemFontOfSize_weight(11.5, 0.0),
                     &NSColor::secondaryLabelColor(),
                     NSTextAlignment::Right,
@@ -1158,7 +1427,7 @@ impl ZipoWindowController {
                     } else {
                         &row.method
                     },
-                    CGRect::new(CGPoint::new(list_w - 242.0, 6.0), CGSize::new(96.0, 16.0)),
+                    CGRect::new(CGPoint::new(method_x_in_row, 6.0), CGSize::new(96.0, 16.0)),
                     &NSFont::systemFontOfSize(11.0),
                     &NSColor::tertiaryLabelColor(),
                     NSTextAlignment::Left,
@@ -1167,7 +1436,7 @@ impl ZipoWindowController {
 
                 let date_lbl = make_label(
                     &format_unix_timestamp(row.modified_unix),
-                    CGRect::new(CGPoint::new(list_w - 140.0, 6.0), CGSize::new(112.0, 16.0)),
+                    CGRect::new(CGPoint::new(date_x_in_row, 6.0), CGSize::new(112.0, 16.0)),
                     &NSFont::monospacedDigitSystemFontOfSize_weight(11.0, 0.0),
                     &NSColor::tertiaryLabelColor(),
                     NSTextAlignment::Right,
@@ -1176,14 +1445,17 @@ impl ZipoWindowController {
 
                 row_view.addSubview(&chk);
                 row_view.addSubview(&icon_iv);
-                row_view.addSubview(&name_btn);
+                row_view.addSubview(&name_lbl);
                 row_view.addSubview(&size_lbl);
                 row_view.addSubview(&method_lbl);
                 row_view.addSubview(&date_lbl);
                 doc_view.addSubview(&row_view);
+                new_controls.push((row_view, chk));
             }
         }
+        *self.ivars().row_controls.borrow_mut() = new_controls;
         scroll_view.setDocumentView(Some(&doc_view));
+        self.sync_selection_visuals();
 
         // 4. Bottom Status Bar (y: h - 36 .. h)
         let sep_btm = ZipoCardView::new(
@@ -1213,6 +1485,7 @@ impl ZipoWindowController {
         root.addSubview(&sep_top);
         root.addSubview(&up_btn);
         root.addSubview(&breadcrumb_lbl);
+        root.addSubview(&select_all_chk);
         root.addSubview(&col_name);
         root.addSubview(&col_size);
         root.addSubview(&col_method);
@@ -1243,14 +1516,14 @@ fn build_status_summary(listing: &ArchiveListing) -> String {
     let ratio = format_ratio(listing.archive_file_size, total_uncomp);
     match lang {
         Lang::Zh => format!(
-            "共 {} 个文件 · 原始大小 {} · 归档 {}（压缩率 {}）· 点击文件名可直接预览",
+            "共 {} 个文件 · 原始大小 {} · 归档 {}（压缩率 {}）· 单击选中，双击预览/进入目录",
             files,
             format_bytes(total_uncomp),
             format_bytes(listing.archive_file_size),
             ratio
         ),
         Lang::En => format!(
-            "{} files · Uncompressed {} · Archive {} ({}) · Click any file to preview",
+            "{} files · Uncompressed {} · Archive {} ({}) · Click to select, double-click to open",
             files,
             format_bytes(total_uncomp),
             format_bytes(listing.archive_file_size),
