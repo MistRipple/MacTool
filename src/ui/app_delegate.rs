@@ -139,7 +139,9 @@ pub fn open_archive_in_window(path: PathBuf, mtm: MainThreadMarker) {
         return;
     }
 
+    let existing_count = OPEN_WINDOWS.with(|list| list.borrow().len());
     let win = ZipoWindowController::new_for_archive(canonical, mtm);
+    win.cascade_by(existing_count);
     OPEN_WINDOWS.with(|list| list.borrow_mut().push(win));
 }
 
@@ -367,8 +369,18 @@ define_class!(
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn should_handle_reopen(&self, _sender: &NSApplication, has_visible_windows: bool) -> bool {
             if !has_visible_windows && let Some(mtm) = MainThreadMarker::new() {
-                let win = ZipoWindowController::new_welcome(mtm);
-                OPEN_WINDOWS.with(|list| list.borrow_mut().push(win));
+                let existing_welcome = OPEN_WINDOWS.with(|list| {
+                    list.borrow()
+                        .iter()
+                        .find(|w| w.is_welcome_empty())
+                        .cloned()
+                });
+                if let Some(w) = existing_welcome {
+                    w.show();
+                } else {
+                    let win = ZipoWindowController::new_welcome(mtm);
+                    OPEN_WINDOWS.with(|list| list.borrow_mut().push(win));
+                }
             }
             true
         }

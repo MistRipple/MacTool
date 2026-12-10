@@ -374,6 +374,17 @@ impl ZipoWindowController {
         self.ivars().window.makeKeyAndOrderFront(None);
     }
 
+    pub fn cascade_by(&self, offset_index: usize) {
+        if offset_index == 0 {
+            return;
+        }
+        let slot = (offset_index % 6) as f64;
+        let mut frame = self.ivars().window.frame();
+        frame.origin.x += slot * 28.0;
+        frame.origin.y -= slot * 28.0;
+        self.ivars().window.setFrameOrigin(frame.origin);
+    }
+
     pub fn refresh_for_language(&self, mtm: MainThreadMarker) {
         if !self.ivars().is_closed.get() {
             self.rebuild_ui(mtm);

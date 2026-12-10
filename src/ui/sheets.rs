@@ -11,11 +11,11 @@ use objc2_app_kit::{
     NSBackingStoreType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSFont, NSImageScaling, NSImageView, NSPopUpButton,
     NSProgressIndicator, NSProgressIndicatorStyle, NSSavePanel, NSSecureTextField,
-    NSSegmentedControl, NSSegmentStyle, NSTextAlignment, NSTextField, NSWindow,
+    NSSegmentedControl, NSSegmentStyle, NSTextAlignment, NSTextField, NSWindow, NSWindowDelegate,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
 
 use zipo::core::archive::{compress_archive, extract_archive, suggest_output_archive_path};
 use zipo::core::config::load_config;
@@ -28,16 +28,16 @@ use zipo::core::model::{
 use zipo::core::safety::DEFAULT_MAX_EXTRACT_BYTES;
 
 use crate::ui::widgets::{
-    SurfaceStyle, ZipoCardView, ZipoFlippedView, make_label, make_push_button, sf_symbol,
-    show_alert,
+    SurfaceStyle, ZipoCardView, ZipoDropView, ZipoFlippedView, make_label, make_push_button,
+    sf_symbol, show_alert,
 };
 use crate::ui::{begin_background_task, dispatch_main_after, end_background_task, reveal_in_finder};
 
 thread_local! {
     static ACTIVE_PROGRESS_WINDOWS: RefCell<Vec<Retained<TaskProgressWindow>>> =
         const { RefCell::new(Vec::new()) };
-    static ACTIVE_COMPRESS_DIALOGS: RefCell<Vec<Retained<CompressDialog>>> =
-        const { RefCell::new(Vec::new()) };
+    static ACTIVE_COMPRESS_DIALOG: RefCell<Option<Retained<CompressDialog>>> =
+        const { RefCell::new(None) };
     static ACTIVE_PASSWORD_DIALOGS: RefCell<Vec<Retained<PasswordDialog>>> =
         const { RefCell::new(Vec::new()) };
 }
@@ -63,6 +63,18 @@ define_class!(
     pub struct TaskProgressWindow;
 
     unsafe impl NSObjectProtocol for TaskProgressWindow {}
+
+    unsafe impl NSWindowDelegate for TaskProgressWindow {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            self.ivars().cancel_flag.store(true, Ordering::SeqCst);
+            let addr = (&*self.ivars().window as *const NSWindow) as usize;
+            ACTIVE_PROGRESS_WINDOWS.with(|list| {
+                list.borrow_mut()
+                    .retain(|w| (&*w.ivars().window as *const NSWindow) as usize != addr);
+            });
+        }
+    }
 
     impl TaskProgressWindow {
         #[unsafe(method(zipoCancelTask:))]
@@ -209,6 +221,19 @@ impl TaskProgressWindow {
         root.addSubview(&ctrl.ivars().cancel_btn);
 
         window.setContentView(Some(&root));
+        let delegate_proto: &objc2::runtime::ProtocolObject<dyn NSWindowDelegate> =
+            objc2::runtime::ProtocolObject::from_ref(&*ctrl);
+        window.setDelegate(Some(delegate_proto));
+
+        // Cascade concurrent progress windows so parallel tasks never stack identically
+        let existing_count = ACTIVE_PROGRESS_WINDOWS.with(|list| list.borrow().len());
+        if existing_count > 0 {
+            let slot = (existing_count % 5) as f64;
+            let mut f = window.frame();
+            f.origin.x += slot * 26.0;
+            f.origin.y -= slot * 28.0;
+            window.setFrameOrigin(f.origin);
+        }
         window.makeKeyAndOrderFront(None);
 
         ACTIVE_PROGRESS_WINDOWS.with(|list| list.borrow_mut().push(ctrl.clone()));
@@ -279,6 +304,7 @@ fn close_progress_window_by_addr(addr: usize) {
 type PasswordSubmitCallback = Box<dyn FnOnce(String)>;
 
 pub struct PasswordDialogIvars {
+    archive_key: String,
     window: Retained<NSWindow>,
     secure_field: Retained<NSSecureTextField>,
     plain_field: Retained<NSTextField>,
@@ -294,6 +320,18 @@ define_class!(
     pub struct PasswordDialog;
 
     unsafe impl NSObjectProtocol for PasswordDialog {}
+
+    unsafe impl NSWindowDelegate for PasswordDialog {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            let _ = self.ivars().on_submit.borrow_mut().take();
+            let addr = (&*self.ivars().window as *const NSWindow) as usize;
+            ACTIVE_PASSWORD_DIALOGS.with(|list| {
+                list.borrow_mut()
+                    .retain(|d| (&*d.ivars().window as *const NSWindow) as usize != addr);
+            });
+        }
+    }
 
     impl PasswordDialog {
         #[unsafe(method(zipoTogglePasswordVisible:))]
@@ -355,6 +393,25 @@ impl PasswordDialog {
         mtm: MainThreadMarker,
         on_submit: impl FnOnce(String) + 'static,
     ) {
+        // Deduplicate password prompts per archive so duplicate alerts never stack
+        let existing = ACTIVE_PASSWORD_DIALOGS.with(|list| {
+            list.borrow()
+                .iter()
+                .find(|d| d.ivars().archive_key == archive_name)
+                .cloned()
+        });
+        if let Some(dialog) = existing {
+            if let Some(hint) = error_hint {
+                dialog
+                    .ivars()
+                    .error_label
+                    .setStringValue(&NSString::from_str(hint));
+            }
+            *dialog.ivars().on_submit.borrow_mut() = Some(Box::new(on_submit));
+            dialog.ivars().window.makeKeyAndOrderFront(None);
+            return;
+        }
+
         let lang = current_lang();
         let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(410.0, 214.0));
         let style = NSWindowStyleMask::Titled
@@ -440,6 +497,7 @@ impl PasswordDialog {
         );
 
         let this = mtm.alloc::<Self>().set_ivars(PasswordDialogIvars {
+            archive_key: archive_name.to_string(),
             window: window.clone(),
             secure_field: secure_field.clone(),
             plain_field: plain_field.clone(),
@@ -448,6 +506,9 @@ impl PasswordDialog {
             on_submit: RefCell::new(Some(Box::new(on_submit))),
         });
         let ctrl: Retained<Self> = unsafe { msg_send![super(this), init] };
+        let delegate_proto: &objc2::runtime::ProtocolObject<dyn NSWindowDelegate> =
+            objc2::runtime::ProtocolObject::from_ref(&*ctrl);
+        window.setDelegate(Some(delegate_proto));
 
         let toggle_btn = make_push_button(
             lang.pick("显示", "Show"),
@@ -509,7 +570,8 @@ impl PasswordDialog {
 
 pub struct CompressDialogIvars {
     window: Retained<NSWindow>,
-    sources: Vec<PathBuf>,
+    sources: RefCell<Vec<PathBuf>>,
+    subheader_label: Retained<NSTextField>,
     output_path: RefCell<PathBuf>,
     format_popup: Retained<NSPopUpButton>,
     level_seg: Retained<NSSegmentedControl>,
@@ -531,6 +593,23 @@ define_class!(
     pub struct CompressDialog;
 
     unsafe impl NSObjectProtocol for CompressDialog {}
+
+    unsafe impl NSWindowDelegate for CompressDialog {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            ACTIVE_COMPRESS_DIALOG.with(|slot| {
+                let is_self = slot
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|d| {
+                        std::ptr::eq(&*d.ivars().window, &*self.ivars().window)
+                    });
+                if is_self {
+                    *slot.borrow_mut() = None;
+                }
+            });
+        }
+    }
 
     impl CompressDialog {
         #[unsafe(method(zipoFormatChanged:))]
@@ -658,7 +737,7 @@ define_class!(
             };
 
             let opts = CompressOptions {
-                sources: self.ivars().sources.clone(),
+                sources: self.ivars().sources.borrow().clone(),
                 output_path: self.ivars().output_path.borrow().clone(),
                 format: fmt,
                 level,
@@ -684,6 +763,15 @@ impl CompressDialog {
         if sources.is_empty() {
             return;
         }
+
+        // Strictly singleton: reuse & focus existing Create Archive dialog instead of stacking duplicates
+        let existing = ACTIVE_COMPRESS_DIALOG.with(|slot| slot.borrow().clone());
+        if let Some(dialog) = existing {
+            dialog.replace_sources(sources);
+            dialog.ivars().window.makeKeyAndOrderFront(None);
+            return;
+        }
+
         let lang = current_lang();
         let cfg = load_config().ok().flatten().unwrap_or_default();
         let default_fmt = if cfg.default_format.can_create() {
@@ -729,21 +817,7 @@ impl CompressDialog {
             SurfaceStyle::Hairline,
             mtm,
         );
-        let src_desc = if sources.len() == 1 {
-            format!(
-                "{} {}",
-                lang.pick("待压缩项目：", "Source:"),
-                sources[0]
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            )
-        } else {
-            match lang {
-                zipo::core::i18n::Lang::Zh => format!("已选择 {} 个文件/文件夹", sources.len()),
-                zipo::core::i18n::Lang::En => format!("{} items selected", sources.len()),
-            }
-        };
+        let src_desc = format_sources_summary(&sources, lang);
         let subheader = make_label(
             &src_desc,
             CGRect::new(CGPoint::new(24.0, 50.0), CGSize::new(472.0, 18.0)),
@@ -918,7 +992,8 @@ impl CompressDialog {
 
         let this = mtm.alloc::<Self>().set_ivars(CompressDialogIvars {
             window: window.clone(),
-            sources,
+            sources: RefCell::new(sources),
+            subheader_label: subheader.clone(),
             output_path: RefCell::new(initial_output),
             format_popup: format_popup.clone(),
             level_seg: level_seg.clone(),
@@ -933,6 +1008,9 @@ impl CompressDialog {
             enc_hint_label: enc_hint_label.clone(),
         });
         let ctrl: Retained<Self> = unsafe { msg_send![super(this), init] };
+        let delegate_proto: &objc2::runtime::ProtocolObject<dyn NSWindowDelegate> =
+            objc2::runtime::ProtocolObject::from_ref(&*ctrl);
+        window.setDelegate(Some(delegate_proto));
 
         unsafe {
             format_popup.setTarget(Some(&ctrl));
@@ -999,10 +1077,68 @@ impl CompressDialog {
 
         ctrl.sync_encryption_controls();
 
-        window.setContentView(Some(&root));
+        // Allow dropping additional files directly onto the open Create Archive dialog to append them
+        let drop_wrapper = ZipoDropView::new(
+            rect,
+            None,
+            |extra_paths| {
+                ACTIVE_COMPRESS_DIALOG.with(|slot| {
+                    if let Some(ref dialog) = *slot.borrow() {
+                        dialog.append_sources(extra_paths);
+                    }
+                });
+            },
+            mtm,
+        );
+        drop_wrapper.addSubview(&root);
+
+        window.setContentView(Some(&drop_wrapper));
         window.makeKeyAndOrderFront(None);
 
-        ACTIVE_COMPRESS_DIALOGS.with(|list| list.borrow_mut().push(ctrl));
+        ACTIVE_COMPRESS_DIALOG.with(|slot| *slot.borrow_mut() = Some(ctrl));
+    }
+
+    fn replace_sources(&self, new_sources: Vec<PathBuf>) {
+        let fmt = self.selected_format();
+        let next_out = suggest_output_archive_path(&new_sources, fmt);
+        let summary = format_sources_summary(&new_sources, current_lang());
+        *self.ivars().sources.borrow_mut() = new_sources;
+        *self.ivars().output_path.borrow_mut() = next_out.clone();
+        self.ivars()
+            .subheader_label
+            .setStringValue(&NSString::from_str(&summary));
+        self.ivars()
+            .output_label
+            .setStringValue(&NSString::from_str(&next_out.to_string_lossy()));
+    }
+
+    fn append_sources(&self, extra: Vec<PathBuf>) {
+        if extra.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        {
+            let mut list = self.ivars().sources.borrow_mut();
+            for p in extra {
+                if !list.contains(&p) {
+                    list.push(p);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let snapshot = self.ivars().sources.borrow().clone();
+            let fmt = self.selected_format();
+            let next_out = suggest_output_archive_path(&snapshot, fmt);
+            let summary = format_sources_summary(&snapshot, current_lang());
+            *self.ivars().output_path.borrow_mut() = next_out.clone();
+            self.ivars()
+                .subheader_label
+                .setStringValue(&NSString::from_str(&summary));
+            self.ivars()
+                .output_label
+                .setStringValue(&NSString::from_str(&next_out.to_string_lossy()));
+        }
     }
 
     fn selected_format(&self) -> ArchiveFormat {
@@ -1038,12 +1174,31 @@ impl CompressDialog {
     }
 
     fn close_self(&self) {
-        let addr = (&*self.ivars().window as *const NSWindow) as usize;
         self.ivars().window.close();
-        ACTIVE_COMPRESS_DIALOGS.with(|list| {
-            list.borrow_mut()
-                .retain(|d| (&*d.ivars().window as *const NSWindow) as usize != addr);
-        });
+        ACTIVE_COMPRESS_DIALOG.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn format_sources_summary(sources: &[PathBuf], lang: zipo::core::i18n::Lang) -> String {
+    if sources.len() == 1 {
+        format!(
+            "{} {}（{}）",
+            lang.pick("待压缩项目：", "Source:"),
+            sources[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            lang.pick("可继续拖入文件追加", "drop more files to append")
+        )
+    } else {
+        match lang {
+            zipo::core::i18n::Lang::Zh => {
+                format!("已选择 {} 个文件/文件夹（可继续拖入文件追加）", sources.len())
+            }
+            zipo::core::i18n::Lang::En => {
+                format!("{} items selected (drop more files to append)", sources.len())
+            }
+        }
     }
 }
 
