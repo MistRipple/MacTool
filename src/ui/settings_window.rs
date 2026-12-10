@@ -365,7 +365,7 @@ define_class!(
 
 impl ZipoSettingsController {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(560.0, 440.0));
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(560.0, 464.0));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::FullSizeContentView;
@@ -481,12 +481,28 @@ impl ZipoSettingsController {
 
     fn rebuild_ui(&self, mtm: MainThreadMarker) {
         let lang = current_lang();
-        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(560.0, 440.0));
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(560.0, 464.0));
         let root = ZipoCardView::new(rect, SurfaceStyle::Canvas, mtm);
+
+        let win_title = make_label(
+            lang.pick("偏好设置", "Settings"),
+            CGRect::new(CGPoint::new(100.0, 10.0), CGSize::new(360.0, 20.0)),
+            &NSFont::systemFontOfSize_weight(13.5, 0.45),
+            &NSColor::labelColor(),
+            NSTextAlignment::Center,
+            mtm,
+        );
+        let title_sep = ZipoCardView::new(
+            CGRect::new(CGPoint::new(0.0, 38.0), CGSize::new(560.0, 0.5)),
+            SurfaceStyle::Hairline,
+            mtm,
+        );
+        root.addSubview(&win_title);
+        root.addSubview(&title_sep);
 
         let seg = NSSegmentedControl::initWithFrame(
             NSSegmentedControl::alloc(mtm),
-            CGRect::new(CGPoint::new(118.0, 26.0), CGSize::new(324.0, 28.0)),
+            CGRect::new(CGPoint::new(118.0, 48.0), CGSize::new(324.0, 28.0)),
         );
         seg.setSegmentStyle(NSSegmentStyle::Rounded);
         seg.setSegmentCount(3);
@@ -527,7 +543,7 @@ impl ZipoSettingsController {
         let cfg = self.ivars().config.borrow().clone();
 
         let card = ZipoCardView::new(
-            CGRect::new(CGPoint::new(24.0, 74.0), CGSize::new(512.0, 336.0)),
+            CGRect::new(CGPoint::new(24.0, 88.0), CGSize::new(512.0, 348.0)),
             SurfaceStyle::Card,
             mtm,
         );
@@ -759,7 +775,7 @@ impl ZipoSettingsController {
         let cfg = self.ivars().config.borrow().clone();
 
         let card = ZipoCardView::new(
-            CGRect::new(CGPoint::new(24.0, 74.0), CGSize::new(512.0, 336.0)),
+            CGRect::new(CGPoint::new(24.0, 88.0), CGSize::new(512.0, 348.0)),
             SurfaceStyle::Card,
             mtm,
         );
@@ -893,7 +909,7 @@ impl ZipoSettingsController {
         let (ver, build, _) = current_bundle_info();
 
         let card = ZipoCardView::new(
-            CGRect::new(CGPoint::new(24.0, 74.0), CGSize::new(512.0, 336.0)),
+            CGRect::new(CGPoint::new(24.0, 88.0), CGSize::new(512.0, 348.0)),
             SurfaceStyle::Card,
             mtm,
         );

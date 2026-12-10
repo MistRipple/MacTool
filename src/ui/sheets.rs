@@ -85,7 +85,7 @@ impl TaskProgressWindow {
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
         let lang = current_lang();
-        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(420.0, 156.0));
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(430.0, 174.0));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::FullSizeContentView;
@@ -107,9 +107,23 @@ impl TaskProgressWindow {
 
         let root = ZipoCardView::new(rect, SurfaceStyle::Canvas, mtm);
 
+        let win_bar_title = make_label(
+            "Zipo",
+            CGRect::new(CGPoint::new(80.0, 10.0), CGSize::new(270.0, 18.0)),
+            &NSFont::systemFontOfSize_weight(13.0, 0.4),
+            &NSColor::labelColor(),
+            NSTextAlignment::Center,
+            mtm,
+        );
+        let sep = ZipoCardView::new(
+            CGRect::new(CGPoint::new(0.0, 36.0), CGSize::new(430.0, 0.5)),
+            SurfaceStyle::Hairline,
+            mtm,
+        );
+
         let icon_view = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(22.0, 26.0), CGSize::new(34.0, 34.0)),
+            CGRect::new(CGPoint::new(22.0, 48.0), CGSize::new(34.0, 34.0)),
         );
         icon_view.setImageScaling(NSImageScaling::ScaleProportionallyDown);
         if let Some(img) = sf_symbol(symbol, 24.0, 0.2, Some(&NSColor::controlAccentColor())) {
@@ -118,7 +132,7 @@ impl TaskProgressWindow {
 
         let status_label = make_label(
             title,
-            CGRect::new(CGPoint::new(66.0, 24.0), CGSize::new(330.0, 20.0)),
+            CGRect::new(CGPoint::new(66.0, 46.0), CGSize::new(340.0, 20.0)),
             &NSFont::systemFontOfSize_weight(13.5, 0.35),
             &NSColor::labelColor(),
             NSTextAlignment::Left,
@@ -126,7 +140,7 @@ impl TaskProgressWindow {
         );
         let detail_label = make_label(
             lang.pick("准备中…", "Preparing…"),
-            CGRect::new(CGPoint::new(66.0, 46.0), CGSize::new(330.0, 18.0)),
+            CGRect::new(CGPoint::new(66.0, 68.0), CGSize::new(340.0, 18.0)),
             &NSFont::systemFontOfSize(11.5),
             &NSColor::secondaryLabelColor(),
             NSTextAlignment::Left,
@@ -135,7 +149,7 @@ impl TaskProgressWindow {
 
         let bar = NSProgressIndicator::initWithFrame(
             NSProgressIndicator::alloc(mtm),
-            CGRect::new(CGPoint::new(24.0, 78.0), CGSize::new(372.0, 18.0)),
+            CGRect::new(CGPoint::new(24.0, 98.0), CGSize::new(382.0, 18.0)),
         );
         bar.setStyle(NSProgressIndicatorStyle::Bar);
         bar.setIndeterminate(false);
@@ -145,7 +159,7 @@ impl TaskProgressWindow {
 
         let placeholder_btn = NSButton::initWithFrame(
             NSButton::alloc(mtm),
-            CGRect::new(CGPoint::new(316.0, 110.0), CGSize::new(82.0, 28.0)),
+            CGRect::new(CGPoint::new(324.0, 130.0), CGSize::new(82.0, 28.0)),
         );
 
         let this = mtm.alloc::<Self>().set_ivars(ProgressWindowIvars {
@@ -161,7 +175,7 @@ impl TaskProgressWindow {
 
         let cancel_btn = make_push_button(
             lang.pick("取消", "Cancel"),
-            CGRect::new(CGPoint::new(316.0, 110.0), CGSize::new(82.0, 28.0)),
+            CGRect::new(CGPoint::new(324.0, 130.0), CGSize::new(82.0, 28.0)),
             &ctrl,
             objc2::sel!(zipoCancelTask:),
             false,
@@ -186,6 +200,8 @@ impl TaskProgressWindow {
         }
         let _ = cancel_btn;
 
+        root.addSubview(&win_bar_title);
+        root.addSubview(&sep);
         root.addSubview(&icon_view);
         root.addSubview(&status_label);
         root.addSubview(&detail_label);
@@ -340,7 +356,7 @@ impl PasswordDialog {
         on_submit: impl FnOnce(String) + 'static,
     ) {
         let lang = current_lang();
-        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(400.0, 196.0));
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(410.0, 214.0));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::FullSizeContentView;
@@ -362,9 +378,23 @@ impl PasswordDialog {
 
         let root = ZipoCardView::new(rect, SurfaceStyle::Canvas, mtm);
 
+        let win_bar_title = make_label(
+            lang.pick("输入归档密码", "Enter Archive Password"),
+            CGRect::new(CGPoint::new(80.0, 10.0), CGSize::new(250.0, 18.0)),
+            &NSFont::systemFontOfSize_weight(13.0, 0.4),
+            &NSColor::labelColor(),
+            NSTextAlignment::Center,
+            mtm,
+        );
+        let sep = ZipoCardView::new(
+            CGRect::new(CGPoint::new(0.0, 36.0), CGSize::new(410.0, 0.5)),
+            SurfaceStyle::Hairline,
+            mtm,
+        );
+
         let lock_icon = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(22.0, 24.0), CGSize::new(30.0, 30.0)),
+            CGRect::new(CGPoint::new(22.0, 48.0), CGSize::new(30.0, 30.0)),
         );
         lock_icon.setImageScaling(NSImageScaling::ScaleProportionallyDown);
         if let Some(img) = sf_symbol("lock.shield.fill", 24.0, 0.2, Some(&NSColor::systemOrangeColor()))
@@ -374,22 +404,22 @@ impl PasswordDialog {
 
         let title = make_label(
             lang.pick("此压缩包已加密", "This Archive Is Encrypted"),
-            CGRect::new(CGPoint::new(62.0, 22.0), CGSize::new(316.0, 20.0)),
-            &NSFont::systemFontOfSize_weight(14.0, 0.4),
+            CGRect::new(CGPoint::new(62.0, 46.0), CGSize::new(324.0, 20.0)),
+            &NSFont::systemFontOfSize_weight(13.5, 0.4),
             &NSColor::labelColor(),
             NSTextAlignment::Left,
             mtm,
         );
         let subtitle = make_label(
             archive_name,
-            CGRect::new(CGPoint::new(62.0, 44.0), CGSize::new(316.0, 18.0)),
+            CGRect::new(CGPoint::new(62.0, 68.0), CGSize::new(324.0, 18.0)),
             &NSFont::systemFontOfSize(11.5),
             &NSColor::secondaryLabelColor(),
             NSTextAlignment::Left,
             mtm,
         );
 
-        let field_rect = CGRect::new(CGPoint::new(24.0, 76.0), CGSize::new(294.0, 28.0));
+        let field_rect = CGRect::new(CGPoint::new(24.0, 98.0), CGSize::new(302.0, 28.0));
         let secure_field = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), field_rect);
         secure_field.setPlaceholderString(Some(&NSString::from_str(
             lang.pick("输入密码…", "Enter password…"),
@@ -402,7 +432,7 @@ impl PasswordDialog {
 
         let error_label = make_label(
             error_hint.unwrap_or(""),
-            CGRect::new(CGPoint::new(24.0, 110.0), CGSize::new(352.0, 18.0)),
+            CGRect::new(CGPoint::new(24.0, 132.0), CGSize::new(362.0, 18.0)),
             &NSFont::systemFontOfSize(11.5),
             &NSColor::systemRedColor(),
             NSTextAlignment::Left,
@@ -421,7 +451,7 @@ impl PasswordDialog {
 
         let toggle_btn = make_push_button(
             lang.pick("显示", "Show"),
-            CGRect::new(CGPoint::new(324.0, 76.0), CGSize::new(54.0, 28.0)),
+            CGRect::new(CGPoint::new(332.0, 98.0), CGSize::new(54.0, 28.0)),
             &ctrl,
             objc2::sel!(zipoTogglePasswordVisible:),
             false,
@@ -429,7 +459,7 @@ impl PasswordDialog {
         );
         let cancel_btn = make_push_button(
             lang.pick("取消", "Cancel"),
-            CGRect::new(CGPoint::new(208.0, 144.0), CGSize::new(80.0, 30.0)),
+            CGRect::new(CGPoint::new(216.0, 166.0), CGSize::new(80.0, 30.0)),
             &ctrl,
             objc2::sel!(zipoCancelPassword:),
             false,
@@ -437,13 +467,15 @@ impl PasswordDialog {
         );
         let ok_btn = make_push_button(
             lang.pick("解锁", "Unlock"),
-            CGRect::new(CGPoint::new(296.0, 144.0), CGSize::new(82.0, 30.0)),
+            CGRect::new(CGPoint::new(304.0, 166.0), CGSize::new(82.0, 30.0)),
             &ctrl,
             objc2::sel!(zipoConfirmPassword:),
             true,
             mtm,
         );
 
+        root.addSubview(&win_bar_title);
+        root.addSubview(&sep);
         root.addSubview(&lock_icon);
         root.addSubview(&title);
         root.addSubview(&subtitle);
@@ -661,7 +693,7 @@ impl CompressDialog {
         };
         let initial_output = suggest_output_archive_path(&sources, default_fmt);
 
-        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(500.0, 412.0));
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(520.0, 426.0));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::FullSizeContentView;
@@ -683,12 +715,18 @@ impl CompressDialog {
 
         let root = ZipoCardView::new(rect, SurfaceStyle::Canvas, mtm);
 
+        // Centered native window-level title aligned with macOS traffic lights (y = 10)
         let header = make_label(
-            lang.pick("新建压缩包（支持 AES-256 加密）", "Create Archive (AES-256 Supported)"),
-            CGRect::new(CGPoint::new(24.0, 22.0), CGSize::new(452.0, 22.0)),
-            &NSFont::systemFontOfSize_weight(15.0, 0.45),
+            lang.pick("新建压缩包", "Create Archive"),
+            CGRect::new(CGPoint::new(90.0, 10.0), CGSize::new(340.0, 20.0)),
+            &NSFont::systemFontOfSize_weight(13.5, 0.45),
             &NSColor::labelColor(),
-            NSTextAlignment::Left,
+            NSTextAlignment::Center,
+            mtm,
+        );
+        let title_sep = ZipoCardView::new(
+            CGRect::new(CGPoint::new(0.0, 38.0), CGSize::new(520.0, 0.5)),
+            SurfaceStyle::Hairline,
             mtm,
         );
         let src_desc = if sources.len() == 1 {
@@ -708,7 +746,7 @@ impl CompressDialog {
         };
         let subheader = make_label(
             &src_desc,
-            CGRect::new(CGPoint::new(24.0, 46.0), CGSize::new(452.0, 18.0)),
+            CGRect::new(CGPoint::new(24.0, 50.0), CGSize::new(472.0, 18.0)),
             &NSFont::systemFontOfSize(12.0),
             &NSColor::secondaryLabelColor(),
             NSTextAlignment::Left,
@@ -716,7 +754,7 @@ impl CompressDialog {
         );
 
         let card = ZipoCardView::new(
-            CGRect::new(CGPoint::new(20.0, 72.0), CGSize::new(460.0, 282.0)),
+            CGRect::new(CGPoint::new(20.0, 76.0), CGSize::new(480.0, 286.0)),
             SurfaceStyle::Card,
             mtm,
         );
@@ -731,7 +769,7 @@ impl CompressDialog {
         );
         let format_popup = NSPopUpButton::initWithFrame_pullsDown(
             NSPopUpButton::alloc(mtm),
-            CGRect::new(CGPoint::new(124.0, 14.0), CGSize::new(316.0, 26.0)),
+            CGRect::new(CGPoint::new(124.0, 14.0), CGSize::new(336.0, 26.0)),
             false,
         );
         let mut selected_idx = 0usize;
@@ -763,7 +801,7 @@ impl CompressDialog {
         );
         let level_seg = NSSegmentedControl::initWithFrame(
             NSSegmentedControl::alloc(mtm),
-            CGRect::new(CGPoint::new(124.0, 50.0), CGSize::new(316.0, 26.0)),
+            CGRect::new(CGPoint::new(124.0, 50.0), CGSize::new(336.0, 26.0)),
         );
         level_seg.setSegmentStyle(NSSegmentStyle::Rounded);
         level_seg.setSegmentCount(4);
@@ -777,7 +815,7 @@ impl CompressDialog {
         .enumerate()
         {
             level_seg.setLabel_forSegment(&NSString::from_str(title), i as isize);
-            level_seg.setWidth_forSegment(78.0, i as isize);
+            level_seg.setWidth_forSegment(82.5, i as isize);
         }
         let lvl_idx = match cfg.default_level {
             CompressionLevel::Store => 0,
@@ -795,7 +833,7 @@ impl CompressDialog {
             NSTextAlignment::Left,
             mtm,
         );
-        let pw_rect = CGRect::new(CGPoint::new(124.0, 88.0), CGSize::new(256.0, 26.0));
+        let pw_rect = CGRect::new(CGPoint::new(124.0, 88.0), CGSize::new(274.0, 26.0));
         let pw_field = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), pw_rect);
         pw_field.setPlaceholderString(Some(&NSString::from_str(
             lang.pick("留空则不加密（AES-256）", "Optional (AES-256)"),
@@ -814,7 +852,7 @@ impl CompressDialog {
             NSTextAlignment::Left,
             mtm,
         );
-        let pwc_rect = CGRect::new(CGPoint::new(124.0, 122.0), CGSize::new(256.0, 26.0));
+        let pwc_rect = CGRect::new(CGPoint::new(124.0, 122.0), CGSize::new(274.0, 26.0));
         let pw_confirm_field =
             NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), pwc_rect);
         pw_confirm_field.setPlaceholderString(Some(&NSString::from_str(
@@ -828,7 +866,7 @@ impl CompressDialog {
 
         let enc_hint_label = make_label(
             "",
-            CGRect::new(CGPoint::new(124.0, 152.0), CGSize::new(320.0, 16.0)),
+            CGRect::new(CGPoint::new(124.0, 152.0), CGSize::new(336.0, 16.0)),
             &NSFont::systemFontOfSize(11.0),
             &NSColor::secondaryLabelColor(),
             NSTextAlignment::Left,
@@ -837,18 +875,18 @@ impl CompressDialog {
 
         let encrypt_headers_chk = NSButton::initWithFrame(
             NSButton::alloc(mtm),
-            CGRect::new(CGPoint::new(124.0, 174.0), CGSize::new(316.0, 22.0)),
+            CGRect::new(CGPoint::new(124.0, 174.0), CGSize::new(336.0, 22.0)),
         );
         encrypt_headers_chk.setButtonType(NSButtonType::Switch);
         encrypt_headers_chk.setTitle(&NSString::from_str(lang.pick(
-            "加密文件名列表（仅 7z 格式支持，不输密码不可见目录）",
-            "Encrypt filenames (7z only — hides file list)",
+            "加密文件名列表（仅 7z 格式支持）",
+            "Encrypt filenames (7z only)",
         )));
         encrypt_headers_chk.setState(NSControlStateValueOn);
 
         let exclude_junk_chk = NSButton::initWithFrame(
             NSButton::alloc(mtm),
-            CGRect::new(CGPoint::new(124.0, 202.0), CGSize::new(316.0, 22.0)),
+            CGRect::new(CGPoint::new(124.0, 202.0), CGSize::new(336.0, 22.0)),
         );
         exclude_junk_chk.setButtonType(NSButtonType::Switch);
         exclude_junk_chk.setTitle(&NSString::from_str(lang.pick(
@@ -863,7 +901,7 @@ impl CompressDialog {
 
         let out_lbl_title = make_label(
             lang.pick("输出路径", "Output"),
-            CGRect::new(CGPoint::new(16.0, 240.0), CGSize::new(100.0, 20.0)),
+            CGRect::new(CGPoint::new(16.0, 244.0), CGSize::new(100.0, 20.0)),
             &NSFont::systemFontOfSize_weight(12.5, 0.2),
             &NSColor::labelColor(),
             NSTextAlignment::Left,
@@ -871,7 +909,7 @@ impl CompressDialog {
         );
         let output_label = make_label(
             &initial_output.to_string_lossy(),
-            CGRect::new(CGPoint::new(124.0, 240.0), CGSize::new(242.0, 20.0)),
+            CGRect::new(CGPoint::new(124.0, 244.0), CGSize::new(260.0, 20.0)),
             &NSFont::systemFontOfSize(11.5),
             &NSColor::secondaryLabelColor(),
             NSTextAlignment::Left,
@@ -903,7 +941,7 @@ impl CompressDialog {
 
         let toggle_pw_btn = make_push_button(
             lang.pick("显示", "Show"),
-            CGRect::new(CGPoint::new(386.0, 88.0), CGSize::new(54.0, 26.0)),
+            CGRect::new(CGPoint::new(404.0, 88.0), CGSize::new(56.0, 26.0)),
             &ctrl,
             objc2::sel!(zipoToggleCompressPw:),
             false,
@@ -911,7 +949,7 @@ impl CompressDialog {
         );
         let browse_btn = make_push_button(
             lang.pick("更改…", "Change…"),
-            CGRect::new(CGPoint::new(372.0, 236.0), CGSize::new(68.0, 26.0)),
+            CGRect::new(CGPoint::new(392.0, 240.0), CGSize::new(68.0, 26.0)),
             &ctrl,
             objc2::sel!(zipoBrowseOutput:),
             false,
@@ -919,7 +957,7 @@ impl CompressDialog {
         );
         let cancel_btn = make_push_button(
             lang.pick("取消", "Cancel"),
-            CGRect::new(CGPoint::new(294.0, 368.0), CGSize::new(84.0, 30.0)),
+            CGRect::new(CGPoint::new(314.0, 380.0), CGSize::new(84.0, 30.0)),
             &ctrl,
             objc2::sel!(zipoCancelCompress:),
             false,
@@ -927,7 +965,7 @@ impl CompressDialog {
         );
         let start_btn = make_push_button(
             lang.pick("开始压缩", "Compress"),
-            CGRect::new(CGPoint::new(386.0, 368.0), CGSize::new(94.0, 30.0)),
+            CGRect::new(CGPoint::new(406.0, 380.0), CGSize::new(94.0, 30.0)),
             &ctrl,
             objc2::sel!(zipoStartCompress:),
             true,
@@ -953,6 +991,7 @@ impl CompressDialog {
         card.addSubview(&browse_btn);
 
         root.addSubview(&header);
+        root.addSubview(&title_sep);
         root.addSubview(&subheader);
         root.addSubview(&card);
         root.addSubview(&cancel_btn);

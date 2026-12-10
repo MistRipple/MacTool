@@ -806,10 +806,10 @@ impl ZipoWindowController {
             .unwrap_or_else(|| "Archive".to_string());
         let win_title = make_label(
             &archive_name,
-            CGRect::new(CGPoint::new(82.0, 8.0), CGSize::new(w - 280.0, 20.0)),
-            &NSFont::systemFontOfSize_weight(13.5, 0.4),
+            CGRect::new(CGPoint::new(120.0, 10.0), CGSize::new((w - 300.0).max(200.0), 20.0)),
+            &NSFont::systemFontOfSize_weight(13.5, 0.45),
             &NSColor::labelColor(),
-            NSTextAlignment::Left,
+            NSTextAlignment::Center,
             mtm,
         );
 
