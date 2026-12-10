@@ -5,7 +5,13 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// Permanent CDN-backed GitHub Releases manifest URL (no REST API rate limits).
+/// Permanent CDN-backed GitHub Releases manifest URL for this binary's architecture.
+#[cfg(target_arch = "x86_64")]
+pub const LATEST_MANIFEST_URL: &str =
+    "https://github.com/MistRipple/meno-releases/releases/latest/download/latest-x86_64.json";
+
+/// Permanent CDN-backed GitHub Releases manifest URL for this binary's architecture.
+#[cfg(not(target_arch = "x86_64"))]
 pub const LATEST_MANIFEST_URL: &str =
     "https://github.com/MistRipple/meno-releases/releases/latest/download/latest.json";
 

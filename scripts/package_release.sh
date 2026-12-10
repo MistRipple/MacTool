@@ -2,25 +2,24 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT_DIR/scripts/macos_target.sh"
 cd "$ROOT_DIR"
 
 VERSION="${1:-$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)}"
 VERSION="${VERSION#v}"
-ARCH="$(uname -m)"
-DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/Meno.app"
 APPEX_DIR="$APP_DIR/Contents/PlugIns/MenoFinderSync.appex"
-ZIP_NAME="Meno-v${VERSION}-${ARCH}.zip"
-DMG_NAME="Meno-v${VERSION}-${ARCH}.dmg"
+ZIP_NAME="Meno-v${VERSION}-${MACOS_ARCH}.zip"
+DMG_NAME="Meno-v${VERSION}-${MACOS_ARCH}.dmg"
 ZIP_PATH="$DIST_DIR/$ZIP_NAME"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 SUMS_PATH="$DIST_DIR/SHA256SUMS.txt"
 
-echo "==> Running strict clippy & tests..."
-cargo clippy --all-targets -- -D warnings
-cargo test
+echo "==> Running native clippy and tests..."
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 
-echo "==> Bundling Meno.app (v${VERSION}, ${ARCH})..."
+echo "==> Bundling Meno.app (v${VERSION}, ${MACOS_ARCH})..."
 "$ROOT_DIR/scripts/bundle_app.sh"
 
 # Sync Info.plist versions in both main app and FinderSync extension, then re-sign inside-out

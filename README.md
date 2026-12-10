@@ -13,4 +13,13 @@ cargo test
 ./scripts/bundle_app.sh
 ```
 
+### Local Intel packaging
+
+```bash
+rustup target add x86_64-apple-darwin
+MACOS_ARCH=x86_64 CODESIGN_IDENTITY=- ./scripts/package_release.sh
+```
+
+The app, ZIP, DMG, and checksums go to `dist/x86_64/`. Set the same variables with `./scripts/bundle_app.sh` to build just the app. Both scripts default to the machine architecture and use `dist/` for `arm64`. Set `CARGO_TARGET_DIR` to use a different Rust build directory.
+
 See [AGENTS.md](./AGENTS.md) for architecture notes, inside-out code signing, and release procedures.
