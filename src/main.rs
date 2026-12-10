@@ -6,6 +6,9 @@ use objc2_foundation::{NSDistributedNotificationCenter, NSString};
 use capo::ui::app_delegate::{CapoAppDelegate, SINGLE_INSTANCE_NOTIFICATION};
 
 fn main() {
+    if let Some(status) = capo::platform::ocr_worker::run_if_requested() {
+        std::process::exit(status);
+    }
     if let Some(status) = capo::ui::updater_ui::run_update_helper_if_requested() {
         std::process::exit(status);
     }

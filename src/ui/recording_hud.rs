@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
@@ -13,7 +14,7 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSFont, NSPanel, NSScreen,
+    NSAlert, NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSFont, NSPanel, NSSavePanel, NSScreen,
     NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_av_foundation::{AVPlayer, AVPlayerItem, AVPlayerLayer};
@@ -27,12 +28,14 @@ use objc2_quartz_core::CATransaction;
 use crate::core::geometry::Rect;
 use crate::core::settings::{RecordingFormat, current_lang};
 use crate::platform::pasteboard::copy_file_url_to_pasteboard;
-use crate::platform::recorder::{ActiveRecorder, RecordingOptions, RecordingStopReason};
+use crate::platform::output::{RecordingFile, UnsavedGif};
+use crate::platform::recorder::{ActiveRecorder, RecordingOptions, RecordingStopReason, RecoveredRecording};
 use crate::ui::glass::{create_floating_capsule_backdrop, is_dark_effective};
 use crate::ui::icons::{CapoIcon, CapoIconButton, IconButtonStyle, hide_tooltip};
 
 pub enum RecordingFinishEvent {
     Saved(PathBuf, RecordingFormat, RecordingStopReason),
+    Recovered(RecoveredRecording, RecordingFormat, RecordingStopReason, String),
     Error(String),
     Cancelled,
 }
@@ -323,13 +326,22 @@ impl RecordingHudController {
         let Some(RecordingSession { recorder, on_finish }) = self.ivars().session.take() else {
             return;
         };
+        recorder.stop_clock();
         self.stop_timers_and_windows();
         let format = self.ivars().format;
         let on_finish = MainThreadBound::new(on_finish, self.mtm());
         std::thread::spawn(move || {
             let event = match action {
                 FinishAction::Save => match recorder.finish_with_reason() {
-                    Ok((path, reason)) => RecordingFinishEvent::Saved(path, format, reason),
+                    Ok((RecordingFile::Saved(path), reason)) => RecordingFinishEvent::Saved(path, format, reason),
+                    Ok((RecordingFile::Recovered(file, error), reason)) => RecordingFinishEvent::Recovered(file, format, reason, error),
+                    Ok((RecordingFile::UnsavedGif(gif, error), reason)) => {
+                        DispatchQueue::main().exec_async(move || {
+                            let mtm = MainThreadMarker::new().expect("main dispatch queue");
+                            recover_unsaved_gif(gif, &error, reason, on_finish, mtm);
+                        });
+                        return;
+                    }
                     Err(e) => RecordingFinishEvent::Error(e),
                 },
                 FinishAction::Discard => {
@@ -354,11 +366,72 @@ impl RecordingHudController {
     }
 }
 
+fn recording_save_panel(path: &Path, mtm: MainThreadMarker) -> Retained<NSSavePanel> {
+    let panel = NSSavePanel::savePanel(mtm);
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        panel.setNameFieldStringValue(&NSString::from_str(name));
+    }
+    if let Some(ext) = path.extension().and_then(|n| n.to_str()) {
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[&*NSString::from_str(ext)])));
+    }
+    panel
+}
+
+/// The delegate keeps its active-recording quit guard until this completion runs.
+fn recover_unsaved_gif(
+    gif: UnsavedGif,
+    error: &str,
+    reason: RecordingStopReason,
+    on_finish: MainThreadBound<Box<dyn FnOnce(RecordingFinishEvent)>>,
+    mtm: MainThreadMarker,
+) {
+    let lang = current_lang();
+    let app = NSApplication::sharedApplication(mtm);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    let path = loop {
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(lang.pick("GIF 尚未保存", "Your GIF is unsaved")));
+        let detail = lang.pick(
+            "录制仅保留在内存中。请选择可写位置，或确认永久丢弃这段录制。",
+            "The recording is held in memory. Choose a writable location or permanently discard the recording.",
+        );
+        alert.setInformativeText(&NSString::from_str(&format!("{detail}\n\n{error}")));
+        alert.addButtonWithTitle(&NSString::from_str(lang.pick("另存为…", "Save As…")));
+        let discard = alert.addButtonWithTitle(&NSString::from_str(lang.pick("永久丢弃录制", "Permanently Discard Recording")));
+        discard.setKeyEquivalent(&NSString::from_str(""));
+        let choice = alert.runModal();
+        if choice == objc2_app_kit::NSAlertFirstButtonReturn {
+            let panel = recording_save_panel(Path::new(&gif.suggested_name), mtm);
+            if panel.runModal() == objc2_app_kit::NSModalResponseOK
+                && let Some(path) = panel.URL().and_then(|url| url.to_file_path()) {
+                break path;
+            }
+        } else if choice == objc2_app_kit::NSAlertSecondButtonReturn {
+            on_finish.into_inner(mtm)(RecordingFinishEvent::Cancelled);
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        let saved = gif.save_as(path);
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            match saved {
+                Ok(path) => on_finish.into_inner(mtm)(RecordingFinishEvent::Saved(path, RecordingFormat::Gif, reason)),
+                Err(error) => recover_unsaved_gif(gif, &error, reason, on_finish, mtm),
+            }
+        });
+    });
+}
+
 use objc2_app_kit::NSWindowDelegate;
 
 /// Compact post-recording preview panel with hardware `AVPlayerLayer` playback (reusing Velo's pattern).
 struct PreviewPanelIvars {
     file_path: PathBuf,
+    recovery: Option<Arc<RecoveredRecording>>,
+    format: RecordingFormat,
     player: RefCell<Option<Retained<AVPlayer>>>,
     panel: Retained<NSPanel>,
 }
@@ -403,6 +476,52 @@ define_class!(
             self.ivars().panel.setTitle(&NSString::from_str(message));
         }
 
+        #[unsafe(method(saveRecordingAs:))]
+        fn save_recording_as(&self, sender: &NSButton) {
+            let Some(file) = self.ivars().recovery.clone() else {
+                return;
+            };
+            let panel = recording_save_panel(&file.path, self.mtm());
+            let controller = Weak::new(self);
+            let button = Weak::new(sender);
+            let chooser = panel.clone();
+            let selection = RcBlock::new(move |response: isize| {
+                if response != 1 {
+                    return;
+                }
+                let (Some(this), Some(button), Some(path)) = (
+                    controller.load(), button.load(), chooser.URL().and_then(|url| url.to_file_path()),
+                ) else {
+                    return;
+                };
+                button.setEnabled(false);
+                let ui = MainThreadBound::new((Weak::from_retained(&this), button), this.mtm());
+                let file = Arc::clone(&file);
+                std::thread::spawn(move || {
+                    let result = file.save_as(path);
+                    DispatchQueue::main().exec_async(move || {
+                        let mtm = MainThreadMarker::new().expect("main queue");
+                        let (controller, button) = ui.into_inner(mtm);
+                        let Some(this) = controller.load() else { return; };
+                        button.setEnabled(true);
+                        match result {
+                            Ok(path) => {
+                                this.ivars().panel.close();
+                                show_recording_preview(&path, this.ivars().format, mtm);
+                            }
+                            Err(error) => {
+                                let alert = NSAlert::new(mtm);
+                                alert.setMessageText(&NSString::from_str(current_lang().pick("另存为失败，录制已保留", "Save As failed. Your recording is retained.")));
+                                alert.setInformativeText(&NSString::from_str(&error));
+                                alert.runModal();
+                            }
+                        }
+                    });
+                });
+            });
+            panel.beginSheetModalForWindow_completionHandler(&self.ivars().panel, &selection);
+        }
+
         #[unsafe(method(closePreview:))]
         fn close_preview(&self, _sender: Option<&AnyObject>) {
             let panel = self.ivars().panel.clone();
@@ -416,8 +535,18 @@ thread_local! {
 }
 
 pub fn show_recording_preview(path: &Path, format: RecordingFormat, mtm: MainThreadMarker) {
+    show_preview(path, format, None, mtm);
+}
+
+pub(crate) fn show_recovered_preview(file: RecoveredRecording, format: RecordingFormat, error: &str, mtm: MainThreadMarker) {
+    let path = file.path.clone();
+    show_preview(&path, format, Some((Arc::new(file), error)), mtm);
+}
+
+fn show_preview(path: &Path, format: RecordingFormat, recovery: Option<(Arc<RecoveredRecording>, &str)>, mtm: MainThreadMarker) {
     let w = 440.0;
-    let h = 300.0;
+    let media_y = if recovery.is_some() { 82.0 } else { 52.0 };
+    let h = media_y + 248.0;
     let screen = NSScreen::mainScreen(mtm)
         .map(|s| s.visibleFrame())
         .unwrap_or_else(|| CGRect::new(CGPoint::new(100.0, 100.0), CGSize::new(1200.0, 800.0)));
@@ -452,7 +581,15 @@ pub fn show_recording_preview(path: &Path, format: RecordingFormat, mtm: MainThr
         CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h)),
     );
 
-    let media_frame = CGRect::new(CGPoint::new(12.0, 52.0), CGSize::new(w - 24.0, h - 64.0));
+    let lang = current_lang();
+    if let Some((_, error)) = &recovery {
+        let text = lang.pick("未能保存到所选目录。已保留录制，可另存为。", "Recording retained. Choose Save As to use another folder.");
+        let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+        label.setFrame(CGRect::new(CGPoint::new(14.0, 46.0), CGSize::new(w - 28.0, 32.0)));
+        label.setToolTip(Some(&NSString::from_str(&format!("{}\n{error}", path.display()))));
+        root.addSubview(&label);
+    }
+    let media_frame = CGRect::new(CGPoint::new(12.0, media_y), CGSize::new(w - 24.0, h - media_y - 12.0));
     let mut player_opt: Option<Retained<AVPlayer>> = None;
 
     if format == RecordingFormat::Mp4
@@ -496,14 +633,15 @@ pub fn show_recording_preview(path: &Path, format: RecordingFormat, mtm: MainThr
 
     let ctrl_alloc = mtm.alloc::<RecordingPreviewController>().set_ivars(PreviewPanelIvars {
         file_path: path.to_path_buf(),
+        recovery: recovery.map(|(file, _)| file),
+        format,
         player: RefCell::new(player_opt),
         panel: panel.clone(),
     });
     let ctrl: Retained<RecordingPreviewController> = unsafe { msg_send![super(ctrl_alloc), init] };
 
     panel.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*ctrl)));
-    let lang = current_lang();
-    for (title, x, bw, action) in [
+    let mut buttons = vec![
         (
             lang.pick("在 Finder 中显示", "Reveal in Finder"),
             12.0,
@@ -517,7 +655,11 @@ pub fn show_recording_preview(path: &Path, format: RecordingFormat, mtm: MainThr
             sel!(copyFile:),
         ),
         (lang.pick("关闭", "Close"), w - 84.0, 72.0, sel!(closePreview:)),
-    ] {
+    ];
+    if ctrl.ivars().recovery.is_some() {
+        buttons.push((lang.pick("另存为…", "Save As…"), 256.0, 90.0, sel!(saveRecordingAs:)));
+    }
+    for (title, x, bw, action) in buttons {
         let b = NSButton::initWithFrame(
             mtm.alloc::<NSButton>(),
             CGRect::new(CGPoint::new(x, 12.0), CGSize::new(bw, 28.0)),

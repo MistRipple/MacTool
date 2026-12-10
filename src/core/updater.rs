@@ -337,29 +337,49 @@ pub fn detect_install_origin(bundle_path: &Path) -> InstallOrigin {
         return InstallOrigin::Development;
     }
 
-    let path_str = bundle_path.to_string_lossy();
-    if path_str.contains("/AppTranslocation/") || path_str.starts_with("/Volumes/") {
+    let Ok(target) = bundle_path.canonicalize() else {
+        return InstallOrigin::ReadOnly;
+    };
+    let Some(parent) = target.parent() else {
+        return InstallOrigin::ReadOnly;
+    };
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(parent_c) = std::ffi::CString::new(parent.as_os_str().as_bytes()) else {
+        return InstallOrigin::ReadOnly;
+    };
+    let parent_writable = unsafe { libc::access(parent_c.as_ptr(), libc::W_OK | libc::X_OK) == 0 };
+    classify_bundle(&target, volume_flags(&target), parent_writable)
+}
+
+fn volume_flags(target: &Path) -> Option<u32> {
+    use std::os::unix::ffi::OsStrExt;
+    let target = std::ffi::CString::new(target.as_os_str().as_bytes()).ok()?;
+    let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(target.as_ptr(), volume.as_mut_ptr()) } == 0 {
+        // statfs initialized the buffer on success.
+        Some(unsafe { volume.assume_init() }.f_flags)
+    } else {
+        None
+    }
+}
+
+fn classify_bundle(target: &Path, volume_flags: Option<u32>, parent_writable: bool) -> InstallOrigin {
+    if !parent_writable
+        || volume_flags.is_none_or(|flags| flags & libc::MNT_RDONLY as u32 != 0)
+        || target.iter().any(|part| part == "AppTranslocation")
+    {
         return InstallOrigin::ReadOnly;
     }
-
-    let in_applications = bundle_path == Path::new("/Applications/Capo.app")
-        || path_str.contains("/Caskroom/capo/");
+    let in_applications = target == Path::new("/Applications/Capo.app")
+        || target.to_string_lossy().contains("/Caskroom/capo/");
     if in_applications
         && (Path::new("/opt/homebrew/Caskroom/capo").exists()
             || Path::new("/usr/local/Caskroom/capo").exists())
     {
-        return InstallOrigin::Homebrew;
+        InstallOrigin::Homebrew
+    } else {
+        InstallOrigin::StandaloneWritable
     }
-
-    use std::os::unix::ffi::OsStrExt;
-    if let Some(parent) = bundle_path.parent()
-        && let Ok(path) = std::ffi::CString::new(parent.as_os_str().as_bytes())
-        && unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0
-    {
-        return InstallOrigin::StandaloneWritable;
-    }
-
-    InstallOrigin::ReadOnly
 }
 
 #[cfg(test)]
@@ -388,6 +408,21 @@ mod tests {
         let sig = signing_key.sign(msg.as_bytes());
         manifest.ed25519_sig = bytes_to_hex(&sig.to_bytes());
         (manifest, pubkey_hex)
+    }
+
+    #[test]
+    fn mounted_bundles_use_volume_flags_and_permissions() {
+        let external = Path::new("/Volumes/External SSD/Apps/Capo.app");
+        assert_eq!(classify_bundle(external, Some(0), true), InstallOrigin::StandaloneWritable);
+        for (path, flags, writable) in [
+            (external, Some(libc::MNT_RDONLY as u32), true),
+            (external, Some(0), false),
+            (external, None, true),
+            (Path::new("/private/var/folders/AppTranslocation/xyz/d/Capo.app"), Some(0), true),
+            (Path::new("/Applications/Capo.app"), Some(libc::MNT_RDONLY as u32), true),
+        ] {
+            assert_eq!(classify_bundle(path, flags, writable), InstallOrigin::ReadOnly);
+        }
     }
 
     #[test]

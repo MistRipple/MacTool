@@ -11,17 +11,18 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, msg_send};
 use objc2_app_kit::{
-    NSBitmapImageRep, NSColor, NSFont, NSFontWeight, NSGraphicsContext, NSImage, NSPasteboard,
+    NSColor, NSFont, NSGraphicsContext, NSImage, NSLayoutManager, NSPasteboard, NSTextContainer, NSTextStorage,
     NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
-    NSStringDrawing, NSStringNSExtendedStringDrawing,
+    NSStringDrawing,
 };
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CGPoint,
     CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapInfo, CGColor, CGColorSpace,
-    CGContext, CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetData, CGBitmapInfo, CGColor, CGColorSpace,
+    CGBlendMode, CGContext, CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    CGImageComponentInfo, kCGColorSpaceITUR_2100_PQ,
     CGInterpolationQuality, CGLineCap, CGLineJoin, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString};
@@ -36,7 +37,8 @@ use crate::core::annotation::{
 };
 use crate::core::geometry::Rect;
 use crate::core::pixel_ops::{
-    ColorFormat, Rgb8, RgbaBuffer, apply_gaussian_blur_rect, apply_mosaic_rect, apply_redact_brush,
+    ColorFormat, PixelChannel, Rgb8, RgbaBuffer, RgbaRaster, apply_gaussian_blur_rect,
+    apply_mosaic_rect, apply_redact_brush,
 };
 use crate::core::settings::ExportImageFormat;
 
@@ -135,9 +137,8 @@ pub fn sample_cgimage_pixel(image: &CGImage, x: i32, y: i32) -> Option<Rgb8> {
     sample_cgimage_loupe_patch(image, x, y, 1).map(|(rgb, _)| rgb)
 }
 
-/// Creates an 8-bit RGBA `CGBitmapContext` backed by `data`, safely falling back from
-/// extended/HDR/non-output monitor color spaces (e.g. `ExtendedDisplayP3`, `ExtendedSRGB`)
-/// to `Display P3` and finally device RGB so compositing & redaction NEVER silently fail.
+/// Creates an 8-bit sampling context backed by `data`, falling back to Display P3
+/// when the source profile cannot describe the SDR samples.
 fn create_rgba_bitmap_context(
     data: &mut [u8],
     w: usize,
@@ -147,6 +148,7 @@ fn create_rgba_bitmap_context(
     let bitmap_info =
         CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
     if let Some(cs) = preferred_cs
+        && !cs.uses_extended_range() && !cs.uses_itur_2100_tf()
         && let Some(ctx) = unsafe {
             CGBitmapContextCreate(
                 data.as_mut_ptr().cast::<c_void>(),
@@ -244,6 +246,72 @@ pub fn rgba_to_cgimage(buf: &RgbaBuffer, color_space: Option<&CGColorSpace>) -> 
     }
 }
 
+pub(crate) fn is_hdr_image(image: &CGImage) -> bool {
+    let bitmap_info = CGImage::bitmap_info(Some(image)).bits();
+    bitmap_info & CGImageComponentInfo::Float.0 != 0
+        || CGImage::color_space(Some(image)).is_some_and(|cs| {
+            cs.uses_itur_2100_tf()
+                || (CGImage::bits_per_component(Some(image)) > 8 && cs.uses_extended_range())
+        })
+}
+
+/// A fixed-point PQ bitmap can represent luminance above SDR white and can also
+/// be written directly by ImageIO. Keep ordinary captures in their 8-bit profile.
+fn compositing_context(image: &CGImage, hdr: bool) -> Option<CFRetained<CGContext>> {
+    let w = CGImage::width(Some(image));
+    let h = CGImage::height(Some(image));
+    let create = |bits, order: CGImageByteOrderInfo, cs: &CGColorSpace| unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            w,
+            h,
+            bits,
+            w.checked_mul(4)?.checked_mul(bits / 8)?,
+            Some(cs),
+            CGImageAlphaInfo::PremultipliedLast.0 | order.0,
+        )
+    };
+    let ctx = if hdr {
+        let pq = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceITUR_2100_PQ }))?;
+        let ctx = create(16, CGImageByteOrderInfo::Order16Little, &pq)?;
+        // macOS 15 introduced automatic tone mapping for tagged input. A zero
+        // target preserves the captured levels; Ventura has no tone-mapping API.
+        let set_headroom = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"CGContextSetEDRTargetHeadroom".as_ptr(),
+            )
+        };
+        if !set_headroom.is_null() {
+            let set_headroom: unsafe extern "C" fn(&CGContext, f32) -> bool =
+                unsafe { std::mem::transmute(set_headroom) };
+            if !unsafe { set_headroom(&ctx, 0.0) } {
+                return None;
+            }
+        }
+        ctx
+    } else {
+        CGImage::color_space(Some(image))
+            .filter(|cs| !cs.uses_extended_range())
+            .and_then(|cs| create(8, CGImageByteOrderInfo::Order32Big, &cs))
+            .or_else(|| {
+                create(
+                    8,
+                    CGImageByteOrderInfo::Order32Big,
+                    &display_p3_colorspace(),
+                )
+            })?
+    };
+    CGContext::set_blend_mode(Some(&ctx), CGBlendMode::Copy);
+    CGContext::draw_image(
+        Some(&ctx),
+        CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)),
+        Some(image),
+    );
+    CGContext::set_blend_mode(Some(&ctx), CGBlendMode::Normal);
+    Some(ctx)
+}
+
 fn rectangular_redaction_pixels(bounds: Rect, crop: Rect, scale: f64) -> Rect {
     Rect::new(
         ((crop.x + bounds.x) * scale).round(),
@@ -254,13 +322,24 @@ fn rectangular_redaction_pixels(bounds: Rect, crop: Rect, scale: f64) -> Rect {
 }
 
 /// Crops `source` (pixel dimensions) by `local_rect` (flipped display-local logical points, `backing_scale`)
-/// and composites all vector annotations & redactions cleanly onto a new Display-P3-preserving `CGImage`.
+/// and composites annotations in the capture profile for SDR or in 16-bit BT.2100 PQ for HDR.
 pub fn render_annotated_crop(
     source: &CGImage,
     local_rect: Rect,
     backing_scale: f64,
     annotations: &[AnnotationItem],
 ) -> Option<CFRetained<CGImage>> {
+    render_crop_with_draft(source, local_rect, backing_scale, annotations, None)
+}
+
+pub(crate) fn render_crop_with_draft(
+    source: &CGImage,
+    local_rect: Rect,
+    backing_scale: f64,
+    annotations: &[AnnotationItem],
+    draft: Option<&AnnotationItem>,
+) -> Option<CFRetained<CGImage>> {
+    let items = annotations.iter().chain(draft);
     let scale = backing_scale.max(1.0);
     let src_w = CGImage::width(Some(source)) as f64;
     let src_h = CGImage::height(Some(source)) as f64;
@@ -270,12 +349,8 @@ pub fn render_annotated_crop(
 
     let px_x = (local_rect.x * scale).round().clamp(0.0, src_w - 1.0);
     let px_y = (local_rect.y * scale).round().clamp(0.0, src_h - 1.0);
-    let px_w = (local_rect.width * scale)
-        .round()
-        .clamp(1.0, src_w - px_x) as usize;
-    let px_h = (local_rect.height * scale)
-        .round()
-        .clamp(1.0, src_h - px_y) as usize;
+    let px_w = (local_rect.width * scale).round().clamp(1.0, src_w - px_x) as usize;
+    let px_h = (local_rect.height * scale).round().clamp(1.0, src_h - px_y) as usize;
 
     let output = Rect::new(px_x, px_y, px_w as f64, px_h as f64);
     let mut work = output;
@@ -283,8 +358,10 @@ pub fn render_annotated_crop(
     // Filter complete redactions before taking the final crop. A single visible column of
     // a blurred region still needs the neighboring pixels that the user cropped away.
     // Walk backwards because a later filter can sample pixels changed by an earlier one.
-    for item in annotations.iter().rev() {
-        let AnnotationKind::Redact { points, bounds, .. } = &item.kind else { continue };
+    for item in items.clone().rev() {
+        let AnnotationKind::Redact { points, bounds, .. } = &item.kind else {
+            continue;
+        };
         let footprint = if points.is_empty() {
             rectangular_redaction_pixels(*bounds, local_rect, scale)
         } else {
@@ -304,72 +381,23 @@ pub fn render_annotated_crop(
     let cg_rect = |r: Rect| CGRect::new(CGPoint::new(r.x, r.y), CGSize::new(r.width, r.height));
     let cropped = CGImage::with_image_in_rect(Some(source), cg_rect(work))?;
 
-    if annotations.is_empty() {
+    if annotations.is_empty() && draft.is_none() {
         return Some(cropped);
     }
 
-    let preferred_cs = CGImage::color_space(Some(source));
-    let mut rgba = cgimage_to_rgba(&cropped)?;
+    let hdr = is_hdr_image(source);
+    let ctx = compositing_context(&cropped, hdr)?;
     let offset_x = local_rect.x * scale - work.x;
     let offset_y = local_rect.y * scale - work.y;
-
-    // Pass 1: apply pixel redactions within the working bitmap.
-    for item in annotations {
-        if let AnnotationKind::Redact {
-            style,
-            points,
-            bounds,
-            brush_radius,
-            intensity,
-        } = &item.kind
-        {
-            let is_blur = matches!(style, RedactStyle::Blur);
-            let scaled_intensity = ((*intensity as f64) * scale).round().max(4.0) as u32;
-            if points.is_empty() {
-                let Some(region) = rectangular_redaction_pixels(*bounds, local_rect, scale).intersect(work) else {
-                    continue;
-                };
-                let rx = (region.x - work.x) as u32;
-                let ry = (region.y - work.y) as u32;
-                let rw = region.width as u32;
-                let rh = region.height as u32;
-                if is_blur {
-                    apply_gaussian_blur_rect(&mut rgba, rx, ry, rw, rh, scaled_intensity);
-                } else {
-                    apply_mosaic_rect(&mut rgba, rx, ry, rw, rh, scaled_intensity);
-                }
-            } else {
-                let pts_px: Vec<(f64, f64)> = points
-                    .iter()
-                    .map(|p| (p.x * scale + offset_x, p.y * scale + offset_y))
-                    .collect();
-                apply_redact_brush(
-                    &mut rgba,
-                    &pts_px,
-                    brush_radius * scale,
-                    is_blur,
-                    scaled_intensity,
-                );
-            }
-        }
-    }
-
-    // Pass 2: draw vector shapes, freehand strokes, step counters, and text onto a flipped bitmap CGContext backed by `rgba`.
-    let rgba_w = rgba.width as usize;
-    let rgba_h = rgba.height as usize;
-    let (ctx, _) = create_rgba_bitmap_context(&mut rgba.data, rgba_w, rgba_h, preferred_cs)?;
     CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::High);
     CGContext::set_allows_antialiasing(Some(&ctx), true);
     CGContext::set_should_antialias(Some(&ctx), true);
-
-    // Flip context to top-left origin in logical points (so annotations draw in identical coords to overlay).
-    CGContext::save_g_state(Some(&ctx));
-    CGContext::translate_ctm(Some(&ctx), offset_x, rgba.height as f64 - offset_y);
+    CGContext::translate_ctm(Some(&ctx), offset_x, work.height - offset_y);
     CGContext::scale_ctm(Some(&ctx), scale, -scale);
 
-    // Pass 2: unified Spotlight focus dim veil (multiple spotlights punch clean bright cutouts without double-dimming).
-    let spotlights: Vec<(SpotlightShape, Rect, f64)> = annotations
-        .iter()
+    // The spotlight tool has a single shared veil underneath the editable marks.
+    let spotlights: Vec<_> = items
+        .clone()
         .filter_map(|item| match item.kind {
             AnnotationKind::Spotlight {
                 shape,
@@ -379,31 +407,113 @@ pub fn render_annotated_crop(
             _ => None,
         })
         .collect();
-    if !spotlights.is_empty() {
-        draw_spotlight_veil(
-            &ctx,
-            Rect::new(0.0, 0.0, local_rect.width, local_rect.height),
-            &spotlights,
-        );
-    }
+    let working_canvas = Rect::new(
+        -offset_x / scale,
+        -offset_y / scale,
+        work.width / scale,
+        work.height / scale,
+    );
+    draw_spotlight_veil(&ctx, working_canvas, &spotlights);
 
-    // Pass 3: draw vector shapes, freehand strokes, step counters, and text ON TOP of any spotlight veil.
-    for item in annotations {
-        draw_vector_annotation(&ctx, item);
+    let width = u32::try_from(CGImage::width(Some(&cropped))).ok()?;
+    let height = u32::try_from(CGImage::height(Some(&cropped))).ok()?;
+    let samples = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    for item in items {
+        if !matches!(item.kind, AnnotationKind::Redact { .. }) {
+            draw_vector_annotation(&ctx, item);
+            continue;
+        }
+        // Quartz owns the tightly packed, aligned storage requested above. Flush all
+        // preceding draws before borrowing it; the slice ends before the next CG call.
+        CGContext::flush(Some(&ctx));
+        let data = std::ptr::NonNull::new(CGBitmapContextGetData(Some(&ctx)))?;
+        if hdr {
+            let data =
+                unsafe { std::slice::from_raw_parts_mut(data.cast::<u16>().as_ptr(), samples) };
+            let mut pixels = RgbaRaster { width, height, data };
+            redact_pixels(&mut pixels, item, local_rect, work, scale);
+        } else {
+            let data =
+                unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>().as_ptr(), samples) };
+            let mut pixels = RgbaRaster { width, height, data };
+            redact_pixels(&mut pixels, item, local_rect, work, scale);
+        }
     }
-
-    CGContext::restore_g_state(Some(&ctx));
     let composited = CGBitmapContextCreateImage(Some(&ctx))?;
     if work == output {
         return Some(composited);
     }
-    let visible = Rect::new(output.x - work.x, output.y - work.y, output.width, output.height);
+    let visible = Rect::new(
+        output.x - work.x,
+        output.y - work.y,
+        output.width,
+        output.height,
+    );
     CGImage::with_image_in_rect(Some(&composited), cg_rect(visible))
 }
 
-/// Precomputes a fully mosaic-ed or Gaussian-blurred `CGImage` of `local_rect` (built on top of
-/// the already-redacted base pixels) ONCE on `mouseDown` so `mouseDragged` can paint real-time
-/// 120fps live Mosaic / Gaussian Blur strokes and rectangles via CoreGraphics path clipping.
+fn redact_pixels<T: PixelChannel>(
+    pixels: &mut RgbaRaster<&mut [T]>,
+    item: &AnnotationItem,
+    crop: Rect,
+    work: Rect,
+    scale: f64,
+) {
+    let AnnotationKind::Redact {
+        style,
+        points,
+        bounds,
+        brush_radius,
+        intensity,
+    } = &item.kind
+    else {
+        return;
+    };
+    let blur = *style == RedactStyle::Blur;
+    let strength = (*intensity as f64 * scale).round().max(4.0) as u32;
+    if points.is_empty() {
+        let Some(region) = rectangular_redaction_pixels(*bounds, crop, scale).intersect(work)
+        else {
+            return;
+        };
+        let x = (region.x - work.x) as u32;
+        let y = (region.y - work.y) as u32;
+        if blur {
+            apply_gaussian_blur_rect(
+                pixels,
+                x,
+                y,
+                region.width as u32,
+                region.height as u32,
+                strength,
+            );
+        } else {
+            apply_mosaic_rect(
+                pixels,
+                x,
+                y,
+                region.width as u32,
+                region.height as u32,
+                strength,
+            );
+        }
+    } else {
+        let points_px: Vec<_> = points
+            .iter()
+            .map(|p| {
+                (
+                    (crop.x + p.x) * scale - work.x,
+                    (crop.y + p.y) * scale - work.y,
+                )
+            })
+            .collect();
+        apply_redact_brush(pixels, &points_px, brush_radius * scale, blur, strength);
+    }
+}
+
+/// Filter the complete visible composition once for clipping along the live drag.
 pub fn render_live_redact_preview(
     source: &CGImage,
     local_rect: Rect,
@@ -412,50 +522,28 @@ pub fn render_live_redact_preview(
     style: RedactStyle,
     intensity: u32,
 ) -> Option<CFRetained<CGImage>> {
-    let scale = backing_scale.max(1.0);
-    let src_w = CGImage::width(Some(source)) as f64;
-    let src_h = CGImage::height(Some(source)) as f64;
-    if src_w < 1.0 || src_h < 1.0 {
-        return None;
-    }
-
-    let px_x = (local_rect.x * scale).round().clamp(0.0, src_w - 1.0);
-    let px_y = (local_rect.y * scale).round().clamp(0.0, src_h - 1.0);
-    let px_w = (local_rect.width * scale).round().clamp(1.0, src_w - px_x);
-    let px_h = (local_rect.height * scale).round().clamp(1.0, src_h - px_y);
-
-    // Base image already includes any previously committed redactions (so stacking works cleanly).
-    let base_img = if committed_items
-        .iter()
-        .any(|it| matches!(it.kind, AnnotationKind::Redact { .. }))
-    {
-        let redacts_only: Vec<AnnotationItem> = committed_items
-            .iter()
-            .filter(|it| matches!(it.kind, AnnotationKind::Redact { .. }))
-            .cloned()
-            .collect();
-        render_annotated_crop(source, local_rect, backing_scale, &redacts_only)?
-    } else {
-        CGImage::with_image_in_rect(
-            Some(source),
-            CGRect::new(CGPoint::new(px_x, px_y), CGSize::new(px_w, px_h)),
-        )?
+    let filter = AnnotationItem {
+        id: 0,
+        color: RgbaColor::WHITE,
+        stroke_width: 0.0,
+        kind: AnnotationKind::Redact {
+            style,
+            points: Vec::new(),
+            bounds: Rect::new(0.0, 0.0, local_rect.width, local_rect.height),
+            brush_radius: 0.0,
+            intensity,
+        },
     };
-
-    let mut rgba = cgimage_to_rgba(&base_img)?;
-    let rw = rgba.width;
-    let rh = rgba.height;
-    let scaled_intensity = ((intensity as f64) * scale).round().max(4.0) as u32;
-    match style {
-        RedactStyle::Mosaic => apply_mosaic_rect(&mut rgba, 0, 0, rw, rh, scaled_intensity),
-        RedactStyle::Blur => apply_gaussian_blur_rect(&mut rgba, 0, 0, rw, rh, scaled_intensity),
-    }
-    let cs = display_p3_colorspace();
-    rgba_to_cgimage(&rgba, Some(&cs))
+    render_crop_with_draft(
+        source,
+        local_rect,
+        backing_scale,
+        committed_items,
+        Some(&filter),
+    )
 }
 
-/// Draws a unified dim veil over `canvas_rect` while punching crisp bright cutouts for every
-/// spotlight region using CoreGraphics EvenOdd fill (multiple spotlights never double-darken).
+/// Dims the canvas once, outside the union of the spotlight regions.
 pub fn draw_spotlight_veil(
     ctx: &CGContext,
     canvas_rect: Rect,
@@ -470,88 +558,51 @@ pub fn draw_spotlight_veil(
         .fold(0.0f64, f64::max)
         .clamp(0.15, 0.85);
 
-    CGContext::save_g_state(Some(ctx));
-    CGContext::clip_to_rect(
-        Some(ctx),
-        CGRect::new(
-            CGPoint::new(canvas_rect.x, canvas_rect.y),
-            CGSize::new(canvas_rect.width, canvas_rect.height),
-        ),
+    let canvas = CGRect::new(
+        CGPoint::new(canvas_rect.x, canvas_rect.y),
+        CGSize::new(canvas_rect.width, canvas_rect.height),
     );
+    CGContext::save_g_state(Some(ctx));
+    CGContext::clip_to_rect(Some(ctx), canvas);
 
-    // 1. EvenOdd dim veil leaving all spotlight regions at 100% original brightness
+    // Intersect the area outside each spotlight, leaving their union undimmed.
+    for &(shape, r, _) in spotlights {
+        if r.width < 1.0 || r.height < 1.0 { continue; }
+        CGContext::begin_path(Some(ctx));
+        CGContext::add_rect(Some(ctx), canvas);
+        add_spotlight_path(ctx, shape, r);
+        CGContext::eo_clip(Some(ctx));
+    }
     let veil_color = CGColor::new_srgb(0.0, 0.0, 0.0, dim_alpha);
     CGContext::set_fill_color_with_color(Some(ctx), Some(&veil_color));
-    CGContext::begin_path(Some(ctx));
-    CGContext::add_rect(
-        Some(ctx),
-        CGRect::new(
-            CGPoint::new(canvas_rect.x, canvas_rect.y),
-            CGSize::new(canvas_rect.width, canvas_rect.height),
-        ),
-    );
-    for &(shape, r, _) in spotlights {
-        if r.width < 1.0 || r.height < 1.0 {
-            continue;
-        }
-        let cgr = CGRect::new(CGPoint::new(r.x, r.y), CGSize::new(r.width, r.height));
-        match shape {
-            SpotlightShape::Rect => {
-                let rad = 6.0f64.min(r.width * 0.5).min(r.height * 0.5);
-                if rad > 0.5 {
-                    let path = unsafe {
-                        objc2_core_graphics::CGPath::with_rounded_rect(
-                            cgr,
-                            rad,
-                            rad,
-                            std::ptr::null(),
-                        )
-                    };
-                    CGContext::add_path(Some(ctx), Some(&path));
-                } else {
-                    CGContext::add_rect(Some(ctx), cgr);
-                }
-            }
-            SpotlightShape::Ellipse => {
-                CGContext::add_ellipse_in_rect(Some(ctx), cgr);
-            }
-        }
-    }
-    CGContext::eo_fill_path(Some(ctx));
-
-    // 2. Crisp subtle luminous border around each highlighted cutout so it pops cleanly
-    let rim = CGColor::new_srgb(1.0, 1.0, 1.0, 0.55);
-    CGContext::set_stroke_color_with_color(Some(ctx), Some(&rim));
-    CGContext::set_line_width(Some(ctx), 1.35);
-    for &(shape, r, _) in spotlights {
-        if r.width < 1.0 || r.height < 1.0 {
-            continue;
-        }
-        let cgr = CGRect::new(CGPoint::new(r.x, r.y), CGSize::new(r.width, r.height));
-        match shape {
-            SpotlightShape::Rect => {
-                let rad = 6.0f64.min(r.width * 0.5).min(r.height * 0.5);
-                if rad > 0.5 {
-                    let path = unsafe {
-                        objc2_core_graphics::CGPath::with_rounded_rect(
-                            cgr,
-                            rad,
-                            rad,
-                            std::ptr::null(),
-                        )
-                    };
-                    CGContext::add_path(Some(ctx), Some(&path));
-                    CGContext::stroke_path(Some(ctx));
-                } else {
-                    CGContext::stroke_rect(Some(ctx), cgr);
-                }
-            }
-            SpotlightShape::Ellipse => {
-                CGContext::stroke_ellipse_in_rect(Some(ctx), cgr);
-            }
-        }
-    }
+    CGContext::fill_rect(Some(ctx), canvas);
     CGContext::restore_g_state(Some(ctx));
+}
+
+fn add_spotlight_path(ctx: &CGContext, shape: SpotlightShape, rect: Rect) {
+    let bounds = CGRect::new(
+        CGPoint::new(rect.x, rect.y),
+        CGSize::new(rect.width, rect.height),
+    );
+    match shape {
+        SpotlightShape::Rect => {
+            let radius = 6.0f64.min(rect.width / 2.0).min(rect.height / 2.0);
+            if radius > 0.5 {
+                let path = unsafe {
+                    objc2_core_graphics::CGPath::with_rounded_rect(
+                        bounds,
+                        radius,
+                        radius,
+                        std::ptr::null(),
+                    )
+                };
+                CGContext::add_path(Some(ctx), Some(&path));
+            } else {
+                CGContext::add_rect(Some(ctx), bounds);
+            }
+        }
+        SpotlightShape::Ellipse => CGContext::add_ellipse_in_rect(Some(ctx), bounds),
+    }
 }
 
 /// Draws a single vector annotation into a flipped logical-point `CGContext` (origin top-left, Y down).
@@ -665,7 +716,7 @@ pub fn draw_vector_annotation(ctx: &CGContext, item: &AnnotationItem) {
             CGContext::stroke_ellipse_in_rect(Some(ctx), circle);
 
             // Draw centered white numeral via NSGraphicsContext + NSStringDrawing.
-            draw_ns_string_in_flipped_cg(
+            draw_step_number(
                 ctx,
                 &number.to_string(),
                 CGRect::new(
@@ -673,9 +724,6 @@ pub fn draw_vector_annotation(ctx: &CGContext, item: &AnnotationItem) {
                     CGSize::new(*radius * 2.0, *radius * 1.5),
                 ),
                 (*radius * 1.05).max(11.0),
-                true,
-                RgbaColor::WHITE,
-                true,
             );
             CGContext::restore_g_state(Some(ctx));
         }
@@ -686,65 +734,82 @@ pub fn draw_vector_annotation(ctx: &CGContext, item: &AnnotationItem) {
             measured_size,
         } => {
             if !text.is_empty() {
+                let layout = TextLayout::new(
+                    text, *font_size, item.color, CGSize::new(measured_size.0, f64::MAX),
+                    ANNOTATION_LINE_PADDING,
+                );
                 CGContext::save_g_state(Some(ctx));
-                let rect = CGRect::new(
-                    CGPoint::new(origin.x, origin.y),
-                    CGSize::new(measured_size.0.max(200.0), measured_size.1.max(40.0)),
-                );
-                // Subtle shadow for legibility over arbitrary backgrounds.
-                draw_ns_string_in_flipped_cg(
-                    ctx,
-                    text,
-                    CGRect::new(
-                        CGPoint::new(rect.origin.x + 0.75, rect.origin.y + 0.75),
-                        rect.size,
-                    ),
-                    *font_size,
-                    false,
-                    RgbaColor::rgba(0.0, 0.0, 0.0, 0.45),
-                    false,
-                );
-                draw_ns_string_in_flipped_cg(
-                    ctx,
-                    text,
-                    rect,
-                    *font_size,
-                    false,
-                    item.color,
-                    false,
-                );
+                let shadow = CGColor::new_srgb(0.0, 0.0, 0.0, 0.45);
+                CGContext::set_shadow_with_color(Some(ctx), CGSize::new(0.75, -0.75), 0.0, Some(&shadow));
+                layout.draw(ctx, CGPoint::new(origin.x, origin.y + ANNOTATION_VERTICAL_INSET));
                 CGContext::restore_g_state(Some(ctx));
             }
         }
-        AnnotationKind::Redact { .. } | AnnotationKind::Spotlight { .. } => {
-            // Redactions and spotlight veils are applied in Passes 1 & 2 before vector pass.
+        AnnotationKind::Spotlight { shape, rect, .. } => {
+            if rect.width >= 1.0 && rect.height >= 1.0 {
+                let rim = CGColor::new_srgb(1.0, 1.0, 1.0, 0.55);
+                CGContext::save_g_state(Some(ctx));
+                CGContext::set_stroke_color_with_color(Some(ctx), Some(&rim));
+                CGContext::set_line_width(Some(ctx), 1.35);
+                CGContext::begin_path(Some(ctx));
+                add_spotlight_path(ctx, *shape, *rect);
+                CGContext::stroke_path(Some(ctx));
+                CGContext::restore_g_state(Some(ctx));
+            }
         }
+        AnnotationKind::Redact { .. } => {}
     }
 }
 
-fn draw_ns_string_in_flipped_cg(
-    ctx: &CGContext,
-    text: &str,
-    rect: CGRect,
-    font_size: f64,
-    bold: bool,
-    color: RgbaColor,
-    centered: bool,
-) {
+pub(crate) const ANNOTATION_LINE_PADDING: f64 = 5.0;
+pub(crate) const ANNOTATION_VERTICAL_INSET: f64 = 3.0;
+
+/// Keep the TextKit storage alive for exactly as long as its layout manager draws glyphs.
+struct TextLayout {
+    storage: Retained<NSTextStorage>,
+    manager: Retained<NSLayoutManager>,
+    container: Retained<NSTextContainer>,
+}
+
+impl TextLayout {
+    fn new(text: &str, font_size: f64, color: RgbaColor, size: CGSize, padding: f64) -> Self {
+        let font = NSFont::systemFontOfSize(font_size);
+        let fg = NSColor::colorWithSRGBRed_green_blue_alpha(color.r, color.g, color.b, color.a);
+        let keys = unsafe { [objc2_app_kit::NSFontAttributeName, objc2_app_kit::NSForegroundColorAttributeName] };
+        let values: [&objc2::runtime::AnyObject; 2] = [font.as_ref(), fg.as_ref()];
+        let attrs = NSDictionary::from_slices(&keys, &values);
+        let string = NSString::from_str(text);
+        let storage: Retained<NSTextStorage> = unsafe {
+            msg_send![NSTextStorage::alloc(), initWithString: &*string, attributes: &*attrs]
+        };
+        let manager = NSLayoutManager::new();
+        let container = NSTextContainer::initWithSize(NSTextContainer::alloc(), size);
+        container.setLineFragmentPadding(padding);
+        manager.addTextContainer(&container);
+        storage.addLayoutManager(&manager);
+        manager.ensureLayoutForTextContainer(&container);
+        Self { storage, manager, container }
+    }
+
+    fn draw(&self, ctx: &CGContext, origin: CGPoint) {
+        let previous = NSGraphicsContext::currentContext();
+        let flipped = NSGraphicsContext::graphicsContextWithCGContext_flipped(ctx, true);
+        NSGraphicsContext::setCurrentContext(Some(&flipped));
+        let range = self.manager.glyphRangeForTextContainer(&self.container);
+        self.manager.drawGlyphsForGlyphRange_atPoint(range, origin);
+        NSGraphicsContext::setCurrentContext(previous.as_deref());
+    }
+}
+
+fn draw_step_number(ctx: &CGContext, text: &str, rect: CGRect, font_size: f64) {
     let ns_ctx = NSGraphicsContext::graphicsContextWithCGContext_flipped(ctx, true);
     let prev = NSGraphicsContext::currentContext();
     NSGraphicsContext::setCurrentContext(Some(&ns_ctx));
 
-    let font = if bold {
-        NSFont::boldSystemFontOfSize(font_size)
-    } else {
-        NSFont::systemFontOfSize_weight(font_size, 0.23 as NSFontWeight)
-    };
-    let ns_color = NSColor::colorWithSRGBRed_green_blue_alpha(color.r, color.g, color.b, color.a);
+    let font = NSFont::boldSystemFontOfSize(font_size);
+    let ns_color = NSColor::whiteColor();
     let para = objc2_app_kit::NSMutableParagraphStyle::new();
-    if centered {
-        para.setAlignment(objc2_app_kit::NSTextAlignment::Center);
-    }
+    para.setAlignment(objc2_app_kit::NSTextAlignment::Center);
 
     let k_font = unsafe { objc2_app_kit::NSFontAttributeName };
     let k_color = unsafe { objc2_app_kit::NSForegroundColorAttributeName };
@@ -777,6 +842,19 @@ pub fn encode_cgimage(
     format: ExportImageFormat,
     jpeg_quality: f64,
 ) -> Option<Vec<u8>> {
+    // PNG and ordinary JPEG cannot directly store extended floating-point samples.
+    // Convert those captures (including unannotated crops) before ImageIO clamps
+    // them to SDR. The PQ profile interprets the stored integers as HDR luminance.
+    let pq_image;
+    let image = if is_hdr_image(image)
+        && !CGImage::color_space(Some(image)).is_some_and(|cs| cs.is_pq_based())
+    {
+        let ctx = compositing_context(image, true)?;
+        pq_image = CGBitmapContextCreateImage(Some(&ctx))?;
+        &*pq_image
+    } else {
+        image
+    };
     let data = CFMutableData::new(None, 0)?;
     let uti = match format {
         ExportImageFormat::Png => CFString::from_str("public.png"),
@@ -804,12 +882,33 @@ pub fn encode_cgimage(
 
 /// Encodes a sequence of `(CGImage, delay_secs)` frames into an animated GIF via native macOS ImageIO.
 pub fn encode_animated_gif(frames: &[(CFRetained<CGImage>, f64)], out_path: &Path) -> Result<(), String> {
+    let data = animated_gif_data(frames)?;
+    fs::write(out_path, unsafe { data.as_bytes_unchecked() }).map_err(|e| e.to_string())
+}
+
+pub(crate) fn animated_gif_data(frames: &[(CFRetained<CGImage>, f64)]) -> Result<CFRetained<CFMutableData>, String> {
     if frames.is_empty() {
         return Err("没有可编码的 GIF 帧".to_string());
     }
+    // GIF stores a 16-bit delay in centiseconds. Quantize cumulative time so fractional
+    // frame periods do not drift, and repeat an image when its hold exceeds 655.35 s.
+    const MAX_DELAY: u64 = u16::MAX as u64;
+    let mut timeline = 0.0;
+    let mut written_ticks = 0u64;
+    let mut count = 0usize;
+    let mut timings = Vec::with_capacity(frames.len());
+    for (_, secs) in frames {
+        if !secs.is_finite() || *secs < 0.0 { return Err("无效的 GIF 帧时长".into()); }
+        timeline += secs * 100.0;
+        let ticks = (timeline.round() as u64).saturating_sub(written_ticks).max(1);
+        written_ticks = written_ticks.saturating_add(ticks);
+        let parts = ticks.div_ceil(MAX_DELAY);
+        count = count.checked_add(parts as usize).ok_or("GIF 帧数溢出")?;
+        timings.push((ticks, parts));
+    }
     let data = CFMutableData::new(None, 0).ok_or_else(|| "无法分配 GIF 缓冲区".to_string())?;
     let uti = CFString::from_str("com.compuserve.gif");
-    let dest = unsafe { CGImageDestination::with_data(&data, &uti, frames.len(), None) }
+    let dest = unsafe { CGImageDestination::with_data(&data, &uti, count, None) }
         .ok_or_else(|| "无法创建 ImageIO GIF 目标".to_string())?;
 
     unsafe {
@@ -822,15 +921,18 @@ pub fn encode_animated_gif(frames: &[(CFRetained<CGImage>, f64)], out_path: &Pat
         let top_props = CFDictionary::from_slices(&top_keys, &top_vals);
         dest.set_properties(Some(top_props.as_opaque()));
 
-        for (img, delay) in frames {
-            let d = CFNumber::new_f64((*delay).clamp(0.02, 2.0));
-            let f_keys = [kCGImagePropertyGIFUnclampedDelayTime, kCGImagePropertyGIFDelayTime];
-            let f_vals = [&*d, &*d];
-            let f_gif = CFDictionary::from_slices(&f_keys, &f_vals);
-            let p_keys = [kCGImagePropertyGIFDictionary];
-            let p_vals = [&*f_gif];
-            let f_props = CFDictionary::from_slices(&p_keys, &p_vals);
-            dest.add_image(img, Some(f_props.as_opaque()));
+        for ((img, _), (ticks, parts)) in frames.iter().zip(timings) {
+            for i in 0..parts {
+                let delay = ticks / parts + u64::from(i < ticks % parts);
+                let d = CFNumber::new_f64(delay as f64 / 100.0);
+                let f_keys = [kCGImagePropertyGIFUnclampedDelayTime, kCGImagePropertyGIFDelayTime];
+                let f_vals = [&*d, &*d];
+                let f_gif = CFDictionary::from_slices(&f_keys, &f_vals);
+                let p_keys = [kCGImagePropertyGIFDictionary];
+                let p_vals = [&*f_gif];
+                let f_props = CFDictionary::from_slices(&p_keys, &p_vals);
+                dest.add_image(img, Some(f_props.as_opaque()));
+            }
         }
 
         if !dest.finalize() {
@@ -838,8 +940,7 @@ pub fn encode_animated_gif(frames: &[(CFRetained<CGImage>, f64)], out_path: &Pat
         }
     }
 
-    let bytes = unsafe { data.as_bytes_unchecked() };
-    fs::write(out_path, bytes).map_err(|e| format!("写入 GIF 文件失败: {e}"))
+    Ok(data)
 }
 
 fn save_image(image: &CGImage, path: PathBuf, format: ExportImageFormat, quality: f64, mode: CommitMode) -> Result<PathBuf, String> {
@@ -948,84 +1049,40 @@ pub fn decode_cgimage_from_bytes(bytes: &[u8]) -> Option<CFRetained<CGImage>> {
     unsafe { source.image_at_index(0, Some(opts.as_opaque())) }
 }
 
-/// Renders clipboard text into a crisp 2x Retina sticky-note `CGImage` so users can pin text snippets!
+/// Render a complete clipboard text card, or let the caller offer the original UTF-8 text.
 pub fn render_text_card_cgimage(text: &str) -> Option<CFRetained<CGImage>> {
-    let scale = 2.0f64;
-    let max_w = 520.0f64;
-    let pad = 18.0f64;
-    let font = NSFont::systemFontOfSize(14.0);
-    let fg = NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.96, 0.98, 1.0);
-    let k_font = unsafe { objc2_app_kit::NSFontAttributeName };
-    let k_color = unsafe { objc2_app_kit::NSForegroundColorAttributeName };
-    let keys = [k_font, k_color];
-    let vals: [&objc2::runtime::AnyObject; 2] = [font.as_ref(), fg.as_ref()];
-    let attrs: Retained<NSDictionary<NSString, objc2::runtime::AnyObject>> =
-        NSDictionary::from_slices(&keys, &vals);
-
-    let ns_str = NSString::from_str(text);
-    let bounding = unsafe {
-        ns_str.boundingRectWithSize_options_attributes_context(
-            CGSize::new(max_w - pad * 2.0, 720.0),
-            objc2_app_kit::NSStringDrawingOptions::UsesLineFragmentOrigin
-                | objc2_app_kit::NSStringDrawingOptions::UsesFontLeading,
-            Some(&attrs),
-            None,
-        )
-    };
-    let pt_w = (bounding.size.width.ceil() + pad * 2.0).clamp(160.0, max_w);
-    let pt_h = (bounding.size.height.ceil() + pad * 2.0).clamp(64.0, 760.0);
-
-    let px_w = (pt_w * scale).ceil() as isize;
-    let px_h = (pt_h * scale).ceil() as isize;
-    let rep = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            std::ptr::null_mut(),
-            px_w,
-            px_h,
-            8,
-            4,
-            true,
-            false,
-            objc2_app_kit::NSCalibratedRGBColorSpace,
-            0,
-            0,
-        )
-    }?;
-    rep.setSize(CGSize::new(pt_w, pt_h));
-
-    let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
-    let prev = NSGraphicsContext::currentContext();
-    NSGraphicsContext::setCurrentContext(Some(&ctx));
-
-    let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.11, 0.12, 0.15, 0.96);
-    bg.setFill();
-    let full = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(pt_w, pt_h));
-    objc2_app_kit::NSBezierPath::fillRect(full);
-
-    let text_rect = CGRect::new(
-        CGPoint::new(pad, pad),
-        CGSize::new(pt_w - pad * 2.0, pt_h - pad * 2.0),
-    );
-    unsafe {
-        ns_str.drawWithRect_options_attributes_context(
-            text_rect,
-            objc2_app_kit::NSStringDrawingOptions::UsesLineFragmentOrigin
-                | objc2_app_kit::NSStringDrawingOptions::UsesFontLeading,
-            Some(&attrs),
-            None,
-        );
-    }
-
-    ctx.flushGraphics();
-    NSGraphicsContext::setCurrentContext(prev.as_deref());
-
-    let raw_cg: *mut CGImage = unsafe { msg_send![&*rep, CGImage] };
-    if raw_cg.is_null() {
+    const PAD: f64 = 18.0;
+    const WIDTH: f64 = 520.0;
+    const MAX_SIDE: f64 = 32_767.0;
+    const MAX_PIXELS: f64 = 16.0 * 1024.0 * 1024.0;
+    if text.len() > 1024 * 1024 {
         return None;
     }
-    let ptr = std::ptr::NonNull::new(raw_cg)?;
-    Some(unsafe { CFRetained::retain(ptr) })
+    let layout = TextLayout::new(
+        text, 14.0, RgbaColor::rgba(0.95, 0.96, 0.98, 1.0),
+        CGSize::new(WIDTH - 2.0 * PAD, MAX_SIDE - 2.0 * PAD), 0.0,
+    );
+    let range = layout.manager.glyphRangeForTextContainer(&layout.container);
+    let characters = unsafe { layout.manager.characterRangeForGlyphRange_actualGlyphRange(range, std::ptr::null_mut()) };
+    if characters.length != layout.storage.length() {
+        return None;
+    }
+    let used = layout.manager.usedRectForTextContainer(&layout.container).max();
+    let width = (used.x.ceil() + 2.0 * PAD).clamp(160.0, WIDTH);
+    let height = (used.y.max(layout.manager.extraLineFragmentUsedRect().max().y).ceil() + 2.0 * PAD).max(64.0);
+    // Prefer Retina, then native resolution. Both paths keep the same lines and full text.
+    let scale = [2.0, 1.0].into_iter().find(|s| height * s <= MAX_SIDE && width * height * s * s <= MAX_PIXELS)?;
+    let (w, h) = ((width * scale) as usize, (height * scale) as usize);
+    let color_space = display_p3_colorspace();
+    let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+    let ctx = unsafe { CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, 0, Some(&color_space), info) }?;
+    CGContext::translate_ctm(Some(&ctx), 0.0, h as f64);
+    CGContext::scale_ctm(Some(&ctx), scale, -scale);
+    let bg = CGColor::new_srgb(0.11, 0.12, 0.15, 0.96);
+    CGContext::set_fill_color_with_color(Some(&ctx), Some(&bg));
+    CGContext::fill_rect(Some(&ctx), CGRect::new(CGPoint::ZERO, CGSize::new(width, height)));
+    layout.draw(&ctx, CGPoint::new(PAD, PAD));
+    CGBitmapContextCreateImage(Some(&ctx))
 }
 
 /// Converts a `CGImage` to an `NSImage` sized in logical points.
@@ -1070,3 +1127,6 @@ pub fn timestamped_output_path(dir: &Path, prefix: &str, ext: &str) -> std::path
 pub fn unused_ns_number_helper(v: f64) -> Retained<NSNumber> {
     NSNumber::new_f64(v)
 }
+
+#[cfg(test)]
+mod text_tests;

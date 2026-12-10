@@ -21,9 +21,9 @@ use objc2_app_kit::{
     NSAlertThirdButtonReturn, NSApplication, NSWorkspace,
 };
 use objc2_foundation::{
-    NSBundle, NSError, NSHTTPURLResponse, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes, NSString,
-    NSTimer, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
-    NSURLSessionConfiguration, NSUserDefaults,
+    NSBundle, NSError, NSHTTPURLResponse, NSNumber, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes,
+    NSString, NSTimer, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
+    NSURLSessionConfiguration, NSURLVolumeSupportsSwapRenamingKey, NSUserDefaults,
 };
 
 use crate::core::settings::{Lang, current_lang};
@@ -36,8 +36,11 @@ use crate::core::updater::{
 use crate::platform::pasteboard::copy_string_to_pasteboard;
 use crate::platform::update_archive::{UpdateStage, bundle_metadata};
 
-const PREF_LAST_UPDATE_CHECK_TS: &str = "capoLastUpdateCheckTimestamp";
+// Previous releases wrote this key before fetching the manifest, including failed checks.
+const PREF_LAST_ATTEMPT_TS: &str = "capoLastUpdateCheckTimestamp";
+const PREF_LAST_SUCCESS_TS: &str = "capoLastSuccessfulUpdateCheckTimestamp";
 const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
+const RETRY_INTERVAL_SECS: f64 = 15.0 * 60.0;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -72,7 +75,7 @@ pub fn show_about_dialog(mtm: MainThreadMarker) {
     let origin_label = match detect_install_origin(&bundle_path) {
         InstallOrigin::Homebrew => "Homebrew Cask",
         InstallOrigin::StandaloneWritable => lang.pick("独立安装包", "Standalone App"),
-        InstallOrigin::ReadOnly => lang.pick("只读目录", "Read-Only Volume"),
+        InstallOrigin::ReadOnly => lang.pick("当前位置不可原地更新", "In-Place Update Unavailable"),
         InstallOrigin::Development => lang.pick("开发构建", "Development Build"),
     };
 
@@ -107,53 +110,101 @@ pub fn show_about_dialog(mtm: MainThreadMarker) {
     }
 }
 
-thread_local! {
-    static DAILY_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct DailyChecks {
+    enabled: bool,
+    generation: u64,
+    timer: Option<Retained<NSTimer>>,
 }
 
-fn seconds_until_daily_check(last: f64, now: f64) -> f64 {
-    if last > 0.0 && last <= now {
-        (AUTO_CHECK_INTERVAL_SECS - (now - last)).max(0.0)
-    } else {
-        0.0
+impl DailyChecks {
+    fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
+
+    fn active_generation(&self) -> Option<u64> {
+        self.enabled.then_some(self.generation)
+    }
+
+    fn accepts_check(&self, interactive: bool, generation: Option<u64>) -> bool {
+        interactive || (self.enabled && generation == Some(self.generation))
+    }
+}
+
+thread_local! {
+    static DAILY_CHECKS: RefCell<DailyChecks> = RefCell::default();
+}
+
+fn seconds_until_daily_check(last_success: f64, last_attempt: f64, now: f64) -> f64 {
+    let remaining = |last: f64, interval: f64| {
+        if last > 0.0 && last <= now {
+            (interval - (now - last)).max(0.0)
+        } else {
+            0.0
+        }
+    };
+    remaining(last_success, AUTO_CHECK_INTERVAL_SECS)
+        .max(remaining(last_attempt, RETRY_INTERVAL_SECS))
 }
 
 fn remaining_daily_delay() -> f64 {
-    let last = NSUserDefaults::standardUserDefaults()
-        .doubleForKey(&NSString::from_str(PREF_LAST_UPDATE_CHECK_TS));
-    seconds_until_daily_check(last, unix_now_secs())
+    let defaults = NSUserDefaults::standardUserDefaults();
+    seconds_until_daily_check(
+        defaults.doubleForKey(&NSString::from_str(PREF_LAST_SUCCESS_TS)),
+        defaults.doubleForKey(&NSString::from_str(PREF_LAST_ATTEMPT_TS)),
+        unix_now_secs(),
+    )
 }
 
 pub fn maybe_schedule_daily_auto_check(enabled: bool) {
-    if let Some(timer) = DAILY_TIMER.take() {
-        timer.invalidate();
-    }
-    if enabled {
-        schedule_daily_timer(remaining_daily_delay().max(5.0));
-    }
+    DAILY_CHECKS.with_borrow_mut(|checks| checks.set_enabled(enabled));
+    refresh_daily_timer();
 }
 
-fn schedule_daily_timer(delay: f64) {
-    let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
-        // A manual check since the timer was armed can move the due date.
-        if remaining_daily_delay() <= 0.0 {
-            start_update_check(false);
+fn refresh_daily_timer() {
+    DAILY_CHECKS.with_borrow_mut(|checks| {
+        if let Some(timer) = checks.timer.take() {
+            timer.invalidate();
         }
-        // A check already in flight will record its timestamp; avoid a busy retry.
-        if DAILY_TIMER.with_borrow(Option::is_some) {
-            schedule_daily_timer(remaining_daily_delay().max(60.0));
+        let Some(generation) = checks.active_generation() else {
+            return;
+        };
+        if UPDATE_IN_PROGRESS.load(Ordering::SeqCst) {
+            return;
         }
+        let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
+            if !DAILY_CHECKS.with_borrow(|checks| checks.accepts_check(false, Some(generation))) {
+                return;
+            }
+            if remaining_daily_delay() <= 0.0 {
+                start_update_check(false);
+            } else {
+                refresh_daily_timer();
+            }
+        });
+        let delay = remaining_daily_delay().max(5.0);
+        let timer = unsafe {
+            let timer = NSTimer::timerWithTimeInterval_repeats_block(delay, false, &block);
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+            timer
+        };
+        checks.timer = Some(timer);
     });
-    let timer = unsafe {
-        let timer = NSTimer::timerWithTimeInterval_repeats_block(delay, false, &block);
-        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
-        timer
-    };
-    DAILY_TIMER.set(Some(timer));
+}
+
+fn finish_update() {
+    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    refresh_daily_timer();
 }
 
 pub fn start_update_check(interactive: bool) {
+    let generation = DAILY_CHECKS.with_borrow(DailyChecks::active_generation);
+    if !interactive && generation.is_none() {
+        return;
+    }
     if UPDATE_IN_PROGRESS
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -169,9 +220,10 @@ pub fn start_update_check(interactive: bool) {
         return;
     }
 
+    refresh_daily_timer();
     NSUserDefaults::standardUserDefaults().setDouble_forKey(
         unix_now_secs(),
-        &NSString::from_str(PREF_LAST_UPDATE_CHECK_TS),
+        &NSString::from_str(PREF_LAST_ATTEMPT_TS),
     );
     let (current_version, current_build, bundle_path) = current_bundle_info();
     fetch_url_bytes(
@@ -180,67 +232,73 @@ pub fn start_update_check(interactive: bool) {
         MAX_MANIFEST_BYTES,
         move |result| {
             DispatchQueue::main().exec_async(move || {
-            let Some(mtm) = MainThreadMarker::new() else {
-                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                return;
-            };
-            let lang = current_lang();
-            match result {
-                Err(err) => {
-                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                    if interactive {
-                        let body = match lang {
-                            Lang::Zh => format!("无法连接 GitHub Releases 获取版本信息：{err}"),
-                            Lang::En => format!("Capo could not retrieve the release information from GitHub Releases.\n\n{err}"),
-                        };
-                        show_error_with_releases_button(lang.pick("检查更新失败", "Couldn’t Check for Updates"), &body, mtm);
+                let mtm = MainThreadMarker::new().expect("main dispatch queue");
+                if !DAILY_CHECKS.with_borrow(|checks| checks.accepts_check(interactive, generation)) {
+                    finish_update();
+                    return;
+                }
+                let lang = current_lang();
+                let bytes = match result {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        if interactive {
+                            let body = match lang {
+                                Lang::Zh => format!("无法连接 GitHub Releases 获取版本信息：{err}"),
+                                Lang::En => format!("Capo could not retrieve the release information from GitHub Releases.\n\n{err}"),
+                            };
+                            show_error_with_releases_button(lang.pick("检查更新失败", "Couldn’t Check for Updates"), &body, mtm);
+                        }
+                        finish_update();
+                        return;
+                    }
+                };
+                let outcome = match evaluate_manifest_json(
+                    &bytes,
+                    &current_version,
+                    current_build,
+                    UPDATE_PUBLIC_KEY_HEX,
+                    current_release_arch(),
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        if interactive {
+                            show_error_with_releases_button(
+                                lang.pick("更新校验失败", "Update Verification Failed"),
+                                update_error_message(lang, &err, "Capo could not verify the release information. You can check the release page for this version."),
+                                mtm,
+                            );
+                        }
+                        finish_update();
+                        return;
+                    }
+                };
+                NSUserDefaults::standardUserDefaults().setDouble_forKey(
+                    unix_now_secs(),
+                    &NSString::from_str(PREF_LAST_SUCCESS_TS),
+                );
+                match outcome {
+                    UpdateCheckOutcome::UpToDate { current_version } => {
+                        if interactive {
+                            let body = match lang {
+                                Lang::Zh => format!("Capo v{current_version} 已是最新版本（已完成 Ed25519 签名校验）。"),
+                                Lang::En => format!("Capo v{current_version} is up to date. The release information passed Ed25519 signature verification."),
+                            };
+                            show_info_alert(lang.pick("当前已是最新版本", "You’re Up to Date"), &body, mtm);
+                        }
+                        finish_update();
+                    }
+                    UpdateCheckOutcome::UpdateAvailable { current_version, manifest } => {
+                        if let Err(err) = check_system_requirement(&manifest) {
+                            if interactive {
+                                show_info_alert(lang.pick("系统版本不兼容", "macOS Update Required"), &err, mtm);
+                            }
+                            finish_update();
+                        } else {
+                            prompt_for_update(&current_version, manifest, bundle_path, mtm);
+                        }
                     }
                 }
-                Ok(bytes) => {
-                    match evaluate_manifest_json(
-                        &bytes,
-                        &current_version,
-                        current_build,
-                        UPDATE_PUBLIC_KEY_HEX,
-                        current_release_arch(),
-                    ) {
-                        Err(err) => {
-                            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                            if interactive {
-                                show_error_with_releases_button(
-                                    lang.pick("更新校验失败", "Update Verification Failed"),
-                                    update_error_message(lang, &err, "Capo could not verify the release information. You can check the release page for this version."),
-                                    mtm,
-                                );
-                            }
-                        }
-                        Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
-                            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                            if interactive {
-                                let body = match lang {
-                                    Lang::Zh => format!("Capo v{current_version} 已是最新版本（已完成 Ed25519 签名校验）。"),
-                                    Lang::En => format!("Capo v{current_version} is up to date. The release information passed Ed25519 signature verification."),
-                                };
-                                show_info_alert(lang.pick("当前已是最新版本", "You’re Up to Date"), &body, mtm);
-                            }
-                        }
-                        Ok(UpdateCheckOutcome::UpdateAvailable {
-                            current_version,
-                            manifest,
-                        }) => {
-                            if let Err(err) = check_system_requirement(&manifest) {
-                                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                                if interactive {
-                                    show_info_alert(lang.pick("系统版本不兼容", "macOS Update Required"), &err, mtm);
-                                }
-                            } else {
-                                prompt_for_update(&current_version, manifest, bundle_path, mtm);
-                            }
-                        }
-                    }
-                }
-            }
-        });
+            });
         },
     );
 }
@@ -325,9 +383,9 @@ fn prompt_for_update(
     match origin {
         InstallOrigin::StandaloneWritable => {
             if resp == NSAlertFirstButtonReturn {
-                download_and_apply_update(manifest, bundle_path);
+                download_and_apply_update(manifest, bundle_path, mtm);
             } else {
-                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                finish_update();
                 if resp == NSAlertSecondButtonReturn {
                     open_external_url(RELEASES_PAGE_URL);
                 }
@@ -335,16 +393,16 @@ fn prompt_for_update(
         }
         InstallOrigin::Homebrew => {
             if resp == NSAlertFirstButtonReturn {
-                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                finish_update();
                 copy_upgrade_command(lang, true, mtm);
             } else if resp == NSAlertSecondButtonReturn {
-                download_and_apply_update(manifest, bundle_path);
+                download_and_apply_update(manifest, bundle_path, mtm);
             } else {
-                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                finish_update();
             }
         }
         InstallOrigin::ReadOnly | InstallOrigin::Development => {
-            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+            finish_update();
             if resp == NSAlertFirstButtonReturn {
                 open_external_url(RELEASES_PAGE_URL);
             } else if resp == NSAlertSecondButtonReturn {
@@ -385,7 +443,17 @@ fn update_error_message<'a>(lang: Lang, detail: &'a str, english: &'a str) -> &'
     }
 }
 
-fn download_and_apply_update(manifest: UpdateManifest, bundle_path: PathBuf) {
+fn download_and_apply_update(manifest: UpdateManifest, bundle_path: PathBuf, mtm: MainThreadMarker) {
+    if let Err(err) = verify_install_location(&bundle_path) {
+        let lang = current_lang();
+        show_error_with_releases_button(
+            lang.pick("无法在此位置更新", "Can’t Update in This Location"),
+            update_error_message(lang, &err, "Capo cannot replace this installation atomically. Download the update from the release page."),
+            mtm,
+        );
+        finish_update();
+        return;
+    }
     let url = manifest.url.clone();
     fetch_url_bytes(&url, 120.0, manifest.size as usize, move |result| {
         let prepared = result.and_then(|bytes| {
@@ -411,7 +479,7 @@ fn download_and_apply_update(manifest: UpdateManifest, bundle_path: PathBuf) {
                     current_lang().pick("更新安装失败", "Couldn’t Install the Update"), &err, mtm,
                 ),
             }
-            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+            finish_update();
         });
     });
 }
@@ -601,7 +669,30 @@ fn lock_installation(app: &Path) -> Result<File, String> {
     Ok(fd)
 }
 
+fn verify_install_location(app: &Path) -> Result<(), String> {
+    if !matches!(
+        detect_install_origin(app),
+        InstallOrigin::Homebrew | InstallOrigin::StandaloneWritable
+    ) {
+        return Err("当前运行位置不可原地覆盖，请从发布页手动更新".into());
+    }
+    // The helper must know the volume supports atomic exchange before asking Capo to quit.
+    let target = app.canonicalize().map_err(|e| e.to_string())?;
+    let url = NSURL::from_directory_path(&target).ok_or("无法定位当前应用所在卷")?;
+    let mut supported = None;
+    unsafe { url.getResourceValue_forKey_error(&mut supported, NSURLVolumeSupportsSwapRenamingKey) }
+        .map_err(|e| e.localizedDescription().to_string())?;
+    if !supported
+        .and_then(|v| v.downcast::<NSNumber>().ok())
+        .is_some_and(|n| n.boolValue())
+    {
+        return Err("当前卷不支持原子交换应用，请从发布页手动更新".into());
+    }
+    Ok(())
+}
+
 fn verify_upgrade_target(app: &Path, manifest: &UpdateManifest) -> Result<(), String> {
+    verify_install_location(app)?;
     let info = bundle_metadata(app)?;
     let version = info["CFBundleShortVersionString"]
         .as_str()
@@ -800,23 +891,74 @@ mod update_tests {
     }
 
     #[test]
-    fn exit_timeout_and_daily_timer_deadlines() {
+    fn install_preflight_checks_resolved_location_and_parent_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = UpdateStage::create(&std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let parent = root.dir.join("External SSD");
+        let app = parent.join("Capo.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        assert_eq!(detect_install_origin(&app), InstallOrigin::Development);
+        fs::write(app.join("Contents/MacOS/capo"), []).unwrap();
+        assert_eq!(detect_install_origin(&app), InstallOrigin::StandaloneWritable);
+        assert!(verify_install_location(&app).is_ok());
+
+        // Root can replace children even in a mode-0555 directory.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+            let origin = detect_install_origin(&app);
+            let result = verify_install_location(&app);
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(origin, InstallOrigin::ReadOnly);
+            assert!(result.is_err());
+        }
+        let relocated = root.dir.join("AppTranslocation");
+        fs::rename(&parent, &relocated).unwrap();
+        symlink(&relocated, &parent).unwrap();
+        assert_eq!(detect_install_origin(&app), InstallOrigin::ReadOnly);
+        assert!(verify_install_location(&app).is_err());
+    }
+
+    #[test]
+    fn exit_timeout() {
         assert!(wait_until_exit(|| false, Duration::ZERO).is_err());
         assert!(wait_until_exit(|| true, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn offline_attempts_retry_before_the_next_day_and_recovery_restores_daily_checks() {
         let now = 1_000_000.0;
-        assert_eq!(seconds_until_daily_check(0.0, now), 0.0);
-        assert_eq!(
-            seconds_until_daily_check(now, now),
-            AUTO_CHECK_INTERVAL_SECS
-        );
-        assert_eq!(
-            seconds_until_daily_check(now - 5., now),
-            AUTO_CHECK_INTERVAL_SECS - 5.
-        );
-        assert_eq!(
-            seconds_until_daily_check(now - AUTO_CHECK_INTERVAL_SECS, now),
-            0.0
-        );
-        assert_eq!(seconds_until_daily_check(now + 1., now), 0.0);
+        let expired = now - AUTO_CHECK_INTERVAL_SECS;
+        assert_eq!(seconds_until_daily_check(0.0, 0.0, now), 0.0);
+        assert_eq!(seconds_until_daily_check(now + 1.0, now + 1.0, now), 0.0);
+        let mut attempt = now;
+        for _ in 0..3 {
+            assert_eq!(seconds_until_daily_check(expired, attempt, attempt), RETRY_INTERVAL_SECS);
+            assert_eq!(seconds_until_daily_check(expired, attempt, attempt + RETRY_INTERVAL_SECS - 1.0), 1.0);
+            assert_eq!(seconds_until_daily_check(expired, attempt, attempt + RETRY_INTERVAL_SECS), 0.0);
+            attempt += RETRY_INTERVAL_SECS;
+        }
+        let verified = attempt + 5.0;
+        assert_eq!(seconds_until_daily_check(verified, attempt, verified), AUTO_CHECK_INTERVAL_SECS);
+        assert_eq!(seconds_until_daily_check(verified, attempt, verified + AUTO_CHECK_INTERVAL_SECS), 0.0);
+        // A failed manual check one hour later leaves the verified daily deadline in force.
+        let manual = verified + 3600.0;
+        assert_eq!(seconds_until_daily_check(verified, manual, manual), AUTO_CHECK_INTERVAL_SECS - 3600.0);
+    }
+
+    #[test]
+    fn disabling_auto_checks_invalidates_callbacks_even_after_reenabling() {
+        let mut checks = DailyChecks::default();
+        assert_eq!(checks.active_generation(), None);
+        checks.set_enabled(true);
+        let request = checks.active_generation();
+        assert!(request.is_some());
+        checks.set_enabled(true);
+        assert_eq!(checks.active_generation(), request);
+        checks.set_enabled(false);
+        assert!(!checks.accepts_check(false, request));
+        assert!(checks.accepts_check(true, request));
+        checks.set_enabled(true);
+        assert!(!checks.accepts_check(false, request));
+        assert!(checks.accepts_check(false, checks.active_generation()));
     }
 }

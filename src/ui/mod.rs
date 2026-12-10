@@ -9,3 +9,12 @@ pub mod scrolling_hud;
 pub mod settings_window;
 pub mod toolbar;
 pub mod updater_ui;
+
+fn configure_hdr_preview_layer(layer: &objc2_quartz_core::CALayer) {
+    layer.setContentsFormat(unsafe { objc2_quartz_core::kCAContentsFormatRGBA16Float });
+    if objc2::available!(macos = 14.0) {
+        // The same selector is available on both Sonoma and newer releases.
+        #[allow(deprecated)]
+        layer.setWantsExtendedDynamicRangeContent(true);
+    }
+}

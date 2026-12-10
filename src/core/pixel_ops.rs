@@ -95,12 +95,27 @@ impl Rgb8 {
     }
 }
 
-/// Tightly-packed RGBA8 pixel buffer (top-to-bottom rows, 4 bytes per pixel).
+/// Tightly packed, top-to-bottom RGBA samples. Quartz can lend its bitmap storage
+/// directly to the filters between vector draws.
 #[derive(Debug, Clone)]
-pub struct RgbaBuffer {
+pub struct RgbaRaster<D> {
     pub width: u32,
     pub height: u32,
-    pub data: Vec<u8>,
+    pub data: D,
+}
+
+pub type RgbaBuffer = RgbaRaster<Vec<u8>>;
+
+pub trait PixelChannel: Copy + Default + Into<u64> {
+    fn from_average(value: u64) -> Self;
+}
+
+impl PixelChannel for u8 {
+    fn from_average(value: u64) -> Self { value as u8 }
+}
+
+impl PixelChannel for u16 {
+    fn from_average(value: u64) -> Self { value as u16 }
 }
 
 impl RgbaBuffer {
@@ -156,14 +171,20 @@ impl RgbaBuffer {
         }
         out
     }
+}
 
+impl<T: PixelChannel, D: std::ops::Deref<Target = [T]>> RgbaRaster<D> {
     /// Crops a sub-region `[x, x+w) x [y, y+h)` clamped to buffer bounds.
-    pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> RgbaBuffer {
+    pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> RgbaRaster<Vec<T>> {
         let x0 = x.min(self.width);
         let y0 = y.min(self.height);
         let cw = w.min(self.width.saturating_sub(x0));
         let ch = h.min(self.height.saturating_sub(y0));
-        let mut out = RgbaBuffer::new(cw, ch);
+        let mut out = RgbaRaster {
+            width: cw,
+            height: ch,
+            data: vec![T::default(); cw as usize * ch as usize * 4],
+        };
         let src_stride = self.width as usize * 4;
         let dst_stride = cw as usize * 4;
         for row in 0..ch as usize {
@@ -177,8 +198,8 @@ impl RgbaBuffer {
 }
 
 /// Applies block mosaic in-place on `buf` within `[rx, rx+rw) x [ry, ry+rh)`.
-pub fn apply_mosaic_rect(
-    buf: &mut RgbaBuffer,
+pub fn apply_mosaic_rect<T: PixelChannel>(
+    buf: &mut RgbaRaster<impl std::ops::DerefMut<Target = [T]>>,
     rx: u32,
     ry: u32,
     rw: u32,
@@ -211,18 +232,18 @@ pub fn apply_mosaic_rect(
                 let row = y as usize * stride;
                 for x in bx..bx_end {
                     let i = (row + x as usize) * 4;
-                    sum_r += buf.data[i] as u64;
-                    sum_g += buf.data[i + 1] as u64;
-                    sum_b += buf.data[i + 2] as u64;
-                    sum_a += buf.data[i + 3] as u64;
+                    sum_r += buf.data[i].into();
+                    sum_g += buf.data[i + 1].into();
+                    sum_b += buf.data[i + 2].into();
+                    sum_a += buf.data[i + 3].into();
                     count += 1;
                 }
             }
             if count > 0 {
-                let r = (sum_r / count) as u8;
-                let g = (sum_g / count) as u8;
-                let b = (sum_b / count) as u8;
-                let a = (sum_a / count) as u8;
+                let r = T::from_average(sum_r / count);
+                let g = T::from_average(sum_g / count);
+                let b = T::from_average(sum_b / count);
+                let a = T::from_average(sum_a / count);
                 for y in by..by_end {
                     let row = y as usize * stride;
                     for x in bx..bx_end {
@@ -241,8 +262,8 @@ pub fn apply_mosaic_rect(
 }
 
 /// Applies a fast 3-pass separable box blur (approximates Gaussian blur) in-place on the sub-rectangle.
-pub fn apply_gaussian_blur_rect(
-    buf: &mut RgbaBuffer,
+pub fn apply_gaussian_blur_rect<T: PixelChannel>(
+    buf: &mut RgbaRaster<impl std::ops::DerefMut<Target = [T]>>,
     rx: u32,
     ry: u32,
     rw: u32,
@@ -261,7 +282,7 @@ pub fn apply_gaussian_blur_rect(
 
     let r = (radius as usize).min(cw.max(ch) / 2).max(1);
     let mut patch = buf.crop(x_start, y_start, cw as u32, ch as u32).data;
-    let mut tmp = vec![0u8; patch.len()];
+    let mut tmp = vec![T::default(); patch.len()];
 
     for _ in 0..3 {
         box_blur_horizontal(&patch, &mut tmp, cw, ch, r);
@@ -277,66 +298,66 @@ pub fn apply_gaussian_blur_rect(
     }
 }
 
-fn box_blur_horizontal(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let win = (2 * r + 1) as u32;
+fn box_blur_horizontal<T: PixelChannel>(src: &[T], dst: &mut [T], w: usize, h: usize, r: usize) {
+    let win = (2 * r + 1) as u64;
     for y in 0..h {
         let row_off = y * w * 4;
-        let mut acc = [0u32; 4];
+        let mut acc = [0u64; 4];
         for k in -(r as isize)..=(r as isize) {
             let sx = k.clamp(0, (w - 1) as isize) as usize;
             let i = row_off + sx * 4;
             for c in 0..4 {
-                acc[c] += src[i + c] as u32;
+                acc[c] += src[i + c].into();
             }
         }
         for x in 0..w {
             let out_i = row_off + x * 4;
             for c in 0..4 {
-                dst[out_i + c] = (acc[c] / win) as u8;
+                dst[out_i + c] = T::from_average(acc[c] / win);
             }
             let remove_x = (x as isize - r as isize).clamp(0, (w - 1) as isize) as usize;
             let add_x = (x as isize + r as isize + 1).clamp(0, (w - 1) as isize) as usize;
             let rem_i = row_off + remove_x * 4;
             let add_i = row_off + add_x * 4;
             for c in 0..4 {
-                acc[c] = acc[c] + src[add_i + c] as u32 - src[rem_i + c] as u32;
+                acc[c] = acc[c] + src[add_i + c].into() - src[rem_i + c].into();
             }
         }
     }
 }
 
-fn box_blur_vertical(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let win = (2 * r + 1) as u32;
+fn box_blur_vertical<T: PixelChannel>(src: &[T], dst: &mut [T], w: usize, h: usize, r: usize) {
+    let win = (2 * r + 1) as u64;
     let stride = w * 4;
     for x in 0..w {
         let x_off = x * 4;
-        let mut acc = [0u32; 4];
+        let mut acc = [0u64; 4];
         for k in -(r as isize)..=(r as isize) {
             let sy = k.clamp(0, (h - 1) as isize) as usize;
             let i = sy * stride + x_off;
             for c in 0..4 {
-                acc[c] += src[i + c] as u32;
+                acc[c] += src[i + c].into();
             }
         }
         for y in 0..h {
             let out_i = y * stride + x_off;
             for c in 0..4 {
-                dst[out_i + c] = (acc[c] / win) as u8;
+                dst[out_i + c] = T::from_average(acc[c] / win);
             }
             let remove_y = (y as isize - r as isize).clamp(0, (h - 1) as isize) as usize;
             let add_y = (y as isize + r as isize + 1).clamp(0, (h - 1) as isize) as usize;
             let rem_i = remove_y * stride + x_off;
             let add_i = add_y * stride + x_off;
             for c in 0..4 {
-                acc[c] = acc[c] + src[add_i + c] as u32 - src[rem_i + c] as u32;
+                acc[c] = acc[c] + src[add_i + c].into() - src[rem_i + c].into();
             }
         }
     }
 }
 
 /// Applies mosaic or blur only inside circular brush points along a freehand path.
-pub fn apply_redact_brush(
-    buf: &mut RgbaBuffer,
+pub fn apply_redact_brush<T: PixelChannel>(
+    buf: &mut RgbaRaster<impl std::ops::DerefMut<Target = [T]>>,
     points_px: &[(f64, f64)],
     radius_px: f64,
     is_blur: bool,

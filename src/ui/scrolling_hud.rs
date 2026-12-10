@@ -45,10 +45,11 @@ enum ScrollExport {
     Pin,
 }
 
-type ScrollFinishCallback = RefCell<Option<Box<dyn Fn(ScrollFinishAction)>>>;
+type ScrollFinishCallback = RefCell<Option<Box<dyn Fn(ScrollFinishAction) -> bool>>>;
 
 pub struct ScrollHudIvars {
-    stitcher: Arc<Mutex<ScrollStitcher>>,
+    stitcher: RefCell<Option<Arc<Mutex<ScrollStitcher>>>>,
+    retry_image: RefCell<Option<CFRetained<CGImage>>>,
     stream: RefCell<Option<RegionStreamSession>>,
     border_window: Retained<NSWindow>,
     control_panel: Retained<NSPanel>,
@@ -103,7 +104,7 @@ impl ScrollingCaptureController {
         global_appkit_rect: Rect,
         backing_scale: f64,
         auto_scroll: bool,
-        on_finish: impl Fn(ScrollFinishAction) + 'static,
+        on_finish: impl Fn(ScrollFinishAction) -> bool + 'static,
         mtm: MainThreadMarker,
     ) -> Result<Retained<Self>, String> {
         let screens = NSScreen::screens(mtm);
@@ -297,7 +298,8 @@ impl ScrollingCaptureController {
         let center_cg_y = primary_h - global_appkit_rect.mid_y();
 
         let alloc = mtm.alloc::<Self>().set_ivars(ScrollHudIvars {
-            stitcher: Arc::clone(&stitcher),
+            stitcher: RefCell::new(Some(Arc::clone(&stitcher))),
+            retry_image: RefCell::new(None),
             stream: RefCell::new(Some(stream)),
             border_window,
             control_panel: control_panel.clone(),
@@ -407,19 +409,10 @@ impl ScrollingCaptureController {
             }
 
             if h != last_rendered_h.get()
-                && let Ok(st) = this.ivars().stitcher.lock()
-                && let Some(buf) = st.build_thumbnail(240, 240)
-                && let Some(cg) = rgba_to_cgimage(&buf, None)
+                && let Ok(st) = stitcher.lock()
+                && this.update_preview(&st)
             {
                 last_rendered_h.set(h);
-                CATransaction::begin();
-                CATransaction::setDisableActions(true);
-                let any_img: &AnyObject =
-                    unsafe { &*((&*cg) as *const CGImage as *const AnyObject) };
-                unsafe {
-                    this.ivars().preview_layer.setContents(Some(any_img));
-                }
-                CATransaction::commit();
             }
 
         });
@@ -433,36 +426,68 @@ impl ScrollingCaptureController {
         Ok(ctrl)
     }
 
-    fn finish_with(&self, export: ScrollExport, allow_partial: bool) {
-        let interrupted = match self.ivars().stream.borrow().as_ref() {
-            Some(stream) => stream.interruption(),
-            None => return,
+    fn update_preview(&self, stitcher: &ScrollStitcher) -> bool {
+        let Some(image) = stitcher.build_thumbnail(240, 240).and_then(|buf| rgba_to_cgimage(&buf, None)) else {
+            return false;
         };
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        let contents = unsafe { &*((&*image) as *const CGImage as *const AnyObject) };
+        unsafe { self.ivars().preview_layer.setContents(Some(contents)) };
+        CATransaction::commit();
+        true
+    }
+
+    fn snapshot_for_export(&self, export: ScrollExport, allow_partial: bool) -> Option<CFRetained<CGImage>> {
+        let stitcher = self.ivars().stitcher.borrow().clone()?;
+        let interrupted = self.ivars().stream.borrow().as_ref().and_then(|stream| stream.interruption());
         // Check alignment and take the export snapshot under the same lock.
-        let snapshot = match self.ivars().stitcher.lock() {
+        let snapshot = match stitcher.lock() {
             Ok(st) if st.total_height() > 0 && (st.alignment_lost() || interrupted.is_some()) && !allow_partial => {
                 let height = st.total_height();
                 drop(st);
                 self.confirm_partial_export(export, height, interrupted.as_deref());
-                return;
+                return None;
             }
-            Ok(mut st) => st.with_image(|buf| rgba_to_cgimage(buf, None)),
+            Ok(mut st) => {
+                let image = st.with_image(|buf| rgba_to_cgimage(buf, None));
+                if image.is_some() {
+                    self.update_preview(&st);
+                }
+                image
+            },
             Err(_) => None,
         };
-        let Some(cg) = snapshot else {
+        if snapshot.is_some() {
+            self.stop_capture();
+        } else {
             self.ivars().status_label.setStringValue(&NSString::from_str(current_lang().pick(
                 "还没有可导出的画面，请重试", "No image to export yet. Try again.",
             )));
+        }
+        snapshot
+    }
+
+    fn finish_with(&self, export: ScrollExport, allow_partial: bool) {
+        let Some(image) = self.ivars().retry_image.take().or_else(|| self.snapshot_for_export(export, allow_partial)) else {
             return;
         };
-        self.teardown();
+        let Some(deliver) = self.ivars().on_finish.take() else { return };
         let action = match export {
-            ScrollExport::Copy => ScrollFinishAction::Copy(cg),
-            ScrollExport::Save => ScrollFinishAction::Save(cg),
-            ScrollExport::Pin => ScrollFinishAction::Pin(cg, self.ivars().backing_scale),
+            ScrollExport::Copy => ScrollFinishAction::Copy(image.clone()),
+            ScrollExport::Save => ScrollFinishAction::Save(image.clone()),
+            ScrollExport::Pin => ScrollFinishAction::Pin(image.clone(), self.ivars().backing_scale),
         };
-        if let Some(cb) = self.ivars().on_finish.take() {
-            cb(action);
+        // Successful delivery releases the app delegate's strong reference to this controller.
+        let controller = self.retain();
+        if deliver(action) {
+            controller.teardown();
+        } else {
+            controller.ivars().retry_image.replace(Some(image));
+            controller.ivars().on_finish.replace(Some(deliver));
+            controller.ivars().status_label.setStringValue(&NSString::from_str(current_lang().pick(
+                "导出失败，可重试或换一种方式", "Export failed. Retry or switch actions.",
+            )));
         }
     }
 
@@ -500,18 +525,24 @@ impl ScrollingCaptureController {
         alert.beginSheetModalForWindow_completionHandler(panel, Some(&handler));
     }
 
-    pub fn teardown(&self) {
-        hide_tooltip();
+    fn stop_capture(&self) {
+        self.ivars().stitcher.take();
         if let Some(t) = self.ivars().poll_timer.borrow_mut().take() {
             t.invalidate();
         }
         if let Some(s) = self.ivars().stream.borrow_mut().take() {
             std::thread::spawn(move || s.stop());
         }
+        self.ivars().border_window.orderOut(None);
+    }
+
+    pub fn teardown(&self) {
+        hide_tooltip();
+        self.stop_capture();
+        self.ivars().retry_image.take();
         if let Some(sheet) = self.ivars().control_panel.attachedSheet() {
             self.ivars().control_panel.endSheet(&sheet);
         }
-        self.ivars().border_window.orderOut(None);
         self.ivars().control_panel.orderOut(None);
     }
 }

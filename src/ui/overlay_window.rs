@@ -1,10 +1,13 @@
 //! Per-display borderless fullscreen capture overlay window sitting above MenuBar, Dock,
 //! floating panels, and fullscreen Spaces (`level = 1000`, `CanJoinAllSpaces | FullScreenAuxiliary`).
 
+use std::cell::Cell;
+
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags, NSTextView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::NSObjectProtocol;
@@ -12,7 +15,7 @@ use objc2_foundation::NSObjectProtocol;
 define_class!(
     #[unsafe(super(NSWindow))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = ()]
+    #[ivars = Cell<bool>]
     pub struct CapoOverlayWindow;
 
     unsafe impl NSObjectProtocol for CapoOverlayWindow {}
@@ -20,7 +23,20 @@ define_class!(
     impl CapoOverlayWindow {
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
-            true
+            !self.ivars().get()
+        }
+
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            if !self.ivars().get() {
+                let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+            }
+        }
+
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            !self.ivars().get()
+                && (self.handle_editor_shortcut(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] })
         }
 
         #[unsafe(method(canBecomeMainWindow))]
@@ -31,8 +47,49 @@ define_class!(
 );
 
 impl CapoOverlayWindow {
+    /// A discard confirmation on another display applies to the whole capture session.
+    pub fn set_input_blocked(&self, blocked: bool) {
+        self.ivars().set(blocked);
+    }
+
+    pub fn overlay_view(&self) -> Option<Retained<super::overlay_view::CapoOverlayView>> {
+        self.contentView()?.downcast().ok()
+    }
+
+    fn handle_editor_shortcut(&self, event: &NSEvent) -> bool {
+        // The menu-bar app has no Edit menu. While typing a text annotation, send
+        // standard editing commands to AppKit's editor before the capture shortcuts.
+        let modifiers = NSEventModifierFlags::Command
+            | NSEventModifierFlags::Option
+            | NSEventModifierFlags::Control
+            | NSEventModifierFlags::Shift
+            | NSEventModifierFlags::Function;
+        if event.modifierFlags() & modifiers != NSEventModifierFlags::Command {
+            return false;
+        }
+        let Some(editor) = self
+            .firstResponder()
+            .and_then(|r| r.downcast::<NSTextView>().ok())
+        else {
+            return false;
+        };
+        let Some(key) = event.charactersIgnoringModifiers() else {
+            return false;
+        };
+        unsafe {
+            match key.to_string().to_ascii_lowercase().as_str() {
+                "a" => editor.selectAll(None),
+                "c" => editor.copy(None),
+                "x" => editor.cut(None),
+                "v" => editor.paste(None),
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(());
+        let this = mtm.alloc::<Self>().set_ivars(Cell::new(false));
         let window: Retained<Self> = unsafe {
             msg_send![
                 super(this),

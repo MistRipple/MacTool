@@ -46,6 +46,88 @@ fn stationary_pointer_initializes_only_its_display_and_snaps_before_first_key() 
 }
 
 #[test]
+fn rendered_pixel_edit_invalidates_ocr_even_for_the_same_selection() {
+    let mut state = overlay(1);
+    state.selection = Some(state.display_local_bounds);
+    state.ocr_result_rect = state.selection;
+    state.ocr_result = Some(OcrResult {
+        full_text: "fixture".into(),
+        lines: vec![],
+    });
+    state.clear_ocr_state();
+    assert_eq!(state.ocr_result_rect, state.selection);
+    assert_eq!(state.ocr_result.as_ref().unwrap().full_text, "fixture");
+    state.invalidate_preview();
+    assert!(state.ocr_result.is_none() && state.ocr_result_rect.is_none());
+}
+
+#[test]
+fn draft_uses_gesture_shape_and_selected_filter_strength() {
+    let mut state = overlay(2);
+    let start = Point::new(12.0, 10.0);
+    let end = Point::new(44.0, 26.0);
+    state.drag = DragOperation::DrawingAnnotation {
+        start_rel: start,
+        current_rel: end,
+        constrain_shape: true,
+        freehand_rel: Vec::new(),
+    };
+    for tool in [
+        AnnotationTool::Rect,
+        AnnotationTool::Ellipse,
+        AnnotationTool::Spotlight,
+    ] {
+        state.active_tool = tool;
+        assert_eq!(
+            state.build_draft_annotation().unwrap().bounding_box(),
+            Rect::new(12.0, 10.0, 32.0, 32.0)
+        );
+    }
+    for (width, radius, mosaic, blur, opacity) in [
+        (2.0, 12.0, 8, 6, 0.36),
+        (3.5, 20.0, 14, 12, 0.54),
+        (6.0, 32.0, 22, 20, 0.72),
+    ] {
+        state.active_stroke_width = width;
+        for shape in [SpotlightShape::Rect, SpotlightShape::Ellipse] {
+            state.active_tool = AnnotationTool::Spotlight;
+            state.active_spotlight_shape = shape;
+            let item = state.build_draft_annotation().unwrap();
+            assert_eq!(
+                item.kind,
+                AnnotationKind::Spotlight {
+                    shape,
+                    rect: Rect::new(12.0, 10.0, 32.0, 32.0),
+                    dim_opacity: opacity,
+                }
+            );
+        }
+        for (tool, style, intensity) in [
+            (AnnotationTool::Mosaic, RedactStyle::Mosaic, mosaic),
+            (AnnotationTool::Blur, RedactStyle::Blur, blur),
+        ] {
+            state.active_tool = tool;
+            for points in [vec![], vec![start, end]] {
+                let DragOperation::DrawingAnnotation { freehand_rel, .. } = &mut state.drag else {
+                    unreachable!()
+                };
+                freehand_rel.clone_from(&points);
+                assert_eq!(
+                    state.build_draft_annotation().unwrap().kind,
+                    AnnotationKind::Redact {
+                        style,
+                        points,
+                        bounds: Rect::from_points(start, end),
+                        brush_radius: radius,
+                        intensity,
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn sparse_freehand_events_redact_the_entire_stroke() {
     let mut state = overlay(2);
     state.selection = Some(state.display_local_bounds);
@@ -442,13 +524,14 @@ fn multiple_spotlights_keep_both_cutouts_bright_without_double_dimming() {
         stroke_width: 3.5,
         kind: AnnotationKind::Spotlight {
             shape: SpotlightShape::Ellipse,
-            rect: Rect::new(34.0, 8.0, 20.0, 20.0),
+            rect: Rect::new(16.0, 8.0, 20.0, 20.0),
             dim_opacity: 0.50,
         },
     });
     let two = copied(&state);
-    assert_eq!(two.get_rgb(15, 15).r, 240, "first spotlight must remain full brightness");
-    assert_eq!(two.get_rgb(44, 18).r, 240, "second spotlight must be full brightness");
+    assert_eq!(two.get_rgb(12, 15).r, 240, "first spotlight must remain full brightness");
+    assert_eq!(two.get_rgb(30, 18).r, 240, "second spotlight must be full brightness");
+    assert_eq!(two.get_rgb(20, 15).r, 240, "overlapping spotlights must stay bright");
     assert_eq!(
         two.get_rgb(56, 48).r,
         outside_one,

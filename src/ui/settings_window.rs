@@ -278,7 +278,9 @@ define_class!(
                         _ => s.recording_fps,
                     };
                 }
-                s.preserve_hdr = c.chk_hdr.state() == NSControlStateValueOn;
+                if c.chk_hdr.isEnabled() {
+                    s.preserve_hdr = c.chk_hdr.state() == NSControlStateValueOn;
+                }
                 s.double_click_selection_copies = c.chk_dc_copy.state() == NSControlStateValueOn;
                 s.double_click_pin_collapses = c.chk_dc_collapse.state() == NSControlStateValueOn;
 
@@ -287,7 +289,9 @@ define_class!(
                 s.auto_scroll_capture = next_auto_scroll;
 
                 s.recording_capture_system_audio = c.chk_sys_audio.state() == NSControlStateValueOn;
-                s.recording_capture_microphone = c.chk_mic.state() == NSControlStateValueOn;
+                if c.chk_mic.isEnabled() {
+                    s.recording_capture_microphone = c.chk_mic.state() == NSControlStateValueOn;
+                }
                 s.recording_use_hevc = c.chk_hevc.state() == NSControlStateValueOn;
                 s.auto_check_updates = c.chk_auto_update.state() == NSControlStateValueOn;
                 s.show_menu_bar_icon = c.chk_menu_icon.state() == NSControlStateValueOn;
@@ -609,13 +613,19 @@ impl SettingsWindowController {
         });
         root.addSubview(&export_fmt_popup);
 
+        let hdr_available = objc2::available!(macos = 15.0);
         let chk_hdr = make_checkbox(
-            lang.pick("保留 HDR 扩展色域（实验性）", "Preserve HDR gamut (Experimental)"),
+            lang.pick("保留 HDR 高光（macOS 15+）", "Preserve HDR highlights (macOS 15+)"),
             276.0,
             y,
             245.0,
-            s.preserve_hdr,
+            hdr_available && s.preserve_hdr,
         );
+        chk_hdr.setEnabled(hdr_available);
+        chk_hdr.setToolTip(Some(&NSString::from_str(lang.pick(
+            "实验性功能。在支持 HDR 的显示器上保留截图的高光细节。",
+            "Experimental. Preserve highlight detail in screenshots from HDR displays.",
+        ))));
         root.addSubview(&chk_hdr);
 
         y -= 30.0;
@@ -738,14 +748,15 @@ impl SettingsWindowController {
         chk_sys_audio.setEnabled(is_mp4);
         root.addSubview(&chk_sys_audio);
 
+        let mic_supported = objc2::available!(macos = 15.0);
         let chk_mic = make_checkbox(
             lang.pick("同时录制麦克风（macOS 15+）", "Capture Microphone (macOS 15+)"),
             280.0,
             y,
             240.0,
-            s.recording_capture_microphone,
+            mic_supported && s.recording_capture_microphone,
         );
-        chk_mic.setEnabled(is_mp4 && objc2::available!(macos = 15.0));
+        chk_mic.setEnabled(is_mp4 && mic_supported);
         root.addSubview(&chk_mic);
 
         y -= 26.0;

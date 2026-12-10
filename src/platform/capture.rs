@@ -28,7 +28,7 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSURL};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
+    SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream, SCStreamConfiguration,
     SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
@@ -38,7 +38,7 @@ use crate::core::settings::current_lang;
 use crate::platform::ocr::SendCGImage;
 use crate::platform::pasteboard::{cgimage_to_rgba, display_p3_colorspace};
 use crate::platform::window_snap::{
-    SnappableWindow, TRANSPARENT_CANVAS_BUNDLE_IDS, extract_alpha_islands,
+    SnappableWindow, TRANSPARENT_CANVAS_BUNDLE_IDS, WindowSnapSnapshot, extract_alpha_islands,
 };
 
 /// FourCC `'BGRA'` (`kCVPixelFormatType_32BGRA`).
@@ -55,14 +55,11 @@ pub fn request_screen_capture_permission() -> bool {
 }
 
 /// Opens System Settings directly to Privacy & Security -> Screen & System Audio Recording.
-pub fn open_screen_capture_settings() {
+pub fn open_screen_capture_settings() -> bool {
     let url_str = objc2_foundation::NSString::from_str(
         "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     );
-    if let Some(url) = NSURL::URLWithString(&url_str) {
-        let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
-        ws.openURL(&url);
-    }
+    NSURL::URLWithString(&url_str).is_some_and(|url| objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url))
 }
 
 /// Opens System Settings directly to Privacy & Security -> Accessibility (only if user enables optional auto-scroll).
@@ -88,16 +85,23 @@ pub struct DisplayCapture {
     pub image: CFRetained<CGImage>,
 }
 
-/// Combined still-frame display captures and tightly extracted transparent-canvas UI islands
-/// (Dock pill, individual Notification banners) collected in parallel on the same ScreenCaptureKit pass.
+// Captured CGImages are immutable and retained across their transfer to AppKit.
+unsafe impl Send for DisplayCapture {}
+
+/// Fresh frames are ready when the batch arrives. Optional Dock and notification
+/// bounds are delivered once, on a channel private to this capture request.
 pub struct CaptureBatch {
     pub displays: Vec<DisplayCapture>,
-    pub overlay_windows: Vec<SnappableWindow>,
+    /// The ordinary window stack sampled alongside this successful frame request.
+    pub snapshot: WindowSnapSnapshot,
+    pub overlay_windows: mpsc::Receiver<Vec<SnappableWindow>>,
 }
 
 /// Send wrapper for passing `CaptureBatch` back from background capture threads.
 pub struct SendDisplayCaptures(pub CaptureBatch);
-unsafe impl Send for SendDisplayCaptures {}
+
+mod still;
+pub use still::{capture_all_displays_blocking, prewarm_still_display_descriptors};
 
 /// Captures every online display asynchronously on a background thread (never blocks main thread,
 /// never shows an overlay before frames are ready — preventing deadlocks with macOS 15+ monthly TCC dialogs).
@@ -117,129 +121,6 @@ unsafe impl Send for SendShareableContent {}
 
 struct SendSCWindow(Retained<SCWindow>);
 unsafe impl Send for SendSCWindow {}
-
-/// Captures all online displays via ScreenCaptureKit, excluding Capo's own windows,
-/// while extracting exact opaque bounds of Dock & Notification Center overlays in parallel.
-pub fn capture_all_displays_blocking(preserve_hdr: bool) -> Result<CaptureBatch, String> {
-    let (content_tx, content_rx) = mpsc::channel::<Result<SendShareableContent, String>>();
-    let content_tx = Arc::new(Mutex::new(Some(content_tx)));
-
-    let handler = {
-        let content_tx = Arc::clone(&content_tx);
-        RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
-            let result = if !err.is_null() {
-                let e = unsafe { &*err };
-                Err(format!("屏幕录制权限受限或获取内容失败: {}", e.localizedDescription()))
-            } else if content.is_null() {
-                Err("未能获取可捕获的屏幕内容".to_string())
-            } else {
-                unsafe { Retained::retain(content) }
-                    .map(SendShareableContent)
-                    .ok_or_else(|| "无法持有 SCShareableContent".to_string())
-            };
-            if let Ok(mut guard) = content_tx.lock()
-                && let Some(tx) = guard.take()
-            {
-                let _ = tx.send(result);
-            }
-        })
-    };
-
-    unsafe {
-        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            false,
-            false,
-            &handler,
-        );
-    }
-
-    // Allow generous timeout so macOS 15+ monthly re-authorization dialogs can be clicked without prematurely aborting.
-    let content = content_rx
-        .recv_timeout(Duration::from_secs(30))
-        .map_err(|_| "获取屏幕内容超时，请检查「屏幕与系统音频录制」权限".to_string())??
-        .0;
-
-    let displays = unsafe { content.displays() };
-    if displays.is_empty() {
-        return Err("未检测到可用显示器".to_string());
-    }
-
-    // Identify visible transparent-canvas system windows (Dock & Notification Center) to probe
-    // in parallel alongside the full display captures so they add negligible wall-clock latency.
-    let probe_targets = collect_transparent_canvas_targets(&content);
-
-    let (display_res, overlay_windows) = std::thread::scope(|scope| {
-        let probe_handles: Vec<_> = probe_targets
-            .into_iter()
-            .map(|target| scope.spawn(move || extract_windows_from_canvas_target(target)))
-            .collect();
-
-        let mut out = Vec::with_capacity(displays.len());
-        let mut cap_err: Option<String> = None;
-        for display in displays.iter() {
-            let display_id = unsafe { display.displayID() };
-            let cg_raw = CGDisplayBounds(display_id);
-            let cg_bounds = Rect::new(
-                cg_raw.origin.x,
-                cg_raw.origin.y,
-                cg_raw.size.width,
-                cg_raw.size.height,
-            );
-            let scale = display_backing_scale(display_id, cg_bounds.width);
-            let px_w = (cg_bounds.width * scale).round().max(1.0) as usize;
-            let px_h = (cg_bounds.height * scale).round().max(1.0) as usize;
-
-            let filter = match filter_excluding_capo(&content, &display, false) {
-                Ok(f) => f,
-                Err(e) => {
-                    cap_err = Some(e);
-                    break;
-                }
-            };
-            let image = match capture_single_display(&filter, px_w, px_h, preserve_hdr) {
-                Ok(img) => img,
-                Err(e) => {
-                    cap_err = Some(e);
-                    break;
-                }
-            };
-            let actual_w = CGImage::width(Some(&image));
-            let actual_h = CGImage::height(Some(&image));
-            let eff_scale = if cg_bounds.width > 1.0 {
-                (actual_w as f64 / cg_bounds.width).max(1.0)
-            } else {
-                scale
-            };
-
-            out.push(DisplayCapture {
-                display_id,
-                cg_bounds,
-                pixel_width: actual_w,
-                pixel_height: actual_h,
-                backing_scale: eff_scale,
-                image,
-            });
-        }
-
-        let mut extracted = Vec::new();
-        for handle in probe_handles {
-            if let Ok(mut items) = handle.join() {
-                extracted.append(&mut items);
-            }
-        }
-
-        let res = match cap_err {
-            Some(e) => Err(e),
-            None => Ok(out),
-        };
-        (res, extracted)
-    });
-
-    Ok(CaptureBatch {
-        displays: display_res?,
-        overlay_windows,
-    })
-}
 
 struct CanvasProbeTarget {
     window: SendSCWindow,
@@ -393,29 +274,24 @@ fn capture_single_window_alpha_probe(
         .map(|w| w.0)
 }
 
-fn filter_excluding_capo(
-    content: &SCShareableContent, display: &SCDisplay, continuous: bool,
-) -> Result<Retained<SCContentFilter>, String> {
+fn capo_application(content: &SCShareableContent) -> Option<Retained<SCRunningApplication>> {
     let pid = std::process::id() as libc::pid_t;
-    let owner = unsafe { content.applications() }.iter().find(|app| unsafe { app.processID() } == pid)
+    unsafe { content.applications() }.iter().find(|app| unsafe { app.processID() } == pid)
         .or_else(|| unsafe { content.windows() }.iter().filter_map(|window| unsafe { window.owningApplication() })
-            .find(|app| unsafe { app.processID() } == pid));
+            .find(|app| unsafe { app.processID() } == pid))
+}
+
+fn display_filter(display: &SCDisplay, owner: Option<&SCRunningApplication>) -> Retained<SCContentFilter> {
     if let Some(owner) = owner {
-        return Ok(unsafe { SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
-            SCContentFilter::alloc(), display, &NSArray::from_slice(&[&*owner]), &NSArray::new(),
-        ) });
+        unsafe { SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+            SCContentFilter::alloc(), display, &NSArray::from_slice(&[owner]), &NSArray::new(),
+        ) }
+    } else {
+        // A menu-bar app can have no shareable windows. Only a fresh still query may use this.
+        unsafe { SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(), display, &NSArray::<SCWindow>::new(),
+        ) }
     }
-    if continuous {
-        return Err(crate::core::settings::current_lang().pick(
-            "无法从采集中排除 Capo 的控制面板，请重试。",
-            "Could not exclude Capo’s controls from the capture. Please try again.",
-        ).into());
-    }
-    // A menu-bar app can have no shareable windows. The screenshot picker is only
-    // created after all stills have arrived; the final stream uses the same filter.
-    Ok(unsafe { SCContentFilter::initWithDisplay_excludingWindows(
-        SCContentFilter::alloc(), display, &NSArray::<SCWindow>::new(),
-    ) })
 }
 
 fn display_backing_scale(display_id: CGDirectDisplayID, logical_w: f64) -> f64 {
@@ -431,19 +307,61 @@ fn display_backing_scale(display_id: CGDirectDisplayID, logical_w: f64) -> f64 {
     2.0
 }
 
+// On the descriptor fast path the still request itself can be the first API to
+// show the monthly permission sheet. Give it the same budget as full discovery.
+const STILL_CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+enum StillError {
+    Denied(String),
+    Timeout,
+    Other(String),
+}
+
+type StillResult<T> = Result<T, StillError>;
+
+impl StillError {
+    fn native(error: &NSError) -> Self {
+        use objc2_screen_capture_kit::{SCStreamErrorCode, SCStreamErrorDomain};
+        let description = error.localizedDescription().to_string();
+        if error.code() == SCStreamErrorCode::UserDeclined.0
+            && &*error.domain() == unsafe { SCStreamErrorDomain }
+        {
+            Self::Denied(description)
+        } else {
+            Self::Other(description)
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Denied(message) => format!("{}: {message}", current_lang().pick("屏幕录制权限被拒绝", "Screen recording permission denied")),
+            Self::Timeout => current_lang().pick("等待系统截图超时，请重试。", "The screenshot request timed out. Please try again.").to_owned(),
+            Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<String> for StillError {
+    fn from(value: String) -> Self { Self::Other(value) }
+}
+
+impl From<&str> for StillError {
+    fn from(value: &str) -> Self { Self::Other(value.to_owned()) }
+}
+
 fn capture_single_display(
     filter: &SCContentFilter,
     px_w: usize,
     px_h: usize,
     preserve_hdr: bool,
-) -> Result<CFRetained<CGImage>, String> {
+) -> StillResult<CFRetained<CGImage>> {
     // Tier 1: macOS 26+ `SCScreenshotConfiguration` + `SCScreenshotManager::captureScreenshotWithFilter:configuration:completionHandler:`
     if let Some(res) = try_capture_macos26(filter, px_w, px_h, preserve_hdr) {
         match res {
             Ok(img) => return Ok(img),
-            Err(_) => {
-                // Fall through to Tier 2 (macOS 14-15 SCScreenshotManager)
-            }
+            Err(e @ (StillError::Denied(_) | StillError::Timeout)) => return Err(e),
+            Err(_) => {}
         }
     }
 
@@ -451,12 +369,8 @@ fn capture_single_display(
     if let Some(res) = try_capture_macos14(filter, px_w, px_h, preserve_hdr) {
         match res {
             Ok(img) => return Ok(img),
-            Err(e) => {
-                // If permission explicitly denied, propagate immediately instead of silently falling back
-                if e.contains("权限") || e.contains("declined") || e.contains("denied") {
-                    return Err(e);
-                }
-            }
+            Err(e @ (StillError::Denied(_) | StillError::Timeout)) => return Err(e),
+            Err(StillError::Other(_)) => {}
         }
     }
 
@@ -470,7 +384,7 @@ fn try_capture_macos26(
     px_w: usize,
     px_h: usize,
     preserve_hdr: bool,
-) -> Option<Result<CFRetained<CGImage>, String>> {
+) -> Option<StillResult<CFRetained<CGImage>>> {
     let mgr_cls = AnyClass::get(c"SCScreenshotManager")?;
     let cfg_cls = AnyClass::get(c"SCScreenshotConfiguration")?;
     let sel = objc2::sel!(captureScreenshotWithFilter:configuration:completionHandler:);
@@ -508,16 +422,16 @@ fn try_capture_macos26(
         }
     }
 
-    let (tx, rx) = mpsc::channel::<Result<SendCGImage, String>>();
+    let (tx, rx) = mpsc::channel::<StillResult<SendCGImage>>();
     let tx = Arc::new(Mutex::new(Some(tx)));
     let block = {
         let tx = Arc::clone(&tx);
         RcBlock::new(move |output: *mut AnyObject, err: *mut NSError| {
             let res = if !err.is_null() {
                 let e = unsafe { &*err };
-                Err(format!("{}", e.localizedDescription()))
+                Err(StillError::native(e))
             } else if output.is_null() {
-                Err("SCScreenshotOutput 为空".to_string())
+                Err("SCScreenshotOutput 为空".into())
             } else {
                 let raw_img: *mut CGImage = unsafe {
                     if preserve_hdr {
@@ -539,7 +453,7 @@ fn try_capture_macos26(
                 if let Some(nn) = NonNull::new(raw_img) {
                     Ok(SendCGImage(unsafe { CFRetained::retain(nn) }))
                 } else {
-                    Err("SCScreenshotOutput 未包含图像".to_string())
+                    Err("SCScreenshotOutput 未包含图像".into())
                 }
             };
             if let Ok(mut g) = tx.lock()
@@ -560,10 +474,28 @@ fn try_capture_macos26(
     }
 
     let res = rx
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| "macOS 26 截图捕获超时".to_string())
+        .recv_timeout(STILL_CAPTURE_TIMEOUT)
+        .map_err(|_| StillError::Timeout)
         .and_then(|r| r.map(|w| w.0));
     Some(res)
+}
+
+/// ScreenCaptureKit's HDR screenshot preset selects the pixel format and color space together.
+fn screenshot_stream_configuration(preserve_hdr: bool) -> Retained<SCStreamConfiguration> {
+    if preserve_hdr && objc2::available!(macos = 15.0) {
+        use objc2_screen_capture_kit::SCStreamConfigurationPreset;
+        return unsafe {
+            SCStreamConfiguration::streamConfigurationWithPreset(
+                SCStreamConfigurationPreset::CaptureHDRScreenshotLocalDisplay,
+            )
+        };
+    }
+    unsafe {
+        let config = SCStreamConfiguration::new();
+        config.setPixelFormat(PIXEL_FORMAT_BGRA32);
+        config.setColorSpaceName(kCGColorSpaceDisplayP3);
+        config
+    }
 }
 
 /// Tier 2 (macOS 14–15+): dynamically invokes `SCScreenshotManager::captureImageWithFilter:configuration:completionHandler:`.
@@ -572,7 +504,7 @@ fn try_capture_macos14(
     px_w: usize,
     px_h: usize,
     preserve_hdr: bool,
-) -> Option<Result<CFRetained<CGImage>, String>> {
+) -> Option<StillResult<CFRetained<CGImage>>> {
     let mgr_cls = AnyClass::get(c"SCScreenshotManager")?;
     let sel = objc2::sel!(captureImageWithFilter:configuration:completionHandler:);
     let responds: bool = unsafe { msg_send![mgr_cls, respondsToSelector: sel] };
@@ -580,34 +512,25 @@ fn try_capture_macos14(
         return None;
     }
 
-    let cfg = unsafe { SCStreamConfiguration::new() };
+    let cfg = screenshot_stream_configuration(preserve_hdr);
     unsafe {
         cfg.setWidth(px_w);
         cfg.setHeight(px_h);
         cfg.setShowsCursor(false);
-        cfg.setPixelFormat(PIXEL_FORMAT_BGRA32);
-        cfg.setColorSpaceName(kCGColorSpaceDisplayP3);
-        // On macOS 15+, configure captureDynamicRange if available (0 = SDR, 1 = HDRLocalDisplay)
-        let sel_hdr = objc2::sel!(setCaptureDynamicRange:);
-        let has_hdr: bool = msg_send![&*cfg, respondsToSelector: sel_hdr];
-        if has_hdr {
-            let mode: isize = if preserve_hdr { 1 } else { 0 };
-            let _: () = msg_send![&*cfg, setCaptureDynamicRange: mode];
-        }
     }
 
-    let (tx, rx) = mpsc::channel::<Result<SendCGImage, String>>();
+    let (tx, rx) = mpsc::channel::<StillResult<SendCGImage>>();
     let tx = Arc::new(Mutex::new(Some(tx)));
     let block = {
         let tx = Arc::clone(&tx);
         RcBlock::new(move |img_ptr: *mut CGImage, err: *mut NSError| {
             let res = if !err.is_null() {
                 let e = unsafe { &*err };
-                Err(format!("{}", e.localizedDescription()))
+                Err(StillError::native(e))
             } else if let Some(nn) = NonNull::new(img_ptr) {
                 Ok(SendCGImage(unsafe { CFRetained::retain(nn) }))
             } else {
-                Err("SCScreenshotManager 返回空图像".to_string())
+                Err("SCScreenshotManager 返回空图像".into())
             };
             if let Ok(mut g) = tx.lock()
                 && let Some(sender) = g.take()
@@ -627,8 +550,8 @@ fn try_capture_macos14(
     }
 
     let res = rx
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| "SCScreenshotManager 捕获超时".to_string())
+        .recv_timeout(STILL_CAPTURE_TIMEOUT)
+        .map_err(|_| StillError::Timeout)
         .and_then(|r| r.map(|w| w.0));
     Some(res)
 }
@@ -746,7 +669,7 @@ fn capture_single_frame_via_scstream(
     filter: &SCContentFilter,
     px_w: usize,
     px_h: usize,
-) -> Result<CFRetained<CGImage>, String> {
+) -> StillResult<CFRetained<CGImage>> {
     let cfg = unsafe { SCStreamConfiguration::new() };
     unsafe {
         cfg.setWidth(px_w);
@@ -757,7 +680,7 @@ fn capture_single_frame_via_scstream(
         cfg.setMinimumFrameInterval(CMTime::new(1, 30));
     }
 
-    let (tx, rx) = mpsc::channel::<Result<SendCGImage, String>>();
+    let (tx, rx) = mpsc::channel::<StillResult<SendCGImage>>();
     let frames = tx.clone();
     let got_one = AtomicBool::new(false);
     let output = CapoStreamOutput::new(move |sample, kind| {
@@ -784,16 +707,16 @@ fn capture_single_frame_via_scstream(
 
     let start_block = RcBlock::new(move |err: *mut NSError| {
         if let Some(err) = unsafe { err.as_ref() } {
-            let _ = tx.send(Err(err.localizedDescription().to_string()));
+            let _ = tx.send(Err(StillError::native(err)));
         }
     });
     unsafe {
         stream.startCaptureWithCompletionHandler(Some(&start_block));
     }
 
-    let img = rx.recv_timeout(Duration::from_secs(4)).unwrap_or_else(|_| {
+    let img = rx.recv_timeout(STILL_CAPTURE_TIMEOUT).unwrap_or_else(|_| {
         Err(output.ivars().stream_error.lock().ok().and_then(|err| err.clone())
-            .unwrap_or_else(|| "单帧 SCStream 捕获超时".into()))
+            .map(StillError::Other).unwrap_or(StillError::Timeout))
     });
 
     let stop_block = RcBlock::new(|_err: *mut NSError| {});
@@ -880,7 +803,11 @@ impl RegionStreamSession {
                 "The selected display is unavailable. Please select the region again.",
             ).to_string())?;
 
-        let filter = filter_excluding_capo(&content, &target_display, true)?;
+        let owner = capo_application(&content).ok_or_else(|| current_lang().pick(
+            "无法从采集中排除 Capo 的控制面板，请重试。",
+            "Could not exclude Capo’s controls from the capture. Please try again.",
+        ).to_string())?;
+        let filter = display_filter(&target_display, Some(&owner));
 
         let sc_cfg = unsafe { SCStreamConfiguration::new() };
         let out_w = (config.output_px_width & !1).max(2);
@@ -1005,5 +932,29 @@ impl RegionStreamSession {
 impl Drop for RegionStreamSession {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod screenshot_configuration_tests {
+    use super::*;
+
+    #[test]
+    fn hdr_screenshot_keeps_the_system_presets_pixel_format_and_color_space() {
+        use objc2_screen_capture_kit::SCStreamConfigurationPreset;
+        unsafe {
+            let standard = screenshot_stream_configuration(false);
+            assert_eq!(standard.pixelFormat(), PIXEL_FORMAT_BGRA32);
+            assert_eq!(&*standard.colorSpaceName(), kCGColorSpaceDisplayP3);
+            if objc2::available!(macos = 15.0) {
+                let hdr = screenshot_stream_configuration(true);
+                let preset = SCStreamConfiguration::streamConfigurationWithPreset(
+                    SCStreamConfigurationPreset::CaptureHDRScreenshotLocalDisplay,
+                );
+                assert_eq!(hdr.captureDynamicRange(), preset.captureDynamicRange());
+                assert_eq!(hdr.pixelFormat(), preset.pixelFormat());
+                assert_eq!(hdr.colorSpaceName(), preset.colorSpaceName());
+            }
+        }
     }
 }

@@ -12,6 +12,7 @@ use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSObjectProtocol, NSString};
 
 use crate::core::annotation::{AnnotationTool, RedactMode, RgbaColor, SpotlightShape};
+use crate::core::geometry::Size;
 use crate::core::settings::current_lang;
 use crate::ui::glass::{
     create_floating_capsule_backdrop, is_dark_effective, set_glass_content_view,
@@ -91,7 +92,6 @@ type ToolbarEventCallback = RefCell<Option<Box<dyn Fn(ToolbarEvent)>>>;
 
 pub struct ToolbarIvars {
     on_event: ToolbarEventCallback,
-    primary_capsule: RefCell<Option<Retained<NSView>>>,
     style_attr_capsule: RefCell<Option<Retained<NSView>>>,
     redact_attr_capsule: RefCell<Option<Retained<NSView>>>,
     spotlight_attr_capsule: RefCell<Option<Retained<NSView>>>,
@@ -106,7 +106,11 @@ pub struct ToolbarIvars {
     undo_button: RefCell<Option<Retained<CapoIconButton>>>,
     redo_button: RefCell<Option<Retained<CapoIconButton>>>,
     ocr_button: RefCell<Option<Retained<CapoIconButton>>>,
-    ocr_copy_button: RefCell<Option<Retained<NSButton>>>,
+    done_button: RefCell<Option<Retained<CapoIconButton>>>,
+    ocr_result_buttons: RefCell<Vec<Retained<NSButton>>>,
+    ocr_has_result: Cell<bool>,
+    ocr_has_selection: Cell<bool>,
+    history_enabled: Cell<(bool, bool)>,
     active_tool: RefCell<AnnotationTool>,
     active_color: RefCell<RgbaColor>,
     active_width: RefCell<f64>,
@@ -165,6 +169,14 @@ define_class!(
             true
         }
 
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: CGPoint) -> Option<Retained<NSView>> {
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+            // Only the capsules occupy the canvas. Their spacing and the rest of the
+            // shorter property row must still accept drawing and text selection.
+            hit.filter(|view| !view.isEqual(Some(self)))
+        }
+
         // Consume stray mouse events anywhere on the toolbar capsule so clicks beside a button
         // NEVER bubble up to `CapoOverlayView` and disturb or clear existing annotations!
         #[unsafe(method(mouseDown:))]
@@ -204,6 +216,7 @@ define_class!(
                 TAG_PIN => Some(ToolbarEvent::Pin),
                 TAG_SAVE => Some(ToolbarEvent::Save),
                 TAG_CANCEL => Some(ToolbarEvent::Cancel),
+                TAG_COPY if self.ivars().ocr_active.get() => Some(ToolbarEvent::OcrCopy),
                 TAG_COPY => Some(ToolbarEvent::Copy),
                 TAG_REDACT_BRUSH => Some(ToolbarEvent::SelectRedactMode(RedactMode::Brush)),
                 TAG_REDACT_RECT => Some(ToolbarEvent::SelectRedactMode(RedactMode::Rect)),
@@ -238,7 +251,7 @@ define_class!(
             if let Some(event) = ev {
                 match event {
                     ToolbarEvent::SelectTool(t) => {
-                        self.ivars().ocr_active.set(false);
+                        self.set_ocr_active(false, false, false);
                         let cur = *self.ivars().active_tool.borrow();
                         let next = if cur == t { AnnotationTool::Select } else { t };
                         *self.ivars().active_tool.borrow_mut() = next;
@@ -275,12 +288,16 @@ define_class!(
 );
 
 impl CapoToolbarView {
-    pub fn new<F: Fn(ToolbarEvent) + 'static>(on_event: F, mtm: MainThreadMarker) -> Retained<Self> {
+    pub fn new<F: Fn(ToolbarEvent) + 'static>(
+        on_event: F,
+        available_width: f64,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let width = available_width.clamp(1.0, TOOLBAR_WIDTH);
         let total_h = TOOLBAR_PRIMARY_HEIGHT + TOOLBAR_GAP + TOOLBAR_ATTR_HEIGHT;
-        let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(TOOLBAR_WIDTH, total_h));
+        let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, total_h));
         let this = mtm.alloc::<Self>().set_ivars(ToolbarIvars {
             on_event: RefCell::new(Some(Box::new(on_event))),
-            primary_capsule: RefCell::new(None),
             style_attr_capsule: RefCell::new(None),
             redact_attr_capsule: RefCell::new(None),
             spotlight_attr_capsule: RefCell::new(None),
@@ -295,7 +312,11 @@ impl CapoToolbarView {
             undo_button: RefCell::new(None),
             redo_button: RefCell::new(None),
             ocr_button: RefCell::new(None),
-            ocr_copy_button: RefCell::new(None),
+            done_button: RefCell::new(None),
+            ocr_result_buttons: RefCell::new(Vec::new()),
+            ocr_has_result: Cell::new(false),
+            ocr_has_selection: Cell::new(false),
+            history_enabled: Cell::new((false, false)),
             active_tool: RefCell::new(AnnotationTool::Select),
             active_color: RefCell::new(RgbaColor::RED),
             active_width: RefCell::new(3.5),
@@ -314,7 +335,6 @@ impl CapoToolbarView {
         let primary_content = FlippedCapsuleContent::new(primary_rect.size, mtm);
         set_glass_content_view(&primary_bg, &primary_content);
         view.addSubview(&primary_bg);
-        *view.ivars().primary_capsule.borrow_mut() = Some(primary_bg);
 
         let lang = current_lang();
         let target: &AnyObject = &view;
@@ -528,10 +548,14 @@ impl CapoToolbarView {
                 mtm,
             );
             primary_content.addSubview(&btn);
+            if tag == TAG_COPY {
+                *view.ivars().done_button.borrow_mut() = Some(btn);
+            }
             x += w + gap;
         }
 
-        let attr_y = TOOLBAR_PRIMARY_HEIGHT + TOOLBAR_GAP;
+        fit_capsule(&primary_bg, &primary_content, width);
+        let attr_y = primary_bg.frame().size.height + TOOLBAR_GAP;
 
         // Secondary Bar A: Style Bar for Vector / Pen / Step / Text (8 color swatches + 3 stroke sizes)
         let attr_w = 324.0;
@@ -601,6 +625,7 @@ impl CapoToolbarView {
             sx += 31.0;
         }
 
+        fit_capsule(&style_bg, &style_content, width);
         view.addSubview(&style_bg);
         *view.ivars().style_attr_capsule.borrow_mut() = Some(style_bg);
 
@@ -691,6 +716,7 @@ impl CapoToolbarView {
             rx += 31.0;
         }
 
+        fit_capsule(&redact_bg, &redact_content, width);
         view.addSubview(&redact_bg);
         *view.ivars().redact_attr_capsule.borrow_mut() = Some(redact_bg);
 
@@ -784,12 +810,13 @@ impl CapoToolbarView {
             spx += 31.0;
         }
 
+        fit_capsule(&spot_bg, &spot_content, width);
         view.addSubview(&spot_bg);
         *view.ivars().spotlight_attr_capsule.borrow_mut() = Some(spot_bg);
 
         // Secondary Bar D: In-Screenshot Live-Text OCR Action Bar
         let ocr_w = 342.0;
-        let ocr_x = (TOOLBAR_WIDTH - ocr_w).max(0.0) * 0.5;
+        let ocr_x = (width - ocr_w).max(0.0) * 0.5;
         let ocr_bg = create_floating_capsule_backdrop(
             CGRect::new(
                 CGPoint::new(ocr_x, attr_y),
@@ -813,7 +840,7 @@ impl CapoToolbarView {
             mtm,
         );
         ocr_content.addSubview(&copy_btn);
-        *view.ivars().ocr_copy_button.borrow_mut() = Some(copy_btn);
+        view.ivars().ocr_result_buttons.borrow_mut().push(copy_btn);
 
         for (title, bx, bw, tag) in [
             (lang.pick("全选 ⌘A", "All ⌘A"), 104.0, 68.0, TAG_OCR_SELECT_ALL),
@@ -830,8 +857,15 @@ impl CapoToolbarView {
                 mtm,
             );
             ocr_content.addSubview(&b);
+            if tag != TAG_OCR_EXIT {
+                view.ivars().ocr_result_buttons.borrow_mut().push(b);
+            }
         }
 
+        for button in view.ivars().ocr_result_buttons.borrow().iter() {
+            set_result_button_enabled(button, false);
+        }
+        fit_capsule(&ocr_bg, &ocr_content, width);
         view.addSubview(&ocr_bg);
         *view.ivars().ocr_attr_capsule.borrow_mut() = Some(ocr_bg);
 
@@ -841,45 +875,85 @@ impl CapoToolbarView {
 
     pub fn set_active_tool(&self, tool: AnnotationTool) {
         if tool != AnnotationTool::Select {
-            self.ivars().ocr_active.set(false);
+            self.set_ocr_active(false, false, false);
         }
         *self.ivars().active_tool.borrow_mut() = tool;
         self.refresh_highlights();
     }
 
-    pub fn set_ocr_active(&self, active: bool, has_selected_text: bool) {
-        self.ivars().ocr_active.set(active);
-        if active {
-            *self.ivars().active_tool.borrow_mut() = AnnotationTool::Select;
+    pub fn set_ocr_active(&self, active: bool, has_result: bool, has_selected_text: bool) {
+        let ready = active && has_result;
+        let selected = ready && has_selected_text;
+        let mode_changed = self.ivars().ocr_active.replace(active) != active;
+        let ready_changed = self.ivars().ocr_has_result.replace(ready) != ready;
+        let selection_changed = self.ivars().ocr_has_selection.replace(selected) != selected;
+        if !mode_changed && !ready_changed && !selection_changed {
+            return;
         }
-        if let Some(ref btn) = *self.ivars().ocr_copy_button.borrow() {
-            let lang = current_lang();
-            let title = if has_selected_text {
-                lang.pick("复制选中", "Copy Text")
-            } else {
-                lang.pick("复制全部", "Copy All")
+        if mode_changed {
+            if active {
+                *self.ivars().active_tool.borrow_mut() = AnnotationTool::Select;
+            }
+            self.refresh_highlights();
+            self.refresh_history_buttons();
+        }
+        let lang = current_lang();
+        for button in self.ivars().ocr_result_buttons.borrow().iter() {
+            if ready_changed {
+                set_result_button_enabled(button, ready);
+            }
+            if button.tag() == TAG_OCR_COPY && selection_changed {
+                let title = if selected {
+                    lang.pick("复制选中", "Copy Text")
+                } else {
+                    lang.pick("复制全部", "Copy All")
+                };
+                button.setTitle(&NSString::from_str(title));
+            }
+        }
+        if let Some(button) = self.ivars().done_button.borrow().as_ref() {
+            if mode_changed || ready_changed {
+                button.set_enabled(!active || ready);
+            }
+            let tip = match (active, selected) {
+                (false, _) => lang.pick("复制到剪贴板并完成 (Enter)", "Copy & Done (Enter)"),
+                (true, true) => lang.pick(
+                    "复制选中文字并完成 (Enter)",
+                    "Copy Selected Text & Done (Enter)",
+                ),
+                (true, false) => {
+                    lang.pick("复制全部文字并完成 (Enter)", "Copy All Text & Done (Enter)")
+                }
             };
-            btn.setTitle(&NSString::from_str(title));
+            button.set_icon_and_tooltip(CapoIcon::Done, tip);
         }
-        self.refresh_highlights();
     }
 
     pub fn set_undo_redo_enabled(&self, can_undo: bool, can_redo: bool) {
-        if let Some(ref btn) = *self.ivars().undo_button.borrow() {
-            btn.set_enabled(can_undo);
-        }
-        if let Some(ref btn) = *self.ivars().redo_button.borrow() {
-            btn.set_enabled(can_redo);
+        if self.ivars().history_enabled.replace((can_undo, can_redo)) != (can_undo, can_redo) {
+            self.refresh_history_buttons();
         }
     }
 
-    pub fn total_height_for_current_state(&self) -> f64 {
-        if *self.ivars().active_tool.borrow() == AnnotationTool::Select && !self.ivars().ocr_active.get()
-        {
-            TOOLBAR_PRIMARY_HEIGHT
-        } else {
-            TOOLBAR_PRIMARY_HEIGHT + TOOLBAR_GAP + TOOLBAR_ATTR_HEIGHT
+    fn refresh_history_buttons(&self) {
+        let (can_undo, can_redo) = self.ivars().history_enabled.get();
+        let enabled = !self.ivars().ocr_active.get();
+        if let Some(ref btn) = *self.ivars().undo_button.borrow() {
+            btn.set_enabled(enabled && can_undo);
         }
+        if let Some(ref btn) = *self.ivars().redo_button.borrow() {
+            btn.set_enabled(enabled && can_redo);
+        }
+    }
+
+    pub fn size_for_current_state(&self) -> Size {
+        let height = self
+            .subviews()
+            .iter()
+            .filter(|bar| !bar.isHidden())
+            .map(|bar| bar.frame().max().y)
+            .fold(0.0, f64::max);
+        Size::new(self.frame().size.width, height)
     }
 
     fn refresh_highlights(&self) {
@@ -936,6 +1010,69 @@ impl CapoToolbarView {
             btn.set_selected((*w - active_width).abs() < 0.1);
         }
     }
+}
+
+/// Reflow a capsule once, using the fixed width of its display's capture overlay.
+fn fit_capsule(bar: &NSView, content: &NSView, available: f64) {
+    let mut frame = bar.frame();
+    if frame.size.width <= available {
+        frame.origin.x = frame.origin.x.min(available - frame.size.width);
+        bar.setFrameOrigin(frame.origin);
+        return;
+    }
+    let mut buttons = Vec::new();
+    for child in content.subviews() {
+        if let Some(button) = child.downcast_ref::<NSButton>() {
+            buttons.push((child.clone(), button.frame()));
+        } else {
+            child.setHidden(true); // The wrapped rows use spacing in place of dividers.
+        }
+    }
+    let inset = 8.0_f64.min((available - 1.0) * 0.5);
+    let inner = available - 2.0 * inset;
+    let total: f64 = buttons.iter().map(|(_, r)| r.size.width).sum();
+    let gaps = buttons.len().saturating_sub(1) as f64;
+    let gap = if total + 2.0 * gaps > inner && total + gaps <= inner {
+        1.0
+    } else {
+        2.0
+    };
+    let widest = buttons
+        .iter()
+        .map(|(_, r)| r.size.width)
+        .fold(1.0, f64::max);
+    let columns = if total + gap * gaps <= inner {
+        buttons.len()
+    } else {
+        ((inner + gap) / (widest + gap)).floor().max(1.0) as usize
+    };
+    let rows = buttons.len().div_ceil(columns);
+    let row_height = frame.size.height;
+    for (row_index, row) in buttons.chunks(buttons.len().div_ceil(rows)).enumerate() {
+        let row_width = row
+            .iter()
+            .map(|(_, r)| r.size.width.min(inner))
+            .sum::<f64>()
+            + gap * row.len().saturating_sub(1) as f64;
+        let mut x = ((available - row_width) * 0.5).floor();
+        for (button, natural) in row {
+            let mut r = *natural;
+            r.origin.x = x;
+            r.origin.y += row_index as f64 * row_height;
+            r.size.width = r.size.width.min(inner);
+            button.setFrame(r);
+            x += r.size.width + gap;
+        }
+    }
+    frame.origin.x = 0.0;
+    frame.size = CGSize::new(available, row_height * rows as f64);
+    bar.setFrame(frame);
+    content.setFrameSize(frame.size);
+}
+
+fn set_result_button_enabled(button: &NSButton, enabled: bool) {
+    button.setEnabled(enabled);
+    button.setAlphaValue(if enabled { 1.0 } else { 0.45 });
 }
 
 fn make_pill_text_button(

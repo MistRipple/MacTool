@@ -1,6 +1,6 @@
 [package]
 name = "capo"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 default-run = "capo"
 description = "Capo — Native macOS screenshot, annotation, pin, scrolling capture & screen recorder in pure Rust"
@@ -12,6 +12,10 @@ path = "src/main.rs"
 [[bin]]
 name = "capo-sign"
 path = "src/bin/capo-sign.rs"
+
+[[test]]
+name = "overlay_presentation"
+harness = false # AppKit requires the process main thread.
 
 [dependencies]
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
@@ -155,6 +159,8 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
     "CGDataConsumer",
     "CGDataProvider",
     "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "CGError",
     "CGEvent",
     "CGEventSource",
     "CGEventTypes",

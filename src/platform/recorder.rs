@@ -29,8 +29,9 @@ use crate::core::geometry::Rect;
 use crate::core::settings::RecordingFormat;
 use crate::platform::capture::{RegionStreamConfig, RegionStreamSession, sample_buffer_to_cgimage};
 use crate::platform::ocr::SendCGImage;
-use crate::platform::output::{CommitMode, StagedOutput};
-use crate::platform::pasteboard::encode_animated_gif;
+pub use crate::platform::output::RecoveredRecording;
+use crate::platform::output::{RecordingFile, RecordingOutput};
+use crate::platform::pasteboard::animated_gif_data;
 
 #[derive(Debug, Clone)]
 pub struct RecordingOptions {
@@ -43,6 +44,12 @@ pub struct RecordingOptions {
     pub capture_system_audio: bool,
     pub capture_microphone: bool,
     pub output_path: PathBuf,
+}
+
+impl RecordingOptions {
+    fn apply_microphone_support(&mut self, supported: bool) {
+        self.capture_microphone &= self.format == RecordingFormat::Mp4 && supported;
+    }
 }
 
 fn host_time() -> CMTime {
@@ -86,6 +93,11 @@ impl RecordingClock {
             return None;
         }
         Some(self.pause_offset)
+    }
+
+    fn stop_at(&mut self, now: CMTime) -> Duration {
+        let end = *self.paused_at.get_or_insert(now);
+        Duration::from_secs_f64(unsafe { end.subtract(self.pause_offset).seconds() })
     }
 
     fn elapsed(&self) -> u64 {
@@ -413,7 +425,7 @@ impl GifState {
                 if dt < self.target_interval.mul_f64(0.75) {
                     return;
                 }
-                dt.as_secs_f64().clamp(0.05, 0.5)
+                dt.as_secs_f64()
             }
             None => self.target_interval.as_secs_f64(),
         };
@@ -436,7 +448,19 @@ impl GifState {
         }
     }
 
-    fn save(&mut self, path: &Path) -> Result<RecordingStopReason, String> {
+    fn encode(
+        &mut self,
+        end: Duration,
+    ) -> Result<
+        (
+            CFRetained<objc2_core_foundation::CFMutableData>,
+            RecordingStopReason,
+        ),
+        String,
+    > {
+        if let (Some(last), Some((_, delay))) = (self.last_frame_at, self.frames.last_mut()) {
+            *delay = end.saturating_sub(last).as_secs_f64();
+        }
         // A manual stop can arrive between the last captured frame and the HUD tick.
         let reason = if self.at_frame_limit() {
             RecordingStopReason::GifFrameLimit
@@ -450,8 +474,7 @@ impl GifState {
             .drain(..)
             .map(|(image, delay)| (image.0, delay))
             .collect();
-        encode_animated_gif(&frames, path)?;
-        Ok(reason)
+        Ok((animated_gif_data(&frames)?, reason))
     }
 }
 
@@ -463,13 +486,14 @@ enum RecorderBackend {
 pub struct ActiveRecorder {
     stream: RegionStreamSession,
     backend: RecorderBackend,
-    output: StagedOutput,
+    output: RecordingOutput,
     clock: Arc<Mutex<RecordingClock>>,
 }
 
 impl ActiveRecorder {
-    pub fn start(opts: RecordingOptions) -> Result<Self, String> {
-        let output = StagedOutput::new(opts.output_path.clone())?;
+    pub fn start(mut opts: RecordingOptions) -> Result<Self, String> {
+        opts.apply_microphone_support(objc2::available!(macos = 15.0));
+        let output = RecordingOutput::new(opts.output_path.clone())?;
         let scale = opts.backing_scale.max(1.0);
         let (out_w, out_h, stream_fps) = match opts.format {
             RecordingFormat::Mp4 => (
@@ -614,7 +638,9 @@ impl ActiveRecorder {
     }
 
     pub(crate) fn should_finalize(&self) -> bool {
-        if self.stream.interruption().is_some() { return true; }
+        if self.stream.interruption().is_some() {
+            return true;
+        }
         match &self.backend {
             RecorderBackend::Gif(state) => state
                 .try_lock()
@@ -636,29 +662,44 @@ impl ActiveRecorder {
 
     /// Stops capturing and finalizes the `.mp4` or `.gif` file cleanly.
     pub fn finish(self) -> Result<PathBuf, String> {
-        self.finish_with_reason().map(|(path, _)| path)
+        self.finish_with_reason().and_then(|(file, _)| match file {
+            RecordingFile::Saved(path) => Ok(path),
+            RecordingFile::Recovered(recording, _) => Ok(recording.path),
+            RecordingFile::UnsavedGif(_, error) => Err(error),
+        })
     }
 
-    pub(crate) fn finish_with_reason(self) -> Result<(PathBuf, RecordingStopReason), String> {
+    pub(crate) fn stop_clock(&self) -> Duration {
+        self.clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop_at(host_time())
+    }
+
+    pub(crate) fn finish_with_reason(self) -> Result<(RecordingFile, RecordingStopReason), String> {
+        let end = self.stop_clock();
         let interrupted = self.stream.interruption();
         self.stream.stop();
         let result = match self.backend {
             RecorderBackend::Mp4(state) => {
                 let st = state.lock().map_err(|_| "录制状态锁异常".to_string())?;
-                st.finish()
+                st.finish().map(|reason| (self.output.finish(), reason))
             }
             RecorderBackend::Gif(state) => {
                 let mut st = state.lock().map_err(|_| "GIF 状态锁异常".to_string())?;
-                st.save(self.output.path())
+                st.encode(end).map(|(data, reason)| {
+                    (
+                        self.output.finish_gif(unsafe { data.as_bytes_unchecked() }),
+                        reason,
+                    )
+                })
             }
         };
-        let reason = match (result, interrupted) {
-            (Ok(_), Some(_)) => RecordingStopReason::CaptureInterrupted,
-            (Ok(reason), None) => reason,
-            (Err(error), Some(cause)) => return Err(format!("{cause} ({error})")),
-            (Err(error), None) => return Err(error),
-        };
-        Ok((self.output.commit(CommitMode::Unique)?, reason))
+        match (result, interrupted) {
+            (Ok((file, _)), Some(_)) => Ok((file, RecordingStopReason::CaptureInterrupted)),
+            (Err(error), Some(cause)) => Err(format!("{cause} ({error})")),
+            (result, None) => result,
+        }
     }
 }
 
@@ -666,9 +707,38 @@ impl ActiveRecorder {
 mod tests {
     use super::*;
     use crate::core::pixel_ops::RgbaBuffer;
+    use crate::platform::output::StagedOutput;
     use crate::platform::pasteboard::{cgimage_to_rgba, rgba_to_cgimage};
     use objc2_core_foundation::CFData;
     use objc2_image_io::CGImageSource;
+
+    #[test]
+    fn migrated_microphone_preference_uses_available_tracks() {
+        let settings = crate::core::settings::CapoSettings::from_json_str(
+            r#"{"recording_capture_microphone":true,"recording_capture_system_audio":true}"#,
+        );
+        for (format, supported, expected_mic) in [
+            (RecordingFormat::Mp4, false, false),
+            (RecordingFormat::Mp4, true, true),
+            (RecordingFormat::Gif, true, false),
+        ] {
+            let mut options = RecordingOptions {
+                display_id: 0,
+                source_rect_points: Rect::new(0., 0., 64., 64.),
+                backing_scale: 1.,
+                format,
+                fps: 30,
+                use_hevc: false,
+                capture_system_audio: settings.recording_capture_system_audio,
+                capture_microphone: settings.recording_capture_microphone,
+                output_path: PathBuf::new(),
+            };
+            options.apply_microphone_support(supported);
+            assert_eq!(options.capture_microphone, expected_mic);
+            assert!(options.capture_system_audio);
+        }
+        assert!(settings.recording_capture_microphone);
+    }
 
     #[test]
     fn mp4_removes_pauses_and_preserves_video_when_requested_audio_is_empty() {
@@ -680,7 +750,17 @@ mod tests {
         };
 
         // The writer uses synthetic BGRA pixels, without starting a screen or microphone stream.
-        let output = StagedOutput::new(std::env::temp_dir().join("capo-synthetic.mp4")).unwrap();
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = StagedOutput::new(std::env::temp_dir().join("synthetic-media")).unwrap();
+        let configured = scratch.path().join("configured");
+        let recovery = scratch.path().join("recovery");
+        let output = RecordingOutput::with_recovery_directory(
+            configured.join("synthetic.mp4"),
+            recovery.clone(),
+        )
+        .unwrap();
+        assert!(output.path().starts_with(&configured));
         let opts = RecordingOptions {
             display_id: 0,
             source_rect_points: Rect::new(0., 0., 64., 64.),
@@ -756,16 +836,164 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(writer.frame_count, 3);
-            assert_eq!(
-                writer.finish().unwrap(),
-                RecordingStopReason::MissingAudioSamples
-            );
-            let url = NSURL::from_file_path(output.path()).unwrap();
-            let movie = AVAsset::assetWithURL(&url);
-            #[allow(deprecated)]
-            let seconds = movie.duration().seconds();
-            assert!((seconds - 0.3).abs() < 0.002, "encoded duration {seconds}");
+            fs::set_permissions(&configured, fs::Permissions::from_mode(0o000)).unwrap();
+            let encoded = writer.finish();
+            let file = output.finish();
+            fs::set_permissions(&configured, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(encoded.unwrap(), RecordingStopReason::MissingAudioSamples);
+            let RecordingFile::Recovered(recording, _) = file else {
+                panic!("expected recovery")
+            };
+            assert!(recording.path.starts_with(&recovery));
+            let verify_playback = |path: &Path| {
+                let url = NSURL::from_file_path(path).unwrap();
+                let movie = AVAsset::assetWithURL(&url);
+                #[allow(deprecated)]
+                let seconds = movie.duration().seconds();
+                assert!((seconds - 0.3).abs() < 0.002, "encoded duration {seconds}");
+                #[allow(deprecated)]
+                let playable = movie.isPlayable();
+                assert!(playable);
+            };
+            verify_playback(&recording.path);
+            let saved = configured.join("export.mp4");
+            fs::write(&saved, b"previous movie").unwrap();
+            assert_eq!(recording.save_as(saved.clone()).unwrap(), saved);
+            verify_playback(&saved);
         }
+        fs::remove_dir_all(scratch.path()).unwrap();
+    }
+
+    fn gif_delay_centiseconds(source: &CGImageSource, i: usize) -> u64 {
+        use objc2_core_foundation::{CFDictionary, CFNumber, CFString, CFType};
+        use objc2_image_io::{
+            kCGImagePropertyGIFDictionary, kCGImagePropertyGIFUnclampedDelayTime,
+        };
+        unsafe {
+            let props = source.properties_at_index(i, None).unwrap();
+            let gif = props.value((kCGImagePropertyGIFDictionary as *const CFString).cast())
+                as *const CFType;
+            let gif = gif
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<CFDictionary>()
+                .unwrap();
+            let delay = gif.value((kCGImagePropertyGIFUnclampedDelayTime as *const CFString).cast())
+                as *const CFType;
+            let delay = delay
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<CFNumber>()
+                .unwrap()
+                .as_f64()
+                .unwrap();
+            (delay * 100.0).round() as u64
+        }
+    }
+
+    #[test]
+    fn gif_keeps_long_still_intervals_and_paused_tail_through_save_as() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = StagedOutput::new(std::env::temp_dir().join("gif-recovery-tests")).unwrap();
+        let configured = scratch.path().join("configured");
+        let recovery = scratch.path().join("recovery");
+        let output = RecordingOutput::with_recovery_directory(
+            configured.join("animated.gif"),
+            recovery.clone(),
+        )
+        .unwrap();
+        let mut state = GifState {
+            frames: Vec::new(),
+            last_frame_at: None,
+            raster_bytes: 0,
+            memory_limit_hit: false,
+            target_interval: Duration::from_millis(100),
+        };
+        let mut clock = RecordingClock::new();
+        let pts = |cs| unsafe { CMTime::new(cs, 100) };
+        for (time, color) in [(100_000, 0u8), (170_305, 255)] {
+            let pixels = RgbaBuffer::from_rgba(1, 1, vec![color, color, color, 255]).unwrap();
+            let sample = pts(time);
+            let offset = clock.sample_offset(sample).unwrap();
+            let active = Duration::from_secs_f64(unsafe { sample.subtract(offset).seconds() });
+            state.collect_frame(active, || rgba_to_cgimage(&pixels, None).map(SendCGImage));
+            if color == 0 {
+                assert!(clock.toggle(pts(100_075)));
+                assert!(!clock.toggle(pts(100_375)));
+            }
+        }
+        assert!(clock.toggle(pts(240_642)));
+        let end = clock.stop_at(pts(280_000));
+        fs::set_permissions(
+            output.path().parent().unwrap(),
+            fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        fs::set_permissions(&configured, fs::Permissions::from_mode(0o000)).unwrap();
+        let (encoded, _) = state.encode(end).unwrap();
+        let result = output.finish_gif(unsafe { encoded.as_bytes_unchecked() });
+        fs::set_permissions(&configured, fs::Permissions::from_mode(0o700)).unwrap();
+        let RecordingFile::Recovered(recording, _) = result else {
+            panic!("expected recovery")
+        };
+        assert!(recording.path.starts_with(&recovery));
+        let original = fs::read(&recording.path).unwrap();
+        assert!(recording.save_as(configured.clone()).is_err());
+        assert_eq!(fs::read(&recording.path).unwrap(), original);
+        let saved = recording.save_as(configured.join("export.gif")).unwrap();
+        assert!(!recording.path.exists());
+        assert_eq!(fs::read(&saved).unwrap(), original);
+        let data = CFData::from_bytes(&original);
+        let gif = unsafe { CGImageSource::with_data(&data, None) }.unwrap();
+        assert_eq!(unsafe { gif.count() }, 4);
+        for (i, expected) in [35_003, 35_002, 35_169, 35_168].into_iter().enumerate() {
+            assert_eq!(gif_delay_centiseconds(&gif, i), expected, "frame {i}");
+            let frame = unsafe { gif.image_at_index(i, None) }.unwrap();
+            assert_eq!(
+                cgimage_to_rgba(&frame).unwrap().data[0],
+                if i < 2 { 0 } else { 255 }
+            );
+        }
+        fs::remove_dir_all(scratch.path()).unwrap();
+    }
+
+    #[test]
+    fn encoded_gif_survives_two_write_failures_in_memory_and_can_retry_elsewhere() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let root = StagedOutput::new(std::env::temp_dir().join("unsaved-gif")).unwrap();
+        let requested = root.path().join("configured/record.gif");
+        let blocked = root.path().join("blocked");
+        let output =
+            RecordingOutput::with_recovery_directory(requested.clone(), blocked.clone()).unwrap();
+        fs::write(&blocked, b"occupied").unwrap();
+        fs::set_permissions(
+            output.path().parent().unwrap(),
+            fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        let pixel = RgbaBuffer::from_rgba(1, 1, vec![255, 255, 255, 255]).unwrap();
+        let frame = rgba_to_cgimage(&pixel, None).unwrap();
+        let encoded = animated_gif_data(&[(frame, 3.5)]).unwrap();
+        let RecordingFile::UnsavedGif(gif, _) =
+            output.finish_gif(unsafe { encoded.as_bytes_unchecked() })
+        else {
+            panic!("expected a GIF held only in memory")
+        };
+        assert!(!requested.exists());
+        assert_eq!(gif.suggested_name, "record.gif");
+        assert!(gif.save_as(blocked.join("try.gif")).is_err());
+        assert_eq!(fs::read(&blocked).unwrap(), b"occupied");
+        let path = gif.save_as(root.path().join("third/finished.gif")).unwrap();
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(bytes, unsafe { encoded.as_bytes_unchecked() });
+        let data = CFData::from_bytes(&bytes);
+        let source = unsafe { CGImageSource::with_data(&data, None) }.unwrap();
+        assert_eq!(gif_delay_centiseconds(&source, 0), 350);
+        let frame = unsafe { source.image_at_index(0, None) }.unwrap();
+        assert_eq!(cgimage_to_rgba(&frame).unwrap().data, pixel.data);
+        fs::remove_dir_all(root.path()).unwrap();
     }
 
     #[test]
@@ -785,14 +1013,11 @@ mod tests {
         state.collect_frame(Duration::from_secs(1), || {
             panic!("decoded past byte budget")
         });
-        let out = StagedOutput::new(std::env::temp_dir().join("capo-budget.gif")).unwrap();
-        assert_eq!(
-            state.save(out.path()).unwrap(),
-            RecordingStopReason::GifMemoryLimit
-        );
-        let data = CFData::from_bytes(&std::fs::read(out.path()).unwrap());
+        let (data, reason) = state.encode(Duration::from_secs(1)).unwrap();
+        assert_eq!(reason, RecordingStopReason::GifMemoryLimit);
         let gif = unsafe { CGImageSource::with_data(&data, None) }.unwrap();
         assert_eq!(unsafe { gif.count() }, 1);
+        assert_eq!(gif_delay_centiseconds(&gif, 0), 100);
         let saved = unsafe { gif.image_at_index(0, None) }.unwrap();
         assert_eq!(cgimage_to_rgba(&saved).unwrap().data, pixel.data);
     }
@@ -834,7 +1059,8 @@ mod tests {
                 std::env::temp_dir().join(format!("capo-gif-limit-{}-{count}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             let path = dir.join("recording.gif");
-            let reason = state.save(&path).unwrap();
+            let (data, reason) = state.encode(start + interval * count as u32).unwrap();
+            std::fs::write(&path, unsafe { data.as_bytes_unchecked() }).unwrap();
             let bytes = std::fs::read(&path).unwrap();
             std::fs::remove_file(&path).unwrap();
             std::fs::remove_dir(dir).unwrap();

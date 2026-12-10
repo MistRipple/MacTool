@@ -17,7 +17,7 @@ use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSDragOperation,
     NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags,
     NSFilePromiseProvider, NSFilePromiseProviderDelegate, NSFont, NSMenu, NSMenuItem, NSPanel,
-    NSSavePanel, NSScreen, NSScrollView, NSTextField, NSTextView, NSView,
+    NSPasteboard, NSSavePanel, NSScreen, NSScrollView, NSTextField, NSTextView, NSView,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -172,6 +172,8 @@ pub struct PinViewIvars {
     hud_label: Retained<NSTextField>,
     hud_timer: RefCell<Option<Retained<NSTimer>>>,
     ocr_timer: RefCell<Option<Retained<NSTimer>>>,
+    // This pin's CGImage is immutable. An empty string is a completed no-text result.
+    ocr_text: RefCell<Option<Retained<NSString>>>,
     drag_start_screen: RefCell<Option<(CGPoint, CGPoint)>>,
     double_click_collapses: Cell<bool>,
     on_close: PinCloseCallback,
@@ -433,6 +435,9 @@ impl CapoPinView {
         CATransaction::setDisableActions(true);
         image_layer.setFrame(bounds);
         image_layer.setContentsScale(backing_scale);
+        if crate::platform::pasteboard::is_hdr_image(&image) {
+            super::configure_hdr_preview_layer(&image_layer);
+        }
         image_layer.setContentsGravity(unsafe { kCAGravityResize });
         image_layer.setBorderWidth(0.75);
         let border = CGColor::new_srgb(1.0, 1.0, 1.0, 0.28);
@@ -473,6 +478,7 @@ impl CapoPinView {
             hud_label,
             hud_timer: RefCell::new(None),
             ocr_timer: RefCell::new(None),
+            ocr_text: RefCell::new(None),
             drag_start_screen: RefCell::new(None),
             double_click_collapses: Cell::new(double_click_collapses),
             on_close: RefCell::new(Some(Box::new(on_close))),
@@ -717,13 +723,16 @@ impl CapoPinView {
     }
 
     fn do_run_ocr(&self) {
-        let lang = current_lang();
-        self.show_hud(lang.pick("正在识别文字…", "Recognizing text…"));
+        let cached = self.ivars().ocr_text.borrow().clone();
+        if let Some(text) = cached {
+            self.present_ocr_text(&text);
+            return;
+        }
+        self.show_hud(current_lang().pick("正在识别文字…", "Recognizing text…"));
         if self.ivars().ocr_timer.borrow().is_some() {
             return;
         }
         let rx = recognize_text_async(self.ivars().image.clone());
-        let mtm = self.ivars().mtm;
         let view = Weak::new(self);
         let block = RcBlock::new(move |timer: std::ptr::NonNull<NSTimer>| {
             let Some(view) = view.load() else {
@@ -742,12 +751,9 @@ impl CapoPinView {
             let lang = current_lang();
             match result {
                 Ok(ocr) => {
-                    if ocr.full_text.trim().is_empty() {
-                        view.show_hud(lang.pick("未识别到文字", "No text found"));
-                    } else {
-                        view.show_hud(lang.pick("识别完成", "OCR Done"));
-                        show_ocr_result_panel(&ocr, mtm);
-                    }
+                    let text = NSString::from_str(if ocr.full_text.trim().is_empty() { "" } else { &ocr.full_text });
+                    view.ivars().ocr_text.replace(Some(text.clone()));
+                    view.present_ocr_text(&text);
                 }
                 Err(e) => {
                     view.show_hud(lang.pick("识别失败", "OCR Failed"));
@@ -761,6 +767,16 @@ impl CapoPinView {
             NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.05, true, &block)
         };
         *self.ivars().ocr_timer.borrow_mut() = Some(timer);
+    }
+
+    fn present_ocr_text(&self, text: &NSString) {
+        let lang = current_lang();
+        if text.is_empty() {
+            self.show_hud(lang.pick("未识别到文字", "No text found"));
+        } else {
+            self.show_hud(lang.pick("识别完成", "OCR Done"));
+            show_ocr_text_panel(text, self.ivars().mtm);
+        }
     }
 
     fn show_hud(&self, text: &str) {
@@ -783,7 +799,8 @@ impl CapoPinView {
         *self.ivars().hud_timer.borrow_mut() = Some(timer);
     }
 
-    fn cancel_timers(&self) {
+    fn prepare_to_close(&self) {
+        self.ivars().ocr_text.take();
         if let Some(old) = self.ivars().hud_timer.borrow_mut().take() {
             old.invalidate();
         }
@@ -793,11 +810,50 @@ impl CapoPinView {
     }
 
     fn request_close(&self) {
-        self.cancel_timers();
+        self.prepare_to_close();
         let cb = self.ivars().on_close.borrow_mut().take();
         if let Some(cb) = cb {
             cb(self.pin_id());
         }
+    }
+}
+
+// The accessory application has no Edit menu to dispatch these text-view shortcuts.
+define_class!(
+    #[unsafe(super(NSPanel))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    struct OcrResultPanel;
+
+    impl OcrResultPanel {
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            self.handle_text_shortcut(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
+        }
+    }
+);
+
+impl OcrResultPanel {
+    fn handle_text_shortcut(&self, event: &NSEvent) -> bool {
+        let modifiers = NSEventModifierFlags::Command | NSEventModifierFlags::Option
+            | NSEventModifierFlags::Control | NSEventModifierFlags::Shift | NSEventModifierFlags::Function;
+        if event.modifierFlags() & modifiers != NSEventModifierFlags::Command {
+            return false;
+        }
+        let Some(text) = self.firstResponder().and_then(|r| r.downcast::<NSTextView>().ok()) else { return false };
+        let Some(key) = event.charactersIgnoringModifiers() else { return false };
+        match key.to_string().to_ascii_lowercase().as_str() {
+            "a" => unsafe { text.selectAll(None) },
+            "c" => {
+                if text.selectedRange().length > 0 {
+                    let board = NSPasteboard::generalPasteboard();
+                    let copied = text.writeSelectionToPasteboard_types(&board, &text.writablePasteboardTypes());
+                    self.setTitle(&ocr_panel_title(!copied));
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -831,10 +887,11 @@ define_class!(
     impl OcrPanelController {
         #[unsafe(method(copyAll:))]
         fn copy_all(&self, _sender: Option<&AnyObject>) {
-            if copy_string_to_pasteboard(&self.ivars().text_view.string().to_string()) {
+            let text = self.ivars().text_view.string().to_string();
+            if !text.is_empty() && copy_string_to_pasteboard(&text) {
                 self.ivars().window.clone().close();
             } else {
-                self.ivars().window.setTitle(&NSString::from_str(current_lang().pick("复制失败，请重试", "Copy failed. Please try again.")));
+                self.ivars().window.setTitle(&ocr_panel_title(true));
             }
         }
 
@@ -849,7 +906,20 @@ thread_local! {
     static ACTIVE_OCR_CONTROLLERS: RefCell<Vec<Retained<OcrPanelController>>> = const { RefCell::new(Vec::new()) };
 }
 
+fn ocr_panel_title(copy_failed: bool) -> Retained<NSString> {
+    let lang = current_lang();
+    NSString::from_str(if copy_failed {
+        lang.pick("复制失败，请重试", "Copy failed. Please try again.")
+    } else {
+        lang.pick("Capo · 文字识别结果 (Vision OCR)", "Capo · Text Recognition (Vision OCR)")
+    })
+}
+
 pub fn show_ocr_result_panel(ocr: &OcrResult, mtm: MainThreadMarker) {
+    show_ocr_text_panel(&NSString::from_str(&ocr.full_text), mtm);
+}
+
+fn show_ocr_text_panel(text: &NSString, mtm: MainThreadMarker) {
     let w = 460.0;
     let h = 320.0;
     let screen_frame = NSScreen::mainScreen(mtm)
@@ -863,9 +933,10 @@ pub fn show_ocr_result_panel(ocr: &OcrResult, mtm: MainThreadMarker) {
         CGSize::new(w, h),
     );
 
-    let panel: Retained<NSPanel> = unsafe {
+    let allocated = mtm.alloc::<OcrResultPanel>().set_ivars(());
+    let panel: Retained<OcrResultPanel> = unsafe {
         msg_send![
-            mtm.alloc::<NSPanel>(),
+            super(allocated),
             initWithContentRect: frame,
             styleMask: NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
@@ -876,10 +947,7 @@ pub fn show_ocr_result_panel(ocr: &OcrResult, mtm: MainThreadMarker) {
         ]
     };
     let lang = current_lang();
-    panel.setTitle(&NSString::from_str(lang.pick(
-        "Capo · 文字识别结果 (Vision OCR)",
-        "Capo · Text Recognition (Vision OCR)",
-    )));
+    panel.setTitle(&ocr_panel_title(false));
     panel.setLevel(5);
     panel.setFloatingPanel(true);
 
@@ -906,13 +974,13 @@ pub fn show_ocr_result_panel(ocr: &OcrResult, mtm: MainThreadMarker) {
     tv.setSelectable(true);
     tv.setRichText(false);
     tv.setFont(Some(&NSFont::systemFontOfSize(13.5)));
-    tv.setString(&NSString::from_str(&ocr.full_text));
+    tv.setString(text);
     scroll.setDocumentView(Some(&tv));
     content.addSubview(&scroll);
 
     let ctrl_alloc = mtm.alloc::<OcrPanelController>().set_ivars(OcrPanelIvars {
         text_view: tv,
-        window: panel.clone(),
+        window: panel.clone().into_super(),
     });
     let ctrl: Retained<OcrPanelController> = unsafe { msg_send![super(ctrl_alloc), init] };
 
@@ -946,6 +1014,7 @@ pub fn show_ocr_result_panel(ocr: &OcrResult, mtm: MainThreadMarker) {
     content.addSubview(&close_btn);
 
     panel.setContentView(Some(&content));
+    panel.makeFirstResponder(Some(&ctrl.ivars().text_view));
     let app = NSApplication::sharedApplication(mtm);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
@@ -1068,7 +1137,7 @@ impl PinManager {
     pub fn close_all(&self) {
         let drained: Vec<_> = self.entries.borrow_mut().drain(..).collect();
         for entry in drained {
-            entry.view.cancel_timers();
+            entry.view.prepare_to_close();
             entry.panel.orderOut(None);
         }
         self.all_hidden.set(false);

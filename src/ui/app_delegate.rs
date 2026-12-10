@@ -6,7 +6,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::mpsc;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -30,7 +29,7 @@ use crate::core::settings::{
     CapoSettings, Lang, RecordingFormat, current_lang, set_current_lang, set_current_theme_pref,
 };
 use crate::platform::capture::{
-    SendDisplayCaptures, capture_all_displays_async, has_screen_capture_permission,
+    capture_all_displays_blocking, has_screen_capture_permission,
     open_screen_capture_settings, request_screen_capture_permission,
 };
 use crate::platform::hotkey::{GlobalHotkeyManager, HotkeyAction};
@@ -48,11 +47,14 @@ use crate::ui::overlay_view::{CapoOverlayView, OverlayAction, OverlayInitialMode
 use crate::ui::overlay_window::CapoOverlayWindow;
 use crate::ui::pin_window::PinManager;
 use crate::ui::recording_hud::{
-    RecordingFinishEvent, RecordingHudController, show_recording_preview,
+    RecordingFinishEvent, RecordingHudController, show_recording_preview, show_recovered_preview,
 };
 use crate::ui::scrolling_hud::{ScrollFinishAction, ScrollingCaptureController};
 use crate::ui::settings_window::SettingsWindowController;
 use crate::ui::updater_ui;
+
+mod overlay_session;
+mod picker;
 
 pub const SINGLE_INSTANCE_NOTIFICATION: &str = "dev.capo.app.activateSettings";
 
@@ -64,8 +66,11 @@ pub struct AppDelegateIvars {
 
     /// Active per-display capture overlay windows
     overlay_windows: RefCell<Vec<Retained<CapoOverlayWindow>>>,
-    capture_poll_timer: RefCell<Option<Retained<NSTimer>>>,
+    loading_picker: Cell<bool>,
     capture_mode: Cell<OverlayInitialMode>,
+    changing_capture: Cell<bool>,
+    /// Key overlay to restore when the user returns from Screen Recording settings.
+    suspended_overlay: RefCell<Option<Retained<CapoOverlayWindow>>>,
 
     pin_manager: PinManager,
     active_scroll: RefCell<Option<Retained<ScrollingCaptureController>>>,
@@ -106,6 +111,7 @@ define_class!(
             }
             self.setup_hotkeys();
             self.setup_single_instance_observer();
+            crate::platform::capture::prewarm_still_display_descriptors();
 
             // Opt-in daily background update check (default OFF -> zero background network traffic).
             updater_ui::maybe_schedule_daily_auto_check(auto_upd);
@@ -113,7 +119,7 @@ define_class!(
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
-            self.open_settings_window();
+            if !self.resume_suspended_overlay() { self.open_settings_window(); }
             true
         }
 
@@ -210,7 +216,7 @@ define_class!(
 
         #[unsafe(method(onExternalActivate:))]
         fn on_external_activate(&self, _notification: &NSNotification) {
-            self.open_settings_window();
+            if !self.resume_suspended_overlay() { self.open_settings_window(); }
         }
     }
 );
@@ -235,8 +241,10 @@ impl CapoAppDelegate {
             status_item: RefCell::new(None),
             hotkey_manager: RefCell::new(None),
             overlay_windows: RefCell::new(Vec::new()),
-            capture_poll_timer: RefCell::new(None),
+            loading_picker: Cell::new(false),
             capture_mode: Cell::new(OverlayInitialMode::Snapshot),
+            changing_capture: Cell::new(false),
+            suspended_overlay: RefCell::new(None),
             pin_manager: PinManager::new(),
             active_scroll: RefCell::new(None),
             active_recording: RefCell::new(None),
@@ -455,6 +463,7 @@ impl CapoAppDelegate {
     /// Initiates screen capture asynchronously without showing any overlay until frames are ready
     /// (preventing macOS 15+ monthly TCC re-auth alerts from getting buried under a fullscreen overlay!).
     fn begin_capture_flow(&self, mode: OverlayInitialMode) {
+        if self.resume_suspended_overlay() { return; }
         if self.ivars().active_scroll.borrow().is_some() {
             self.show_toast(current_lang().pick(
                 "请先完成或取消当前长截图",
@@ -462,184 +471,25 @@ impl CapoAppDelegate {
             ));
             return;
         }
-        self.ivars().capture_mode.set(mode);
-        if self.ivars().capture_poll_timer.borrow().is_some() {
+        // With no previous document, keep honoring the latest picker hotkey while frames arrive.
+        if self.ivars().loading_picker.get() && self.ivars().overlay_windows.borrow().is_empty() {
+            self.ivars().capture_mode.set(mode);
             return;
         }
-        self.dismiss_overlays();
-
-        if !has_screen_capture_permission() && !request_screen_capture_permission() {
-            self.show_permission_guide();
-            return;
-        }
-
-        let snap = WindowSnapSnapshot::capture_now();
-        let preserve_hdr = self.ivars().settings.borrow().preserve_hdr;
-        let rx = capture_all_displays_async(preserve_hdr);
-        let snap = RefCell::new(Some(snap));
-        let self_ptr: *const Self = self;
-        let block = RcBlock::new(move |timer: std::ptr::NonNull<NSTimer>| {
-            let outcome = match rx.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => Err("捕获通道异常关闭".to_owned()),
-            };
-            unsafe { timer.as_ref().invalidate() };
-            let this = unsafe { &*self_ptr };
-            this.ivars().capture_poll_timer.borrow_mut().take();
-            match outcome {
-                Ok(SendDisplayCaptures(batch)) => {
-                    let mut snap = snap.borrow_mut().take().unwrap_or_default();
-                    snap.merge_overlay_windows(batch.overlay_windows);
-                    this.present_overlays(batch.displays, snap, this.ivars().capture_mode.get());
-                }
-                Err(err) => {
-                    this.show_toast(&err);
-                    if err.contains("权限") || err.contains("declined") || err.contains("denied") {
-                        this.show_permission_guide();
-                    }
-                }
-            }
-        });
-
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.016, true, &block)
-        };
-        *self.ivars().capture_poll_timer.borrow_mut() = Some(timer);
+        self.request_capture_change(mode, true, move |this, previous| this.capture_new_picker(mode, previous));
     }
 
-    fn present_overlays(
-        &self,
-        captures: Vec<crate::platform::capture::DisplayCapture>,
-        mut snap: WindowSnapSnapshot,
-        mode: OverlayInitialMode,
-    ) {
-        let mtm = self.ivars().mtm;
-        let screens = NSScreen::screens(mtm);
-        let mouse_global = NSEvent::mouseLocation();
-        let dc_copies = self.ivars().settings.borrow().double_click_selection_copies;
-
-        // macOS 13 fallback (where SCScreenshotManager single-window alpha probing is unavailable):
-        // derive the Dock strip from NSScreen.frame vs NSScreen.visibleFrame if no Dock island exists.
-        let mut fallback_docks = Vec::new();
-        for cap in &captures {
-            if snap.has_dock_for_display(cap.cg_bounds) {
-                continue;
-            }
-            if let Some(screen) = screens
-                .iter()
-                .find(|s| screen_display_id(s) == Some(cap.display_id))
-            {
-                let f = screen.frame();
-                let vf = screen.visibleFrame();
-                let bottom_inset = (vf.origin.y - f.origin.y).max(0.0);
-                let left_inset = (vf.origin.x - f.origin.x).max(0.0);
-                let right_inset = ((f.origin.x + f.size.width) - (vf.origin.x + vf.size.width)).max(0.0);
-                let top_inset = ((f.origin.y + f.size.height) - (vf.origin.y + vf.size.height)).max(0.0);
-                let dock_rect = if bottom_inset >= 28.0 {
-                    Some(Rect::new(
-                        cap.cg_bounds.x,
-                        cap.cg_bounds.max_y() - bottom_inset,
-                        cap.cg_bounds.width,
-                        bottom_inset,
-                    ))
-                } else if left_inset >= 28.0 {
-                    Some(Rect::new(
-                        cap.cg_bounds.x,
-                        cap.cg_bounds.y + top_inset,
-                        left_inset,
-                        (cap.cg_bounds.height - top_inset).max(28.0),
-                    ))
-                } else if right_inset >= 28.0 {
-                    Some(Rect::new(
-                        cap.cg_bounds.max_x() - right_inset,
-                        cap.cg_bounds.y + top_inset,
-                        right_inset,
-                        (cap.cg_bounds.height - top_inset).max(28.0),
-                    ))
-                } else {
-                    None
-                };
-                if let Some(cg_bounds) = dock_rect {
-                    fallback_docks.push(crate::platform::window_snap::SnappableWindow {
-                        window_id: 0xD0C0_0000u32.wrapping_add(cap.display_id),
-                        owner_pid: 0,
-                        owner_name: current_lang().pick("程序坞", "Dock").to_string(),
-                        title: String::new(),
-                        layer: 20,
-                        cg_bounds,
-                        is_extracted_chrome: true,
-                    });
-                }
-            }
-        }
-        if !fallback_docks.is_empty() {
-            snap.merge_overlay_windows(fallback_docks);
-        }
-
-        let self_ptr: *const Self = self;
-        let shared_cb: crate::ui::overlay_view::OverlayActionCallback =
-            Rc::new(RefCell::new(Some(Box::new(move |action| {
-                let this = unsafe { &*self_ptr };
-                this.handle_overlay_action(action);
-            }))));
-
-        let mut windows = Vec::new();
-        let mut focus_idx: Option<usize> = None;
-
-        for cap in &captures {
-            let screen_opt = screens
-                .iter()
-                .find(|s| screen_display_id(s) == Some(cap.display_id));
-            let Some(screen) = screen_opt else {
-                continue;
-            };
-            let sf = screen.frame();
-            let ak_rect = Rect::new(sf.origin.x, sf.origin.y, sf.size.width, sf.size.height);
-            let candidates = snap.candidates_for_display(cap.cg_bounds);
-
-            let win = CapoOverlayWindow::new(sf, mtm);
-            let view = CapoOverlayView::new(
-                cap,
-                ak_rect,
-                candidates,
-                mode,
-                dc_copies,
-                Rc::clone(&shared_cb),
-                mtm,
-            );
-            win.setContentView(Some(&view));
-
-            if mouse_global.x >= sf.origin.x
-                && mouse_global.x < sf.origin.x + sf.size.width
-                && mouse_global.y >= sf.origin.y
-                && mouse_global.y < sf.origin.y + sf.size.height
-            {
-                focus_idx = Some(windows.len());
-            }
-            windows.push(win);
-        }
-
-        if windows.is_empty() {
-            self.show_toast(current_lang().pick("显示器已变更，请重新截图", "Displays changed. Start the capture again."));
+    fn capture_new_picker(&self, mode: OverlayInitialMode, previous: Option<Retained<CapoOverlayWindow>>) {
+        self.ivars().capture_mode.set(mode);
+        self.hide_overlays();
+        if !has_screen_capture_permission() && !request_screen_capture_permission() {
+            let opened_settings = self.show_permission_guide(previous.is_some());
+            self.restore_after_capture_error(previous.as_ref(), opened_settings);
+            self.ivars().changing_capture.set(false);
             return;
         }
 
-        let app = NSApplication::sharedApplication(mtm);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-
-        for (idx, w) in windows.iter().enumerate() {
-            if focus_idx == Some(idx) || (focus_idx.is_none() && idx == 0) {
-                w.makeKeyAndOrderFront(None);
-                if let Some(cv) = w.contentView() {
-                    let _ = w.makeFirstResponder(Some(&cv));
-                }
-            } else {
-                w.orderFrontRegardless();
-            }
-        }
-        *self.ivars().overlay_windows.borrow_mut() = windows;
+        self.load_picker(previous);
     }
 
     fn dismiss_overlays(&self) {
@@ -653,23 +503,27 @@ impl CapoAppDelegate {
     }
 
     fn handle_overlay_action(&self, action: OverlayAction) {
+        if self.ivars().changing_capture.get() || self.ivars().suspended_overlay.borrow().is_some() { return; }
         let lang = current_lang();
-        if !matches!(action, OverlayAction::ExportFailed) {
-            self.dismiss_overlays();
-        }
         match action {
+            OverlayAction::HoverDisplay(display) => self.resolve_overlay_focus(display, false),
+            OverlayAction::CancelFromEmptyDisplay(display) => self.resolve_overlay_focus(display, true),
             OverlayAction::Copy(img) => {
                 if copy_cgimage_to_pasteboard(&img) {
+                    self.dismiss_overlays();
                     self.show_toast(lang.pick("截图已复制到剪贴板", "Copied screenshot to clipboard"));
                 } else {
                     self.show_toast(lang.pick("复制失败", "Copy failed"));
                 }
             }
             OverlayAction::Save(img) => {
-                self.save_image_with_settings(&img, "Capo");
+                if self.save_image_with_settings(&img, "Capo") {
+                    self.dismiss_overlays();
+                }
             }
             OverlayAction::CopyText(text) => {
                 if copy_string_to_pasteboard(&text) {
+                    self.dismiss_overlays();
                     let count = text.chars().count();
                     self.show_toast(&format!(
                         "{} ({count} {})",
@@ -681,6 +535,7 @@ impl CapoAppDelegate {
                 }
             }
             OverlayAction::OpenOcrPanel(ocr) => {
+                self.dismiss_overlays();
                 crate::ui::pin_window::show_ocr_result_panel(&ocr, self.ivars().mtm);
             }
             OverlayAction::Pin {
@@ -688,10 +543,12 @@ impl CapoAppDelegate {
                 global_appkit_rect,
                 backing_scale,
             } => {
+                self.dismiss_overlays();
                 self.spawn_pin(image, global_appkit_rect, backing_scale);
             }
             OverlayAction::CopyColor(color_str) => {
                 if copy_string_to_pasteboard(&color_str) {
+                    self.dismiss_overlays();
                     self.show_toast(&format!("{} {color_str}", lang.pick("已复制色值", "Copied color")));
                 } else {
                     self.show_toast(lang.pick("复制色值失败", "Could not copy the color"));
@@ -703,12 +560,9 @@ impl CapoAppDelegate {
                 global_appkit_rect,
                 backing_scale,
             } => {
-                self.start_scrolling_capture(
-                    display_id,
-                    local_rect,
-                    global_appkit_rect,
-                    backing_scale,
-                );
+                self.handoff_to_live_capture(OverlayInitialMode::ScrollPick, move |this| {
+                    this.start_scrolling_capture(display_id, local_rect, global_appkit_rect, backing_scale)
+                });
             }
             OverlayAction::StartRecording {
                 display_id,
@@ -716,16 +570,32 @@ impl CapoAppDelegate {
                 global_appkit_rect,
                 backing_scale,
             } => {
-                self.start_recording(display_id, local_rect, global_appkit_rect, backing_scale);
+                self.handoff_to_live_capture(OverlayInitialMode::RecordPick, move |this| {
+                    this.start_recording(display_id, local_rect, global_appkit_rect, backing_scale)
+                });
             }
             OverlayAction::ExportFailed => self.show_toast(lang.pick(
                 "无法生成图片，请调整选区后重试", "Could not render the image. Adjust the selection and try again.",
             )),
-            OverlayAction::Cancel => {}
+            OverlayAction::Cancel => self.dismiss_overlays(),
         }
     }
 
-    fn save_image_with_settings(&self, img: &CGImage, prefix: &str) {
+    fn handoff_to_live_capture(&self, mode: OverlayInitialMode, start: impl Fn(&Self) -> Result<(), String> + 'static) {
+        self.request_capture_change(mode, false, move |this, previous| {
+            this.hide_overlays();
+            match start(this) {
+                Ok(()) => this.dismiss_overlays(),
+                Err(error) => {
+                    this.restore_overlays(previous.as_deref());
+                    this.show_toast(&error);
+                }
+            }
+            this.ivars().changing_capture.set(false);
+        });
+    }
+
+    fn save_image_with_settings(&self, img: &CGImage, prefix: &str) -> bool {
         let (dir, fmt, q) = {
             let s = self.ivars().settings.borrow();
             (s.save_directory.clone(), s.export_format, s.jpeg_quality)
@@ -738,8 +608,12 @@ impl CapoAppDelegate {
                     .and_then(|n| n.to_str())
                     .unwrap_or(lang.pick("已保存", "Saved"));
                 self.show_toast(&format!("{} {fname}", lang.pick("已保存", "Saved")));
+                true
             }
-            Err(e) => self.show_toast(&e),
+            Err(error) => {
+                self.show_toast(&error);
+                false
+            }
         }
     }
 
@@ -767,7 +641,26 @@ impl CapoAppDelegate {
             ClipboardPinContent::Text(txt) => match render_text_card_cgimage(&txt) {
                 Some(cg) => cg,
                 None => {
-                    self.show_toast(lang.pick("无法渲染剪贴板文字卡片", "Failed to render text card"));
+                    let panel = objc2_app_kit::NSSavePanel::savePanel(self.ivars().mtm);
+                    panel.setMessage(Some(&NSString::from_str(lang.pick(
+                        "无法将全文放入一张贴图。可以将完整原文保存为 UTF-8 文本。",
+                        "The full text could not fit in one pin. You can save the complete text as UTF-8.",
+                    ))));
+                    panel.setNameFieldStringValue(&NSString::from_str("Capo_Clipboard.txt"));
+                    let dir = self.ivars().settings.borrow().save_directory.clone();
+                    panel.setDirectoryURL(objc2_foundation::NSURL::from_directory_path(dir).as_deref());
+                    #[allow(deprecated)]
+                    NSApplication::sharedApplication(self.ivars().mtm).activateIgnoringOtherApps(true);
+                    if panel.runModal() == objc2_app_kit::NSModalResponseOK {
+                        let saved = panel.URL().is_some_and(|url| {
+                            objc2_foundation::NSData::from_vec(txt.into_bytes()).writeToURL_atomically(&url, true)
+                        });
+                        self.show_toast(if saved {
+                            lang.pick("已保存完整原文", "Full text saved")
+                        } else {
+                            lang.pick("无法将原文写入所选位置", "Could not write the text to the selected location")
+                        });
+                    }
                     return;
                 }
             },
@@ -791,10 +684,10 @@ impl CapoAppDelegate {
         local_rect: Rect,
         global_appkit_rect: Rect,
         backing_scale: f64,
-    ) {
+    ) -> Result<(), String> {
         let auto_scroll = self.ivars().settings.borrow().auto_scroll_capture;
         let self_ptr: *const Self = self;
-        match ScrollingCaptureController::start(
+        let ctrl = ScrollingCaptureController::start(
             display_id,
             local_rect,
             global_appkit_rect,
@@ -802,21 +695,17 @@ impl CapoAppDelegate {
             auto_scroll,
             move |action| {
                 let this = unsafe { &*self_ptr };
-                *this.ivars().active_scroll.borrow_mut() = None;
-                match action {
+                let finished = match action {
                     ScrollFinishAction::Copy(cg) => {
-                        if copy_cgimage_to_pasteboard(&cg) {
-                            this.show_toast(current_lang().pick(
-                                "长截图已复制到剪贴板",
-                                "Copied long screenshot to clipboard",
-                            ));
+                        let copied = copy_cgimage_to_pasteboard(&cg);
+                        this.show_toast(if copied {
+                            current_lang().pick("长截图已复制到剪贴板", "Copied long screenshot to clipboard")
                         } else {
-                            this.show_toast(current_lang().pick("复制长截图失败", "Could not copy the scrolling capture"));
-                        }
+                            current_lang().pick("复制长截图失败", "Could not copy the scrolling capture")
+                        });
+                        copied
                     }
-                    ScrollFinishAction::Save(cg) => {
-                        this.save_image_with_settings(&cg, "Capo_Scroll");
-                    }
+                    ScrollFinishAction::Save(cg) => this.save_image_with_settings(&cg, "Capo_Scroll"),
                     ScrollFinishAction::Pin(cg, bs) => {
                         let mtm = this.ivars().mtm;
                         let screen = NSScreen::screens(mtm).iter()
@@ -824,7 +713,7 @@ impl CapoAppDelegate {
                             .or_else(|| NSScreen::mainScreen(mtm));
                         let Some(screen) = screen else {
                             this.show_toast(current_lang().pick("没有可用于贴图的显示器", "No display available for the pin"));
-                            return;
+                            return false;
                         };
                         let vf = screen.visibleFrame();
                         let visible = Rect::new(vf.origin.x, vf.origin.y, vf.size.width, vf.size.height);
@@ -832,17 +721,19 @@ impl CapoAppDelegate {
                         let rect = Rect::new(global_appkit_rect.x, global_appkit_rect.max_y() - h, w, h)
                             .clamp_within(visible);
                         this.spawn_pin(cg, rect, bs);
+                        true
                     }
-                    ScrollFinishAction::Cancel => {}
+                    ScrollFinishAction::Cancel => true,
+                };
+                if finished {
+                    this.ivars().active_scroll.borrow_mut().take();
                 }
+                finished
             },
             self.ivars().mtm,
-        ) {
-            Ok(ctrl) => {
-                *self.ivars().active_scroll.borrow_mut() = Some(ctrl);
-            }
-            Err(e) => self.show_toast(&e),
-        }
+        )?;
+        *self.ivars().active_scroll.borrow_mut() = Some(ctrl);
+        Ok(())
     }
 
     fn start_recording(
@@ -851,13 +742,12 @@ impl CapoAppDelegate {
         local_rect: Rect,
         global_appkit_rect: Rect,
         backing_scale: f64,
-    ) {
+    ) -> Result<(), String> {
         if self.ivars().active_recording.borrow().is_some() {
-            self.show_toast(current_lang().pick(
+            return Err(current_lang().pick(
                 "已有录制正在进行或保存",
                 "Another recording is in progress or being saved",
-            ));
-            return;
+            ).to_owned());
         }
         let opts = {
             let s = self.ivars().settings.borrow();
@@ -880,52 +770,56 @@ impl CapoAppDelegate {
         };
 
         let self_ptr: *const Self = self;
-        match RecordingHudController::start(
+        let ctrl = RecordingHudController::start(
             opts,
             global_appkit_rect,
             move |ev| {
                 let this = unsafe { &*self_ptr };
                 *this.ivars().active_recording.borrow_mut() = None;
                 this.update_record_menu_title(false);
-                match ev {
-                    RecordingFinishEvent::Saved(path, fmt, reason) => {
-                        let lang = current_lang();
-                        let message = match reason {
-                            RecordingStopReason::GifFrameLimit => match lang {
-                                Lang::Zh => format!("已达 {GIF_FRAME_LIMIT} 帧上限，GIF 已保存"),
-                                Lang::En => format!("GIF saved at the {GIF_FRAME_LIMIT}-frame limit"),
-                            },
-                            RecordingStopReason::CaptureInterrupted => lang.pick(
-                                "屏幕采集已中断，已保存收到的内容", "Capture interrupted. The captured portion was saved.",
-                            ).to_owned(),
-                            RecordingStopReason::MissingAudioSamples => lang.pick(
-                                "视频已保存，部分所选音轨未收到音频", "Video saved. A selected audio track received no samples.",
-                            ).to_owned(),
-                            RecordingStopReason::GifMemoryLimit => lang.pick(
-                                "已达 GIF 内存上限，录制已保存", "GIF saved at its memory limit",
-                            ).to_owned(),
-                            RecordingStopReason::UserStopped => {
-                                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("Capo");
-                                format!("{}: {fname}", lang.pick("录制已保存", "Saved recording"))
-                            }
-                        };
-                        this.show_toast(&message);
-                        show_recording_preview(&path, fmt, this.ivars().mtm);
+                let (path, fmt, reason, recovery) = match ev {
+                    RecordingFinishEvent::Saved(path, fmt, reason) => (path, fmt, reason, None),
+                    RecordingFinishEvent::Recovered(file, fmt, reason, error) => {
+                        (file.path.clone(), fmt, reason, Some((file, error)))
                     }
-                    RecordingFinishEvent::Error(e) => this.show_toast(&e),
+                    RecordingFinishEvent::Error(e) => return this.show_toast(&e),
                     RecordingFinishEvent::Cancelled => {
-                        this.show_toast(current_lang().pick("已取消录制", "Recording discarded"))
+                        return this.show_toast(current_lang().pick("已取消录制", "Recording discarded"));
                     }
+                };
+                let lang = current_lang();
+                let message = match reason {
+                    RecordingStopReason::GifFrameLimit => match lang {
+                        Lang::Zh => format!("已达 {GIF_FRAME_LIMIT} 帧上限，GIF 已保存"),
+                        Lang::En => format!("GIF saved at the {GIF_FRAME_LIMIT}-frame limit"),
+                    },
+                    RecordingStopReason::CaptureInterrupted => lang.pick(
+                        "屏幕采集已中断，已保存收到的内容", "Capture interrupted. The captured portion was saved.",
+                    ).to_owned(),
+                    RecordingStopReason::MissingAudioSamples => lang.pick(
+                        "视频已保存，部分所选音轨未收到音频", "Video saved. A selected audio track received no samples.",
+                    ).to_owned(),
+                    RecordingStopReason::GifMemoryLimit => lang.pick(
+                        "已达 GIF 内存上限，录制已保存", "GIF saved at its memory limit",
+                    ).to_owned(),
+                    RecordingStopReason::UserStopped => {
+                        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("Capo");
+                        let status = if recovery.is_some() { lang.pick("已保留录制", "Recording retained") } else { lang.pick("录制已保存", "Saved recording") };
+                        format!("{status}: {fname}")
+                    }
+                };
+                this.show_toast(&message);
+                if let Some((file, error)) = recovery {
+                    show_recovered_preview(file, fmt, &error, this.ivars().mtm);
+                } else {
+                    show_recording_preview(&path, fmt, this.ivars().mtm);
                 }
             },
             self.ivars().mtm,
-        ) {
-            Ok(ctrl) => {
-                *self.ivars().active_recording.borrow_mut() = Some(ctrl);
-                self.update_record_menu_title(true);
-            }
-            Err(e) => self.show_toast(&e),
-        }
+        )?;
+        *self.ivars().active_recording.borrow_mut() = Some(ctrl);
+        self.update_record_menu_title(true);
+        Ok(())
     }
 
     fn update_record_menu_title(&self, recording: bool) {
@@ -941,7 +835,7 @@ impl CapoAppDelegate {
         }
     }
 
-    fn show_permission_guide(&self) {
+    fn show_permission_guide(&self, has_editor: bool) -> bool {
         let mtm = self.ivars().mtm;
         let lang = current_lang();
         let app = NSApplication::sharedApplication(mtm);
@@ -954,15 +848,18 @@ impl CapoAppDelegate {
             "需要「屏幕与系统音频录制」权限",
             "Screen & System Audio Recording Permission Required",
         )));
-        alert.setInformativeText(&NSString::from_str(lang.pick(
+        let guide = lang.pick(
             "请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中开启 Capo。\n\n提示：若 Capo 刚刚更新或重新编译（ad-hoc 签名），请先取消勾选 Capo 再重新勾选，即可恢复权限。",
             "Enable Capo in System Settings → Privacy & Security → Screen & System Audio Recording.\n\nTip: After an ad-hoc upgrade/rebuild, uncheck and re-check Capo to refresh TCC authorization.",
-        )));
+        );
+        let resume_hint = if has_editor { lang.pick(
+            "\n\n原截图已保留。按截图快捷键、选择菜单中的截图，或重新打开 Capo 即可继续编辑。",
+            "\n\nYour screenshot is still available. Use the capture shortcut or menu item, or reopen Capo to continue editing.",
+        ) } else { "" };
+        alert.setInformativeText(&NSString::from_str(&format!("{guide}{resume_hint}")));
         alert.addButtonWithTitle(&NSString::from_str(lang.pick("打开系统设置", "Open System Settings")));
         alert.addButtonWithTitle(&NSString::from_str(lang.pick("稍后", "Later")));
-        if alert.runModal() == NSAlertFirstButtonReturn {
-            open_screen_capture_settings();
-        }
+        alert.runModal() == NSAlertFirstButtonReturn && open_screen_capture_settings()
     }
 
     /// Shows a crisp, non-blocking floating Liquid Glass toast banner near top-center of the active display.

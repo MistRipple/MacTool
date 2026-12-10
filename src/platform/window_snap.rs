@@ -64,6 +64,14 @@ pub struct SnapCandidate {
     pub local_rect: Rect,
 }
 
+impl SnapCandidate {
+    /// Screen coordinates include the pixel on the top and left edges of a window.
+    pub fn contains(&self, pt: Point) -> bool {
+        let rect = self.local_rect;
+        pt.x >= rect.x && pt.x < rect.max_x() && pt.y >= rect.y && pt.y < rect.max_y()
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct WindowSnapSnapshot {
     windows: Vec<SnappableWindow>,
@@ -428,20 +436,10 @@ pub fn pick_snap_rect(
     display_local_bounds: Rect,
     cycle_index: usize,
 ) -> (Rect, Option<&SnapCandidate>, usize) {
-    let matching: Vec<&SnapCandidate> = candidates
-        .iter()
-        .filter(|c| c.local_rect.contains(pt))
-        .collect();
-    if matching.is_empty() {
-        return (display_local_bounds, None, 0);
-    }
-    let slot = cycle_index % (matching.len() + 1);
-    if slot < matching.len() {
-        let cand = matching[slot];
-        (cand.local_rect, Some(cand), matching.len())
-    } else {
-        (display_local_bounds, None, matching.len())
-    }
+    let mut matching = candidates.iter().filter(|candidate| candidate.contains(pt));
+    let count = matching.clone().count();
+    let candidate = matching.nth(cycle_index % (count + 1));
+    (candidate.map_or(display_local_bounds, |c| c.local_rect), candidate, count)
 }
 
 fn dict_raw(dict: &CFDictionary, key: &CFString) -> Option<*const c_void> {
