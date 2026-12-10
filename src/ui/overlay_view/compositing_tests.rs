@@ -320,3 +320,45 @@ fn extended_highlights_survive_annotations_filters_and_image_files() {
     }
     std::fs::remove_dir(path).unwrap();
 }
+
+#[test]
+fn sdr_headroom_extended_capture_exports_as_bright_8bit_p3_not_dimmed_pq() {
+    let tag = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"CGImageCreateCopyWithContentHeadroom".as_ptr(),
+        )
+    };
+    if tag.is_null() {
+        return;
+    }
+    let tag: unsafe extern "C" fn(f32, &CGImage) -> *mut CGImage =
+        unsafe { std::mem::transmute(tag) };
+
+    // Simulate what ScreenCaptureKit returns on an SDR display (maxEDR == 1.0) under HDR config:
+    // extended-range float/16-bit image with pure SDR white (1.0) and contentHeadroom == 1.0.
+    let mut source = vec![1.0f32; W * H * 4];
+    let ctx = float_context(source.as_mut_ptr().cast());
+    let base = CGBitmapContextCreateImage(Some(&ctx)).unwrap();
+    let tagged = std::ptr::NonNull::new(unsafe { tag(1.0, &base) }).unwrap();
+    let sdr_tagged = unsafe { CFRetained::from_raw(tagged) };
+
+    assert!(
+        !crate::platform::pasteboard::is_hdr_image(&sdr_tagged),
+        "headroom == 1.0 extended capture must be treated as SDR, not PQ HDR"
+    );
+
+    let png = encode_cgimage(&sdr_tagged, ExportImageFormat::Png, 1.0).unwrap();
+    let decoded = decode_cgimage_from_bytes(&png).unwrap();
+    assert_eq!(CGImage::bits_per_component(Some(&decoded)), 8);
+    assert!(
+        !CGImage::color_space(Some(&decoded)).is_some_and(|cs| cs.is_pq_based()),
+        "SDR capture must never be encoded as ITUR_2100_PQ"
+    );
+    let rgba = cgimage_to_rgba(&decoded).unwrap();
+    let px = rgba.get_rgb(10, 10);
+    assert!(
+        px.r >= 253 && px.g >= 253 && px.b >= 253,
+        "SDR white must remain full brightness 255, got {px:?}"
+    );
+}

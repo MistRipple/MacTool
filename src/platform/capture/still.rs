@@ -186,6 +186,13 @@ fn contains_all_active_displays(sources: &[DisplaySource]) -> bool {
 struct OwnWindow {
     id: u32,
     status_item: bool,
+    /// Normal user-facing Capo windows (`layer == 0`, e.g. Settings / About) remain visible
+    /// in still screenshots instead of vanishing when the capture hotkey is pressed.
+    capturable: bool,
+}
+
+fn is_capturable_own_layer(layer: i32) -> bool {
+    layer == 0
 }
 
 fn window_number(dict: &CFDictionary, key: &CFString) -> Option<i32> {
@@ -203,10 +210,11 @@ fn visible_capo_windows() -> Option<Vec<OwnWindow>> {
         let window = unsafe { (windows.value_at_index(idx) as *const CFType).as_ref() }?;
         let dict = window.downcast_ref::<CFDictionary>()?;
         if window_number(dict, unsafe { kCGWindowOwnerPID })? == pid {
+            let layer = window_number(dict, unsafe { kCGWindowLayer })?;
             own.push(OwnWindow {
                 id: window_number(dict, unsafe { kCGWindowNumber })? as u32,
-                status_item: window_number(dict, unsafe { kCGWindowLayer })?
-                    == kCGStatusWindowLevel,
+                status_item: layer == kCGStatusWindowLevel,
+                capturable: is_capturable_own_layer(layer),
             });
         }
     }
@@ -214,15 +222,19 @@ fn visible_capo_windows() -> Option<Vec<OwnWindow>> {
 }
 
 fn controls_excluded(visible: &[OwnWindow], excluded: &[u32]) -> bool {
-    // The system status bar can report a menu extra under our PID even when SCK
-    // exposes no shareable SCWindow for it. Capo's actual panels use other levels.
+    // Status bar extras and normal capturable Capo windows (e.g. Settings) do not need exclusion.
+    // All Capo overlays, HUDs, tooltips, toasts, and floating pin panels must remain excluded.
     visible
         .iter()
-        .all(|w| w.status_item || excluded.contains(&w.id))
+        .all(|w| w.status_item || w.capturable || excluded.contains(&w.id))
 }
 
 fn has_no_visible_capo_windows() -> bool {
     visible_capo_windows().is_some_and(|w| controls_excluded(&w, &[]))
+}
+
+fn has_capturable_own_windows() -> bool {
+    visible_capo_windows().is_some_and(|w| w.iter().any(|item| item.capturable))
 }
 
 fn current_process_sources() -> Option<Vec<DisplaySource>> {
@@ -362,6 +374,11 @@ struct StillSources {
 
 impl StillSources {
     fn fast() -> Option<Self> {
+        // When Capo's own Settings/dialog window is open on screen, skip the cached app-exclusion
+        // shortcut so fresh discovery can explicitly except that window from exclusion.
+        if has_capturable_own_windows() {
+            return None;
+        }
         let generation = DESCRIPTORS.generation();
         let cached = DESCRIPTORS.get(generation).filter(|s| {
             let excludes_app = s.first().is_some_and(|s| s.excluded_app.is_some());
@@ -386,22 +403,44 @@ impl StillSources {
         })
     }
 
-    fn capture(self, preserve_hdr: bool, cache_enabled: bool) -> StillResult<CaptureBatch> {
-        let excludes_app = self
-            .displays
-            .first()
-            .is_some_and(|s| s.excluded_app.is_some());
-        // Even when SCK redacts the owning application, a full discovery can
-        // still expose an SCWindow whose ID matches Capo's pin or settings panel.
+    fn capture(
+        self,
+        hdr_displays: &[CGDirectDisplayID],
+        cache_enabled: bool,
+    ) -> StillResult<CaptureBatch> {
+        let visible_own = visible_capo_windows();
+        let has_capturable_own = visible_own
+            .as_deref()
+            .is_some_and(|ws| ws.iter().any(|w| w.capturable));
+
+        // When Capo's own normal window (e.g. Settings) is visible, use window-level exclusion
+        // (`initWithDisplay_excludingWindows`) instead of application-level exclusion with
+        // `exceptingWindows`. Excluding the app strips the WindowServer drop shadow and outer
+        // border from excepted windows, making light-mode Settings blend invisibly into white apps.
+        let use_app_exclusion = !has_capturable_own
+            && self
+                .displays
+                .first()
+                .is_some_and(|s| s.excluded_app.is_some());
+
         let mut excluded_windows = Vec::new();
         let mut excluded_ids = Vec::new();
-        if !excludes_app && let Some(content) = &self.content {
-            let visible = visible_capo_windows().ok_or("无法读取窗口信息，请重试")?;
-            for window in unsafe { content.0.windows() }.iter() {
-                let id = unsafe { window.windowID() };
-                if visible.iter().any(|w| w.id == id) {
-                    excluded_ids.push(id);
-                    excluded_windows.push(window);
+        if !use_app_exclusion {
+            let visible = visible_own.ok_or("无法读取窗口信息，请重试")?;
+            let needs_window_exclusions = visible.iter().any(|w| !w.status_item && !w.capturable);
+            if needs_window_exclusions {
+                let Some(content) = &self.content else {
+                    return Err("Capo 窗口列表需要刷新".into());
+                };
+                for window in unsafe { content.0.windows() }.iter() {
+                    let id = unsafe { window.windowID() };
+                    if visible
+                        .iter()
+                        .any(|w| w.id == id && !w.status_item && !w.capturable)
+                    {
+                        excluded_ids.push(id);
+                        excluded_windows.push(window);
+                    }
                 }
             }
             if !controls_excluded(&visible, &excluded_ids) {
@@ -413,7 +452,7 @@ impl StillSources {
             .displays
             .iter()
             .map(|source| {
-                let filter = if excluded_ids.is_empty() {
+                let filter = if use_app_exclusion {
                     display_filter(&source.display, source.excluded_app.as_deref())
                 } else {
                     unsafe {
@@ -431,18 +470,23 @@ impl StillSources {
             })
             .collect();
         let (displays, snapshot) = capture_with_snapshot(
-            || capture_displays(filtered, |s| capture_display(s, preserve_hdr)),
+            || {
+                capture_displays(filtered, |s| {
+                    let display_hdr = hdr_displays.contains(&s.id);
+                    capture_display(s, display_hdr)
+                })
+            },
             WindowSnapSnapshot::capture_now,
         )?;
         if self.generation != DESCRIPTORS.generation() {
             return Err("显示器配置已更改，请重新截图".into());
         }
-        if !exclusion_is_current(excludes_app, || {
+        if !exclusion_is_current(use_app_exclusion, || {
             visible_capo_windows().is_some_and(|visible| controls_excluded(&visible, &excluded_ids))
         }) {
             return Err("Capo 窗口在捕获期间发生变化".into());
         }
-        if cache_enabled {
+        if cache_enabled && !has_capturable_own {
             DESCRIPTORS.store(self.generation, self.displays);
         }
         Ok(batch_with_probes(displays, snapshot, move || {
@@ -470,13 +514,17 @@ fn capture_with_fallback<S, T>(
 
 /// Waits for the requested fresh frames and their ordinary window order. The
 /// caller can present them even if WindowServer is slow to deliver an alpha probe.
-pub fn capture_all_displays_blocking(preserve_hdr: bool) -> Result<CaptureBatch, String> {
+/// Only displays listed in `hdr_displays` (where macOS reports active EDR headroom > 1.0)
+/// request HDR capture; SDR displays always capture crisp 8-bit Display P3 directly.
+pub fn capture_all_displays_blocking(
+    hdr_displays: &[CGDirectDisplayID],
+) -> Result<CaptureBatch, String> {
     autoreleasepool(|_| {
         let cache_enabled = can_cache_descriptors();
         capture_with_fallback(StillSources::fast(), StillSources::fresh, |sources| {
             let generation = sources.generation;
             sources
-                .capture(preserve_hdr, cache_enabled)
+                .capture(hdr_displays, cache_enabled)
                 .inspect_err(|_| DESCRIPTORS.invalidate(generation))
         })
         .map_err(StillError::message)
@@ -672,17 +720,27 @@ mod tests {
         let mut visible = vec![OwnWindow {
             id: 10,
             status_item: true,
+            capturable: false,
         }];
+        assert!(controls_excluded(&visible, &[]));
+        // Normal Capo Settings window (layer == 0) is capturable and does not require exclusion.
+        visible.push(OwnWindow {
+            id: 100,
+            status_item: false,
+            capturable: true,
+        });
         assert!(controls_excluded(&visible, &[]));
         visible.push(OwnWindow {
             id: 11,
             status_item: false,
+            capturable: false,
         });
         assert!(!controls_excluded(&visible, &[]));
         assert!(controls_excluded(&visible, &[11]));
         visible.push(OwnWindow {
             id: 12,
             status_item: false,
+            capturable: false,
         });
         assert!(!controls_excluded(&visible, &[11]));
     }

@@ -1,6 +1,6 @@
 [package]
 name = "capo"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 default-run = "capo"
 description = "Capo — Native macOS screenshot, annotation, pin, scrolling capture & screen recorder in pure Rust"

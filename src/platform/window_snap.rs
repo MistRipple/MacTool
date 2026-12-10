@@ -189,11 +189,17 @@ fn should_include_window(
     title: &str,
     bundle_id: Option<&str>,
 ) -> bool {
-    if owner_pid == self_pid || !is_onscreen {
+    if !is_onscreen {
         return false;
     }
     if alpha <= 0.01 || bounds.width < 16.0 || bounds.height < 16.0 {
         return false;
+    }
+
+    // Allow Capo's own normal app windows (layer == 0, e.g. Settings / About) so users can
+    // snap and capture Capo's settings UI, while still excluding pins, HUDs, toasts, and overlays.
+    if owner_pid == self_pid {
+        return layer == 0;
     }
 
     // Desktop widgets (NotificationCenterUI at negative layer) are genuinely visible desktop cards.
@@ -528,9 +534,16 @@ mod tests {
         assert!(should_include_window(
             765, 999, -2147483601, 1.0, true, Rect::new(8.0, 63.0, 180.0, 180.0), "通知中心", "com.apple.weather::widget", Some("com.apple.notificationcenterui")
         ));
-        // Own process & offscreen windows excluded
+        // Own normal app window (Settings, layer == 0) IS included so users can snap & screenshot it,
+        // while own floating pins/overlays/HUDs (layer != 0) remain excluded.
+        assert!(should_include_window(
+            999, 999, 0, 1.0, true, Rect::new(10.0, 10.0, 560.0, 640.0), "Capo", "Capo 偏好设置", Some("dev.capo.app")
+        ));
         assert!(!should_include_window(
-            999, 999, 0, 1.0, true, Rect::new(10.0, 10.0, 400.0, 300.0), "Capo", "Capo", Some("dev.capo.app")
+            999, 999, 3, 1.0, true, Rect::new(10.0, 10.0, 400.0, 300.0), "Capo", "Pin", Some("dev.capo.app")
+        ));
+        assert!(!should_include_window(
+            999, 999, 1000, 1.0, true, full, "Capo", "", Some("dev.capo.app")
         ));
         assert!(!should_include_window(
             1234, 999, 0, 1.0, false, Rect::new(10.0, 10.0, 400.0, 300.0), "Finder", "Finder", Some("com.apple.finder")

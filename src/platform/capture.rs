@@ -106,11 +106,11 @@ pub use still::{capture_all_displays_blocking, prewarm_still_display_descriptors
 /// Captures every online display asynchronously on a background thread (never blocks main thread,
 /// never shows an overlay before frames are ready — preventing deadlocks with macOS 15+ monthly TCC dialogs).
 pub fn capture_all_displays_async(
-    preserve_hdr: bool,
+    hdr_displays: Vec<CGDirectDisplayID>,
 ) -> mpsc::Receiver<Result<SendDisplayCaptures, String>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let res = capture_all_displays_blocking(preserve_hdr).map(SendDisplayCaptures);
+        let res = capture_all_displays_blocking(&hdr_displays).map(SendDisplayCaptures);
         let _ = tx.send(res);
     });
     rx
@@ -283,14 +283,23 @@ fn capo_application(content: &SCShareableContent) -> Option<Retained<SCRunningAp
 
 fn display_filter(display: &SCDisplay, owner: Option<&SCRunningApplication>) -> Retained<SCContentFilter> {
     if let Some(owner) = owner {
-        unsafe { SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
-            SCContentFilter::alloc(), display, &NSArray::from_slice(&[owner]), &NSArray::new(),
-        ) }
+        unsafe {
+            SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+                SCContentFilter::alloc(),
+                display,
+                &NSArray::from_slice(&[owner]),
+                &NSArray::new(),
+            )
+        }
     } else {
         // A menu-bar app can have no shareable windows. Only a fresh still query may use this.
-        unsafe { SCContentFilter::initWithDisplay_excludingWindows(
-            SCContentFilter::alloc(), display, &NSArray::<SCWindow>::new(),
-        ) }
+        unsafe {
+            SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                display,
+                &NSArray::<SCWindow>::new(),
+            )
+        }
     }
 }
 
@@ -406,6 +415,14 @@ fn try_capture_macos26(
         let _: () = msg_send![&*cfg, setWidth: px_w as isize];
         let _: () = msg_send![&*cfg, setHeight: px_h as isize];
         let _: () = msg_send![&*cfg, setShowsCursor: false];
+        // macOS 26+ SCScreenshotConfiguration defaults `ignoreShadows` to `true`, which strips
+        // WindowServer drop shadows from every window on screen and makes light-mode windows
+        // vanish against white backgrounds. Always preserve native desktop window shadows!
+        let sel_shadows = objc2::sel!(setIgnoreShadows:);
+        let has_shadows: bool = msg_send![&*cfg, respondsToSelector: sel_shadows];
+        if has_shadows {
+            let _: () = msg_send![&*cfg, setIgnoreShadows: false];
+        }
         if !preserve_hdr {
             let sel_cs = objc2::sel!(setColorSpaceName:);
             let has_cs: bool = msg_send![&*cfg, respondsToSelector: sel_cs];
@@ -517,6 +534,11 @@ fn try_capture_macos14(
         cfg.setWidth(px_w);
         cfg.setHeight(px_h);
         cfg.setShowsCursor(false);
+        let sel_shadows = objc2::sel!(setIgnoreShadowsDisplay:);
+        let has_shadows: bool = msg_send![&*cfg, respondsToSelector: sel_shadows];
+        if has_shadows {
+            let _: () = msg_send![&*cfg, setIgnoreShadowsDisplay: false];
+        }
     }
 
     let (tx, rx) = mpsc::channel::<StillResult<SendCGImage>>();
@@ -675,6 +697,11 @@ fn capture_single_frame_via_scstream(
         cfg.setWidth(px_w);
         cfg.setHeight(px_h);
         cfg.setShowsCursor(false);
+        let sel_shadows = objc2::sel!(setIgnoreShadowsDisplay:);
+        let has_shadows: bool = msg_send![&*cfg, respondsToSelector: sel_shadows];
+        if has_shadows {
+            let _: () = msg_send![&*cfg, setIgnoreShadowsDisplay: false];
+        }
         cfg.setPixelFormat(PIXEL_FORMAT_BGRA32);
         cfg.setColorSpaceName(kCGColorSpaceDisplayP3);
         cfg.setMinimumFrameInterval(CMTime::new(1, 30));

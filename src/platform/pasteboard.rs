@@ -246,13 +246,42 @@ pub fn rgba_to_cgimage(buf: &RgbaBuffer, color_space: Option<&CGColorSpace>) -> 
     }
 }
 
+fn image_content_headroom(image: &CGImage) -> Option<f32> {
+    let get_headroom = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"CGImageGetContentHeadroom".as_ptr(),
+        )
+    };
+    if get_headroom.is_null() {
+        return None;
+    }
+    let get_headroom: unsafe extern "C" fn(&CGImage) -> f32 =
+        unsafe { std::mem::transmute(get_headroom) };
+    let headroom = unsafe { get_headroom(image) };
+    (headroom.is_finite() && headroom > 0.0).then_some(headroom)
+}
+
 pub(crate) fn is_hdr_image(image: &CGImage) -> bool {
     let bitmap_info = CGImage::bitmap_info(Some(image)).bits();
-    bitmap_info & CGImageComponentInfo::Float.0 != 0
+    let has_hdr_format = bitmap_info & CGImageComponentInfo::Float.0 != 0
         || CGImage::color_space(Some(image)).is_some_and(|cs| {
             cs.uses_itur_2100_tf()
                 || (CGImage::bits_per_component(Some(image)) > 8 && cs.uses_extended_range())
-        })
+        });
+    if !has_hdr_format {
+        return false;
+    }
+    // macOS 15+ tags SDR captures made under an HDR configuration (e.g. on an SDR display
+    // with maxEDR == 1.0) with `contentHeadroom == 1.0`. Treating headroom <= 1.01 as SDR
+    // prevents converting pure SDR screenshots into 16-bit ITUR_2100_PQ (which renders ~40%
+    // darkened in non-HDR viewers).
+    if let Some(headroom) = image_content_headroom(image)
+        && headroom <= 1.01
+    {
+        return false;
+    }
+    true
 }
 
 /// A fixed-point PQ bitmap can represent luminance above SDR white and can also
@@ -843,15 +872,24 @@ pub fn encode_cgimage(
     jpeg_quality: f64,
 ) -> Option<Vec<u8>> {
     // PNG and ordinary JPEG cannot directly store extended floating-point samples.
-    // Convert those captures (including unannotated crops) before ImageIO clamps
-    // them to SDR. The PQ profile interprets the stored integers as HDR luminance.
-    let pq_image;
-    let image = if is_hdr_image(image)
-        && !CGImage::color_space(Some(image)).is_some_and(|cs| cs.is_pq_based())
+    // - True HDR captures (headroom > 1.01 or untagged extended float): convert to 16-bit PQ.
+    // - SDR captures tagged with extended/16-bit profiles (e.g. headroom == 1.0): normalize to
+    //   crisp 8-bit Display P3 so screenshots keep 1:1 brightness across every macOS/chat/web app.
+    let converted_image;
+    let image = if is_hdr_image(image) {
+        if !CGImage::color_space(Some(image)).is_some_and(|cs| cs.is_pq_based()) {
+            let ctx = compositing_context(image, true)?;
+            converted_image = CGBitmapContextCreateImage(Some(&ctx))?;
+            &*converted_image
+        } else {
+            image
+        }
+    } else if CGImage::bits_per_component(Some(image)) > 8
+        || CGImage::color_space(Some(image)).is_some_and(|cs| cs.uses_extended_range())
     {
-        let ctx = compositing_context(image, true)?;
-        pq_image = CGBitmapContextCreateImage(Some(&ctx))?;
-        &*pq_image
+        let ctx = compositing_context(image, false)?;
+        converted_image = CGBitmapContextCreateImage(Some(&ctx))?;
+        &*converted_image
     } else {
         image
     };

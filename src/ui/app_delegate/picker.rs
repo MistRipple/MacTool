@@ -68,11 +68,20 @@ impl CapoAppDelegate {
     pub(super) fn load_picker(&self, previous: Option<Retained<CapoOverlayWindow>>) {
         let mtm = self.ivars().mtm;
         let preserve_hdr = self.ivars().settings.borrow().preserve_hdr;
+        let hdr_displays: Vec<objc2_core_graphics::CGDirectDisplayID> = if preserve_hdr {
+            NSScreen::screens(mtm)
+                .iter()
+                .filter(|s| s.maximumExtendedDynamicRangeColorComponentValue() > 1.01)
+                .filter_map(|s| screen_display_id(&s))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let owner = Weak::new(self);
         self.ivars().loading_picker.set(true);
         in_background(
             mtm,
-            move || capture_all_displays_blocking(preserve_hdr),
+            move || capture_all_displays_blocking(&hdr_displays),
             move |result| {
                 let Some(this) = owner.load() else { return };
                 this.ivars().loading_picker.set(false);
