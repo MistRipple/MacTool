@@ -51,15 +51,16 @@ pub fn extract_archive(
     })?;
 
     let target_dir = resolve_extract_destination(opts, fmt)?;
+    let created_subfolder = target_dir != opts.destination_dir && !target_dir.exists();
     fs::create_dir_all(&target_dir)?;
 
     let mut effective_opts = opts.clone();
-    effective_opts.destination_dir = target_dir;
+    effective_opts.destination_dir = target_dir.clone();
     if effective_opts.max_bytes == 0 {
         effective_opts.max_bytes = DEFAULT_MAX_EXTRACT_BYTES;
     }
 
-    match fmt {
+    let res = match fmt {
         ArchiveFormat::Zip => zip_backend::extract_zip(&effective_opts, cancel, on_progress),
         ArchiveFormat::SevenZ => sevenz_backend::extract_7z(&effective_opts, cancel, on_progress),
         ArchiveFormat::Rar => rar_backend::extract_rar(&effective_opts, cancel, on_progress),
@@ -74,7 +75,13 @@ pub fn extract_archive(
         | ArchiveFormat::Zst => {
             tar_backend::extract_tar_or_single(&effective_opts, fmt, cancel, on_progress)
         }
+    };
+
+    if res.is_err() && created_subfolder {
+        // Remove empty newly-created subfolder if extraction failed (e.g. wrong password)
+        let _ = fs::remove_dir(&target_dir);
     }
+    res
 }
 
 /// Extracts a single entry into a dedicated temporary cache folder for Quick Look / preview.

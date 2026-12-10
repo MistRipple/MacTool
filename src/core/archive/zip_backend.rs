@@ -141,7 +141,12 @@ pub fn extract_zip(
             opts.max_bytes,
         ) {
             let _ = fs::remove_file(&dst_path);
-            if encrypted && is_zip_password_io_error(&err) {
+            if encrypted
+                && !matches!(
+                    err,
+                    ArchiveError::Cancelled | ArchiveError::SecurityViolation(_)
+                )
+            {
                 return Err(ArchiveError::WrongPassword);
             }
             return Err(err);
@@ -274,11 +279,6 @@ fn dos_datetime_to_unix(dt: zip::DateTime) -> Option<i64> {
     let date = time::Date::from_calendar_date(dt.year() as i32, month, dt.day()).ok()?;
     let t = time::Time::from_hms(dt.hour(), dt.minute(), dt.second()).ok()?;
     Some(date.with_time(t).assume_utc().unix_timestamp())
-}
-
-fn is_zip_password_io_error(err: &ArchiveError) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("password") || msg.contains("authentication") || msg.contains("invaliddata")
 }
 
 fn map_zip_err(err: ZipError) -> ArchiveError {

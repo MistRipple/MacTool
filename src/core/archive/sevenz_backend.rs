@@ -87,7 +87,8 @@ pub fn extract_7z(
 
     let mut total_items: usize = 0;
     let mut total_bytes: u64 = 0;
-    for entry in &reader.archive().files {
+    let mut any_target_encrypted = false;
+    for (idx, entry) in reader.archive().files.iter().enumerate() {
         let clean = entry.name.trim_matches('/').replace('\\', "/");
         if clean.is_empty() {
             continue;
@@ -95,7 +96,13 @@ pub fn extract_7z(
         if matches_selection(&clean, opts.selected_paths.as_deref()) {
             total_items += 1;
             total_bytes = total_bytes.saturating_add(entry.size);
+            if entry_uses_aes(reader.archive(), idx) {
+                any_target_encrypted = true;
+            }
         }
+    }
+    if any_target_encrypted && !has_pw {
+        return Err(ArchiveError::PasswordRequired);
     }
 
     let mut completed_items: usize = 0;
@@ -162,7 +169,20 @@ pub fn extract_7z(
             opts.max_bytes,
         ) {
             let _ = fs::remove_file(&dst_path);
-            captured_err = Some(err);
+            if any_target_encrypted
+                && !matches!(
+                    err,
+                    ArchiveError::Cancelled | ArchiveError::SecurityViolation(_)
+                )
+            {
+                captured_err = Some(if has_pw {
+                    ArchiveError::WrongPassword
+                } else {
+                    ArchiveError::PasswordRequired
+                });
+            } else {
+                captured_err = Some(err);
+            }
             return Ok(false);
         }
 
@@ -217,8 +237,8 @@ pub fn compress_7z(
     };
     methods.push(Lzma2Options::from_level(lzma_level).into());
     writer.set_content_methods(methods);
-    if encrypted && opts.encrypt_headers {
-        writer.set_encrypt_header(true);
+    if encrypted {
+        writer.set_encrypt_header(opts.encrypt_headers);
     }
 
     let total_items = items.len();

@@ -8,9 +8,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSFont, NSImageScaling, NSImageView, NSPopUpButton,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSSavePanel, NSSecureTextField,
+    NSApplication, NSBackingStoreType, NSBeep, NSButton, NSButtonType, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSFont, NSImageScaling, NSImageView,
+    NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSSavePanel, NSSecureTextField,
     NSSegmentedControl, NSSegmentStyle, NSTextAlignment, NSTextField, NSWindow, NSWindowDelegate,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
@@ -365,6 +365,7 @@ define_class!(
                 self.ivars().secure_field.stringValue().to_string()
             };
             if pw.is_empty() {
+                NSBeep();
                 let lang = current_lang();
                 self.ivars().error_label.setStringValue(&NSString::from_str(
                     lang.pick("请输入密码", "Please enter a password"),
@@ -372,10 +373,14 @@ define_class!(
                 return;
             }
             let cb = self.ivars().on_submit.borrow_mut().take();
-            self.close_self();
+            // Run callback BEFORE closing this window so zero-residency never terminates the app
+            // between dismissing PasswordDialog and presenting the next TaskProgressWindow.
+            begin_background_task();
             if let Some(cb) = cb {
                 cb(pw);
             }
+            self.close_self();
+            end_background_task();
         }
 
         #[unsafe(method(zipoCancelPassword:))]
@@ -402,14 +407,23 @@ impl PasswordDialog {
         });
         if let Some(dialog) = existing {
             if let Some(hint) = error_hint {
+                NSBeep();
                 dialog
                     .ivars()
                     .error_label
                     .setStringValue(&NSString::from_str(hint));
+                dialog.ivars().secure_field.setStringValue(&NSString::from_str(""));
+                dialog.ivars().plain_field.setStringValue(&NSString::from_str(""));
             }
             *dialog.ivars().on_submit.borrow_mut() = Some(Box::new(on_submit));
             dialog.ivars().window.makeKeyAndOrderFront(None);
+            #[allow(deprecated)]
+            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
             return;
+        }
+
+        if error_hint.is_some() {
+            NSBeep();
         }
 
         let lang = current_lang();
@@ -489,8 +503,8 @@ impl PasswordDialog {
 
         let error_label = make_label(
             error_hint.unwrap_or(""),
-            CGRect::new(CGPoint::new(24.0, 132.0), CGSize::new(362.0, 18.0)),
-            &NSFont::systemFontOfSize(11.5),
+            CGRect::new(CGPoint::new(24.0, 132.0), CGSize::new(362.0, 20.0)),
+            &NSFont::systemFontOfSize_weight(12.0, 0.35),
             &NSColor::systemRedColor(),
             NSTextAlignment::Left,
             mtm,
@@ -550,6 +564,8 @@ impl PasswordDialog {
         window.setContentView(Some(&root));
         window.makeFirstResponder(Some(&secure_field));
         window.makeKeyAndOrderFront(None);
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
 
         ACTIVE_PASSWORD_DIALOGS.with(|list| list.borrow_mut().push(ctrl));
     }
@@ -1233,10 +1249,10 @@ pub fn run_compress_with_progress(opts: CompressOptions, mtm: MainThreadMarker) 
         };
 
         let result = compress_archive(&opts, &cancel, &mut cb);
-        end_background_task();
 
         DispatchQueue::main().exec_async(move || {
             let Some(mtm) = MainThreadMarker::new() else {
+                end_background_task();
                 return;
             };
             let lang = current_lang();
@@ -1261,7 +1277,6 @@ pub fn run_compress_with_progress(opts: CompressOptions, mtm: MainThreadMarker) 
                     close_progress_window_by_addr(win_addr);
                 }
                 Err(err) => {
-                    close_progress_window_by_addr(win_addr);
                     show_alert(
                         None,
                         lang.pick("压缩失败", "Compression Failed"),
@@ -1269,8 +1284,10 @@ pub fn run_compress_with_progress(opts: CompressOptions, mtm: MainThreadMarker) 
                         true,
                         mtm,
                     );
+                    close_progress_window_by_addr(win_addr);
                 }
             }
+            end_background_task();
         });
     });
 }
@@ -1318,10 +1335,10 @@ pub fn run_extract_with_progress(
         };
 
         let result = extract_archive(&opts, &cancel, &mut cb);
-        end_background_task();
 
         DispatchQueue::main().exec_async(move || {
             let Some(mtm) = MainThreadMarker::new() else {
+                end_background_task();
                 return;
             };
             let lang = current_lang();
@@ -1345,7 +1362,7 @@ pub fn run_extract_with_progress(
                     }
                 }
                 Err(ArchiveError::PasswordRequired) => {
-                    close_progress_window_by_addr(win_addr);
+                    // Show PasswordDialog BEFORE closing progress window so zero-residency never quits
                     PasswordDialog::show(&name, None, mtm, move |pw| {
                         if let Some(mtm2) = MainThreadMarker::new() {
                             run_extract_with_progress(
@@ -1358,10 +1375,10 @@ pub fn run_extract_with_progress(
                             );
                         }
                     });
+                    close_progress_window_by_addr(win_addr);
                 }
                 Err(ArchiveError::WrongPassword) => {
-                    close_progress_window_by_addr(win_addr);
-                    let err_hint = lang.pick("密码不正确，请重试", "Incorrect password, please try again");
+                    let err_hint = lang.pick("密码不正确，请重新输入", "Incorrect password — please try again");
                     PasswordDialog::show(&name, Some(err_hint), mtm, move |pw| {
                         if let Some(mtm2) = MainThreadMarker::new() {
                             run_extract_with_progress(
@@ -1374,12 +1391,12 @@ pub fn run_extract_with_progress(
                             );
                         }
                     });
+                    close_progress_window_by_addr(win_addr);
                 }
                 Err(ArchiveError::Cancelled) => {
                     close_progress_window_by_addr(win_addr);
                 }
                 Err(err) => {
-                    close_progress_window_by_addr(win_addr);
                     show_alert(
                         None,
                         lang.pick("解压失败", "Extraction Failed"),
@@ -1387,8 +1404,10 @@ pub fn run_extract_with_progress(
                         true,
                         mtm,
                     );
+                    close_progress_window_by_addr(win_addr);
                 }
             }
+            end_background_task();
         });
     });
 }

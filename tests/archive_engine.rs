@@ -257,3 +257,82 @@ fn tar_family_pure_rust_roundtrips() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sevenz_data_only_encryption_reports_password_required_and_wrong_password() {
+    let dir = temp_test_dir("7z_data_only");
+    let src = create_sample_tree(&dir);
+    let archive_path = dir.join("data_only.7z");
+    let cancel = AtomicBool::new(false);
+    let mut noop = |_: ProgressUpdate| {};
+
+    compress_archive(
+        &CompressOptions {
+            sources: vec![src],
+            output_path: archive_path.clone(),
+            format: ArchiveFormat::SevenZ,
+            level: CompressionLevel::Fast,
+            encryption: EncryptionMode::Aes256,
+            password: Some("RightPass99!".to_string()),
+            encrypt_headers: false,
+            exclude_macos_metadata: true,
+        },
+        &cancel,
+        &mut noop,
+    )
+    .unwrap();
+
+    // Non-header-encrypted 7z CAN be listed without password
+    let listing = list_archive(&archive_path, None).unwrap();
+    assert_eq!(listing.file_count(), 2);
+
+    // Extracting without password -> PasswordRequired
+    let err_no_pw = extract_archive(
+        &ExtractOptions {
+            archive_path: archive_path.clone(),
+            destination_dir: dir.join("out_nopw"),
+            mode: ExtractMode::Direct,
+            password: None,
+            selected_paths: None,
+            max_bytes: DEFAULT_MAX_EXTRACT_BYTES,
+        },
+        &cancel,
+        &mut noop,
+    )
+    .unwrap_err();
+    assert_eq!(err_no_pw, ArchiveError::PasswordRequired);
+
+    // Extracting with wrong password -> WrongPassword (NOT generic Io error!)
+    let err_wrong = extract_archive(
+        &ExtractOptions {
+            archive_path: archive_path.clone(),
+            destination_dir: dir.join("out_wrong"),
+            mode: ExtractMode::Smart,
+            password: Some("BadPass".to_string()),
+            selected_paths: None,
+            max_bytes: DEFAULT_MAX_EXTRACT_BYTES,
+        },
+        &cancel,
+        &mut noop,
+    )
+    .unwrap_err();
+    assert_eq!(err_wrong, ArchiveError::WrongPassword);
+
+    // Extracting with right password succeeds
+    let ok = extract_archive(
+        &ExtractOptions {
+            archive_path,
+            destination_dir: dir.join("out_ok"),
+            mode: ExtractMode::Smart,
+            password: Some("RightPass99!".to_string()),
+            selected_paths: None,
+            max_bytes: DEFAULT_MAX_EXTRACT_BYTES,
+        },
+        &cancel,
+        &mut noop,
+    )
+    .unwrap();
+    assert_eq!(ok.extracted_files, 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
