@@ -21,8 +21,8 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObjectProtocol, NSString};
 
 use crate::core::settings::{
-    CapoSettings, ExportImageFormat, HotkeySpec, LanguagePref, RecordingFormat, ThemePref,
-    current_lang, is_function_keycode,
+    CapoSettings, ExportImageFormat, HotkeySpec, LanguagePref, RecordingFormat, RecordingQuality,
+    ThemePref, current_lang, is_function_keycode,
 };
 use crate::platform::autostart;
 use crate::platform::capture::{
@@ -33,6 +33,7 @@ const TAG_REC_CAPTURE: isize = 10;
 const TAG_REC_PIN: isize = 11;
 const TAG_REC_SCROLL: isize = 12;
 const TAG_REC_RECORD: isize = 13;
+const ORIGINAL_FRAME_RATES: [u32; 3] = [60, 30, 15];
 
 type HotkeyRecordedCallback = RefCell<Option<Box<dyn Fn(Option<HotkeySpec>)>>>;
 type SettingsChangedCallback = RefCell<Option<Box<dyn Fn(&CapoSettings) -> Result<(), String>>>>;
@@ -105,8 +106,9 @@ struct SettingsControls {
     hk_scroll_btn: Retained<NSButton>,
     hk_record_btn: Retained<NSButton>,
     export_fmt_popup: Retained<NSPopUpButton>,
-    rec_fmt_popup: Retained<NSPopUpButton>,
+    rec_mode_popup: Retained<NSPopUpButton>,
     rec_fps_popup: Retained<NSPopUpButton>,
+    rec_codec_popup: Retained<NSPopUpButton>,
     save_dir_label: Retained<NSTextField>,
     chk_hdr: Retained<NSButton>,
     chk_dc_copy: Retained<NSButton>,
@@ -114,7 +116,6 @@ struct SettingsControls {
     chk_auto_scroll: Retained<NSButton>,
     chk_sys_audio: Retained<NSButton>,
     chk_mic: Retained<NSButton>,
-    chk_hevc: Retained<NSButton>,
     chk_menu_icon: Retained<NSButton>,
     chk_auto_update: Retained<NSButton>,
 }
@@ -251,7 +252,7 @@ define_class!(
         #[unsafe(method(optionChanged:))]
         fn option_changed(&self, sender: &AnyObject) {
             let auto_scroll_newly_enabled;
-            let format_changed;
+            let mode_changed;
 
             {
                 let ctrls_guard = self.ivars().controls.borrow();
@@ -264,19 +265,25 @@ define_class!(
                 } else {
                     ExportImageFormat::Png
                 };
-                format_changed = std::ptr::eq(sender, c.rec_fmt_popup.as_ref() as &AnyObject);
-                s.recording_format = if c.rec_fmt_popup.indexOfSelectedItem() == 1 {
-                    RecordingFormat::Gif
-                } else {
-                    RecordingFormat::Mp4
-                };
-                if std::ptr::eq(sender, c.rec_fps_popup.as_ref() as &AnyObject) {
-                    s.recording_fps = match c.rec_fps_popup.indexOfSelectedItem() {
-                        0 => 60,
-                        1 => 30,
-                        2 => 15,
-                        _ => s.recording_fps,
-                    };
+                mode_changed = std::ptr::eq(sender, c.rec_mode_popup.as_ref() as &AnyObject);
+                if mode_changed {
+                    match c.rec_mode_popup.indexOfSelectedItem() {
+                        0 => {
+                            s.recording_format = RecordingFormat::Mp4;
+                            s.recording_quality = RecordingQuality::Share;
+                        }
+                        1 => {
+                            s.recording_format = RecordingFormat::Mp4;
+                            s.recording_quality = RecordingQuality::Original;
+                        }
+                        2 => s.recording_format = RecordingFormat::Gif,
+                        _ => return,
+                    }
+                }
+                if std::ptr::eq(sender, c.rec_fps_popup.as_ref() as &AnyObject)
+                    && let Some(&fps) = ORIGINAL_FRAME_RATES.get(c.rec_fps_popup.indexOfSelectedItem() as usize)
+                {
+                    s.recording_fps = fps;
                 }
                 if c.chk_hdr.isEnabled() {
                     s.preserve_hdr = c.chk_hdr.state() == NSControlStateValueOn;
@@ -288,17 +295,21 @@ define_class!(
                 auto_scroll_newly_enabled = next_auto_scroll && !s.auto_scroll_capture;
                 s.auto_scroll_capture = next_auto_scroll;
 
-                s.recording_capture_system_audio = c.chk_sys_audio.state() == NSControlStateValueOn;
+                if c.chk_sys_audio.isEnabled() {
+                    s.recording_capture_system_audio = c.chk_sys_audio.state() == NSControlStateValueOn;
+                }
                 if c.chk_mic.isEnabled() {
                     s.recording_capture_microphone = c.chk_mic.state() == NSControlStateValueOn;
                 }
-                s.recording_use_hevc = c.chk_hevc.state() == NSControlStateValueOn;
+                if std::ptr::eq(sender, c.rec_codec_popup.as_ref() as &AnyObject) {
+                    s.recording_use_hevc = c.rec_codec_popup.indexOfSelectedItem() == 1;
+                }
                 s.auto_check_updates = c.chk_auto_update.state() == NSControlStateValueOn;
                 s.show_menu_bar_icon = c.chk_menu_icon.state() == NSControlStateValueOn;
             }
 
             if self.persist_and_notify() {
-                if format_changed { self.rebuild_ui(); }
+                if mode_changed { self.rebuild_ui(); }
                 if auto_scroll_newly_enabled { open_accessibility_settings(); }
             }
         }
@@ -698,52 +709,76 @@ impl SettingsWindowController {
         ));
         y -= 28.0;
 
-        root.addSubview(&make_label(lang.pick("录制格式：", "Output:"), 22.0, y, 82.0, false));
-        let rec_fmt_popup = NSPopUpButton::initWithFrame_pullsDown(
+        root.addSubview(&make_label(lang.pick("录制模式", "Mode"), 22.0, y, 82.0, false));
+        let rec_mode_popup = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc::<NSPopUpButton>(),
-            CGRect::new(CGPoint::new(106.0, y - 3.0), CGSize::new(158.0, 26.0)),
+            CGRect::new(CGPoint::new(106.0, y - 3.0), CGSize::new(340.0, 26.0)),
             false,
         );
-        rec_fmt_popup.addItemWithTitle(&NSString::from_str(lang.pick("MP4（硬件编码）", "MP4 (Hardware)")));
-        rec_fmt_popup.addItemWithTitle(&NSString::from_str(lang.pick("GIF 动图", "Animated GIF")));
-        rec_fmt_popup.selectItemAtIndex(if s.recording_format == RecordingFormat::Gif {
-            1
-        } else {
-            0
-        });
-        root.addSubview(&rec_fmt_popup);
-
-        root.addSubview(&make_label(lang.pick("帧率：", "FPS:"), 278.0, y, 48.0, false));
-        let rec_fps_popup = NSPopUpButton::initWithFrame_pullsDown(
-            mtm.alloc::<NSPopUpButton>(),
-            CGRect::new(CGPoint::new(326.0, y - 3.0), CGSize::new(104.0, 26.0)),
-            false,
-        );
-        rec_fps_popup.addItemWithTitle(&NSString::from_str("60 fps"));
-        rec_fps_popup.addItemWithTitle(&NSString::from_str("30 fps"));
-        rec_fps_popup.addItemWithTitle(&NSString::from_str("15 fps"));
-        let is_mp4 = s.recording_format == RecordingFormat::Mp4;
-        let effective_fps = if is_mp4 { s.recording_fps.clamp(15, 60) } else { s.recording_fps.clamp(10, 15) };
-        let fps_idx = match effective_fps {
-            60 => 0,
-            30 => 1,
-            15 => 2,
-            fps => {
-                rec_fps_popup.addItemWithTitle(&NSString::from_str(&format!("{fps} fps")));
-                3
-            }
+        for title in [
+            lang.pick("MP4 · 分享（最高 1080p）", "MP4 · Share (up to 1080p)"),
+            lang.pick("MP4 · 原画质（原始分辨率）", "MP4 · Original (native resolution)"),
+            lang.pick("GIF 动图（长边最多 1280 像素）", "Animated GIF (up to 1280 px on the long edge)"),
+        ] {
+            rec_mode_popup.addItemWithTitle(&NSString::from_str(title));
+        }
+        let mode_idx = match (s.recording_format, s.recording_quality) {
+            (RecordingFormat::Mp4, RecordingQuality::Share) => 0,
+            (RecordingFormat::Mp4, RecordingQuality::Original) => 1,
+            (RecordingFormat::Gif, _) => 2,
         };
-        rec_fps_popup.selectItemAtIndex(fps_idx);
-        rec_fps_popup.setEnabled(is_mp4);
-        root.addSubview(&rec_fps_popup);
+        rec_mode_popup.selectItemAtIndex(mode_idx);
+        let is_mp4 = s.recording_format == RecordingFormat::Mp4;
+        let is_original = is_mp4 && s.recording_quality == RecordingQuality::Original;
+        if is_original {
+            rec_mode_popup.setToolTip(Some(&NSString::from_str(lang.pick(
+                "原画质模式保留选区原始分辨率，超出编码器上限时等比缩小。预览中可另存原片，或复制适合分享的版本。",
+                "Original keeps the native resolution up to the codec’s size limit. In the preview, save the original or copy a version for sharing.",
+            ))));
+        }
+        root.addSubview(&rec_mode_popup);
 
         y -= 28.0;
+        let effective_fps = s.recording_quality.fps(s.recording_format, s.recording_fps);
+        root.addSubview(&make_label(lang.pick("帧率", "Frame rate"), 22.0, y, 82.0, false));
+        let rec_fps_popup = NSPopUpButton::initWithFrame_pullsDown(
+            mtm.alloc::<NSPopUpButton>(),
+            CGRect::new(CGPoint::new(106.0, y - 3.0), CGSize::new(140.0, 26.0)),
+            false,
+        );
+        root.addSubview(&make_label(lang.pick("编码", "Codec"), 278.0, y, 66.0, false));
+        let rec_codec_popup = NSPopUpButton::initWithFrame_pullsDown(
+            mtm.alloc::<NSPopUpButton>(),
+            CGRect::new(CGPoint::new(344.0, y - 3.0), CGSize::new(174.0, 26.0)),
+            false,
+        );
+        if is_original {
+            for fps in ORIGINAL_FRAME_RATES {
+                rec_fps_popup.addItemWithTitle(&NSString::from_str(&format!("{fps} fps")));
+            }
+            let fps_title = NSString::from_str(&format!("{effective_fps} fps"));
+            if !ORIGINAL_FRAME_RATES.contains(&effective_fps) {
+                rec_fps_popup.addItemWithTitle(&fps_title);
+            }
+            rec_fps_popup.selectItemWithTitle(&fps_title);
+            root.addSubview(&rec_fps_popup);
+            for codec in ["H.264", "HEVC (H.265)"] {
+                rec_codec_popup.addItemWithTitle(&NSString::from_str(codec));
+            }
+            rec_codec_popup.selectItemAtIndex(isize::from(s.recording_use_hevc));
+            root.addSubview(&rec_codec_popup);
+        } else {
+            root.addSubview(&make_label(&format!("{effective_fps} fps"), 106.0, y, 140.0, false));
+            root.addSubview(&make_label(if is_mp4 { "H.264" } else { "GIF" }, 344.0, y, 174.0, false));
+        }
+
+        y -= 26.0;
         let chk_sys_audio = make_checkbox(
             lang.pick("录制系统内录音频（macOS 13+）", "Capture System Audio (macOS 13+)"),
             22.0,
             y,
             252.0,
-            s.recording_capture_system_audio,
+            is_mp4 && s.recording_capture_system_audio,
         );
         chk_sys_audio.setEnabled(is_mp4);
         root.addSubview(&chk_sys_audio);
@@ -754,24 +789,10 @@ impl SettingsWindowController {
             280.0,
             y,
             240.0,
-            mic_supported && s.recording_capture_microphone,
+            is_mp4 && mic_supported && s.recording_capture_microphone,
         );
         chk_mic.setEnabled(is_mp4 && mic_supported);
         root.addSubview(&chk_mic);
-
-        y -= 26.0;
-        let chk_hevc = make_checkbox(
-            lang.pick(
-                "MP4 使用 HEVC (H.265) 硬件编码（体积更小）",
-                "Use HEVC (H.265) hardware encoder for smaller MP4 files",
-            ),
-            22.0,
-            y,
-            460.0,
-            s.recording_use_hevc,
-        );
-        chk_hevc.setEnabled(is_mp4);
-        root.addSubview(&chk_hevc);
 
         // Section 5: General
         y -= 36.0;
@@ -819,14 +840,13 @@ impl SettingsWindowController {
                 &chk_auto_scroll,
                 &chk_sys_audio,
                 &chk_mic,
-                &chk_hevc,
                 &chk_menu_icon,
                 &chk_auto_update,
             ] {
                 b.setTarget(Some(self));
                 b.setAction(Some(sel!(optionChanged:)));
             }
-            for p in [&export_fmt_popup, &rec_fmt_popup, &rec_fps_popup] {
+            for p in [&export_fmt_popup, &rec_mode_popup, &rec_fps_popup, &rec_codec_popup] {
                 p.setTarget(Some(self));
                 p.setAction(Some(sel!(optionChanged:)));
             }
@@ -842,8 +862,9 @@ impl SettingsWindowController {
             hk_scroll_btn,
             hk_record_btn,
             export_fmt_popup,
-            rec_fmt_popup,
+            rec_mode_popup,
             rec_fps_popup,
+            rec_codec_popup,
             save_dir_label,
             chk_hdr,
             chk_dc_copy,
@@ -851,7 +872,6 @@ impl SettingsWindowController {
             chk_auto_scroll,
             chk_sys_audio,
             chk_mic,
-            chk_hevc,
             chk_menu_icon,
             chk_auto_update,
         });

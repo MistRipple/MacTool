@@ -1023,17 +1023,51 @@ pub fn copy_string_to_pasteboard(text: &str) -> bool {
     unsafe { pb.setString_forType(&s, NSPasteboardTypeString) }
 }
 
-/// Copies a file URL to the macOS general pasteboard (for pasting recorded MP4/GIF directly into Finder/chat).
-pub fn copy_file_url_to_pasteboard(path: &Path) -> bool {
-    let Some(url) = objc2_foundation::NSURL::from_file_path(path) else {
-        return false;
-    };
-    let pb = NSPasteboard::generalPasteboard();
-    pb.clearContents();
+fn write_file_url(pb: &NSPasteboard, path: &Path) -> Result<isize, String> {
+    let failed = || crate::core::settings::current_lang().pick("无法复制文件", "Could not copy file").to_owned();
+    let url = objc2_foundation::NSURL::from_file_path(path).ok_or_else(failed)?;
     let obj: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*url);
     let arr = NSArray::from_slice(&[obj]);
-    pb.writeObjects(&arr)
+    pb.clearContents();
+    pb.writeObjects(&arr).then(|| pb.changeCount()).ok_or_else(failed)
 }
+
+/// Copies an independently owned file URL to the general pasteboard.
+pub(crate) fn copy_share_file(share: crate::platform::output::ShareFile) -> Result<(), String> {
+    share.publish(|path| write_file_url(&NSPasteboard::generalPasteboard(), path))?;
+    maintain_recording_files();
+    Ok(())
+}
+
+/// General file-URL helper for callers that already own a persistent file.
+pub fn copy_file_url_to_pasteboard(path: &Path) -> bool {
+    write_file_url(&NSPasteboard::generalPasteboard(), path).is_ok()
+}
+
+/// Scan only Capo's managed recording directories. A pasteboard generation is sufficient
+/// to retire our previous publication. Never fetch pasteboard items, data, or strings.
+pub(crate) fn maintain_recording_files() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    static SCHEDULED: AtomicBool = AtomicBool::new(false);
+    std::thread::spawn(|| {
+        let shares_remain = objc2::rc::autoreleasepool(|_| {
+            crate::platform::output::sweep_recordings(|| NSPasteboard::generalPasteboard().changeCount())
+        });
+        if shares_remain && !SCHEDULED.swap(true, Ordering::Relaxed) {
+            let when = Duration::from_secs(12 * 60 * 60).try_into().expect("valid dispatch interval");
+            if dispatch2::DispatchQueue::main().after(when, || {
+                SCHEDULED.store(false, Ordering::Relaxed);
+                maintain_recording_files();
+            }).is_err() {
+                SCHEDULED.store(false, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod recording_url_tests;
 
 /// Reads an image or plain text card from the system pasteboard for Pin-from-Clipboard.
 pub enum ClipboardPinContent {
@@ -1128,34 +1162,29 @@ pub fn cgimage_to_nsimage(cg: &CGImage, logical_size: CGSize) -> Retained<NSImag
     NSImage::initWithCGImage_size(NSImage::alloc(), cg, logical_size)
 }
 
-/// Helper to create a timestamped filename in `dir` such as `Capo_2026-12-08_22-45-01.png`.
-pub fn timestamped_output_path(dir: &Path, prefix: &str, ext: &str) -> std::path::PathBuf {
+fn timestamped_stem(prefix: &str) -> String {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let now = unsafe { libc::time(std::ptr::null_mut()) };
     unsafe {
         libc::localtime_r(&now, &mut tm);
     }
-    let name = format!(
-        "{prefix}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.{ext}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    );
-    let mut candidate = dir.join(&name);
+    format!(
+        "{prefix}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec
+    )
+}
+
+/// Suggest a filename without probing a volume that the user may never save to.
+pub(crate) fn timestamped_filename(prefix: &str, ext: &str) -> String {
+    format!("{}.{ext}", timestamped_stem(prefix))
+}
+
+pub fn timestamped_output_path(dir: &Path, prefix: &str, ext: &str) -> std::path::PathBuf {
+    let stem = timestamped_stem(prefix);
+    let mut candidate = dir.join(format!("{stem}.{ext}"));
     let mut suffix = 2u32;
     while candidate.exists() {
-        candidate = dir.join(format!(
-            "{prefix}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}_{suffix}.{ext}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec
-        ));
+        candidate = dir.join(format!("{stem}_{suffix}.{ext}"));
         suffix += 1;
     }
     candidate

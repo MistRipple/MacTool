@@ -763,6 +763,8 @@ pub struct RegionStreamConfig {
     /// Target output pixel width/height (rounded to even integers for hardware video encoders).
     pub output_px_width: usize,
     pub output_px_height: usize,
+    /// Request video-range bi-planar YUV with BT.709 colorimetry for the MP4 encoder.
+    pub video_yuv: bool,
     pub fps: u32,
     pub shows_cursor: bool,
     pub capture_system_audio: bool,
@@ -773,8 +775,9 @@ pub struct RegionStreamConfig {
 pub struct RegionStreamSession {
     stream: Retained<SCStream>,
     output: Retained<CapoStreamOutput>,
-    _queue: dispatch2::DispatchRetained<DispatchQueue>,
-    stopped: Arc<AtomicBool>,
+    queue: dispatch2::DispatchRetained<DispatchQueue>,
+    stopped: AtomicBool,
+    accepting_samples: Arc<AtomicBool>,
 }
 // Safe to transfer to a dedicated finish/stop worker thread (all SCStream methods are thread-safe).
 unsafe impl Send for RegionStreamSession {}
@@ -851,8 +854,17 @@ impl RegionStreamSession {
                     config.source_rect_points.height.max(2.0),
                 ),
             ));
-            sc_cfg.setPixelFormat(PIXEL_FORMAT_BGRA32);
-            sc_cfg.setColorSpaceName(kCGColorSpaceDisplayP3);
+            if config.video_yuv {
+                sc_cfg.setPixelFormat(objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+                sc_cfg.setColorSpaceName(objc2_core_graphics::kCGColorSpaceITUR_709);
+                #[allow(deprecated)]
+                sc_cfg.setColorMatrix(objc2_core_graphics::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+                // Allow the writer to hold one surface briefly, with headroom for new frames.
+                sc_cfg.setQueueDepth(5);
+            } else {
+                sc_cfg.setPixelFormat(PIXEL_FORMAT_BGRA32);
+                sc_cfg.setColorSpaceName(kCGColorSpaceDisplayP3);
+            }
             sc_cfg.setShowsCursor(config.shows_cursor);
             sc_cfg.setMinimumFrameInterval(CMTime::new(1, fps));
             sc_cfg.setCapturesAudio(config.capture_system_audio);
@@ -867,10 +879,10 @@ impl RegionStreamSession {
             }
         }
 
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stopped);
+        let accepting_samples = Arc::new(AtomicBool::new(true));
+        let accepting = Arc::clone(&accepting_samples);
         let output = CapoStreamOutput::new(move |sample, kind| {
-            if !stopping.load(Ordering::Acquire) { on_sample(sample, kind); }
+            if accepting.load(Ordering::Acquire) { on_sample(sample, kind); }
         });
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &sc_cfg, Some(ProtocolObject::from_ref(&*output)))
@@ -924,7 +936,13 @@ impl RegionStreamSession {
             stream.startCaptureWithCompletionHandler(Some(&start_block));
         }
 
-        let session = Self { stream, output, _queue: queue, stopped };
+        let session = Self {
+            stream,
+            output,
+            queue,
+            stopped: AtomicBool::new(false),
+            accepting_samples,
+        };
         start_rx.recv_timeout(Duration::from_secs(6)).map_err(|_| "启动屏幕流超时".to_string())??;
         Ok(session)
     }
@@ -934,6 +952,17 @@ impl RegionStreamSession {
     }
 
     pub fn stop(&self) {
+        self.stop_capture(false);
+    }
+
+    /// On the recorder's finish worker, accept already-queued samples up to the clock's
+    /// stop boundary. Discard and scrolling callers keep their immediate callback cutoff.
+    pub(crate) fn stop_and_drain(&self) {
+        self.stop_capture(true);
+    }
+
+    fn stop_capture(&self, drain: bool) {
+        if !drain { self.accepting_samples.store(false, Ordering::Release); }
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -952,7 +981,20 @@ impl RegionStreamSession {
         unsafe {
             self.stream.stopCaptureWithCompletionHandler(Some(&block));
         }
-        let _ = rx.recv_timeout(Duration::from_secs(2));
+        let stopped = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        if drain {
+            let (tx, rx) = mpsc::channel();
+            let accepting = self.accepting_samples.clone();
+            self.queue.exec_async(move || {
+                accepting.store(false, Ordering::Release);
+                let _ = tx.send(());
+            });
+            let drained = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            self.accepting_samples.store(false, Ordering::Release);
+            if (!stopped || !drained) && let Ok(mut error) = self.output.ivars().stream_error.lock() {
+                error.get_or_insert_with(|| current_lang().pick("等待录制流结束超时", "Timed out draining the capture stream").into());
+            }
+        }
     }
 }
 

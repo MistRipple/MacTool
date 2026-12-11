@@ -134,6 +134,7 @@ impl ScrollingCaptureController {
             output_px_width: px_w,
             output_px_height: px_h,
             fps: 12,
+            video_yuv: false,
             shows_cursor: false,
             capture_system_audio: false,
             capture_microphone: false,

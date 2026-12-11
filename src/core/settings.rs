@@ -360,6 +360,37 @@ impl RecordingFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingQuality {
+    Share,
+    Original,
+}
+
+impl RecordingQuality {
+    pub fn fps(self, format: RecordingFormat, stored_fps: u32) -> u32 {
+        match (format, self) {
+            (RecordingFormat::Gif, _) => stored_fps.clamp(10, 15),
+            (RecordingFormat::Mp4, Self::Share) => 30,
+            (RecordingFormat::Mp4, Self::Original) => stored_fps.clamp(15, 60),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Share => "share",
+            Self::Original => "original",
+        }
+    }
+
+    fn parse_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("original") {
+            Self::Original
+        } else {
+            Self::Share
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapoSettings {
     pub language: LanguagePref,
@@ -381,9 +412,12 @@ pub struct CapoSettings {
     pub auto_scroll_capture: bool,
 
     pub recording_format: RecordingFormat,
+    pub recording_quality: RecordingQuality,
+    /// Original MP4 frame rate, also used within GIF's lower frame rate limits.
     pub recording_fps: u32,
     pub recording_capture_system_audio: bool,
     pub recording_capture_microphone: bool,
+    /// Codec preference for Original MP4 recordings. Share always uses H.264.
     pub recording_use_hevc: bool,
 
     pub auto_check_updates: bool,
@@ -412,6 +446,7 @@ impl Default for CapoSettings {
             auto_scroll_capture: false,
 
             recording_format: RecordingFormat::Mp4,
+            recording_quality: RecordingQuality::Share,
             recording_fps: 60,
             recording_capture_system_audio: true,
             recording_capture_microphone: false,
@@ -455,6 +490,7 @@ impl CapoSettings {
             "double_click_pin_collapses": self.double_click_pin_collapses,
             "auto_scroll_capture": self.auto_scroll_capture,
             "recording_format": self.recording_format.as_str(),
+            "recording_quality": self.recording_quality.as_str(),
             "recording_fps": self.recording_fps,
             "recording_capture_system_audio": self.recording_capture_system_audio,
             "recording_capture_microphone": self.recording_capture_microphone,
@@ -516,6 +552,9 @@ impl CapoSettings {
         }
         if let Some(v) = obj.get("recording_format").and_then(Value::as_str) {
             s.recording_format = RecordingFormat::parse_str(v);
+        }
+        if let Some(v) = obj.get("recording_quality").and_then(Value::as_str) {
+            s.recording_quality = RecordingQuality::parse_str(v);
         }
         if let Some(v) = obj.get("recording_fps").and_then(Value::as_u64) {
             s.recording_fps = v.clamp(10, 60) as u32;
@@ -591,7 +630,11 @@ mod tests {
             theme: ThemePref::Light,
             export_format: ExportImageFormat::Jpeg,
             recording_format: RecordingFormat::Gif,
-            recording_fps: 30,
+            recording_quality: RecordingQuality::Original,
+            recording_fps: 24,
+            recording_capture_system_audio: false,
+            recording_capture_microphone: true,
+            recording_use_hevc: true,
             hotkey_capture: HotkeySpec::new(122, false, false, false, false),
             ..CapoSettings::default()
         };
@@ -603,5 +646,42 @@ mod tests {
         let json = s.to_json_string();
         let loaded = CapoSettings::from_json_str(&json);
         assert_eq!(loaded, s);
+    }
+
+    #[test]
+    fn legacy_mp4_uses_share_without_losing_original_and_audio_preferences() {
+        let s = CapoSettings::from_json_str(
+            r#"{
+                "recording_format": "mp4", "recording_fps": 24, "recording_use_hevc": true,
+                "recording_capture_system_audio": false, "recording_capture_microphone": true
+            }"#,
+        );
+        assert_eq!(s.recording_quality, RecordingQuality::Share);
+        assert_eq!(s.recording_quality.fps(s.recording_format, s.recording_fps), 30);
+        assert_eq!(RecordingQuality::Original.fps(s.recording_format, s.recording_fps), 24);
+        assert!(s.recording_use_hevc);
+        assert!(!s.recording_capture_system_audio);
+        assert!(s.recording_capture_microphone);
+        assert_eq!(s, CapoSettings::from_json_str(&s.to_json_string()));
+    }
+
+    #[test]
+    fn legacy_gif_keeps_its_format_and_custom_rate() {
+        let s = CapoSettings::from_json_str(r#"{"recording_format":"gif","recording_fps":12}"#);
+        assert_eq!(s.recording_format, RecordingFormat::Gif);
+        assert_eq!(s.recording_quality.fps(s.recording_format, s.recording_fps), 12);
+        assert_eq!(s, CapoSettings::from_json_str(&s.to_json_string()));
+    }
+
+    #[test]
+    fn missing_and_unknown_quality_use_the_sharing_default() {
+        for raw in ["{}", r#"{"recording_quality":"unknown"}"#] {
+            let s = CapoSettings::from_json_str(raw);
+            assert_eq!(s.recording_format, RecordingFormat::Mp4);
+            assert_eq!(s.recording_quality, RecordingQuality::Share);
+            assert_eq!(s.recording_quality.fps(s.recording_format, s.recording_fps), 30);
+            assert_eq!(RecordingQuality::Original.fps(s.recording_format, s.recording_fps), 60);
+            assert!(!s.recording_use_hevc);
+        }
     }
 }

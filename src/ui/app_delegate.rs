@@ -8,17 +8,20 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use block2::RcBlock;
+use dispatch2::{DispatchQueue, MainThreadBound};
+use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSColor, NSEvent, NSFont, NSImage, NSMenu,
-    NSMenuItem, NSPanel, NSScreen, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField,
-    NSVariableStatusItemLength, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSBitmapImageRep,
+    NSCalibratedRGBColorSpace, NSColor, NSEvent, NSFont, NSGraphicsContext, NSImage, NSMenu,
+    NSMenuDelegate, NSMenuItem, NSPanel, NSScreen, NSStatusBar, NSStatusItem, NSTextAlignment,
+    NSTextField, NSVariableStatusItemLength, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGDirectDisplayID, CGImage};
+use objc2_core_graphics::{CGColor, CGContext, CGDirectDisplayID, CGImage};
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNumber, NSObject, NSObjectProtocol,
     NSString, NSTimer,
@@ -26,7 +29,7 @@ use objc2_foundation::{
 
 use crate::core::geometry::Rect;
 use crate::core::settings::{
-    CapoSettings, Lang, RecordingFormat, current_lang, set_current_lang, set_current_theme_pref,
+    CapoSettings, current_lang, set_current_lang, set_current_theme_pref,
 };
 use crate::platform::capture::{
     capture_all_displays_blocking, has_screen_capture_permission,
@@ -36,9 +39,7 @@ use crate::platform::hotkey::{GlobalHotkeyManager, HotkeyAction};
 use crate::platform::pasteboard::{
     ClipboardPinContent, copy_cgimage_to_pasteboard, copy_string_to_pasteboard,
     read_pasteboard_for_pin, render_text_card_cgimage, save_timestamped_cgimage,
-    timestamped_output_path,
 };
-use crate::platform::recorder::{GIF_FRAME_LIMIT, RecordingOptions, RecordingStopReason};
 use crate::platform::window_snap::{SnapProvider, WindowSnapSnapshot};
 use crate::ui::glass::{
     apply_app_theme, create_floating_capsule_backdrop, detect_system_lang, is_dark_effective,
@@ -46,15 +47,30 @@ use crate::ui::glass::{
 use crate::ui::overlay_view::{CapoOverlayView, OverlayAction, OverlayInitialMode};
 use crate::ui::overlay_window::CapoOverlayWindow;
 use crate::ui::pin_window::PinManager;
-use crate::ui::recording_hud::{
-    RecordingFinishEvent, RecordingHudController, show_recording_preview, show_recovered_preview,
-};
+use crate::ui::recording_hud::{RecordingHudController, previews_allow_quit};
 use crate::ui::scrolling_hud::{ScrollFinishAction, ScrollingCaptureController};
 use crate::ui::settings_window::SettingsWindowController;
 use crate::ui::updater_ui;
 
 mod overlay_session;
 mod picker;
+mod recording;
+
+/// Deliver a background result on the main queue, including while AppKit is tracking input.
+fn in_background<T: Send + 'static>(
+    mtm: MainThreadMarker,
+    work: impl FnOnce() -> T + Send + 'static,
+    did_finish: impl FnOnce(T) + 'static,
+) {
+    let completion = MainThreadBound::new(did_finish, mtm);
+    std::thread::spawn(move || {
+        let result = objc2::rc::autoreleasepool(|_| work());
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            completion.into_inner(mtm)(result);
+        });
+    });
+}
 
 pub const SINGLE_INSTANCE_NOTIFICATION: &str = "dev.capo.app.activateSettings";
 
@@ -74,12 +90,14 @@ pub struct AppDelegateIvars {
 
     pin_manager: PinManager,
     active_scroll: RefCell<Option<Retained<ScrollingCaptureController>>>,
+    starting_recording: Cell<bool>,
     active_recording: RefCell<Option<Retained<RecordingHudController>>>,
     settings_ctrl: RefCell<Option<Retained<SettingsWindowController>>>,
 
     toast_panel: RefCell<Option<Retained<NSPanel>>>,
     toast_timer: RefCell<Option<Retained<NSTimer>>>,
     menu_record_item: RefCell<Option<Retained<NSMenuItem>>>,
+    menu_record_controls: RefCell<Option<Retained<NSMenuItem>>>,
 }
 
 define_class!(
@@ -89,6 +107,13 @@ define_class!(
     pub struct CapoAppDelegate;
 
     unsafe impl NSObjectProtocol for CapoAppDelegate {}
+
+    unsafe impl NSMenuDelegate for CapoAppDelegate {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, _menu: &NSMenu) {
+            self.update_recording_menu();
+        }
+    }
 
     unsafe impl NSApplicationDelegate for CapoAppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
@@ -112,6 +137,7 @@ define_class!(
             self.setup_hotkeys();
             self.setup_single_instance_observer();
             crate::platform::capture::prewarm_still_display_descriptors();
+            crate::platform::pasteboard::maintain_recording_files();
 
             // Opt-in daily background update check (default OFF -> zero background network traffic).
             updater_ui::maybe_schedule_daily_auto_check(auto_upd);
@@ -126,15 +152,24 @@ define_class!(
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             let lang = current_lang();
-            if self.ivars().active_recording.borrow().is_some() {
-                self.show_toast(lang.pick("请先结束录制并等待保存完成，再退出 Capo", "Finish saving the recording before quitting Capo"));
+            if self.ivars().starting_recording.get() || self.ivars().active_recording.borrow().is_some() {
+                self.show_toast(lang.pick("请先结束录制，等到预览出现后再退出", "Finish the recording and wait for its preview before quitting"));
                 return NSApplicationTerminateReply::TerminateCancel;
             }
             if self.ivars().active_scroll.borrow().is_some() {
                 self.show_toast(lang.pick("请先保存或取消长截图，再退出 Capo", "Save or cancel the scrolling capture before quitting Capo"));
                 return NSApplicationTerminateReply::TerminateCancel;
             }
-            NSApplicationTerminateReply::TerminateNow
+            // A discard confirmation can run a nested AppKit event loop and deliver hotkeys.
+            if previews_allow_quit()
+                && !self.ivars().starting_recording.get()
+                && self.ivars().active_recording.borrow().is_none()
+                && self.ivars().active_scroll.borrow().is_none()
+            {
+                NSApplicationTerminateReply::TerminateNow
+            } else {
+                NSApplicationTerminateReply::TerminateCancel
+            }
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -162,6 +197,16 @@ define_class!(
         #[unsafe(method(menuRecord:))]
         fn menu_record(&self, _sender: Option<&AnyObject>) {
             self.toggle_recording();
+        }
+
+        #[unsafe(method(menuToggleRecordingControls:))]
+        fn menu_toggle_recording_controls(&self, _sender: Option<&AnyObject>) {
+            if let Some(hud) = self.ivars().active_recording.borrow().as_ref()
+                && let Some(visible) = hud.controls_visible()
+            {
+                hud.set_controls_visible(!visible);
+            }
+            self.update_recording_menu();
         }
 
         #[unsafe(method(menuTogglePins:))]
@@ -247,11 +292,13 @@ impl CapoAppDelegate {
             suspended_overlay: RefCell::new(None),
             pin_manager: PinManager::new(),
             active_scroll: RefCell::new(None),
+            starting_recording: Cell::new(false),
             active_recording: RefCell::new(None),
             settings_ctrl: RefCell::new(None),
             toast_panel: RefCell::new(None),
             toast_timer: RefCell::new(None),
             menu_record_item: RefCell::new(None),
+            menu_record_controls: RefCell::new(None),
         });
         unsafe { msg_send![super(alloc), init] }
     }
@@ -333,6 +380,7 @@ impl CapoAppDelegate {
         );
         let rec_item = add_item("", sel!(menuRecord:));
         *self.ivars().menu_record_item.borrow_mut() = Some(rec_item);
+        *self.ivars().menu_record_controls.borrow_mut() = Some(add_item("", sel!(menuToggleRecordingControls:)));
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_item(
@@ -352,15 +400,18 @@ impl CapoAppDelegate {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_item(lang.pick("退出 Capo", "Quit Capo"), sel!(menuQuit:));
 
+        menu.setDelegate(Some(ProtocolObject::from_ref(self)));
         item.setMenu(Some(&menu));
         *self.ivars().status_item.borrow_mut() = Some(item);
-        self.update_record_menu_title(self.ivars().active_recording.borrow().is_some());
+        self.update_recording_menu();
     }
 
     fn toggle_recording(&self) {
         let recording = self.ivars().active_recording.borrow().clone();
         if let Some(recording) = recording {
             recording.stop_now();
+        } else if self.ivars().starting_recording.get() {
+            self.show_toast(current_lang().pick("正在启动录制…", "Starting recording…"));
         } else {
             self.begin_capture_flow(OverlayInitialMode::RecordPick);
         }
@@ -417,9 +468,13 @@ impl CapoAppDelegate {
             if let Some(item) = self.ivars().status_item.borrow_mut().take() {
                 NSStatusBar::systemStatusBar().removeStatusItem(&item);
                 self.ivars().menu_record_item.borrow_mut().take();
+                self.ivars().menu_record_controls.borrow_mut().take();
             }
             if new_settings.show_menu_bar_icon {
                 self.setup_status_bar_menu();
+            } else if let Some(hud) = self.ivars().active_recording.borrow().as_ref() {
+                // Keep pause and resume reachable when the menu bar command goes away.
+                hud.set_controls_visible(true);
             }
         }
         Ok(())
@@ -570,8 +625,8 @@ impl CapoAppDelegate {
                 global_appkit_rect,
                 backing_scale,
             } => {
-                self.handoff_to_live_capture(OverlayInitialMode::RecordPick, move |this| {
-                    this.start_recording(display_id, local_rect, global_appkit_rect, backing_scale)
+                self.request_capture_change(OverlayInitialMode::RecordPick, false, move |this, previous| {
+                    this.start_recording(display_id, local_rect, global_appkit_rect, backing_scale, previous);
                 });
             }
             OverlayAction::ExportFailed => self.show_toast(lang.pick(
@@ -736,98 +791,44 @@ impl CapoAppDelegate {
         Ok(())
     }
 
-    fn start_recording(
-        &self,
-        display_id: CGDirectDisplayID,
-        local_rect: Rect,
-        global_appkit_rect: Rect,
-        backing_scale: f64,
-    ) -> Result<(), String> {
-        if self.ivars().active_recording.borrow().is_some() {
-            return Err(current_lang().pick(
-                "已有录制正在进行或保存",
-                "Another recording is in progress or being saved",
-            ).to_owned());
-        }
-        let opts = {
-            let s = self.ivars().settings.borrow();
-            let ext = match s.recording_format {
-                RecordingFormat::Mp4 => "mp4",
-                RecordingFormat::Gif => "gif",
-            };
-            let output_path = timestamped_output_path(&s.save_directory, "Capo_Rec", ext);
-            RecordingOptions {
-                display_id,
-                source_rect_points: local_rect,
-                backing_scale,
-                format: s.recording_format,
-                fps: s.recording_fps,
-                use_hevc: s.recording_use_hevc,
-                capture_system_audio: s.recording_capture_system_audio,
-                capture_microphone: s.recording_capture_microphone,
-                output_path,
-            }
-        };
-
-        let self_ptr: *const Self = self;
-        let ctrl = RecordingHudController::start(
-            opts,
-            global_appkit_rect,
-            move |ev| {
-                let this = unsafe { &*self_ptr };
-                *this.ivars().active_recording.borrow_mut() = None;
-                this.update_record_menu_title(false);
-                let (path, fmt, reason, recovery) = match ev {
-                    RecordingFinishEvent::Saved(path, fmt, reason) => (path, fmt, reason, None),
-                    RecordingFinishEvent::Recovered(file, fmt, reason, error) => {
-                        (file.path.clone(), fmt, reason, Some((file, error)))
-                    }
-                    RecordingFinishEvent::Error(e) => return this.show_toast(&e),
-                    RecordingFinishEvent::Cancelled => {
-                        return this.show_toast(current_lang().pick("已取消录制", "Recording discarded"));
-                    }
-                };
-                let lang = current_lang();
-                let message = match reason {
-                    RecordingStopReason::GifFrameLimit => match lang {
-                        Lang::Zh => format!("已达 {GIF_FRAME_LIMIT} 帧上限，GIF 已保存"),
-                        Lang::En => format!("GIF saved at the {GIF_FRAME_LIMIT}-frame limit"),
-                    },
-                    RecordingStopReason::CaptureInterrupted => lang.pick(
-                        "屏幕采集已中断，已保存收到的内容", "Capture interrupted. The captured portion was saved.",
-                    ).to_owned(),
-                    RecordingStopReason::MissingAudioSamples => lang.pick(
-                        "视频已保存，部分所选音轨未收到音频", "Video saved. A selected audio track received no samples.",
-                    ).to_owned(),
-                    RecordingStopReason::GifMemoryLimit => lang.pick(
-                        "已达 GIF 内存上限，录制已保存", "GIF saved at its memory limit",
-                    ).to_owned(),
-                    RecordingStopReason::UserStopped => {
-                        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("Capo");
-                        let status = if recovery.is_some() { lang.pick("已保留录制", "Recording retained") } else { lang.pick("录制已保存", "Saved recording") };
-                        format!("{status}: {fname}")
-                    }
-                };
-                this.show_toast(&message);
-                if let Some((file, error)) = recovery {
-                    show_recovered_preview(file, fmt, &error, this.ivars().mtm);
-                } else {
-                    show_recording_preview(&path, fmt, this.ivars().mtm);
+    fn update_recording_menu(&self) {
+        let recording = self.ivars().active_recording.borrow();
+        let lang = current_lang();
+        if let Some(status_item) = self.ivars().status_item.borrow().as_ref()
+            && let Some(btn) = status_item.button(self.ivars().mtm)
+        {
+            if recording.is_some() {
+                if let Some(icon) = recording_menubar_icon() {
+                    btn.setImage(Some(&icon));
+                    btn.setContentTintColor(None);
                 }
-            },
-            self.ivars().mtm,
-        )?;
-        *self.ivars().active_recording.borrow_mut() = Some(ctrl);
-        self.update_record_menu_title(true);
-        Ok(())
-    }
-
-    fn update_record_menu_title(&self, recording: bool) {
+            } else if let Some(sym) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("viewfinder"),
+                Some(&NSString::from_str("Capo")),
+            ) {
+                sym.setTemplate(true);
+                btn.setImage(Some(&sym));
+                btn.setContentTintColor(None);
+            }
+        }
+        if let Some(item) = self.ivars().menu_record_controls.borrow().as_ref() {
+            let visible = recording.as_ref().and_then(|hud| hud.controls_visible());
+            item.setHidden(visible.is_none());
+            if let Some(visible) = visible {
+                let title = if visible {
+                    lang.pick("隐藏录制工具条", "Hide Recording Controls")
+                } else {
+                    lang.pick("显示录制工具条", "Show Recording Controls")
+                };
+                item.setTitle(&NSString::from_str(title));
+            }
+        }
         if let Some(ref item) = *self.ivars().menu_record_item.borrow() {
             let hk = self.ivars().settings.borrow().hotkey_record.display_string();
-            let lang = current_lang();
-            let title = if recording {
-                format!("⏹ {} ({hk})", lang.pick("停止当前录制", "Stop Recording"))
+            let title = if recording.is_some() {
+                format!("{} ({hk})", lang.pick("结束录制并预览", "End Recording and Preview"))
+            } else if self.ivars().starting_recording.get() {
+                lang.pick("正在启动录制…", "Starting recording…").into()
             } else {
                 format!("{} ({hk})", lang.pick("录制屏幕 / GIF", "Record Screen / GIF"))
             };
@@ -947,6 +948,45 @@ impl CapoAppDelegate {
         };
         *self.ivars().toast_timer.borrow_mut() = Some(timer);
     }
+}
+
+fn recording_menubar_icon() -> Option<Retained<NSImage>> {
+    const PT: f64 = 18.0;
+    const SCALE: f64 = 2.0;
+    let px = (PT * SCALE) as isize;
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            px,
+            px,
+            8,
+            4,
+            true,
+            false,
+            NSCalibratedRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    rep.setSize(CGSize::new(PT, PT));
+    let gctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&gctx));
+    let cg = gctx.CGContext();
+    // Subtle white ring keeps the vivid red dot crisp on blue, dark, or light menu bars.
+    let ring = CGColor::new_srgb(1.0, 1.0, 1.0, 0.92);
+    CGContext::set_stroke_color_with_color(Some(&cg), Some(&ring));
+    CGContext::set_line_width(Some(&cg), 1.6);
+    CGContext::stroke_ellipse_in_rect(Some(&cg), CGRect::new(CGPoint::new(2.5, 2.5), CGSize::new(13.0, 13.0)));
+    let red = CGColor::new_srgb(0.98, 0.24, 0.22, 1.0);
+    CGContext::set_fill_color_with_color(Some(&cg), Some(&red));
+    CGContext::fill_ellipse_in_rect(Some(&cg), CGRect::new(CGPoint::new(4.6, 4.6), CGSize::new(8.8, 8.8)));
+    NSGraphicsContext::restoreGraphicsState_class();
+    let img = NSImage::initWithSize(NSImage::alloc(), CGSize::new(PT, PT));
+    img.addRepresentation(&rep);
+    img.setTemplate(false);
+    Some(img)
 }
 
 fn fitted_pin_size(image: &CGImage, backing_scale: f64, max_width: f64, max_height: f64) -> (f64, f64) {

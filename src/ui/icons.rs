@@ -693,6 +693,41 @@ impl CapoIconButton {
         action: objc2::runtime::Sel,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
+        Self::new_with_image(render_icon(icon), tooltip, frame, tag, style, target, action, mtm)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_sf_symbol(
+        symbol: &str,
+        tooltip: &str,
+        frame: CGRect,
+        tag: isize,
+        style: IconButtonStyle,
+        target: &objc2::runtime::AnyObject,
+        action: objc2::runtime::Sel,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(symbol),
+            None,
+        );
+        if let Some(ref sym) = img {
+            sym.setTemplate(true);
+        }
+        Self::new_with_image(img, tooltip, frame, tag, style, target, action, mtm)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_image(
+        image: Option<Retained<NSImage>>,
+        tooltip: &str,
+        frame: CGRect,
+        tag: isize,
+        style: IconButtonStyle,
+        target: &objc2::runtime::AnyObject,
+        action: objc2::runtime::Sel,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(IconButtonIvars {
             style,
             tooltip_text: RefCell::new(tooltip.to_string()),
@@ -711,7 +746,7 @@ impl CapoIconButton {
             btn.setAction(Some(action));
         }
 
-        if let Some(img) = render_icon(icon) {
+        if let Some(img) = image {
             btn.setImage(Some(&img));
             btn.setImagePosition(NSCellImagePosition::ImageOnly);
         }

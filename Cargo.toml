@@ -1,6 +1,6 @@
 [package]
 name = "capo"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 default-run = "capo"
 description = "Capo — Native macOS screenshot, annotation, pin, scrolling capture & screen recorder in pure Rust"
@@ -160,6 +160,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
     "CGDataProvider",
     "CGDirectDisplay",
     "CGDisplayConfiguration",
+    "CGDisplayStream",
     "CGError",
     "CGEvent",
     "CGEventSource",
@@ -193,6 +194,7 @@ objc2-core-media = { version = "0.3.2", default-features = false, features = [
     "std",
     "bitflags",
     "objc2-core-video",
+    "objc2-core-audio-types",
     "CMAttachment",
     "CMBlockBuffer",
     "CMFormatDescription",
@@ -246,6 +248,9 @@ objc2-av-foundation = { version = "0.3.2", default-features = false, features = 
     "objc2-quartz-core",
     "AVAnimation",
     "AVAsset",
+    "AVAssetReader",
+    "AVAssetReaderOutput",
+    "AVAssetTrack",
     "AVAssetWriter",
     "AVAssetWriterInput",
     "AVAudioSettings",

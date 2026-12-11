@@ -2,29 +2,12 @@
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::Weak;
 
 use super::*;
 use crate::core::geometry::Point;
 use crate::platform::capture::DisplayCapture;
 use crate::platform::window_snap::{SnapCandidate, SnappableWindow};
-
-/// Deliver a background result on the main queue, including while AppKit is tracking input.
-fn in_background<T: Send + 'static>(
-    mtm: MainThreadMarker,
-    work: impl FnOnce() -> T + Send + 'static,
-    did_finish: impl FnOnce(T) + 'static,
-) {
-    let completion = MainThreadBound::new(did_finish, mtm);
-    std::thread::spawn(move || {
-        let result = objc2::rc::autoreleasepool(|_| work());
-        DispatchQueue::main().exec_async(move || {
-            let mtm = MainThreadMarker::new().expect("main queue");
-            completion.into_inner(mtm)(result);
-        });
-    });
-}
 
 struct DisplayTarget {
     bounds: Rect,
