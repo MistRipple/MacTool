@@ -93,7 +93,7 @@ impl UpdateManifest {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-            ed25519_sig: req_str("ed25519_sig")?,
+            ed25519_sig: req_str("ed25519_sig").or_else(|_| req_str("signature"))?,
         })
     }
 
@@ -120,6 +120,20 @@ pub fn canonical_signing_payload(prefix: &str, manifest: &UpdateManifest) -> Str
         manifest.version.trim(),
         manifest.build,
         manifest.arch.trim(),
+        manifest.url.trim(),
+        manifest.sha256.trim().to_ascii_lowercase(),
+        manifest.size
+    )
+}
+
+/// Alternate canonical payload that also binds `min_macos` (used by apps such as Zipo).
+pub fn canonical_signing_payload_with_min_macos(prefix: &str, manifest: &UpdateManifest) -> String {
+    format!(
+        "{prefix}\nversion={}\nbuild={}\narch={}\nmin_macos={}\nurl={}\nsha256={}\nsize={}\n",
+        manifest.version.trim(),
+        manifest.build,
+        manifest.arch.trim(),
+        manifest.min_macos.trim(),
         manifest.url.trim(),
         manifest.sha256.trim().to_ascii_lowercase(),
         manifest.size
@@ -258,8 +272,10 @@ pub fn verify_manifest_with_pubkey(
     let signature = Signature::from_bytes(&sig_arr);
 
     let payload = canonical_signing_payload(signing_prefix, manifest);
+    let payload_with_min_macos = canonical_signing_payload_with_min_macos(signing_prefix, manifest);
     verifying_key
         .verify(payload.as_bytes(), &signature)
+        .or_else(|_| verifying_key.verify(payload_with_min_macos.as_bytes(), &signature))
         .map_err(|_| "Ed25519 签名校验失败：清单可能被篡改或密钥不匹配".to_string())?;
 
     let sha_bytes = hex_to_bytes(&manifest.sha256)
@@ -411,5 +427,42 @@ mod tests {
         assert!(!is_newer_version("0.1.7", 8, "0.1.7", Some(8)));
         assert!(!is_newer_version("0.2.0", 1, "0.1.9", Some(99)));
         assert!(!is_newer_version("0.1.7", 8, "0.1.7", None));
+    }
+
+    #[test]
+    fn test_verify_signature_alias_and_min_macos_payload() {
+        let zipo_manifest_json = br#"{
+          "arch": "arm64",
+          "build": 1,
+          "min_macos": "13.0",
+          "notes": "Zipo v0.1.0",
+          "sha256": "dc64a6b7d6938941a34381ef9de8d04f815d36bc68e68ac0831a5e3d8f937488",
+          "signature": "153e1ea0fab1be100a7e919e8c4a33f79ac068b3ad596d7cdbad0b9ec188cd1ba206b0075fcc5a0c9996c2d510122eec4650b534b39351aa2becf606d7b04703",
+          "size": 3198147,
+          "url": "https://github.com/MistRipple/zipo-releases/releases/download/v0.1.0/Zipo-v0.1.0-arm64.zip",
+          "version": "0.1.0"
+        }"#;
+        let parsed = UpdateManifest::from_json_bytes(zipo_manifest_json).unwrap();
+        verify_manifest_with_pubkey(
+            &parsed,
+            "zipo-update-v1",
+            "5cfae6473dcf8c2749368df4bac1671d25bd5dc713369a0d8993106eec270e01",
+            &["https://github.com/MistRipple/zipo-releases/releases/download/"],
+            "arm64",
+        )
+        .unwrap();
+
+        let mut tampered = parsed.clone();
+        tampered.min_macos = "14.0".to_string();
+        assert!(
+            verify_manifest_with_pubkey(
+                &tampered,
+                "zipo-update-v1",
+                "5cfae6473dcf8c2749368df4bac1671d25bd5dc713369a0d8993106eec270e01",
+                &["https://github.com/MistRipple/zipo-releases/releases/download/"],
+                "arm64",
+            )
+            .is_err()
+        );
     }
 }
