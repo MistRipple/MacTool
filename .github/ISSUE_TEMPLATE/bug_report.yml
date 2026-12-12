@@ -1,0 +1,17 @@
+name: 问题反馈
+description: 报告扫描、清理或显示问题，请隐去用户名和私人路径。
+title: "[Bug] "
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Tido 和 macOS 版本
+    validations:
+      required: true
+  - type: textarea
+    id: detail
+    attributes:
+      label: 操作步骤、实际结果和预期结果
+      description: 请勿上传个人文件、完整路径、聊天记录或密钥。
+    validations:
+      required: true
