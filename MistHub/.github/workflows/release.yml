@@ -1,0 +1,53 @@
+name: Verify macOS application
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            cpu: arm64
+          - os: macos-15-intel
+            cpu: x86_64
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CODESIGN_IDENTITY: '-'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: MistHub
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: MistRipple/MistKit
+          ref: v1.0.0
+          path: MistKit
+          token: ${{ secrets.MISTKIT_READ_TOKEN }}
+          persist-credentials: false
+      - name: Verify native CPU and Rust toolchain
+        run: |
+          test "$(uname -m)" = "${{ matrix.cpu }}"
+          rustup toolchain install 1.91.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.91.0
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Verify the shared library
+        working-directory: MistKit
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo test --locked --all-features
+      - name: Test natively and validate both slices
+        working-directory: MistHub
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          ./scripts/bundle_app.sh
