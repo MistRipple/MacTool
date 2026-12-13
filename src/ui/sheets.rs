@@ -11,7 +11,7 @@ use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBeep, NSButton, NSButtonType, NSColor,
     NSControlStateValueOff, NSControlStateValueOn, NSFont, NSImageScaling, NSImageView,
     NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSSavePanel, NSSecureTextField,
-    NSSegmentedControl, NSSegmentStyle, NSTextAlignment, NSTextField, NSWindow, NSWindowDelegate,
+    NSSegmentStyle, NSSegmentedControl, NSTextAlignment, NSTextField, NSWindow, NSWindowDelegate,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -28,10 +28,11 @@ use zipo::core::model::{
 use zipo::core::safety::DEFAULT_MAX_EXTRACT_BYTES;
 
 use crate::ui::widgets::{
-    SurfaceStyle, ZipoCardView, ZipoDropView, ZipoFlippedView, make_label, make_push_button,
-    sf_symbol, show_alert,
+    SurfaceStyle, ZipoCardView, ZipoDropView, make_label, make_push_button, sf_symbol, show_alert,
 };
-use crate::ui::{begin_background_task, dispatch_main_after, end_background_task, reveal_in_finder};
+use crate::ui::{
+    begin_background_task, dispatch_main_after, end_background_task, reveal_in_finder,
+};
 
 thread_local! {
     static ACTIVE_PROGRESS_WINDOWS: RefCell<Vec<Retained<TaskProgressWindow>>> =
@@ -412,8 +413,14 @@ impl PasswordDialog {
                     .ivars()
                     .error_label
                     .setStringValue(&NSString::from_str(hint));
-                dialog.ivars().secure_field.setStringValue(&NSString::from_str(""));
-                dialog.ivars().plain_field.setStringValue(&NSString::from_str(""));
+                dialog
+                    .ivars()
+                    .secure_field
+                    .setStringValue(&NSString::from_str(""));
+                dialog
+                    .ivars()
+                    .plain_field
+                    .setStringValue(&NSString::from_str(""));
             }
             *dialog.ivars().on_submit.borrow_mut() = Some(Box::new(on_submit));
             dialog.ivars().window.makeKeyAndOrderFront(None);
@@ -440,7 +447,9 @@ impl PasswordDialog {
                 false,
             )
         };
-        window.setTitle(&NSString::from_str(lang.pick("输入归档密码", "Enter Archive Password")));
+        window.setTitle(&NSString::from_str(
+            lang.pick("输入归档密码", "Enter Archive Password"),
+        ));
         window.setTitlebarAppearsTransparent(true);
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         window.setMovableByWindowBackground(true);
@@ -468,8 +477,12 @@ impl PasswordDialog {
             CGRect::new(CGPoint::new(22.0, 48.0), CGSize::new(30.0, 30.0)),
         );
         lock_icon.setImageScaling(NSImageScaling::ScaleProportionallyDown);
-        if let Some(img) = sf_symbol("lock.shield.fill", 24.0, 0.2, Some(&NSColor::systemOrangeColor()))
-        {
+        if let Some(img) = sf_symbol(
+            "lock.shield.fill",
+            24.0,
+            0.2,
+            Some(&NSColor::systemOrangeColor()),
+        ) {
             lock_icon.setImage(Some(&img));
         }
 
@@ -491,7 +504,8 @@ impl PasswordDialog {
         );
 
         let field_rect = CGRect::new(CGPoint::new(24.0, 98.0), CGSize::new(302.0, 28.0));
-        let secure_field = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), field_rect);
+        let secure_field =
+            NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), field_rect);
         secure_field.setPlaceholderString(Some(&NSString::from_str(
             lang.pick("输入密码…", "Enter password…"),
         )));
@@ -810,7 +824,9 @@ impl CompressDialog {
                 false,
             )
         };
-        window.setTitle(&NSString::from_str(lang.pick("新建压缩包", "Create Archive")));
+        window.setTitle(&NSString::from_str(
+            lang.pick("新建压缩包", "Create Archive"),
+        ));
         window.setTitlebarAppearsTransparent(true);
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         window.setMovableByWindowBackground(true);
@@ -865,8 +881,14 @@ impl CompressDialog {
         let mut selected_idx = 0usize;
         for (i, fmt) in ArchiveFormat::CREATABLE.iter().enumerate() {
             let label = match fmt {
-                ArchiveFormat::Zip => lang.pick("ZIP（通用 · 支持 AES-256 加密）", "ZIP (Universal · AES-256)"),
-                ArchiveFormat::SevenZ => lang.pick("7z（高压缩率 · AES-256 + 隐藏文件名）", "7z (High Ratio · AES-256 + Hide Names)"),
+                ArchiveFormat::Zip => lang.pick(
+                    "ZIP（通用 · 支持 AES-256 加密）",
+                    "ZIP (Universal · AES-256)",
+                ),
+                ArchiveFormat::SevenZ => lang.pick(
+                    "7z（高压缩率 · AES-256 + 隐藏文件名）",
+                    "7z (High Ratio · AES-256 + Hide Names)",
+                ),
                 ArchiveFormat::TarGz => "TAR.GZ (Gzip)",
                 ArchiveFormat::TarZst => "TAR.ZST (Zstandard)",
                 ArchiveFormat::TarXz => "TAR.XZ (LZMA2)",
@@ -1178,11 +1200,20 @@ impl CompressDialog {
             .setEnabled(fmt.can_encrypt_headers());
 
         let hint = if fmt == ArchiveFormat::SevenZ {
-            lang.pick("7z 支持 AES-256 数据加密与隐藏文件名", "7z supports AES-256 & encrypted filenames")
+            lang.pick(
+                "7z 支持 AES-256 数据加密与隐藏文件名",
+                "7z supports AES-256 & encrypted filenames",
+            )
         } else if fmt == ArchiveFormat::Zip {
-            lang.pick("ZIP 采用标准 AES-256 加密，跨平台兼容", "ZIP uses standard AES-256 encryption")
+            lang.pick(
+                "ZIP 采用标准 AES-256 加密，跨平台兼容",
+                "ZIP uses standard AES-256 encryption",
+            )
         } else {
-            lang.pick("TAR 系列格式不支持密码加密", "TAR formats do not support password encryption")
+            lang.pick(
+                "TAR 系列格式不支持密码加密",
+                "TAR formats do not support password encryption",
+            )
         };
         self.ivars()
             .enc_hint_label
@@ -1209,10 +1240,16 @@ fn format_sources_summary(sources: &[PathBuf], lang: zipo::core::i18n::Lang) -> 
     } else {
         match lang {
             zipo::core::i18n::Lang::Zh => {
-                format!("已选择 {} 个文件/文件夹（可继续拖入文件追加）", sources.len())
+                format!(
+                    "已选择 {} 个文件/文件夹（可继续拖入文件追加）",
+                    sources.len()
+                )
             }
             zipo::core::i18n::Lang::En => {
-                format!("{} items selected (drop more files to append)", sources.len())
+                format!(
+                    "{} items selected (drop more files to append)",
+                    sources.len()
+                )
             }
         }
     }
@@ -1308,7 +1345,8 @@ pub fn run_extract_with_progress(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "Archive".to_string());
     let title = format!("{} {name}", lang.pick("正在解压", "Extracting"));
-    let progress_win = TaskProgressWindow::show(&title, "tray.and.arrow.up.fill", cancel.clone(), mtm);
+    let progress_win =
+        TaskProgressWindow::show(&title, "tray.and.arrow.up.fill", cancel.clone(), mtm);
     let win_addr = (&*progress_win.ivars().window as *const NSWindow) as usize;
 
     let opts = ExtractOptions {
@@ -1378,7 +1416,10 @@ pub fn run_extract_with_progress(
                     close_progress_window_by_addr(win_addr);
                 }
                 Err(ArchiveError::WrongPassword) => {
-                    let err_hint = lang.pick("密码不正确，请重新输入", "Incorrect password — please try again");
+                    let err_hint = lang.pick(
+                        "密码不正确，请重新输入",
+                        "Incorrect password — please try again",
+                    );
                     PasswordDialog::show(&name, Some(err_hint), mtm, move |pw| {
                         if let Some(mtm2) = MainThreadMarker::new() {
                             run_extract_with_progress(
@@ -1423,7 +1464,3 @@ fn with_progress_window(addr: usize, f: impl FnOnce(&TaskProgressWindow)) {
         }
     });
 }
-
-// Keep unused ZipoFlippedView import silence clean if needed
-#[allow(dead_code)]
-fn _keep_import(_: Option<&ZipoFlippedView>) {}

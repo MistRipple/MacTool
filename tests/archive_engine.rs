@@ -26,7 +26,11 @@ fn temp_test_dir(tag: &str) -> PathBuf {
 fn create_sample_tree(base: &std::path::Path) -> PathBuf {
     let root = base.join("sample_project");
     fs::create_dir_all(root.join("docs")).unwrap();
-    fs::write(root.join("readme.txt"), "你好 Zipo! Pure Rust Archive Engine.\n").unwrap();
+    fs::write(
+        root.join("readme.txt"),
+        "你好 Zipo! Pure Rust Archive Engine.\n",
+    )
+    .unwrap();
     fs::write(root.join("docs/notes.md"), "# 加密压缩测试\nLine 2\n").unwrap();
     fs::write(root.join(".DS_Store"), b"junk").unwrap();
     root
@@ -57,9 +61,18 @@ fn zip_aes256_encrypt_list_wrong_password_and_extract() {
     .unwrap();
     assert_eq!(res.archived_files, 2); // .DS_Store excluded
 
-    let listing = list_archive(&archive_path, None).unwrap();
+    assert!(matches!(
+        list_archive(&archive_path, None, &AtomicBool::new(true)),
+        Err(ArchiveError::Cancelled)
+    ));
+    let listing = list_archive(&archive_path, None, &AtomicBool::new(false)).unwrap();
     assert!(listing.has_encrypted_entries);
-    assert!(listing.entries.iter().all(|e| !e.path.contains(".DS_Store")));
+    assert!(
+        listing
+            .entries
+            .iter()
+            .all(|e| !e.path.contains(".DS_Store"))
+    );
 
     // Extracting without password must return PasswordRequired
     let bad_dir = dir.join("out_nopw");
@@ -123,6 +136,7 @@ fn zip_aes256_encrypt_list_wrong_password_and_extract() {
         "sample_project/docs/notes.md",
         Some("Zipo#2026!"),
         &preview_root,
+        &AtomicBool::new(false),
     )
     .unwrap();
     assert_eq!(
@@ -159,15 +173,20 @@ fn sevenz_aes256_encrypted_headers_roundtrip() {
     assert_eq!(res.archived_files, 2);
 
     // Header-encrypted 7z cannot even be listed without password
-    let no_pw_err = list_archive(&archive_path, None).unwrap_err();
+    let no_pw_err = list_archive(&archive_path, None, &AtomicBool::new(false)).unwrap_err();
     assert_eq!(no_pw_err, ArchiveError::PasswordRequired);
 
     // Wrong password rejected
-    let wrong_err = list_archive(&archive_path, Some("nope")).unwrap_err();
+    let wrong_err = list_archive(&archive_path, Some("nope"), &AtomicBool::new(false)).unwrap_err();
     assert_eq!(wrong_err, ArchiveError::WrongPassword);
 
     // Right password lists & extracts cleanly
-    let listing = list_archive(&archive_path, Some("Secret7zPass!")).unwrap();
+    let listing = list_archive(
+        &archive_path,
+        Some("Secret7zPass!"),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(listing.file_count(), 2);
 
     let out_dir = dir.join("extracted");
@@ -229,7 +248,7 @@ fn tar_family_pure_rust_roundtrips() {
         .unwrap();
         assert_eq!(res.archived_files, 2, "format {:?}", fmt);
 
-        let listing = list_archive(&archive_path, None).unwrap();
+        let listing = list_archive(&archive_path, None, &AtomicBool::new(false)).unwrap();
         assert_eq!(listing.file_count(), 2, "listing {:?}", fmt);
 
         // Multiple loose root files -> Smart extract creates a subfolder `bundle/`
@@ -283,7 +302,7 @@ fn sevenz_data_only_encryption_reports_password_required_and_wrong_password() {
     .unwrap();
 
     // Non-header-encrypted 7z CAN be listed without password
-    let listing = list_archive(&archive_path, None).unwrap();
+    let listing = list_archive(&archive_path, None, &AtomicBool::new(false)).unwrap();
     assert_eq!(listing.file_count(), 2);
 
     // Extracting without password -> PasswordRequired
@@ -335,4 +354,104 @@ fn sevenz_data_only_encryption_reports_password_required_and_wrong_password() {
     assert_eq!(ok.extracted_files, 2);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn collisions_and_failed_writes_preserve_originals() {
+    let dir = mistkit::files::Stage::new(&std::env::temp_dir()).unwrap();
+    let root = dir.path();
+    let zip = root.join("test.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+    writer
+        .start_file("meeting.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    std::io::Write::write_all(&mut writer, b"NEW DATA").unwrap();
+    writer.finish().unwrap();
+    for (name, mode, partial, limit) in [
+        ("direct", ExtractMode::Direct, false, 128),
+        ("selected", ExtractMode::Smart, true, 128),
+        ("failure", ExtractMode::Direct, false, 2),
+    ] {
+        let dest = root.join(name);
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("meeting.txt"), "ORIGINAL").unwrap();
+        let result = extract_archive(
+            &ExtractOptions {
+                archive_path: zip.clone(),
+                destination_dir: dest.clone(),
+                mode,
+                password: None,
+                selected_paths: partial.then(|| vec!["meeting.txt".into()]),
+                max_bytes: limit,
+            },
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert_eq!(result.is_ok(), limit > 2);
+        assert_eq!(fs::read(dest.join("meeting.txt")).unwrap(), b"ORIGINAL");
+        if result.is_ok() {
+            assert_eq!(fs::read(dest.join("meeting 2.txt")).unwrap(), b"NEW DATA");
+        } else {
+            assert_eq!(dest.read_dir().unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "constructs a real 100,000-entry ZIP central directory"]
+fn large_directory_cancels_and_reopens() {
+    let stage = mistkit::files::Stage::new(&std::env::temp_dir()).unwrap();
+    let path = stage.path().join("directory.zip");
+    let mut writer = zip::ZipWriter::new(std::io::BufWriter::new(
+        std::fs::File::create(&path).unwrap(),
+    ));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for i in 0..100_000 {
+        writer.start_file(format!("file-{i}.txt"), options).unwrap();
+    }
+    writer.finish().unwrap();
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| list_archive(&path, None, &cancelled));
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        cancelled.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(job.join().unwrap(), Err(ArchiveError::Cancelled)));
+    });
+    let start = std::time::Instant::now();
+    let listing = list_archive(&path, None, &AtomicBool::new(false)).unwrap();
+    assert_eq!(listing.entries.len(), 100_000);
+    eprintln!("Indexed 100,000 entries in {:?}", start.elapsed());
+}
+
+#[test]
+fn archive_inside_source_excludes_transaction_files() {
+    let root = mistkit::files::Stage::new(&std::env::temp_dir()).unwrap();
+    let src = root.path().join("documents");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("file.txt"), "test").unwrap();
+    let cancel = AtomicBool::new(false);
+    let res = compress_archive(
+        &CompressOptions {
+            sources: vec![src.clone()],
+            output_path: src.join("output/new.zip"),
+            format: ArchiveFormat::Zip,
+            level: CompressionLevel::Normal,
+            encryption: EncryptionMode::None,
+            password: None,
+            encrypt_headers: false,
+            exclude_macos_metadata: false,
+        },
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let listing = list_archive(&res.output_path, None, &cancel).unwrap();
+    assert!(listing.entries.iter().any(|e| e.path.ends_with("file.txt")));
+    assert!(
+        listing
+            .entries
+            .iter()
+            .all(|e| !e.path.contains("output") && !e.path.contains(".mist-"))
+    );
 }

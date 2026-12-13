@@ -3,10 +3,8 @@ use std::path::PathBuf;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{
-    DeclaredClass, MainThreadMarker, MainThreadOnly, ProtocolType, define_class, msg_send,
-};
 use objc2::runtime::Bool;
+use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua, NSApplication, NSBezelStyle, NSButton, NSButtonType, NSColor,
@@ -55,7 +53,8 @@ pub fn sf_symbol(
         &NSString::from_str(name),
         None,
     )?;
-    let size_cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, weight);
+    let size_cfg =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, weight);
     let final_cfg = if let Some(color) = tint {
         let tint_cfg = NSImageSymbolConfiguration::configurationWithHierarchicalColor(color);
         size_cfg.configurationByApplyingConfiguration(&tint_cfg)
@@ -162,7 +161,12 @@ pub fn make_icon_button(
     btn.setBordered(false);
     btn.setButtonType(NSButtonType::MomentaryChange);
     btn.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageOnly);
-    if let Some(img) = sf_symbol(symbol_name, 15.0, 0.2, Some(&NSColor::secondaryLabelColor())) {
+    if let Some(img) = sf_symbol(
+        symbol_name,
+        15.0,
+        0.2,
+        Some(&NSColor::secondaryLabelColor()),
+    ) {
         btn.setImage(Some(&img));
     }
     unsafe {
@@ -555,7 +559,8 @@ impl InlineFeedbackSlot {
             ),
             CGSize::new(spinner_size, spinner_size),
         );
-        let spinner = NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), spinner_frame);
+        let spinner =
+            NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), spinner_frame);
         spinner.setStyle(NSProgressIndicatorStyle::Spinning);
         spinner.setControlSize(if spinner_size <= 13.0 {
             NSControlSize::Mini
@@ -605,7 +610,11 @@ impl InlineFeedbackSlot {
         next
     }
 
-    pub fn set_confirmed_auto_restore(&self, expected_seq: u64, on_restore: impl FnOnce() + Send + 'static) {
+    pub fn set_confirmed_auto_restore(
+        &self,
+        expected_seq: u64,
+        on_restore: impl FnOnce() + Send + 'static,
+    ) {
         if self.seq.get() != expected_seq {
             return;
         }
@@ -634,10 +643,4 @@ impl InlineFeedbackSlot {
         self.check_view.setHidden(true);
         self.idle_view.setHidden(false);
     }
-}
-
-// Keep unused ProtocolType import clean if needed
-#[allow(dead_code)]
-fn _assert_dragging_protocol() {
-    let _ = <dyn NSDraggingInfo as ProtocolType>::NAME;
 }

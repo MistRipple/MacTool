@@ -9,7 +9,7 @@ use zip::write::SimpleFileOptions;
 use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::core::archive::{
-    ProgressCallback, collect_source_items, copy_with_cancel_and_budget, matches_selection,
+    ProgressCallback, Sources, copy_with_cancel_and_budget, matches_selection,
 };
 use crate::core::encoding::decode_archive_filename;
 use crate::core::formats::ArchiveFormat;
@@ -19,7 +19,11 @@ use crate::core::model::{
 };
 use crate::core::safety::safe_join;
 
-pub fn list_zip(path: &Path, _password: Option<&str>) -> Result<ArchiveListing, ArchiveError> {
+pub fn list_zip(
+    path: &Path,
+    _password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<ArchiveListing, ArchiveError> {
     let archive_file_size = fs::metadata(path)?.len();
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(map_zip_err)?;
@@ -28,6 +32,9 @@ pub fn list_zip(path: &Path, _password: Option<&str>) -> Result<ArchiveListing, 
     let mut has_encrypted_entries = false;
 
     for i in 0..archive.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Cancelled);
+        }
         let raw = archive.by_index_raw(i).map_err(map_zip_err)?;
         let decoded = decode_archive_filename(raw.name_raw());
         let is_dir = raw.is_dir() || decoded.ends_with('/');
@@ -98,8 +105,8 @@ pub fn extract_zip(
             return Err(ArchiveError::Cancelled);
         }
 
-        let dst_path =
-            safe_join(&opts.destination_dir, &clean_path).map_err(ArchiveError::SecurityViolation)?;
+        let dst_path = safe_join(&opts.destination_dir, &clean_path)
+            .map_err(ArchiveError::SecurityViolation)?;
 
         on_progress(ProgressUpdate {
             current_item: clean_path.clone(),
@@ -132,7 +139,7 @@ pub fn extract_zip(
         };
 
         let unix_mode = entry.unix_mode();
-        let mut out_file = File::create(&dst_path)?;
+        let mut out_file = File::create_new(&dst_path)?;
         if let Err(err) = copy_with_cancel_and_budget(
             &mut entry,
             &mut out_file,
@@ -140,7 +147,6 @@ pub fn extract_zip(
             &mut written_total,
             opts.max_bytes,
         ) {
-            let _ = fs::remove_file(&dst_path);
             if encrypted
                 && !matches!(
                     err,
@@ -176,12 +182,12 @@ pub fn extract_zip(
     })
 }
 
-pub fn compress_zip(
+pub(super) fn compress_zip(
     opts: &CompressOptions,
+    Sources { items, total_bytes }: Sources,
     cancel: &AtomicBool,
     on_progress: ProgressCallback<'_>,
 ) -> Result<CompressResult, ArchiveError> {
-    let (items, total_bytes) = collect_source_items(&opts.sources, opts.exclude_macos_metadata)?;
     let out_file = File::create(&opts.output_path)?;
     let mut writer = ZipWriter::new(out_file);
 
@@ -223,7 +229,9 @@ pub fn compress_zip(
 
         if item.is_dir {
             let dir_name = format!("{}/", item.rel_path.trim_end_matches('/'));
-            writer.add_directory(dir_name, file_opts).map_err(map_zip_err)?;
+            writer
+                .add_directory(dir_name, file_opts)
+                .map_err(map_zip_err)?;
             continue;
         }
 

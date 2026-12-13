@@ -20,7 +20,7 @@
 - **Bundle Identifiers**:
   - Main App: `dev.zipo.app`
   - Finder Sync Extension: `dev.zipo.app.finder-sync`
-- **Code Signing**: Always sign **inside-out** (never `codesign --deep`). Automatically prefers the dedicated 10-year self-signed `"MistRipple Code Signing"` certificate with `--timestamp=none` (backed up at `/Users/xie/Documents/AppleID授权文件/MistRipple-CodeSigning/`) so the Designated Requirement binds to `identifier + certificate root` instead of `cdhash` and permissions persist across rebuilds/updates; falls back to ad-hoc `"-"` in CI/environments without the cert. Never wildcard-match third-party `Developer ID Application` certs. Keep `xattr -dr com.apple.quarantine /Applications/Zipo.app` in Homebrew Cask caveats & README until Apple notarized.
+- **Code signing** uses the stable MistRipple Code Signing identity for local packages. Sign inside out and verify both slices with the original bundle identifiers. Only an explicit development bundle may use `CODESIGN_IDENTITY=-`. For notarization, select the Developer ID identity and `MIST_NOTARY_PROFILE` before packaging. Keep private keys out of all repositories.
   1. `ZipoFinderSync.appex/Contents/MacOS/ZipoFinderSync` (`--identifier dev.zipo.app.finder-sync`, with `assets/Extension.entitlements`)
   2. `ZipoFinderSync.appex` (`--identifier dev.zipo.app.finder-sync`, with `assets/Extension.entitlements`)
   3. `Zipo.app/Contents/MacOS/zipo` (`--identifier dev.zipo.app`)
@@ -33,20 +33,8 @@
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo clippy --all-targets -- -D warnings
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo test
 
-# Build release binary + standalone ZipoFinderSync.appex + inside-out sign dist/Zipo.app
+# Build and verify a Universal 2 bundle under dist/build/v<version>
 ./scripts/bundle_app.sh
-
-# Install locally and cleanly re-register/enable Finder Sync extension
-pluginkit -e ignore -i dev.zipo.app.finder-sync 2>/dev/null || true
-pkill -x ZipoFinderSync 2>/dev/null || true
-sleep 0.25
-rm -rf /Applications/Zipo.app && cp -R dist/Zipo.app /Applications/
-pluginkit -r /Applications/Zipo.app/Contents/PlugIns/ZipoFinderSync.appex 2>/dev/null || true
-pluginkit -r dist/Zipo.app/Contents/PlugIns/ZipoFinderSync.appex 2>/dev/null || true
-pluginkit -a /Applications/Zipo.app/Contents/PlugIns/ZipoFinderSync.appex
-pkill -x ZipoFinderSync 2>/dev/null || true
-sleep 0.25
-pluginkit -e use -i dev.zipo.app.finder-sync
 
 # Set / restore macOS default archive handler
 ./scripts/set_default_app.sh all
@@ -59,3 +47,9 @@ pluginkit -e use -i dev.zipo.app.finder-sync
 - Keep `MACOSX_DEPLOYMENT_TARGET=13.0` for both Cargo and `clang` when building `ZipoFinderSync.appex`, and audit `otool -l` (`minos 13.0`) and `otool -L` before releases.
 - Keep `com.apple.security.app-sandbox = true` on `ZipoFinderSync.appex` (required by macOS PlugInKit).
 - Keep every archive entry extraction strictly routed through `safe_join` + `max_bytes` decompression bomb guard.
+
+## Universal 2 build and release
+
+Use the sibling `../MistKit` v1.0.0 checkout and the locked toolchain described in its README. Build for macOS 13.0 with both Apple Silicon and Intel slices. `scripts/bundle_app.sh` writes a development bundle under `dist/build/v<version>/`. `scripts/package_release.sh <version>` builds a separate versioned package, signs it and verifies the ZIP, DMG, manifest and Cask. Use `scripts/verify_local.sh` to repeat verification.
+
+`scripts/release.sh <version>` publishes existing verified files only on explicit request. The manual CI workflow validates native tests and Universal 2 bundles with read-only access. It has no publication step.

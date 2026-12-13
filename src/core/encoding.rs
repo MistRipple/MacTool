@@ -60,7 +60,10 @@ mod tests {
 
     #[test]
     fn preserves_valid_utf8() {
-        assert_eq!(decode_archive_filename("文档/报告.pdf".as_bytes()), "文档/报告.pdf");
+        assert_eq!(
+            decode_archive_filename("文档/报告.pdf".as_bytes()),
+            "文档/报告.pdf"
+        );
     }
 
     #[test]

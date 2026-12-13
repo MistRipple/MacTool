@@ -80,7 +80,8 @@ pub fn write_pending_action(
         "target_dir": target_dir.map(|p| p.to_string_lossy().into_owned()),
     });
 
-    let serialized = serde_json::to_string(&payload).map_err(|e| format!("序列化交接任务失败: {e}"))?;
+    let serialized =
+        serde_json::to_string(&payload).map_err(|e| format!("序列化交接任务失败: {e}"))?;
     let file_path = dir.join(format!("{id}.json"));
     fs::write(&file_path, serialized).map_err(|e| format!("写入交接任务失败: {e}"))?;
     Ok(id)
@@ -92,7 +93,9 @@ pub fn consume_pending_action(id: &str) -> Result<PendingAction, String> {
         || id.contains('/')
         || id.contains('\\')
         || id.contains("..")
-        || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err("无效的交接任务 ID".to_string());
     }

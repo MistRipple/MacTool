@@ -137,7 +137,10 @@ pub fn query_extension_status() -> ExtensionStatus {
 
 pub fn register_and_enable_extension() -> Result<ExtensionStatus, String> {
     let Some(appex) = current_bundled_appex_path() else {
-        return Err("未在当前应用包中找到 ZipoFinderSync.appex，请先安装 Zipo.app 到 /Applications".to_string());
+        return Err(
+            "未在当前应用包中找到 ZipoFinderSync.appex，请先安装 Zipo.app 到 /Applications"
+                .to_string(),
+        );
     };
     let appex_str = appex.to_string_lossy().to_string();
     let _ = Command::new("/usr/bin/pluginkit")

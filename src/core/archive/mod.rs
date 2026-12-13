@@ -1,7 +1,8 @@
-pub mod rar_backend;
-pub mod sevenz_backend;
-pub mod tar_backend;
-pub mod zip_backend;
+use mistkit::files::{Stage, publish};
+mod rar_backend;
+mod sevenz_backend;
+mod tar_backend;
+mod zip_backend;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,15 +17,21 @@ use crate::core::safety::{DEFAULT_MAX_EXTRACT_BYTES, is_macos_metadata_path, uni
 
 pub type ProgressCallback<'a> = &'a mut dyn FnMut(ProgressUpdate);
 
-pub fn list_archive(path: &Path, password: Option<&str>) -> Result<ArchiveListing, ArchiveError> {
-    let fmt = ArchiveFormat::from_path(path).ok_or_else(|| {
-        ArchiveError::UnsupportedFormat(path.to_string_lossy().into_owned())
-    })?;
+pub fn list_archive(
+    path: &Path,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<ArchiveListing, ArchiveError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ArchiveError::Cancelled);
+    }
+    let fmt = ArchiveFormat::from_path(path)
+        .ok_or_else(|| ArchiveError::UnsupportedFormat(path.to_string_lossy().into_owned()))?;
 
     match fmt {
-        ArchiveFormat::Zip => zip_backend::list_zip(path, password),
-        ArchiveFormat::SevenZ => sevenz_backend::list_7z(path, password),
-        ArchiveFormat::Rar => rar_backend::list_rar(path, password),
+        ArchiveFormat::Zip => zip_backend::list_zip(path, password, cancel),
+        ArchiveFormat::SevenZ => sevenz_backend::list_7z(path, password, cancel),
+        ArchiveFormat::Rar => rar_backend::list_rar(path, password, cancel),
         ArchiveFormat::Tar
         | ArchiveFormat::TarGz
         | ArchiveFormat::TarXz
@@ -33,7 +40,7 @@ pub fn list_archive(path: &Path, password: Option<&str>) -> Result<ArchiveListin
         | ArchiveFormat::Gz
         | ArchiveFormat::Xz
         | ArchiveFormat::Bz2
-        | ArchiveFormat::Zst => tar_backend::list_tar_or_single(path, fmt),
+        | ArchiveFormat::Zst => tar_backend::list_tar_or_single(path, fmt, cancel),
     }
 }
 
@@ -50,12 +57,15 @@ pub fn extract_archive(
         ArchiveError::UnsupportedFormat(opts.archive_path.to_string_lossy().into_owned())
     })?;
 
-    let target_dir = resolve_extract_destination(opts, fmt)?;
-    let created_subfolder = target_dir != opts.destination_dir && !target_dir.exists();
-    fs::create_dir_all(&target_dir)?;
-
+    let target_dir = resolve_extract_destination(opts, fmt, cancel)?;
+    fs::create_dir_all(&opts.destination_dir)?;
+    // Nothing is exposed to the destination until every backend has finished,
+    // including archive CRC/password checks performed after the last entry.
+    let stage = Stage::new(&opts.destination_dir)?;
+    let unpacked = stage.path().join("contents");
+    fs::create_dir(&unpacked)?;
     let mut effective_opts = opts.clone();
-    effective_opts.destination_dir = target_dir.clone();
+    effective_opts.destination_dir = unpacked.clone();
     if effective_opts.max_bytes == 0 {
         effective_opts.max_bytes = DEFAULT_MAX_EXTRACT_BYTES;
     }
@@ -77,11 +87,51 @@ pub fn extract_archive(
         }
     };
 
-    if res.is_err() && created_subfolder {
-        // Remove empty newly-created subfolder if extraction failed (e.g. wrong password)
-        let _ = fs::remove_dir(&target_dir);
+    let mut result = res?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ArchiveError::Cancelled);
     }
-    res
+    result.output_dir = if target_dir != opts.destination_dir {
+        commit_unique(&unpacked, &target_dir)?
+    } else {
+        let entries = unpacked.read_dir()?.collect::<Result<Vec<_>, _>>()?;
+        // Direct mode publishes independent entries into a shared directory.
+        // Once visible, an entry may already have been edited. Never delete it.
+        for (done, entry) in entries.iter().enumerate() {
+            if let Err(e) = commit_unique(&entry.path(), &target_dir.join(entry.file_name())) {
+                return Err(ArchiveError::Io(format!(
+                    "已写入 {done}/{} 项 / Saved {done}/{} entries in {}. {e}",
+                    entries.len(),
+                    entries.len(),
+                    target_dir.display()
+                )));
+            }
+        }
+        target_dir
+    };
+    Ok(result)
+}
+
+/// The filesystem arbitrates collisions (including case and Unicode aliases).
+/// Never merge into an existing directory or follow a preexisting link.
+fn commit_unique(source: &Path, desired: &Path) -> std::io::Result<PathBuf> {
+    let mut candidate = desired.to_path_buf();
+    for n in 2..=10001 {
+        match publish(source, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut name = desired.file_stem().unwrap_or_default().to_os_string();
+                name.push(format!(" {n}"));
+                if let Some(ext) = desired.extension() {
+                    name.push(".");
+                    name.push(ext);
+                }
+                candidate = desired.with_file_name(name);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 /// Extracts a single entry into a dedicated temporary cache folder for Quick Look / preview.
@@ -90,23 +140,25 @@ pub fn extract_single_for_preview(
     entry_path: &str,
     password: Option<&str>,
     preview_root: &Path,
+    cancel: &AtomicBool,
 ) -> Result<PathBuf, ArchiveError> {
     fs::create_dir_all(preview_root)?;
-    let cancel = AtomicBool::new(false);
+    let mut preview = Stage::new(preview_root)?;
     let opts = ExtractOptions {
         archive_path: archive_path.to_path_buf(),
-        destination_dir: preview_root.to_path_buf(),
+        destination_dir: preview.path().to_path_buf(),
         mode: ExtractMode::Direct,
         password: password.map(ToOwned::to_owned),
         selected_paths: Some(vec![entry_path.to_string()]),
         max_bytes: 512 * 1024 * 1024, // 512 MiB cap for single-file preview
     };
     let mut noop = |_: ProgressUpdate| {};
-    let _res = extract_archive(&opts, &cancel, &mut noop)?;
+    let _res = extract_archive(&opts, cancel, &mut noop)?;
     let rel = crate::core::safety::sanitize_archive_path(entry_path)
         .ok_or_else(|| ArchiveError::SecurityViolation(entry_path.to_string()))?;
-    let extracted = preview_root.join(rel);
-    if extracted.exists() {
+    let extracted = preview.path().join(rel);
+    if extracted.is_file() {
+        preview.preserve();
         Ok(extracted)
     } else {
         Err(ArchiveError::Io(format!("未能提取预览文件: {entry_path}")))
@@ -130,64 +182,49 @@ pub fn compress_archive(
         return Err(ArchiveError::Io("未选择任何待压缩文件".to_string()));
     }
 
-    if let Some(parent) = opts.output_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    // Write to a sibling temporary path and rename atomically on success so cancelled/failed
-    // compressions never leave half-written corrupted archives behind.
-    let tmp_name = format!(
-        ".{}.zipo-tmp-{}",
-        opts.output_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "archive".to_string()),
-        std::process::id()
-    );
-    let tmp_path = opts
+    // Freeze the selection before creating anything inside a source folder.
+    let sources = collect_source_items(&opts.sources, opts.exclude_macos_metadata, cancel)?;
+    let parent = opts
         .output_path
         .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(tmp_name);
-    let _ = fs::remove_file(&tmp_path);
-
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stage = Stage::new(parent)?;
+    let tmp_path = stage.path().join("archive");
     let mut staged_opts = opts.clone();
     staged_opts.output_path = tmp_path.clone();
 
     let res = match opts.format {
-        ArchiveFormat::Zip => zip_backend::compress_zip(&staged_opts, cancel, on_progress),
-        ArchiveFormat::SevenZ => sevenz_backend::compress_7z(&staged_opts, cancel, on_progress),
+        ArchiveFormat::Zip => zip_backend::compress_zip(&staged_opts, sources, cancel, on_progress),
+        ArchiveFormat::SevenZ => {
+            sevenz_backend::compress_7z(&staged_opts, sources, cancel, on_progress)
+        }
         ArchiveFormat::Tar
         | ArchiveFormat::TarGz
         | ArchiveFormat::TarXz
         | ArchiveFormat::TarBz2
         | ArchiveFormat::TarZst => {
-            tar_backend::compress_tar(&staged_opts, opts.format, cancel, on_progress)
+            tar_backend::compress_tar(&staged_opts, sources, opts.format, cancel, on_progress)
         }
         _ => Err(ArchiveError::UnsupportedFormat(
             opts.format.display_name().to_string(),
         )),
     };
 
-    match res {
-        Ok(mut result) => {
-            fs::rename(&tmp_path, &opts.output_path)?;
-            result.output_path = opts.output_path.clone();
-            result.archive_bytes = fs::metadata(&opts.output_path)
-                .map(|m| m.len())
-                .unwrap_or(result.archive_bytes);
-            Ok(result)
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(err)
-        }
+    let mut result = res?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ArchiveError::Cancelled);
     }
+    result.archive_bytes = fs::metadata(&tmp_path)?.len();
+    result.output_path = commit_unique(&tmp_path, &opts.output_path)?;
+    Ok(result)
 }
 
 fn resolve_extract_destination(
     opts: &ExtractOptions,
     fmt: ArchiveFormat,
+    cancel: &AtomicBool,
 ) -> Result<PathBuf, ArchiveError> {
     if opts.selected_paths.is_some() || opts.mode == ExtractMode::Direct {
         return Ok(opts.destination_dir.clone());
@@ -205,7 +242,7 @@ fn resolve_extract_destination(
             ) {
                 return Ok(opts.destination_dir.clone());
             }
-            let listing = list_archive(&opts.archive_path, opts.password.as_deref())?;
+            let listing = list_archive(&opts.archive_path, opts.password.as_deref(), cancel)?;
             if let Some(root) = listing.single_top_level_root() {
                 // Single root folder inside archive -> extract directly if it won't collide,
                 // otherwise place in a unique sibling directory.
@@ -231,14 +268,23 @@ pub struct SourceItem {
     pub size: u64,
 }
 
-pub fn collect_source_items(
+struct Sources {
+    items: Vec<SourceItem>,
+    total_bytes: u64,
+}
+
+fn collect_source_items(
     sources: &[PathBuf],
     exclude_macos_metadata: bool,
-) -> Result<(Vec<SourceItem>, u64), ArchiveError> {
+    cancel: &AtomicBool,
+) -> Result<Sources, ArchiveError> {
     let mut items = Vec::new();
     let mut total_bytes: u64 = 0;
 
     for src in sources {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Cancelled);
+        }
         let meta = fs::symlink_metadata(src)?;
         let Some(base_name) = src.file_name() else {
             continue;
@@ -252,6 +298,7 @@ pub fn collect_source_items(
                 src,
                 &rel_root,
                 exclude_macos_metadata,
+                cancel,
                 &mut items,
                 &mut total_bytes,
             )?;
@@ -267,13 +314,14 @@ pub fn collect_source_items(
         }
     }
 
-    Ok((items, total_bytes))
+    Ok(Sources { items, total_bytes })
 }
 
 fn walk_source_dir(
     abs_dir: &Path,
     rel_dir: &Path,
     exclude_macos_metadata: bool,
+    cancel: &AtomicBool,
     out: &mut Vec<SourceItem>,
     total_bytes: &mut u64,
 ) -> Result<(), ArchiveError> {
@@ -284,7 +332,13 @@ fn walk_source_dir(
         size: 0,
     });
 
-    let mut entries: Vec<_> = fs::read_dir(abs_dir)?.collect::<Result<Vec<_>, _>>()?;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(abs_dir)? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Cancelled);
+        }
+        entries.push(entry?);
+    }
     entries.sort_by(|a, b| {
         natord::compare(
             &a.file_name().to_string_lossy(),
@@ -293,6 +347,9 @@ fn walk_source_dir(
     });
 
     for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Cancelled);
+        }
         let child_abs = entry.path();
         let child_rel = rel_dir.join(entry.file_name());
         if exclude_macos_metadata && is_macos_metadata_path(&child_rel) {
@@ -300,7 +357,14 @@ fn walk_source_dir(
         }
         let meta = fs::symlink_metadata(&child_abs)?;
         if meta.is_dir() {
-            walk_source_dir(&child_abs, &child_rel, exclude_macos_metadata, out, total_bytes)?;
+            walk_source_dir(
+                &child_abs,
+                &child_rel,
+                exclude_macos_metadata,
+                cancel,
+                out,
+                total_bytes,
+            )?;
         } else if meta.is_file() {
             let size = meta.len();
             *total_bytes = total_bytes.saturating_add(size);
@@ -367,7 +431,10 @@ pub fn copy_with_cancel_and_budget<R: std::io::Read, W: std::io::Write>(
 }
 
 pub fn suggest_output_archive_path(sources: &[PathBuf], format: ArchiveFormat) -> PathBuf {
-    let first = sources.first().cloned().unwrap_or_else(|| PathBuf::from("Archive"));
+    let first = sources
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("Archive"));
     let parent = first
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

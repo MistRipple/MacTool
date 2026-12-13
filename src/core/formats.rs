@@ -66,25 +66,8 @@ impl ArchiveFormat {
             .unwrap_or_else(|| "archive".to_string());
         let lower = name.to_ascii_lowercase();
         for suffix in [
-            ".tar.gz",
-            ".tar.xz",
-            ".tar.bz2",
-            ".tar.zst",
-            ".tgz",
-            ".txz",
-            ".tbz2",
-            ".tbz",
-            ".tzst",
-            ".zip",
-            ".cbz",
-            ".7z",
-            ".rar",
-            ".cbr",
-            ".tar",
-            ".gz",
-            ".xz",
-            ".bz2",
-            ".zst",
+            ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz", ".tbz2", ".tbz", ".tzst",
+            ".zip", ".cbz", ".7z", ".rar", ".cbr", ".tar", ".gz", ".xz", ".bz2", ".zst",
         ] {
             if lower.ends_with(suffix) && name.len() > suffix.len() {
                 return name[..name.len() - suffix.len()].to_string();

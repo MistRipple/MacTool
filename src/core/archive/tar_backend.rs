@@ -10,7 +10,7 @@ use flate2::write::GzEncoder;
 use lzma_rust2::{XzOptions, XzReader, XzWriter};
 
 use crate::core::archive::{
-    ProgressCallback, collect_source_items, copy_with_cancel_and_budget, matches_selection,
+    ProgressCallback, Sources, copy_with_cancel_and_budget, matches_selection,
 };
 use crate::core::encoding::decode_archive_filename;
 use crate::core::formats::ArchiveFormat;
@@ -126,6 +126,7 @@ fn open_decompressed_reader(
 pub fn list_tar_or_single(
     path: &Path,
     fmt: ArchiveFormat,
+    cancel: &AtomicBool,
 ) -> Result<ArchiveListing, ArchiveError> {
     let archive_file_size = fs::metadata(path)?.len();
 
@@ -162,6 +163,9 @@ pub fn list_tar_or_single(
         .map_err(|e| ArchiveError::Format(e.to_string()))?
         .enumerate()
     {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Cancelled);
+        }
         let entry = item.map_err(|e| ArchiveError::Format(e.to_string()))?;
         let raw_bytes = entry.path_bytes();
         let decoded = decode_archive_filename(&raw_bytes);
@@ -220,18 +224,15 @@ pub fn extract_tar_or_single(
             total_bytes: 0,
         });
         let mut reader = open_decompressed_reader(&opts.archive_path, fmt)?;
-        let mut out_file = File::create(&dst_path)?;
+        let mut out_file = File::create_new(&dst_path)?;
         let mut written_total: u64 = 0;
-        if let Err(err) = copy_with_cancel_and_budget(
+        copy_with_cancel_and_budget(
             &mut reader,
             &mut out_file,
             cancel,
             &mut written_total,
             opts.max_bytes,
-        ) {
-            let _ = fs::remove_file(&dst_path);
-            return Err(err);
-        }
+        )?;
         on_progress(ProgressUpdate {
             current_item: String::new(),
             completed_items: 1,
@@ -273,7 +274,9 @@ pub fn extract_tar_or_single(
 
         let entry_type = entry.header().entry_type();
         // Guard against symlink / hardlink / device escape attacks inside untrusted tarballs.
-        if entry_type.is_symlink() || entry_type.is_hard_link() || entry_type.is_character_special()
+        if entry_type.is_symlink()
+            || entry_type.is_hard_link()
+            || entry_type.is_character_special()
             || entry_type.is_block_special()
             || entry_type.is_fifo()
         {
@@ -302,17 +305,14 @@ pub fn extract_tar_or_single(
         }
 
         let mode = entry.header().mode().ok();
-        let mut out_file = File::create(&dst_path)?;
-        if let Err(err) = copy_with_cancel_and_budget(
+        let mut out_file = File::create_new(&dst_path)?;
+        copy_with_cancel_and_budget(
             &mut entry,
             &mut out_file,
             cancel,
             &mut written_total,
             opts.max_bytes,
-        ) {
-            let _ = fs::remove_file(&dst_path);
-            return Err(err);
-        }
+        )?;
         if let Some(m) = mode {
             let sanitized = m & 0o777;
             if sanitized != 0 {
@@ -338,13 +338,13 @@ pub fn extract_tar_or_single(
     })
 }
 
-pub fn compress_tar(
+pub(super) fn compress_tar(
     opts: &CompressOptions,
+    Sources { items, total_bytes }: Sources,
     fmt: ArchiveFormat,
     cancel: &AtomicBool,
     on_progress: ProgressCallback<'_>,
 ) -> Result<CompressResult, ArchiveError> {
-    let (items, total_bytes) = collect_source_items(&opts.sources, opts.exclude_macos_metadata)?;
     let out_file = BufWriter::new(File::create(&opts.output_path)?);
 
     let (archived_files, processed_bytes) = match fmt {

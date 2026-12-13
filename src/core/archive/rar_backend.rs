@@ -12,7 +12,11 @@ use crate::core::model::{
 };
 use crate::core::safety::safe_join;
 
-pub fn list_rar(path: &Path, password: Option<&str>) -> Result<ArchiveListing, ArchiveError> {
+pub fn list_rar(
+    path: &Path,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<ArchiveListing, ArchiveError> {
     let archive_file_size = fs::metadata(path)?.len();
     let has_pw = password.is_some_and(|p| !p.is_empty());
 
@@ -30,6 +34,9 @@ pub fn list_rar(path: &Path, password: Option<&str>) -> Result<ArchiveListing, A
     let mut idx = 0usize;
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Cancelled);
+        }
         let Some(before_file) = open.read_header().map_err(|e| map_rar_err(e, has_pw))? else {
             break;
         };
@@ -78,22 +85,24 @@ pub fn extract_rar(
     let has_pw = opts.password.as_deref().is_some_and(|p| !p.is_empty());
 
     // Pre-pass listing for accurate progress totals when possible.
-    let (total_items, total_bytes) = match list_rar(&opts.archive_path, opts.password.as_deref()) {
-        Ok(listing) => {
-            let mut count = 0usize;
-            let mut bytes = 0u64;
-            for e in &listing.entries {
-                if matches_selection(&e.path, opts.selected_paths.as_deref()) {
-                    count += 1;
-                    bytes = bytes.saturating_add(e.uncompressed_size);
+    let (total_items, total_bytes) =
+        match list_rar(&opts.archive_path, opts.password.as_deref(), cancel) {
+            Ok(listing) => {
+                let mut count = 0usize;
+                let mut bytes = 0u64;
+                for e in &listing.entries {
+                    if matches_selection(&e.path, opts.selected_paths.as_deref()) {
+                        count += 1;
+                        bytes = bytes.saturating_add(e.uncompressed_size);
+                    }
                 }
+                (count, bytes)
             }
-            (count, bytes)
-        }
-        Err(ArchiveError::PasswordRequired) => return Err(ArchiveError::PasswordRequired),
-        Err(ArchiveError::WrongPassword) => return Err(ArchiveError::WrongPassword),
-        Err(_) => (0, 0),
-    };
+            Err(ArchiveError::PasswordRequired) => return Err(ArchiveError::PasswordRequired),
+            Err(ArchiveError::WrongPassword) => return Err(ArchiveError::WrongPassword),
+            Err(ArchiveError::Cancelled) => return Err(ArchiveError::Cancelled),
+            Err(_) => (0, 0),
+        };
 
     let archive = match opts.password.as_deref() {
         Some(pw) if !pw.is_empty() => Archive::with_password(&opts.archive_path, pw),
@@ -162,9 +171,21 @@ pub fn extract_rar(
             if let Some(parent) = dst_path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            // UnRAR accepts a filename. Give it a fresh, isolated directory
+            // and admit only a regular, single-link result of the declared length.
+            let tmp = mistkit::files::Stage::new(&opts.destination_dir)?;
+            let item = tmp.path().join("item");
             open = before_file
-                .extract_to(&dst_path)
+                .extract_to(&item)
                 .map_err(|e| map_rar_err(e, has_pw))?;
+            let meta = item.symlink_metadata()?;
+            if !meta.is_file()
+                || std::os::unix::fs::MetadataExt::nlink(&meta) != 1
+                || meta.len() != entry_size
+            {
+                return Err(ArchiveError::SecurityViolation(clean));
+            }
+            mistkit::files::publish(&item, &dst_path)?;
             extracted_files += 1;
         }
         completed_items += 1;

@@ -4,10 +4,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
-use sevenz_rust2::{ArchiveEntry as SzEntry, ArchiveReader, ArchiveWriter, Error as SzError, Password};
+use sevenz_rust2::{
+    ArchiveEntry as SzEntry, ArchiveReader, ArchiveWriter, Error as SzError, Password,
+};
 
 use crate::core::archive::{
-    ProgressCallback, collect_source_items, copy_with_cancel_and_budget, matches_selection,
+    ProgressCallback, Sources, copy_with_cancel_and_budget, matches_selection,
 };
 use crate::core::formats::ArchiveFormat;
 use crate::core::model::{
@@ -16,7 +18,11 @@ use crate::core::model::{
 };
 use crate::core::safety::safe_join;
 
-pub fn list_7z(path: &Path, password: Option<&str>) -> Result<ArchiveListing, ArchiveError> {
+pub fn list_7z(
+    path: &Path,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<ArchiveListing, ArchiveError> {
     let archive_file_size = fs::metadata(path)?.len();
     let has_pw = password.is_some_and(|p| !p.is_empty());
     let pw = match password {
@@ -32,6 +38,9 @@ pub fn list_7z(path: &Path, password: Option<&str>) -> Result<ArchiveListing, Ar
     let mut has_encrypted_entries = false;
 
     for (idx, file) in archive.files.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Cancelled);
+        }
         let clean = file.name.trim_matches('/').replace('\\', "/");
         if clean.is_empty() {
             continue;
@@ -152,7 +161,7 @@ pub fn extract_7z(
             return Ok(false);
         }
 
-        let mut out_file = match File::create(&dst_path) {
+        let mut out_file = match File::create_new(&dst_path) {
             Ok(f) => f,
             Err(e) => {
                 captured_err = Some(ArchiveError::Io(e.to_string()));
@@ -168,7 +177,6 @@ pub fn extract_7z(
             &mut written_total,
             opts.max_bytes,
         ) {
-            let _ = fs::remove_file(&dst_path);
             if any_target_encrypted
                 && !matches!(
                     err,
@@ -213,12 +221,12 @@ pub fn extract_7z(
     })
 }
 
-pub fn compress_7z(
+pub(super) fn compress_7z(
     opts: &CompressOptions,
+    Sources { items, total_bytes }: Sources,
     cancel: &AtomicBool,
     on_progress: ProgressCallback<'_>,
 ) -> Result<CompressResult, ArchiveError> {
-    let (items, total_bytes) = collect_source_items(&opts.sources, opts.exclude_macos_metadata)?;
     let mut writer = ArchiveWriter::create(&opts.output_path).map_err(|e| map_7z_err(e, false))?;
 
     let mut methods = Vec::new();
@@ -273,7 +281,9 @@ pub fn compress_7z(
         }
     }
 
-    writer.finish().map_err(|e| ArchiveError::Io(e.to_string()))?;
+    writer
+        .finish()
+        .map_err(|e| ArchiveError::Io(e.to_string()))?;
     let archive_bytes = fs::metadata(&opts.output_path)?.len();
 
     on_progress(ProgressUpdate {
@@ -293,7 +303,13 @@ pub fn compress_7z(
 }
 
 fn entry_uses_aes(archive: &sevenz_rust2::Archive, file_index: usize) -> bool {
-    let Some(block_idx) = archive.stream_map.file_block_index.get(file_index).copied().flatten() else {
+    let Some(block_idx) = archive
+        .stream_map
+        .file_block_index
+        .get(file_index)
+        .copied()
+        .flatten()
+    else {
         return false;
     };
     let Some(block) = archive.blocks.get(block_idx) else {

@@ -1,8 +1,8 @@
 # Zipo
 
-原生、极简、支持 **AES-256 加密压缩** 与 **不解压预览** 的 macOS 纯 Rust 归档工具（独立运行，零 Electron，零后台常驻）。
+原生、极简、支持 **AES-256 加密压缩** 与 **不解压预览** 的 macOS 归档工具（独立运行，零 Electron，零后台常驻）。
 
-[![macOS 13+](https://img.shields.io/badge/macOS-13.0%2B%20(Apple%20Silicon)-007AFF?style=flat-square&logo=apple)](https://github.com/MistRipple/zipo-releases/releases/latest)
+[![macOS 13+](https://img.shields.io/badge/macOS-13.0%2B%20(Universal%202)-007AFF?style=flat-square&logo=apple)](https://github.com/MistRipple/zipo-releases/releases/latest)
 [![Pure Rust](https://img.shields.io/badge/Built%20with-Pure%20Rust%20%2B%20AppKit-DEA584?style=flat-square&logo=rust)](https://github.com/MistRipple/zipo-releases)
 [![Release](https://img.shields.io/github/v/release/MistRipple/zipo-releases?style=flat-square&label=Latest&color=2EA043)](https://github.com/MistRipple/zipo-releases/releases/latest)
 
@@ -47,9 +47,9 @@
 
 | 格式 | 不解压预览 | 解压 | 创建压缩包 | 加密支持 | 引擎说明 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **ZIP** | ✅ | ✅ | ✅ | AES-256 | 纯 Rust（零 C 依赖） |
-| **7z** | ✅ | ✅ | ✅ | AES-256 + 加密文件名 | 纯 Rust（零 C 依赖） |
-| **TAR / TAR.GZ / TAR.ZST / TAR.XZ / TAR.BZ2** | ✅ | ✅ | ✅ | — | 纯 Rust（零 C 依赖） |
+| **ZIP** | ✅ | ✅ | ✅ | AES-256 | Rust 格式库 |
+| **7z** | ✅ | ✅ | ✅ | AES-256 + 加密文件名 | Rust 格式库 |
+| **TAR / TAR.GZ / TAR.ZST / TAR.XZ / TAR.BZ2** | ✅ | ✅ | ✅ | — | Rust 格式库 |
 | **RAR (RAR4 / RAR5)** | ✅ | ✅ | — | 支持密码解密 | 独立只读解压支持 |
 | **单文件 `.gz` / `.xz` / `.bz2` / `.zst`** | ✅ | ✅ | — | — | 纯 Rust |
 
@@ -67,7 +67,7 @@
 - 支持「折叠子菜单（Zipo ▶）」与「平铺展开」两种右键样式，可在设置中一键启用与切换
 
 ### 5. 原生轻量化设计
-- 100% 纯 Rust + 原生 AppKit（macOS 26+ 自动启用 Liquid Glass，macOS 13–15 自动降级原生磨砂）
+- Rust 主程序和原生 AppKit（macOS 26+ 自动启用 Liquid Glass，macOS 13–15 自动降级原生磨砂）
 - 零 Electron、零 WebView、零后台常驻进程（关闭所有窗口且无任务时自动退出，不占常驻内存）
 - 内置中英双语实时切换、浅色/深色自动跟随系统，以及基于 Ed25519 签名的应用内一键自动更新
 
@@ -99,7 +99,7 @@ brew uninstall --cask --zap MistRipple/tap/zipo
 
 ### 方式二：手动下载 DMG / ZIP
 
-前往 [GitHub Releases](https://github.com/MistRipple/zipo-releases/releases/latest) 下载最新的 `Zipo-v*-arm64.dmg`（或 `.zip`），拖入「应用程序」后在终端运行一次：
+前往 [GitHub Releases](https://github.com/MistRipple/zipo-releases/releases/latest) 下载最新的 `Zipo-v*-universal.dmg`（或 `.zip`），拖入「应用程序」后在终端运行一次：
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Zipo.app && open -a Zipo
@@ -111,7 +111,7 @@ xattr -dr com.apple.quarantine /Applications/Zipo.app && open -a Zipo
 
 ## English Overview
 
-**Zipo** is a fast, native, pure-Rust macOS archive viewer, smart extractor, and AES-256 compressor (macOS 13.0+, Apple Silicon). Zero Electron, zero background daemon, zero clutter.
+**Zipo** is a fast, native Rust macOS archive viewer, smart extractor, and AES-256 compressor (macOS 13.0+, Apple Silicon and Intel). Zero Electron, zero background daemon, zero clutter.
 
 - **Pure-Rust Open Archive Engines**: Create, browse, and extract `ZIP` (AES-256), `7z` (AES-256 + optional encrypted filename headers), and `TAR` / `TAR.GZ` / `TAR.ZST` / `TAR.XZ` / `TAR.BZ2`, plus single-file `.gz`/`.xz`/`.bz2`/`.zst`.
 - **Read-Only RAR Support**: Preview and extract RAR4 / RAR5 archives (including password-protected RARs).
@@ -133,3 +133,11 @@ xattr -dr com.apple.quarantine /Applications/Zipo.app && open -a Zipo
 ## 问题反馈与建议
 
 欢迎在 [Issues](https://github.com/MistRipple/zipo-releases/issues) 提交 Bug 反馈或功能建议。
+
+主程序使用 Rust 和 AppKit。Finder Sync 扩展通过 Objective-C 桥接系统接口，RAR 解压使用 unrar-ng 和 C++ 运行库。解压先暂存到目标卷，同名文件以新名称保留。关闭窗口或切换归档会取消上一轮浏览与预览。
+
+## Universal 2
+
+The native application targets macOS 13.0 on Apple Silicon and Intel. The first upgrade from an arm64-only release requires a new installer or Homebrew upgrade after publication. Subsequent updates use a single signed Universal 2 archive.
+
+For local development, place the private MistKit v1.0.0 checkout next to this repository. Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in `../MistKit/README.md`.

@@ -3,9 +3,7 @@ use std::path::{Path, PathBuf};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{
-    DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-};
+use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSControlStateValueOff,
     NSControlStateValueOn, NSMenu, NSMenuItem, NSOpenPanel,
@@ -127,12 +125,8 @@ pub fn open_archive_in_window(path: PathBuf, mtm: MainThreadMarker) {
         return;
     }
 
-    let empty_welcome = OPEN_WINDOWS.with(|list| {
-        list.borrow()
-            .iter()
-            .find(|w| w.is_welcome_empty())
-            .cloned()
-    });
+    let empty_welcome =
+        OPEN_WINDOWS.with(|list| list.borrow().iter().find(|w| w.is_welcome_empty()).cloned());
     if let Some(win) = empty_welcome {
         win.load_archive(canonical, None, mtm);
         win.show();
@@ -149,7 +143,9 @@ pub fn handle_dropped_paths(paths: Vec<PathBuf>, mtm: MainThreadMarker) {
     if paths.is_empty() {
         return;
     }
-    let all_archives = paths.iter().all(|p| p.is_file() && ArchiveFormat::is_supported_archive(p));
+    let all_archives = paths
+        .iter()
+        .all(|p| p.is_file() && ArchiveFormat::is_supported_archive(p));
     if all_archives {
         for p in paths {
             open_archive_in_window(p, mtm);
@@ -258,14 +254,7 @@ fn execute_handoff_action(id: &str, mtm: MainThreadMarker) {
         HandoffActionKind::ExtractTo => {
             if let Some(dest) = pick_destination_folder(mtm) {
                 for p in action.paths {
-                    run_extract_with_progress(
-                        p,
-                        dest.clone(),
-                        ExtractMode::Smart,
-                        None,
-                        None,
-                        mtm,
-                    );
+                    run_extract_with_progress(p, dest.clone(), ExtractMode::Smart, None, None, mtm);
                 }
             }
         }
@@ -516,7 +505,9 @@ impl ZipoAppDelegate {
 
             let auto_upd = NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str(lang.pick("自动检查更新（每天）", "Check Automatically (Daily)")),
+                &NSString::from_str(
+                    lang.pick("自动检查更新（每天）", "Check Automatically (Daily)"),
+                ),
                 Some(objc2::sel!(zipoMenuToggleAutoUpdate:)),
                 &NSString::from_str(""),
             );
@@ -531,7 +522,9 @@ impl ZipoAppDelegate {
 
             let ext_item = NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str(lang.pick("打开系统访达扩展设置…", "Finder Extension Settings…")),
+                &NSString::from_str(
+                    lang.pick("打开系统访达扩展设置…", "Finder Extension Settings…"),
+                ),
                 Some(objc2::sel!(zipoMenuFinderExt:)),
                 &NSString::from_str(""),
             );
@@ -601,7 +594,11 @@ impl ZipoAppDelegate {
                 (lang.pick("剪切", "Cut"), objc2::sel!(cut:), "x"),
                 (lang.pick("复制", "Copy"), objc2::sel!(copy:), "c"),
                 (lang.pick("粘贴", "Paste"), objc2::sel!(paste:), "v"),
-                (lang.pick("全选", "Select All"), objc2::sel!(selectAll:), "a"),
+                (
+                    lang.pick("全选", "Select All"),
+                    objc2::sel!(selectAll:),
+                    "a",
+                ),
             ] {
                 let item = NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm),

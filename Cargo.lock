@@ -518,6 +518,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mistkit"
+version = "1.0.0"
+dependencies = [
+ "dispatch2",
+ "ed25519-dalek",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "semver",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "natord"
 version = "1.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -546,6 +561,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags",
  "block2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -1073,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "zipo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2",
  "bzip2-turbo-rs",
@@ -1082,6 +1098,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "lzma-rust2 0.26.0",
+ "mistkit",
  "natord",
  "objc2",
  "objc2-app-kit",
@@ -1092,7 +1109,6 @@ dependencies = [
  "ruzstd",
  "serde_json",
  "sevenz-rust2",
- "sha2 0.10.9",
  "tar",
  "time",
  "unrar-ng",

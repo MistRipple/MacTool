@@ -6,7 +6,7 @@ use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSBackingStoreType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSFont, NSPopUpButton, NSSegmentedControl, NSSegmentStyle,
+    NSControlStateValueOn, NSFont, NSPopUpButton, NSSegmentStyle, NSSegmentedControl,
     NSTextAlignment, NSTextField, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -864,10 +864,7 @@ impl ZipoSettingsController {
             &NSString::from_str(lang.pick("折叠子菜单（Zipo ▶）", "Submenu (Zipo ▶)")),
             0,
         );
-        layout_seg.setLabel_forSegment(
-            &NSString::from_str(lang.pick("平铺展开", "Flat Menu")),
-            1,
-        );
+        layout_seg.setLabel_forSegment(&NSString::from_str(lang.pick("平铺展开", "Flat Menu")), 1);
         layout_seg.setWidth_forSegment(166.0, 0);
         layout_seg.setWidth_forSegment(166.0, 1);
         layout_seg.setSelectedSegment(match cfg.finder_menu_layout {
@@ -946,7 +943,10 @@ impl ZipoSettingsController {
             mtm,
         );
         let status_lbl = make_label(
-            lang.pick("点击检查来自 MistRipple 的签名更新", "Check for Ed25519-signed updates"),
+            lang.pick(
+                "点击检查来自 MistRipple 的签名更新",
+                "Check for Ed25519-signed updates",
+            ),
             CGRect::new(CGPoint::new(44.0, 108.0), CGSize::new(448.0, 20.0)),
             &NSFont::systemFontOfSize(12.5),
             &NSColor::secondaryLabelColor(),

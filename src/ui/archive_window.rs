@@ -1,6 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -33,7 +37,9 @@ use crate::ui::widgets::{
     is_dark_appearance, make_icon_button, make_label, make_push_button, make_toolbar_button,
     sf_symbol, show_alert,
 };
-use crate::ui::{ExtensionStatus, open_with_default_app, preview_cache_root, query_extension_status};
+use crate::ui::{
+    ExtensionStatus, open_with_default_app, preview_cache_root, query_extension_status,
+};
 
 #[derive(Clone, Debug)]
 struct DisplayRow {
@@ -170,14 +176,17 @@ impl ArchiveRowView {
 
 pub struct ArchiveWindowIvars {
     window: Retained<NSWindow>,
-    listing: RefCell<Option<ArchiveListing>>,
+    listing: RefCell<Option<std::rc::Rc<ArchiveListing>>>,
+    loading: RefCell<Option<PathBuf>>,
+    work: RefCell<Arc<AtomicBool>>,
     password: RefCell<Option<String>>,
     current_dir: RefCell<String>,
     search_query: RefCell<String>,
     selected_paths: RefCell<HashSet<String>>,
     anchor_row: Cell<Option<usize>>,
     rows: RefCell<Vec<DisplayRow>>,
-    row_controls: RefCell<Vec<(Retained<ArchiveRowView>, Retained<NSButton>)>>,
+    viewport: RefCell<Option<Retained<objc2_app_kit::NSClipView>>>,
+    row_controls: RefCell<BTreeMap<usize, table::RowControl>>,
     select_all_chk: RefCell<Option<Retained<NSButton>>>,
     extract_sel_btn: RefCell<Option<Retained<NSButton>>>,
     search_field: RefCell<Option<Retained<NSSearchField>>>,
@@ -198,7 +207,9 @@ define_class!(
     unsafe impl NSWindowDelegate for ZipoWindowController {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
+            self.detach_table();
             self.ivars().is_closed.set(true);
+            self.ivars().work.borrow().store(true,Ordering::Release);
             let addr = (&*self.ivars().window as *const NSWindow) as usize;
             notify_window_closed(addr);
         }
@@ -214,6 +225,9 @@ define_class!(
     }
 
     impl ZipoWindowController {
+        #[unsafe(method(zipoTableScrolled:))]
+        fn on_table_scroll(&self,_:&NSNotification){self.mount_rows()}
+
         #[unsafe(method(zipoOpenArchiveBtn:))]
         fn act_open_archive(&self, _sender: Option<&AnyObject>) {
             if let Some(mtm) = MainThreadMarker::new() {
@@ -258,7 +272,7 @@ define_class!(
                 .to_path_buf();
             let pw = self.ivars().password.borrow().clone();
             run_extract_with_progress(
-                listing.archive_path,
+                listing.archive_path.clone(),
                 dest,
                 ExtractMode::Smart,
                 pw,
@@ -280,7 +294,7 @@ define_class!(
             };
             let pw = self.ivars().password.borrow().clone();
             run_extract_with_progress(
-                listing.archive_path,
+                listing.archive_path.clone(),
                 dest,
                 ExtractMode::Smart,
                 pw,
@@ -323,7 +337,7 @@ define_class!(
             };
             let pw = self.ivars().password.borrow().clone();
             run_extract_with_progress(
-                listing.archive_path,
+                listing.archive_path.clone(),
                 dest,
                 ExtractMode::Direct,
                 pw,
@@ -452,13 +466,16 @@ impl ZipoWindowController {
         let this = mtm.alloc::<Self>().set_ivars(ArchiveWindowIvars {
             window: window.clone(),
             listing: RefCell::new(None),
+            loading: RefCell::new(None),
+            work: RefCell::new(Arc::default()),
             password: RefCell::new(None),
             current_dir: RefCell::new(String::new()),
             search_query: RefCell::new(String::new()),
             selected_paths: RefCell::new(HashSet::new()),
             anchor_row: Cell::new(None),
             rows: RefCell::new(Vec::new()),
-            row_controls: RefCell::new(Vec::new()),
+            viewport: RefCell::new(None),
+            row_controls: RefCell::default(),
             select_all_chk: RefCell::new(None),
             extract_sel_btn: RefCell::new(None),
             search_field: RefCell::new(None),
@@ -499,10 +516,11 @@ impl ZipoWindowController {
             .borrow()
             .as_ref()
             .map(|l| l.archive_path.clone())
+            .or_else(|| self.ivars().loading.borrow().as_ref().cloned())
     }
 
     pub fn is_welcome_empty(&self) -> bool {
-        self.ivars().listing.borrow().is_none()
+        self.archive_path().is_none()
     }
 
     pub fn show(&self) {
@@ -596,14 +614,8 @@ impl ZipoWindowController {
         let selected = self.ivars().selected_paths.borrow();
         let controls = self.ivars().row_controls.borrow();
 
-        let mut visible_selected = 0usize;
-        for (i, (row_view, chk)) in controls.iter().enumerate() {
-            let is_sel = rows
-                .get(i)
-                .is_some_and(|r| selected.contains(&r.full_path));
-            if is_sel {
-                visible_selected += 1;
-            }
+        for (&i, (row_view, chk)) in controls.iter() {
+            let is_sel = rows.get(i).is_some_and(|r| selected.contains(&r.full_path));
             row_view.set_selected(is_sel);
             chk.setState(if is_sel {
                 NSControlStateValueOn
@@ -613,7 +625,9 @@ impl ZipoWindowController {
         }
 
         if let Some(ref all_chk) = *self.ivars().select_all_chk.borrow() {
-            let all_selected = !rows.is_empty() && visible_selected == rows.len();
+            let all_selected = !rows.is_empty()
+                && selected.len() >= rows.len()
+                && rows.iter().all(|r| selected.contains(&r.full_path));
             all_chk.setState(if all_selected {
                 NSControlStateValueOn
             } else {
@@ -635,18 +649,56 @@ impl ZipoWindowController {
     }
 
     pub fn load_archive(&self, path: PathBuf, password: Option<String>, mtm: MainThreadMarker) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let addr = self.window_addr();
+        self.ivars()
+            .work
+            .replace(cancel.clone())
+            .store(true, Ordering::Release);
+        self.ivars().loading.replace(Some(path.clone()));
+        self.ivars().listing.replace(None);
+        self.rebuild_ui(mtm);
         let lang = current_lang();
+        self.ivars().window.setTitle(&NSString::from_str(
+            lang.pick("正在读取归档…", "Reading archive…"),
+        ));
+        std::thread::spawn(move || {
+            let result = list_archive(&path, password.as_deref(), &cancel);
+            DispatchQueue::main().exec_async(move || {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                crate::ui::app_delegate::with_window_by_addr(addr, |w| {
+                    if !cancel.load(Ordering::Acquire)
+                        && Arc::ptr_eq(&w.ivars().work.borrow(), &cancel)
+                    {
+                        w.ivars().loading.replace(None);
+                        w.finish_loading(path, password, result, mtm);
+                    }
+                });
+            });
+        });
+    }
+
+    fn finish_loading(
+        &self,
+        path: PathBuf,
+        password: Option<String>,
+        result: Result<ArchiveListing, ArchiveError>,
+        mtm: MainThreadMarker,
+    ) {
         let name = path
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Archive".to_string());
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let lang = current_lang();
         self.ivars()
             .window
             .setTitle(&NSString::from_str(&format!("Zipo — {name}")));
-
-        match list_archive(&path, password.as_deref()) {
+        match result {
             Ok(listing) => {
-                *self.ivars().listing.borrow_mut() = Some(listing);
+                *self.ivars().listing.borrow_mut() = Some(std::rc::Rc::new(listing));
                 *self.ivars().password.borrow_mut() = password;
                 *self.ivars().current_dir.borrow_mut() = String::new();
                 *self.ivars().search_query.borrow_mut() = String::new();
@@ -657,9 +709,7 @@ impl ZipoWindowController {
                 let win_addr = self.window_addr();
                 PasswordDialog::show(&name, None, mtm, move |pw| {
                     crate::ui::app_delegate::reload_window_archive_with_password(
-                        win_addr,
-                        path,
-                        pw,
+                        win_addr, path, pw,
                     );
                 });
             }
@@ -668,9 +718,7 @@ impl ZipoWindowController {
                 let hint = lang.pick("密码不正确，请重试", "Incorrect password, please try again");
                 PasswordDialog::show(&name, Some(hint), mtm, move |pw| {
                     crate::ui::app_delegate::reload_window_archive_with_password(
-                        win_addr,
-                        path,
-                        pw,
+                        win_addr, path, pw,
                     );
                 });
             }
@@ -714,6 +762,11 @@ impl ZipoWindowController {
         }
 
         let win_addr = self.window_addr();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ivars()
+            .work
+            .replace(cancel.clone())
+            .store(true, Ordering::Release);
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
             let cache_root = preview_cache_root().join(format!("{}", std::process::id()));
@@ -722,6 +775,7 @@ impl ZipoWindowController {
                 &entry_owned,
                 pw.as_deref(),
                 &cache_root,
+                &cancel,
             );
             crate::ui::ensure_min_loading_ms(started, 260);
 
@@ -729,6 +783,9 @@ impl ZipoWindowController {
                 let Some(mtm) = MainThreadMarker::new() else {
                     return;
                 };
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let lang = current_lang();
                 match res {
                     Ok(extracted_file) => {
@@ -773,7 +830,8 @@ impl ZipoWindowController {
                             }
                             w.restore_status_summary();
                         });
-                        let hint = lang.pick("密码不正确，请重试", "Incorrect password, please try again");
+                        let hint =
+                            lang.pick("密码不正确，请重试", "Incorrect password, please try again");
                         PasswordDialog::show(&archive_name, Some(hint), mtm, move |new_pw| {
                             crate::ui::app_delegate::with_window_by_addr(win_addr, |w| {
                                 *w.ivars().password.borrow_mut() = Some(new_pw);
@@ -810,6 +868,7 @@ impl ZipoWindowController {
     }
 
     fn rebuild_ui(&self, mtm: MainThreadMarker) {
+        self.detach_table();
         let win_size = self.ivars().window.frame().size;
         let w = win_size.width.max(660.0);
         let h = win_size.height.max(440.0);
@@ -834,7 +893,10 @@ impl ZipoWindowController {
         // Top subtle titlebar header (y: 0..42, clears macOS traffic lights cleanly)
         let app_title = make_label(
             "Zipo",
-            CGRect::new(CGPoint::new((w - 120.0) * 0.5, 11.0), CGSize::new(120.0, 20.0)),
+            CGRect::new(
+                CGPoint::new((w - 120.0) * 0.5, 11.0),
+                CGSize::new(120.0, 20.0),
+            ),
             &NSFont::systemFontOfSize_weight(13.5, 0.4),
             &NSColor::secondaryLabelColor(),
             NSTextAlignment::Center,
@@ -869,7 +931,10 @@ impl ZipoWindowController {
         // 84x84 Liquid Glass Zipo App Icon (or merged 52pt SF Symbol fallback)
         let hero_icon = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(cx - 42.0, content_top), CGSize::new(84.0, 84.0)),
+            CGRect::new(
+                CGPoint::new(cx - 42.0, content_top),
+                CGSize::new(84.0, 84.0),
+            ),
         );
         hero_icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         if let Some(app_icon) = NSApplication::sharedApplication(mtm).applicationIconImage() {
@@ -888,7 +953,10 @@ impl ZipoWindowController {
                 "拖入压缩包预览，或拖入文件开始压缩",
                 "Drop Archives to Preview, or Files to Compress",
             ),
-            CGRect::new(CGPoint::new(28.0, content_top + 98.0), CGSize::new(card_w - 56.0, 26.0)),
+            CGRect::new(
+                CGPoint::new(28.0, content_top + 98.0),
+                CGSize::new(card_w - 56.0, 26.0),
+            ),
             &NSFont::systemFontOfSize_weight(18.0, 0.5),
             &NSColor::labelColor(),
             NSTextAlignment::Center,
@@ -944,8 +1012,14 @@ impl ZipoWindowController {
         let open_btn = make_toolbar_button(
             lang.pick("打开压缩包…", "Open Archive…"),
             "folder",
-            lang.pick("选择压缩包进行预览或解压 (⌘O)", "Open an archive to preview or extract (⌘O)"),
-            CGRect::new(CGPoint::new(cx - btn_w - btn_gap * 0.5, btn_y), CGSize::new(btn_w, 34.0)),
+            lang.pick(
+                "选择压缩包进行预览或解压 (⌘O)",
+                "Open an archive to preview or extract (⌘O)",
+            ),
+            CGRect::new(
+                CGPoint::new(cx - btn_w - btn_gap * 0.5, btn_y),
+                CGSize::new(btn_w, 34.0),
+            ),
             self,
             objc2::sel!(zipoOpenArchiveBtn:),
             true,
@@ -954,8 +1028,14 @@ impl ZipoWindowController {
         let compress_btn = make_toolbar_button(
             lang.pick("新建加密压缩…", "New Archive…"),
             "lock.doc",
-            lang.pick("选择文件或文件夹创建加密压缩包 (⌘N)", "Compress files with AES-256 encryption (⌘N)"),
-            CGRect::new(CGPoint::new(cx + btn_gap * 0.5, btn_y), CGSize::new(btn_w, 34.0)),
+            lang.pick(
+                "选择文件或文件夹创建加密压缩包 (⌘N)",
+                "Compress files with AES-256 encryption (⌘N)",
+            ),
+            CGRect::new(
+                CGPoint::new(cx + btn_gap * 0.5, btn_y),
+                CGSize::new(btn_w, 34.0),
+            ),
             self,
             objc2::sel!(zipoNewCompressBtn:),
             false,
@@ -973,7 +1053,9 @@ impl ZipoWindowController {
         let ext_enabled = self.ivars().ext_enabled.get().unwrap_or(true);
         let dot = ZipoCardView::new(
             CGRect::new(CGPoint::new(28.0, h - 24.0), CGSize::new(8.0, 8.0)),
-            SurfaceStyle::StatusDot { active: ext_enabled },
+            SurfaceStyle::StatusDot {
+                active: ext_enabled,
+            },
             mtm,
         );
         let ext_btn = NSButton::initWithFrame(
@@ -1034,7 +1116,12 @@ impl ZipoWindowController {
         self.ivars().window.setContentView(Some(&drop_overlay));
     }
 
-    fn build_archive_browser_ui(&self, listing: &ArchiveListing, rect: CGRect, mtm: MainThreadMarker) {
+    fn build_archive_browser_ui(
+        &self,
+        listing: &ArchiveListing,
+        rect: CGRect,
+        mtm: MainThreadMarker,
+    ) {
         let lang = current_lang();
         let w = rect.size.width;
         let h = rect.size.height;
@@ -1061,7 +1148,10 @@ impl ZipoWindowController {
             .unwrap_or_else(|| "Archive".to_string());
         let win_title = make_label(
             &archive_name,
-            CGRect::new(CGPoint::new(120.0, 10.0), CGSize::new((w - 300.0).max(200.0), 20.0)),
+            CGRect::new(
+                CGPoint::new(120.0, 10.0),
+                CGSize::new((w - 300.0).max(200.0), 20.0),
+            ),
             &NSFont::systemFontOfSize_weight(13.5, 0.45),
             &NSColor::labelColor(),
             NSTextAlignment::Center,
@@ -1074,9 +1164,16 @@ impl ZipoWindowController {
         } else {
             listing.format.display_name()
         };
-        let badge_w = if listing.format == ArchiveFormat::Rar { 92.0 } else { 64.0 };
+        let badge_w = if listing.format == ArchiveFormat::Rar {
+            92.0
+        } else {
+            64.0
+        };
         let fmt_pill = ZipoCardView::new(
-            CGRect::new(CGPoint::new(w - badge_w - 18.0, 8.0), CGSize::new(badge_w, 20.0)),
+            CGRect::new(
+                CGPoint::new(w - badge_w - 18.0, 8.0),
+                CGSize::new(badge_w, 20.0),
+            ),
             SurfaceStyle::PillBadge,
             mtm,
         );
@@ -1118,7 +1215,10 @@ impl ZipoWindowController {
         let smart_btn = make_toolbar_button(
             lang.pick("智能解压", "Smart Extract"),
             "tray.and.arrow.up.fill",
-            lang.pick("自动判断根目录结构并解压到当前目录 (⌘E)", "Smart extract next to archive (⌘E)"),
+            lang.pick(
+                "自动判断根目录结构并解压到当前目录 (⌘E)",
+                "Smart extract next to archive (⌘E)",
+            ),
             CGRect::new(CGPoint::new(16.0, btn_y), CGSize::new(112.0, 30.0)),
             self,
             objc2::sel!(zipoSmartExtract:),
@@ -1167,7 +1267,10 @@ impl ZipoWindowController {
         let search_w = (w - 520.0).clamp(140.0, 260.0);
         let search_field = NSSearchField::initWithFrame(
             NSSearchField::alloc(mtm),
-            CGRect::new(CGPoint::new(w - search_w - 52.0, btn_y + 2.0), CGSize::new(search_w, 26.0)),
+            CGRect::new(
+                CGPoint::new(w - search_w - 52.0, btn_y + 2.0),
+                CGSize::new(search_w, 26.0),
+            ),
         );
         search_field.setPlaceholderString(Some(&NSString::from_str(
             lang.pick("搜索包内文件…", "Search entries…"),
@@ -1245,7 +1348,10 @@ impl ZipoWindowController {
         // Column header bar (y: 120..144) with Select-All checkbox
         let select_all_chk = NSButton::initWithFrame(
             NSButton::alloc(mtm),
-            CGRect::new(CGPoint::new(row_origin_x + 8.0, 121.0), CGSize::new(18.0, 18.0)),
+            CGRect::new(
+                CGPoint::new(row_origin_x + 8.0, 121.0),
+                CGSize::new(18.0, 18.0),
+            ),
         );
         select_all_chk.setButtonType(NSButtonType::Switch);
         select_all_chk.setTitle(&NSString::from_str(""));
@@ -1260,7 +1366,10 @@ impl ZipoWindowController {
 
         let col_name = make_label(
             lang.pick("名称", "Name"),
-            CGRect::new(CGPoint::new(row_origin_x + 50.0, 122.0), CGSize::new(w - 400.0, 16.0)),
+            CGRect::new(
+                CGPoint::new(row_origin_x + 50.0, 122.0),
+                CGSize::new(w - 400.0, 16.0),
+            ),
             &NSFont::systemFontOfSize_weight(11.0, 0.3),
             &NSColor::tertiaryLabelColor(),
             NSTextAlignment::Left,
@@ -1307,7 +1416,7 @@ impl ZipoWindowController {
 
         // 3. Scrollable Entries Table (y: 145 .. h - 38)
         let rows = build_display_rows(&listing.entries, &cur_dir, &query);
-        *self.ivars().rows.borrow_mut() = rows.clone();
+        self.ivars().anchor_row.set(None);
         self.ivars().row_controls.borrow_mut().clear();
 
         let scroll_h = (h - 145.0 - 38.0).max(160.0);
@@ -1318,16 +1427,13 @@ impl ZipoWindowController {
         scroll_view.setHasVerticalScroller(true);
         scroll_view.setDrawsBackground(false);
 
-        let row_h = 30.0;
+        let row_h = table::HEIGHT;
         let doc_h = ((rows.len() as f64) * row_h + 12.0).max(scroll_h);
         let doc_view = ZipoFlippedView::new(
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(list_w, doc_h)),
             mtm,
         );
 
-        let win_addr = self.window_addr();
-        let selected_set = self.ivars().selected_paths.borrow().clone();
-        let mut new_controls = Vec::with_capacity(rows.len());
         if rows.is_empty() {
             let empty_lbl = make_label(
                 lang.pick("当前目录为空或无匹配项", "No matching items in this folder"),
@@ -1338,120 +1444,10 @@ impl ZipoWindowController {
                 mtm,
             );
             doc_view.addSubview(&empty_lbl);
-        } else {
-            for (idx, row) in rows.iter().enumerate() {
-                let y = 4.0 + (idx as f64) * row_h;
-                let checked = selected_set.contains(&row.full_path);
-                let row_view = ArchiveRowView::new(
-                    CGRect::new(CGPoint::new(4.0, y), CGSize::new(list_w - 8.0, row_h - 2.0)),
-                    win_addr,
-                    idx,
-                    idx % 2 == 1,
-                    checked,
-                    mtm,
-                );
-
-                // Selection checkbox
-                let chk = NSButton::initWithFrame(
-                    NSButton::alloc(mtm),
-                    CGRect::new(CGPoint::new(8.0, 5.0), CGSize::new(18.0, 18.0)),
-                );
-                chk.setButtonType(NSButtonType::Switch);
-                chk.setTitle(&NSString::from_str(""));
-                chk.setTag(idx as isize);
-                chk.setState(if checked {
-                    NSControlStateValueOn
-                } else {
-                    NSControlStateValueOff
-                });
-                unsafe {
-                    chk.setTarget(Some(self));
-                    chk.setAction(Some(objc2::sel!(zipoToggleRowCheck:)));
-                }
-
-                // Icon (folder vs file vs locked)
-                let icon_name = if row.is_dir {
-                    "folder.fill"
-                } else if row.encrypted {
-                    "lock.doc.fill"
-                } else {
-                    "doc"
-                };
-                let icon_tint = if row.is_dir {
-                    NSColor::controlAccentColor()
-                } else if row.encrypted {
-                    NSColor::systemOrangeColor()
-                } else {
-                    NSColor::secondaryLabelColor()
-                };
-                let icon_iv = NSImageView::initWithFrame(
-                    NSImageView::alloc(mtm),
-                    CGRect::new(CGPoint::new(30.0, 6.0), CGSize::new(16.0, 16.0)),
-                );
-                icon_iv.setImageScaling(NSImageScaling::ScaleProportionallyDown);
-                if let Some(img) = sf_symbol(icon_name, 13.0, 0.15, Some(&icon_tint)) {
-                    icon_iv.setImage(Some(&img));
-                }
-
-                // Filename label (row handles single-click select & double-click open/preview)
-                let name_w = (list_w - 386.0).max(160.0);
-                let name_lbl = make_label(
-                    &row.name,
-                    CGRect::new(CGPoint::new(50.0, 6.0), CGSize::new(name_w, 17.0)),
-                    &NSFont::systemFontOfSize_weight(12.5, if row.is_dir { 0.25 } else { 0.0 }),
-                    &NSColor::labelColor(),
-                    NSTextAlignment::Left,
-                    mtm,
-                );
-
-                let size_str = if row.is_dir {
-                    "—".to_string()
-                } else {
-                    format_bytes(row.size)
-                };
-                let size_lbl = make_label(
-                    &size_str,
-                    CGRect::new(CGPoint::new(size_x_in_row, 6.0), CGSize::new(82.0, 16.0)),
-                    &NSFont::monospacedDigitSystemFontOfSize_weight(11.5, 0.0),
-                    &NSColor::secondaryLabelColor(),
-                    NSTextAlignment::Right,
-                    mtm,
-                );
-
-                let method_lbl = make_label(
-                    if row.is_dir {
-                        lang.pick("文件夹", "Folder")
-                    } else {
-                        &row.method
-                    },
-                    CGRect::new(CGPoint::new(method_x_in_row, 6.0), CGSize::new(96.0, 16.0)),
-                    &NSFont::systemFontOfSize(11.0),
-                    &NSColor::tertiaryLabelColor(),
-                    NSTextAlignment::Left,
-                    mtm,
-                );
-
-                let date_lbl = make_label(
-                    &format_unix_timestamp(row.modified_unix),
-                    CGRect::new(CGPoint::new(date_x_in_row, 6.0), CGSize::new(112.0, 16.0)),
-                    &NSFont::monospacedDigitSystemFontOfSize_weight(11.0, 0.0),
-                    &NSColor::tertiaryLabelColor(),
-                    NSTextAlignment::Right,
-                    mtm,
-                );
-
-                row_view.addSubview(&chk);
-                row_view.addSubview(&icon_iv);
-                row_view.addSubview(&name_lbl);
-                row_view.addSubview(&size_lbl);
-                row_view.addSubview(&method_lbl);
-                row_view.addSubview(&date_lbl);
-                doc_view.addSubview(&row_view);
-                new_controls.push((row_view, chk));
-            }
         }
-        *self.ivars().row_controls.borrow_mut() = new_controls;
+        self.ivars().rows.replace(rows);
         scroll_view.setDocumentView(Some(&doc_view));
+        self.attach_table(&scroll_view);
         self.sync_selection_visuals();
 
         // 4. Bottom Status Bar (y: h - 36 .. h)
@@ -1584,26 +1580,30 @@ fn build_display_rows(entries: &[ArchiveEntry], current_dir: &str, query: &str) 
             } else {
                 format!("{prefix}{dir_name}")
             };
-            folders.entry(full_folder.clone()).or_insert_with(|| DisplayRow {
-                full_path: full_folder,
-                name: dir_name.to_string(),
-                is_dir: true,
-                size: 0,
-                modified_unix: e.modified_unix,
-                encrypted: false,
-                method: String::new(),
-            });
+            folders
+                .entry(full_folder.clone())
+                .or_insert_with(|| DisplayRow {
+                    full_path: full_folder,
+                    name: dir_name.to_string(),
+                    is_dir: true,
+                    size: 0,
+                    modified_unix: e.modified_unix,
+                    encrypted: false,
+                    method: String::new(),
+                });
         } else if e.is_dir {
             let full_folder = clean.to_string();
-            folders.entry(full_folder.clone()).or_insert_with(|| DisplayRow {
-                full_path: full_folder,
-                name: rest.to_string(),
-                is_dir: true,
-                size: 0,
-                modified_unix: e.modified_unix,
-                encrypted: false,
-                method: String::new(),
-            });
+            folders
+                .entry(full_folder.clone())
+                .or_insert_with(|| DisplayRow {
+                    full_path: full_folder,
+                    name: rest.to_string(),
+                    is_dir: true,
+                    size: 0,
+                    modified_unix: e.modified_unix,
+                    encrypted: false,
+                    method: String::new(),
+                });
         } else {
             files.push(DisplayRow {
                 full_path: clean.to_string(),
@@ -1642,3 +1642,5 @@ pub fn pick_destination_folder(mtm: MainThreadMarker) -> Option<PathBuf> {
     }
     None
 }
+
+mod table;

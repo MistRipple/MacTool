@@ -1,6 +1,6 @@
 [package]
 name = "zipo"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 default-run = "zipo"
 description = "Zipo — Native macOS archive viewer, smart extractor & encrypted compressor in pure Rust"
@@ -19,10 +19,11 @@ name = "zipo-sign"
 path = "src/bin/zipo-sign.rs"
 
 [dependencies]
+mistkit = { version = "=1.0.0", path = "../MistKit" }
 # Core cryptography, updater & serialization (no serde_derive proc-macros)
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+
 serde_json = "1"
-sha2 = "0.10"
+
 
 # Pure-Rust archive engines (zero C dependencies for ZIP / 7z / TAR.*)
 zip = { version = "8.6.0", default-features = false, features = [
@@ -173,3 +174,9 @@ strip = "symbols"
 
 [profile.release.build-override]
 strip = false
+
+[profile.dev.package.curve25519-dalek-derive]
+strip = false
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
