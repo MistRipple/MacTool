@@ -1,0 +1,10 @@
+name: 功能建议
+description: 分享希望改进的使用场景。
+title: "[Idea] "
+body:
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 希望 Tido 帮你解决什么问题？
+    validations:
+      required: true

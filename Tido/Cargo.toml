@@ -1,0 +1,131 @@
+[package]
+name = "tido"
+version = "1.0.1"
+edition = "2024"
+default-run = "tido"
+description = "Tido — Native Mac disk analysis and cleanup in Rust"
+
+[lib]
+name = "tido"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tido"
+path = "src/main.rs"
+
+[[bin]]
+name = "tido-sign"
+path = "src/bin/tido-sign.rs"
+
+[dependencies]
+mistkit = { version = "=1.0.0", path = "../MistKit", features = ["widgets"] }
+
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+libc = "0.2"
+
+sha2 = "0.10"
+objc2 = "0.6.5"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSError",
+    "NSFileManager",
+    "NSNotification",
+    "NSObject",
+    "NSOperation","NSProcessInfo","NSTimer","NSDate","NSGeometry",
+    "NSPropertyList",
+    "NSString",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSUserDefaults",
+    "NSValue",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSAlert",
+    "NSAnimation",
+    "NSAnimationContext",
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel","NSScreen","NSBezierPath",
+    "NSScrollView",
+    "NSScroller",
+    "NSSearchField",
+    "NSText",
+    "NSTextField",
+    "NSTrackingArea",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "CAGradientLayer",
+    "CALayer",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CFCGTypes",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGColor",
+    "CGGeometry",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.build-override]
+strip = false
+
+[profile.dev.build-override]
+strip = false
+
+[profile.dev.package.curve25519-dalek-derive]
+strip = false
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
