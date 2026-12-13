@@ -151,9 +151,10 @@ fn fixture_at(
             .collect::<Vec<_>>();
         let frame_count = times.len();
         let mut frame = 0;
-        let deadline = Instant::now() + Duration::from_secs(60);
+        // Software HEVC on a virtualized Mac can take over a minute to generate
+        // 60 noisy 4K frames. Bound time without progress, as the export pump does.
+        let mut last_progress = Instant::now();
         while frame < frame_count || audio.iter().any(|(stream, _, _)| !stream.finished) {
-            assert!(Instant::now() < deadline, "fixture writer stalled");
             assert_eq!(
                 writer.status(),
                 AVAssetWriterStatus::Writing,
@@ -177,7 +178,13 @@ fn fixture_at(
             for (stream, _, _) in &mut audio {
                 progress |= stream.step(&writer).unwrap();
             }
-            if !progress {
+            if progress {
+                last_progress = Instant::now();
+            } else {
+                assert!(
+                    last_progress.elapsed() < Duration::from_secs(60),
+                    "fixture writer stalled at frame {frame}/{frame_count}"
+                );
                 std::thread::sleep(Duration::from_millis(2));
             }
         }

@@ -40,7 +40,12 @@ jobs:
           rustup toolchain install 1.91.0 --profile minimal --component clippy,rustfmt
           rustup default 1.91.0
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Run native tests and verify Universal 2 bundles
+      - name: Run native tests
         env:
           APP: ${{ inputs.app }}
-        run: python3 MistKit/scripts/verify_workspace.py "$APP"
+        run: python3 MistKit/scripts/verify_workspace.py "$APP" --stage native
+      - name: Build and verify both slices of every Universal 2 bundle
+        if: matrix.cpu == 'arm64'
+        env:
+          APP: ${{ inputs.app }}
+        run: python3 MistKit/scripts/verify_workspace.py "$APP" --stage bundles

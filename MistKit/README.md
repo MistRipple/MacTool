@@ -61,6 +61,6 @@ CI 仅在构建检查时显式启用临时签名。正式打包拒绝临时签�
 
 ## CI 与实机验收
 
-根目录 `.github/workflows/verify.yml` 为统一手动工作流，可选择验证单个或全部应用，在 `arm64` 和 `x86_64` runner 上分别执行原生测试，再构建双架构应用。单仓库内直接检出即可同时测试 `MistKit` 与各应用，不再需要跨仓拉取与读取令牌。工作流没有发布权限。用 `python3 scripts/verify_workspace.py all` 从本目录运行同一套检查，将 `all` 换成产品目录名可单独验收。
+根目录 `.github/workflows/verify.yml` 为统一手动工作流，可选择验证单个或全部应用，在 `arm64` 和 `x86_64` runner 上分别执行原生测试和 Clippy，Apple Silicon 节点再为每款产品独立构建一份 Universal 2 应用，同时校验两个切片。单仓库内直接检出即可同时测试 `MistKit` 与各应用，不再需要跨仓拉取与读取令牌。工作流没有发布权限。用 `python3 scripts/verify_workspace.py all` 从本目录运行同一套检查，将 `all` 换成产品目录名可单独验收。
 
 Mach-O 检查只证明存在对应的可加载架构与声明。真实硬件仍需验收 Finder 扩展注册、Vision、输入与录屏权限、编码能力、慢卷、大目录和升级回滚。不同机器的编码能力与吞吐量可能有差异。
