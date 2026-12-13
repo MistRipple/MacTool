@@ -1,0 +1,30 @@
+cask "pano" do
+  version "${VERSION}"
+  sha256 "${ZIP_SHA}"
+
+  url "https://github.com/${DIST_REPO}/releases/download/v#{version}/Pano-v#{version}-universal.zip"
+  name "Pano"
+  desc "Ultra-lightweight classic native macOS Launchpad in Rust"
+  homepage "https://github.com/${DIST_REPO}"
+
+  depends_on macos: :ventura
+
+  app "Pano.app"
+
+  uninstall launchctl: "dev.pano.launcher",
+            quit:      "dev.pano.launcher"
+
+  zap trash: [
+    "~/Library/Application Support/Pano",
+    "~/Library/LaunchAgents/dev.pano.launcher.plist",
+    "~/Library/Preferences/dev.pano.launcher.plist",
+  ]
+
+  caveats <<~EOS
+    Pano is currently not Apple-notarized (signed with MistRipple self-signed certificate).
+    After installing or upgrading, clear macOS quarantine before first launch:
+      xattr -dr com.apple.quarantine /Applications/Pano.app
+
+    Drag Pano from /Applications into your Dock to toggle Launchpad with one click.
+  EOS
+end
