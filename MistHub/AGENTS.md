@@ -15,7 +15,7 @@
 ## Repositories & Distribution Model
 
 - **Public Open Registry**: `MistRipple/misthub-registry` (`https://github.com/MistRipple/misthub-registry`) — community submissions (`apps/*.json`), GitHub Actions validation CI, auto-built `registry.json`.
-- **Source Repo (Private)**: `MistRipple/MistHub`
+- **Source Repo (Private)**: `MistRipple/MacTool` (directory `MistHub/`)
 - **Public Release Repo (Public)**: `MistRipple/misthub-releases`
 - **Homebrew Tap Repo (Public, Pure Index)**: `MistRipple/homebrew-tap` (`Casks/misthub.rb`)
 - **Bundle Identifier**: `dev.misthub.app`
@@ -40,6 +40,6 @@ cargo test
 
 ## Universal 2 build and release
 
-Use the sibling `../MistKit` v1.0.0 checkout and the locked toolchain described in its README. Build for macOS 13.0 with both Apple Silicon and Intel slices. `scripts/bundle_app.sh` writes a development bundle under `dist/build/v<version>/`. `scripts/package_release.sh <version>` builds a separate versioned package, signs it and verifies the ZIP, DMG, manifest and Cask. Use `scripts/verify_local.sh` to repeat verification.
-
-`scripts/release.sh <version>` publishes existing verified files only on explicit request. The manual CI workflow validates native tests and Universal 2 bundles with read-only access. It has no publication step.
+Follow the [workspace guide](../AGENTS.md) and [MistKit build instructions](../MistKit/README.md).
+Run the commands above from this member directory. Keep the shared root lockfile,
+macOS 13.0 deployment target, and both Apple Silicon and Intel slices.

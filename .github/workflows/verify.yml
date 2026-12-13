@@ -1,0 +1,43 @@
+name: Verify macOS applications
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Application to verify (or all)
+        required: true
+        default: all
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            cpu: arm64
+          - os: macos-15-intel
+            cpu: x86_64
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify native CPU and Rust toolchain
+        run: |
+          test "$(uname -m)" = "${{ matrix.cpu }}"
+          rustup toolchain install 1.91.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.91.0
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Run native tests and verify Universal 2 bundles
+        env:
+          APP: ${{ inputs.app }}
+        run: python3 MistKit/scripts/verify_workspace.py "$APP"

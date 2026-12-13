@@ -76,15 +76,18 @@ def exercise(binary, scenario):
 
 if __name__ == "__main__":
     os.chdir(Path(__file__).resolve().parents[1])
+    import json
+    meta = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version=1", "--no-deps", "--locked"], text=True))
+    target = Path(os.environ.get("CARGO_TARGET_DIR", meta["target_directory"])).resolve()
     os.environ["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / "fixture"
-        target = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
         parts = []
         for cpu in ("aarch64", "x86_64"):
             triple = cpu + "-apple-darwin"
-            run("cargo", "build", "--locked", "--features", "widgets", "--example", "update_fixture",
-                "--target", triple)
+            run("cargo", "build", "--locked", "-p", "mistkit", "--features", "widgets",
+                "--example", "update_fixture", "--target", triple)
             parts.append(target / triple / "debug/examples/update_fixture")
         run("lipo", "-create", *parts, "-output", binary)
         for scenario in ("wrong-build", "wrong-minimum", "thin-main", "thin-extension",

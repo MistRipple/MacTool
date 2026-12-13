@@ -15,6 +15,9 @@ import tempfile
 from pathlib import Path
 from string import Template
 
+from workspace import (LOCAL_SIGNER, ROOT, SOURCE, check_origin, check_signing,
+                       inventory, test_package)
+
 
 def run(*args, capture=False):
     proc = subprocess.run(args, check=True, stdout=subprocess.PIPE if capture else None)
@@ -38,21 +41,26 @@ def digest(path):
     return h.hexdigest()
 
 
+def hash_item(h, base, part, root):
+    item = base / part
+    files = sorted(item.rglob("*")) if item.is_dir() else [item]
+    for source in files:
+        if (source.is_file() and source.name != ".DS_Store"
+                and "__pycache__" not in source.parts):
+            h.update(str(source.relative_to(root)).encode() + b"\0")
+            h.update(bytes.fromhex(digest(source)))
+
+
 def source_digest():
     """Bind local release products to the exact inputs used for the build."""
     h = hashlib.sha256()
-    for base in (Path.cwd(), Path(__file__).resolve().parents[1]):
-        scripts = ("scripts/distribute.py",) if base.name == "MistKit" else (
-            "scripts/bundle_app.sh", "scripts/package_release.sh", f"scripts/{product}.rb.in")
-        for part in ("Cargo.toml", "Cargo.lock", "build.rs", "src", "assets", "extension",
-                     ".cargo", *scripts):
-            item = base / part
-            files = sorted(item.rglob("*")) if item.is_dir() else [item]
-            for source in files:
-                if (source.is_file() and source.name != ".DS_Store"
-                        and "__pycache__" not in source.parts):
-                    h.update(str(source.relative_to(base.parent)).encode() + b"\0")
-                    h.update(bytes.fromhex(digest(source)))
+    for part in ("Cargo.toml", "Cargo.lock", ".cargo"):
+        hash_item(h, workspace_root, part, workspace_root)
+    for part in ("Cargo.toml", "build.rs", "src", "scripts/distribute.py", "scripts/workspace.py"):
+        hash_item(h, kit_dir, part, workspace_root)
+    for part in ("Cargo.toml", "build.rs", "src", "assets", "extension",
+                 "scripts/bundle_app.sh", "scripts/package_release.sh", f"scripts/{product}.rb.in"):
+        hash_item(h, Path.cwd(), part, workspace_root)
     return h.hexdigest() + "\n"
 
 
@@ -81,6 +89,13 @@ def sign(path, identifier=None, entitlements=None):
     run("/usr/bin/codesign", *flags, path)
 
 
+def check_signer(path):
+    details = subprocess.check_output(
+        ["/usr/bin/codesign", "-dv", "--verbose=4", path], stderr=subprocess.STDOUT, text=True)
+    leaf = next((s[10:] for s in details.splitlines() if s.startswith("Authority=")), "")
+    check_signing(name, "verify", leaf, False)
+
+
 def check_bundle(app):
     run("/usr/bin/codesign", "--verify", "--all-architectures", "--deep", "--strict", app)
     bundles = [app, *sorted((app / "Contents/PlugIns").glob("*.appex"))]
@@ -96,6 +111,7 @@ def check_bundle(app):
         signature = subprocess.check_output(
             ["/usr/bin/codesign", "-d", "-r-", bundle], stderr=subprocess.STDOUT, text=True)
         if args.action != "bundle":
+            check_signer(bundle)
             expected_id = meta["CFBundleIdentifier"]
             require(f'identifier "{expected_id}"' in signature and
                     ("certificate" in signature or "anchor apple" in signature),
@@ -116,7 +132,7 @@ def build_bundle(dest, work):
     parts = []
     ext_parts = []
     for arch, triple in targets.items():
-        run("cargo", "build", "--locked", "--release", "--target", triple,
+        run("cargo", "build", "--locked", "--release", "-p", product, "--target", triple,
             "--bin", product, *(["--lib"] if extension else []))
         release = target / triple / "release"
         parts.append(release / product)
@@ -151,7 +167,7 @@ def build_bundle(dest, work):
 
 
 def signer(*args):
-    run("cargo", "run", "--locked", "--quiet", "--bin", product + "-sign", "--", *args)
+    run("cargo", "run", "--locked", "--quiet", "-p", product, "--bin", product + "-sign", "--", *args)
 
 
 def cask(archive):
@@ -164,11 +180,10 @@ def checksums(dest):
 
 
 def pack(dest, work):
-    require(identity != "-", "Ad hoc signing is only supported for bundle checks")
     (dest / "SOURCE.sha256").write_text(source_digest())
-    run("cargo", "fmt", "--check")
-    run("cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings")
-    run("cargo", "test", "--locked")
+    run("cargo", "fmt", "-p", "mistkit", "-p", product, "--check")
+    test_package("mistkit")
+    test_package(product)
     key = Path(os.environ.get(product.upper() + "_UPDATE_KEY",
                               Path.home() / ".config" / product / "update_signing.key"))
     signer("check-key", "--key", key)
@@ -211,6 +226,7 @@ def verify(dest):
     signer("verify", dest / "latest.json", archive)
     check_bundle(app)
     run("/usr/bin/codesign", "--verify", "--strict", dmg)
+    check_signer(dmg)
     run("hdiutil", "verify", "-quiet", dmg)
     with tempfile.TemporaryDirectory() as temp:
         mount, unpacked = Path(temp) / "mount", Path(temp) / "zip"
@@ -229,24 +245,36 @@ def publish(dest):
     if name == "MistHub":
         for item in (app_name, dmg_name):
             run("xcrun", "stapler", "validate", dest / item)
-    require(not output("git", "status", "--porcelain"), "Commit source before publication")
+    dirty_paths = [str(Path.cwd()), str(kit_dir), str(workspace_root / "Cargo.toml"),
+                   str(workspace_root / "Cargo.lock")]
+    if (workspace_root / ".cargo").exists():
+        dirty_paths.append(str(workspace_root / ".cargo"))
+    require(not output("git", "status", "--porcelain", "--", *dirty_paths),
+            "Commit source before publication")
     files = [zip_name, dmg_name, "SHA256SUMS.txt", "latest.json"]
-    origin = "MistRipple/" + name
+    check_origin(output("git", "remote", "get-url", "--all", "origin"),
+                 output("git", "remote", "get-url", "--push", "--all", "origin"))
+    origin = SOURCE
+    require(output("gh", "api", f"repos/{origin}", "--jq",
+                   '.private and (.archived | not)') == "true", "Expected active private MacTool")
+    source_tag = app.source_tag
     endpoint = f"repos/MistRipple/homebrew-tap/contents/Casks/{rb}"
     previous = output("gh", "api", endpoint, "--jq", ".sha")
     head = output("git", "rev-parse", "HEAD")
-    require(not output("git", "ls-remote", "--tags", "origin", "refs/tags/" + tag),
+    require(output("git", "ls-remote", "--refs", "origin", "refs/heads/main")
+            == head + "\trefs/heads/main", "Push the verified commit to origin/main first")
+    require(not output("git", "ls-remote", "--tags", "origin", "refs/tags/" + source_tag),
             "Remote release tag exists")
     notes = json.loads((dest / "latest.json").read_bytes())["notes"]
-    for remote in (repo, origin):
-        require(tag not in output("gh", "api", "--paginate", f"repos/{remote}/releases",
-                                  "--jq", ".[].tag_name").splitlines(), f"{remote} release exists")
-    run("git", "push", "origin", head + ":refs/tags/" + tag)
-    for remote in (origin, repo):
-        run("gh", "release", "create", tag, *(dest / n for n in files), "--repo", remote,
+    for remote, rtag in ((repo, tag), (origin, source_tag)):
+        require(rtag not in output("gh", "api", "--paginate", f"repos/{remote}/releases",
+                                   "--jq", ".[].tag_name").splitlines(), f"{remote} release exists")
+    run("git", "push", "origin", head + ":refs/tags/" + source_tag)
+    for remote, rtag in ((origin, source_tag), (repo, tag)):
+        run("gh", "release", "create", rtag, *(dest / n for n in files), "--repo", remote,
             "--title", f"{name} {tag}", "--notes", notes)
         with tempfile.TemporaryDirectory() as tmp:
-            run("gh", "release", "download", tag, "--repo", remote, "--dir", tmp)
+            run("gh", "release", "download", rtag, "--repo", remote, "--dir", tmp)
             for asset in files:
                 require(digest(Path(tmp) / asset) == digest(dest / asset), "Upload mismatch")
     run("gh", "api", "--method", "PUT", endpoint, "-f", "sha=" + previous, "-f",
@@ -255,29 +283,27 @@ def publish(dest):
 
 parser = argparse.ArgumentParser()
 parser.add_argument("action", choices=["bundle", "package", "verify", "release"])
-parser.add_argument("name")
+apps, target = inventory()
+parser.add_argument("name", choices=sorted(apps))
 parser.add_argument("version", nargs="?")
 args = parser.parse_args()
-name, product = args.name, args.name.lower()
-plist = info(Path("assets/Info.plist"))
-version = plist["CFBundleShortVersionString"]
+app = apps[args.name]
+name, product, plist, version = app.name, app.slug, app.plist, app.version
+workspace_root, kit_dir = ROOT, ROOT / "MistKit"
+os.chdir(app.path)
 require(args.version == version or (args.version is None and args.action in ("bundle", "verify")),
         f"Expected version {version}")
-require(plist["LSMinimumSystemVersion"] == "13.0", "Unexpected minimum macOS")
 os.environ["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
-cargo = json.loads(output("cargo", "metadata", "--format-version=1", "--no-deps", "--locked"))
-require(any(p["name"] == product and p["version"] == version for p in cargo["packages"]), "Cargo version mismatch")
-target = Path(cargo["target_directory"])
 targets = {"arm64": "aarch64-apple-darwin", "x86_64": "x86_64-apple-darwin"}
 extension = Path("assets/Extension-Info.plist").exists()
-tag, repo, rb = "v" + version, f"MistRipple/{product}-releases", product + ".rb"
+tag, repo, rb = app.public_tag, app.public_repo, product + ".rb"
 app_name = name + ".app"
 zip_name, dmg_name = [f"{name}-{tag}-universal.{ext}" for ext in ("zip", "dmg")]
 url = f"https://github.com/{repo}/releases/download/{tag}/{zip_name}"
 dest = Path(os.environ.get("MIST_DIST_DIR", "dist")).resolve() / tag
 official = bool(os.environ.get("MIST_NOTARY_PROFILE"))
 if args.action in ("bundle", "package"):
-    identity = os.environ.get("CODESIGN_IDENTITY")
+    identity = os.environ.get("CODESIGN_IDENTITY") or ("-" if args.action == "bundle" else None)
     if not identity:
         if name == "MistHub":
             ids = output("security", "find-identity", "-v", "-p", "codesigning")
@@ -285,8 +311,8 @@ if args.action in ("bundle", "package"):
             require(len(candidates) == 1, "Specify a Developer ID using CODESIGN_IDENTITY")
             identity = candidates[0]
         else:
-            identity = "MistRipple Code Signing"
-    require(not official or identity.startswith("Developer ID Application:"), "Developer ID required")
+            identity = LOCAL_SIGNER
+    check_signing(name, args.action, identity, official)
     if args.action == "bundle":
         dest = dest.parent / "build" / tag
     dest.parent.mkdir(parents=True, exist_ok=True)

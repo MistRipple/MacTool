@@ -262,7 +262,7 @@ impl HubWindowController {
             ));
             host.addSubview(&gh_sub);
         } else {
-            let (cur_ver, _, _) = current_bundle_info();
+            let (cur_ver, _, _) = current_bundle_info(env!("CARGO_PKG_VERSION"));
             let app_icon = NSImageView::initWithFrame(
                 NSImageView::alloc(mtm),
                 CGRect::new(CGPoint::new(16.0, footer_y + 13.0), CGSize::new(32.0, 32.0)),

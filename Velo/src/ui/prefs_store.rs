@@ -1,17 +1,11 @@
 use objc2::MainThreadMarker;
-use objc2::rc::Retained;
-use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSApplication, NSView,
-};
+use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication};
 use objc2_foundation::{NSString, NSUserDefaults};
 
 use crate::core::i18n::{Lang, LangPref, set_current_lang};
 use crate::core::prefs::ThemeMode;
 
 const PREF_OPEN_IN_NEW_WINDOW: &str = "openInNewWindow";
-const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
-const PREF_LAST_UPDATE_CHECK_TS: &str = "lastUpdateCheckTimestamp";
 const PREF_LANGUAGE: &str = "veloLanguage";
 const PREF_THEME_MODE: &str = "veloThemeMode";
 
@@ -85,13 +79,8 @@ pub fn apply_app_appearance(mode: ThemeMode, mtm: MainThreadMarker) {
     app.setAppearance(appearance.as_deref());
 }
 
-/// Detects whether a view is currently rendering in macOS Dark Mode (identical to MistHub's helper).
-pub fn is_dark_appearance(view: &NSView) -> bool {
-    let appearance: Retained<NSAppearance> = view.effectiveAppearance();
-    let name = appearance.name();
-    let is_dark_aqua = unsafe { name.isEqualToString(NSAppearanceNameDarkAqua) };
-    is_dark_aqua || name.to_string().to_ascii_lowercase().contains("dark")
-}
+pub use mistkit::update_check::{load_auto_check_pref, save_auto_check_pref};
+pub use mistkit::widgets::is_dark_appearance;
 
 pub fn load_open_in_new_window_pref() -> bool {
     let defaults = NSUserDefaults::standardUserDefaults();
@@ -106,31 +95,4 @@ pub fn save_open_in_new_window_pref(enabled: bool) {
     let defaults = NSUserDefaults::standardUserDefaults();
     let key = NSString::from_str(PREF_OPEN_IN_NEW_WINDOW);
     defaults.setBool_forKey(enabled, &key);
-}
-
-pub fn load_auto_check_pref() -> bool {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_AUTO_CHECK_UPDATES);
-    if defaults.objectForKey(&key).is_none() {
-        return false;
-    }
-    defaults.boolForKey(&key)
-}
-
-pub fn save_auto_check_pref(enabled: bool) {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_AUTO_CHECK_UPDATES);
-    defaults.setBool_forKey(enabled, &key);
-}
-
-pub fn load_last_update_check_ts() -> f64 {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_LAST_UPDATE_CHECK_TS);
-    defaults.doubleForKey(&key)
-}
-
-pub fn save_last_update_check_ts(ts: f64) {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_LAST_UPDATE_CHECK_TS);
-    defaults.setDouble_forKey(ts, &key);
 }

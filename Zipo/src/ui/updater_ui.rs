@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2_foundation::{
-    NSBundle, NSData, NSError, NSString, NSURL, NSURLRequest, NSURLRequestCachePolicy,
-    NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSUserDefaults,
+    NSData, NSError, NSString, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse,
+    NSURLSession, NSURLSessionConfiguration, NSUserDefaults,
 };
 
 use zipo::core::i18n::current_lang;
@@ -18,7 +18,6 @@ use zipo::core::updater::{
 
 use crate::ui::{copy_text_to_pasteboard, ensure_min_loading_ms, open_url_external};
 
-const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
 const PREF_LAST_AUTO_CHECK: &str = "lastAutoCheckEpoch";
 
 static DOWNLOADING_UPDATE: AtomicBool = AtomicBool::new(false);
@@ -27,47 +26,23 @@ pub fn is_downloading_update() -> bool {
     DOWNLOADING_UPDATE.load(Ordering::SeqCst)
 }
 
-pub fn load_auto_check_pref() -> bool {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    defaults.boolForKey(&NSString::from_str(PREF_AUTO_CHECK_UPDATES))
-}
+pub use mistkit::update_check::{load_auto_check_pref, save_auto_check_pref};
 
-pub fn save_auto_check_pref(enabled: bool) {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    defaults.setBool_forKey(enabled, &NSString::from_str(PREF_AUTO_CHECK_UPDATES));
-}
-
-pub fn current_bundle_info() -> (String, u32, PathBuf) {
-    let bundle = NSBundle::mainBundle();
-    let bundle_path = PathBuf::from(bundle.bundlePath().to_string());
-    let dict = bundle.infoDictionary();
-    let version = dict
-        .as_ref()
-        .and_then(|d| d.objectForKey(&NSString::from_str("CFBundleShortVersionString")))
-        .and_then(|v| v.downcast::<NSString>().ok())
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    let build = dict
-        .as_ref()
-        .and_then(|d| d.objectForKey(&NSString::from_str("CFBundleVersion")))
-        .and_then(|v| v.downcast::<NSString>().ok())
-        .and_then(|s| s.to_string().parse::<u32>().ok())
-        .unwrap_or(1);
-    (version, build, bundle_path)
-}
+pub use mistkit::bundle::current_bundle_info;
 
 pub fn maybe_schedule_daily_auto_check() {
     if !load_auto_check_pref() {
         return;
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = mistkit::update_check::unix_now_secs() as u64;
     let defaults = NSUserDefaults::standardUserDefaults();
     let last = defaults.integerForKey(&NSString::from_str(PREF_LAST_AUTO_CHECK)) as u64;
-    if now.saturating_sub(last) < 86_400 {
+    if mistkit::update_check::remaining_delay(
+        last as f64,
+        now as f64,
+        mistkit::update_check::AUTO_CHECK_INTERVAL_SECS,
+    ) > 0.0
+    {
         return;
     }
     defaults.setInteger_forKey(now as isize, &NSString::from_str(PREF_LAST_AUTO_CHECK));
@@ -86,7 +61,7 @@ pub fn start_update_check(
     on_done: Option<Box<dyn FnOnce(UpdateCheckOutcome) + Send + 'static>>,
 ) {
     let started = Instant::now();
-    let (cur_ver, cur_build, bundle_path) = current_bundle_info();
+    let (cur_ver, cur_build, bundle_path) = current_bundle_info(env!("CARGO_PKG_VERSION"));
     let arch = mistkit::macho::HOST;
     let Some(url) = NSURL::URLWithString(&NSString::from_str(UPDATE_MANIFEST_URL)) else {
         if let Some(cb) = on_done {

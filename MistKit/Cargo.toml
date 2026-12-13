@@ -1,22 +1,23 @@
 [package]
 name = "mistkit"
 version = "1.0.0"
-edition = "2024"
-rust-version = "1.91"
-publish = false
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 description = "Shared native macOS transactions and distribution rules for MistRipple"
 
 [dependencies]
-libc = "0.2"
+block2.workspace = true
+libc.workspace = true
 semver = "1"
-objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = [
     "std",
     "NSRunningApplication",
     "libc",
 ] }
-dispatch2 = "0.3.1"
-objc2-foundation = { version = "0.3.2", default-features = false, features = [
+dispatch2.workspace = true
+objc2-foundation = { workspace = true, features = [
     "std",
     "NSData",
     "NSDictionary",
@@ -24,22 +25,19 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSString",
     "NSValue",
     "NSProcessInfo",
+    "NSBundle",
+    "NSUserDefaults",
+    "NSTimer",
+    "block2",
     "NSError",
     "NSEnumerator",
 ] }
-sha2 = "0.10"
-ed25519-dalek = {version = "2", default-features = false, features = ["fast"]}
-serde_json = "1"
-
-[profile.release.build-override]
-strip = false
-
-[profile.dev.package.curve25519-dalek-derive]
-strip = false
+sha2.workspace = true
+ed25519-dalek = { workspace = true, features = ["fast"]}
+serde_json.workspace = true
 
 [dependencies.objc2-core-foundation]
-version = "0.3.2"
-default-features = false
+workspace = true
 features = ["std","CFCGTypes"]
 optional = true
 

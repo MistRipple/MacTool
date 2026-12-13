@@ -81,17 +81,15 @@
 brew tap MistRipple/tap
 brew trust --cask mistripple/tap/zipo
 brew install --cask MistRipple/tap/zipo
-xattr -dr com.apple.quarantine /Applications/Zipo.app && open -a Zipo
 ```
 
-> **说明**：Zipo 当前使用 MistRipple 专属自签名代码签名证书（尚未接入 Apple 开发者公证），因此首次安装或升级后请执行上述 `xattr -dr com.apple.quarantine /Applications/Zipo.app` 清除 macOS 隔离属性。使用自签名证书后，后续更新不会丢失已授予的系统权限。
+Zipo 使用 MistRipple 自签名，未经 Apple 公证。请核对下载来源和 SHA-256，首次打开时按 macOS 的安全提示操作。
 
 **升级与彻底卸载**：
 
 ```bash
 # 升级到最新版本
 brew upgrade --cask MistRipple/tap/zipo
-xattr -dr com.apple.quarantine /Applications/Zipo.app
 
 # 彻底卸载（含偏好设置与缓存）
 brew uninstall --cask --zap MistRipple/tap/zipo
@@ -99,11 +97,7 @@ brew uninstall --cask --zap MistRipple/tap/zipo
 
 ### 方式二：手动下载 DMG / ZIP
 
-前往 [GitHub Releases](https://github.com/MistRipple/zipo-releases/releases/latest) 下载最新的 `Zipo-v*-universal.dmg`（或 `.zip`），拖入「应用程序」后在终端运行一次：
-
-```bash
-xattr -dr com.apple.quarantine /Applications/Zipo.app && open -a Zipo
-```
+前往 [GitHub Releases](https://github.com/MistRipple/zipo-releases/releases/latest) 下载最新的 `Zipo-v*-universal.dmg`（或 `.zip`），拖入「应用程序」。
 
 首次启动后，可在 **偏好设置 → 访达扩展** 中点击「一键注册并启用」，开启 Finder 右键菜单。
 
@@ -125,7 +119,6 @@ xattr -dr com.apple.quarantine /Applications/Zipo.app && open -a Zipo
 brew tap MistRipple/tap
 brew trust --cask mistripple/tap/zipo
 brew install --cask MistRipple/tap/zipo
-xattr -dr com.apple.quarantine /Applications/Zipo.app && open -a Zipo
 ```
 
 ---
@@ -140,4 +133,4 @@ xattr -dr com.apple.quarantine /Applications/Zipo.app && open -a Zipo
 
 The native application targets macOS 13.0 on Apple Silicon and Intel. The first upgrade from an arm64-only release requires a new installer or Homebrew upgrade after publication. Subsequent updates use a single signed Universal 2 archive.
 
-For local development, place the private MistKit v1.0.0 checkout next to this repository. Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in `../MistKit/README.md`.
+For local development, use the `Zipo/` member of the private [MacTool workspace](../README.md). Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in [MistKit](../MistKit/README.md).

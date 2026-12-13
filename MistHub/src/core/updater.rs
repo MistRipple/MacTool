@@ -35,23 +35,9 @@ pub fn detect_archive_format(url: &str) -> Option<ArchiveFormat> {
     }
 }
 
-use mistkit::manifest::parse_release_version;
-pub use mistkit::manifest::{UpdateManifest, current_release_arch, hex_to_bytes, sha256_hex};
-pub fn compare_versions(
-    current: &str,
-    build: u32,
-    remote: &str,
-    new_build: Option<u32>,
-) -> std::cmp::Ordering {
-    let (Some(left), Some(right)) = (
-        parse_release_version(remote),
-        parse_release_version(current),
-    ) else {
-        return std::cmp::Ordering::Equal;
-    };
-    left.cmp_precedence(&right)
-        .then_with(|| new_build.unwrap_or(build).cmp(&build))
-}
+pub use mistkit::manifest::{
+    UpdateManifest, compare_versions, current_release_arch, hex_to_bytes, sha256_hex,
+};
 pub fn is_newer_version(current: &str, build: u32, remote: &str, new_build: Option<u32>) -> bool {
     compare_versions(current, build, remote, new_build).is_gt()
 }

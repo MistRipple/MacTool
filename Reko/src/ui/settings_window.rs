@@ -1512,7 +1512,7 @@ impl SettingsWindowController {
     }
 
     fn build_about_tab(&self, lang: Lang, pal: ThemePalette, mtm: MainThreadMarker) -> f64 {
-        let (ver, build, bundle_path) = current_bundle_info();
+        let (ver, build, bundle_path) = current_bundle_info(env!("CARGO_PKG_VERSION"));
         let arch = current_release_arch();
         let origin = match detect_install_origin(&bundle_path) {
             InstallOrigin::Homebrew => "Homebrew Cask",
@@ -1786,7 +1786,7 @@ impl SettingsWindowController {
                 return;
             }
             ControlAction::CopyDiagnostics => {
-                let (ver, build, _) = current_bundle_info();
+                let (ver, build, _) = current_bundle_info(env!("CARGO_PKG_VERSION"));
                 let diag = format!(
                     "Reko v{ver} (Build {build}, {}), Accessibility={}",
                     current_release_arch(),

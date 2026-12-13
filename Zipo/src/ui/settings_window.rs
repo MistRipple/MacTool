@@ -907,7 +907,7 @@ impl ZipoSettingsController {
 
     fn build_updates_tab(&self, root: &ZipoCardView, mtm: MainThreadMarker) {
         let lang = current_lang();
-        let (ver, build, _) = current_bundle_info();
+        let (ver, build, _) = current_bundle_info(env!("CARGO_PKG_VERSION"));
 
         let card = ZipoCardView::new(
             CGRect::new(CGPoint::new(24.0, 88.0), CGSize::new(512.0, 348.0)),

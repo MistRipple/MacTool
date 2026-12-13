@@ -6,11 +6,11 @@ use objc2::runtime::AnyObject;
 use objc2::runtime::Bool;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
-    NSAppearanceNameDarkAqua, NSApplication, NSBezelStyle, NSButton, NSButtonType, NSColor,
-    NSControlSize, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSFont, NSImage,
-    NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSPasteboardTypeFileURL,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSTextAlignment, NSTextField, NSView, NSWindow,
+    NSAlert, NSAlertStyle, NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSApplication, NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlSize, NSDragOperation,
+    NSDraggingDestination, NSDraggingInfo, NSFont, NSImageScaling, NSImageView,
+    NSPasteboardTypeFileURL, NSProgressIndicator, NSProgressIndicatorStyle, NSTextAlignment,
+    NSTextField, NSView, NSWindow,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObjectProtocol, NSString, NSURL};
@@ -19,12 +19,7 @@ use zipo::core::config::ThemePref;
 
 use crate::ui::dispatch_main_after;
 
-pub fn is_dark_appearance(view: &NSView) -> bool {
-    let appearance: Retained<NSAppearance> = view.effectiveAppearance();
-    let name = appearance.name();
-    let is_dark_aqua = unsafe { name.isEqualToString(NSAppearanceNameDarkAqua) };
-    is_dark_aqua || name.to_string().to_ascii_lowercase().contains("dark")
-}
+pub use mistkit::widgets::is_dark_appearance;
 
 pub fn apply_app_appearance(theme: ThemePref, mtm: MainThreadMarker) {
     let app = NSApplication::sharedApplication(mtm);
@@ -43,26 +38,7 @@ pub fn apply_app_appearance(theme: ThemePref, mtm: MainThreadMarker) {
     }
 }
 
-pub fn sf_symbol(
-    name: &str,
-    point_size: f64,
-    weight: f64,
-    tint: Option<&NSColor>,
-) -> Option<Retained<NSImage>> {
-    let sym = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str(name),
-        None,
-    )?;
-    let size_cfg =
-        NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, weight);
-    let final_cfg = if let Some(color) = tint {
-        let tint_cfg = NSImageSymbolConfiguration::configurationWithHierarchicalColor(color);
-        size_cfg.configurationByApplyingConfiguration(&tint_cfg)
-    } else {
-        size_cfg
-    };
-    Some(sym.imageWithSymbolConfiguration(&final_cfg).unwrap_or(sym))
-}
+pub use mistkit::widgets::symbol_with_style as sf_symbol;
 
 pub fn make_label(
     text: &str,

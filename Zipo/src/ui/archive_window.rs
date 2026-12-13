@@ -886,7 +886,7 @@ impl ZipoWindowController {
         let lang = current_lang();
         let w = rect.size.width;
         let h = rect.size.height;
-        let (ver, _, _) = current_bundle_info();
+        let (ver, _, _) = current_bundle_info(env!("CARGO_PKG_VERSION"));
 
         let root = ZipoCardView::new(rect, SurfaceStyle::Canvas, mtm);
 

@@ -1,7 +1,9 @@
 [package]
 name = "pano"
 version = "0.1.15"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 default-run = "pano"
 description = "Pano — Classic native macOS Launchpad in pure Rust"
 
@@ -19,16 +21,16 @@ name = "launchpad_interactions"
 harness = false
 
 [dependencies]
-mistkit = { version = "=1.0.0", path = "../MistKit" }
+mistkit.workspace = true
 
-libc = "0.2"
-natord = "1.0.9"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+libc.workspace = true
+natord.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 
-objc2 = "0.6.5"
-block2 = "0.6.2"
-objc2-foundation = { version = "0.3.2", default-features = false, features = [
+objc2.workspace = true
+block2.workspace = true
+objc2-foundation = { workspace = true, features = [
     "std",
     "block2",
     "objc2-core-foundation",
@@ -58,7 +60,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSUserDefaults",
     "NSValue",
 ] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+objc2-app-kit = { workspace = true, features = [
     "std",
     "bitflags",
     "block2",
@@ -109,7 +111,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSWindow",
     "NSWorkspace",
 ] }
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+objc2-quartz-core = { workspace = true, features = [
     "std",
     "bitflags",
     "objc2-core-foundation",
@@ -122,12 +124,12 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
     "CATransaction",
     "CATransform3D",
 ] }
-objc2-image-io = { version = "0.3.2", default-features = false, features = [
+objc2-image-io = { workspace = true, features = [
     "std",
     "objc2-core-graphics",
     "CGImageSource",
 ] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+objc2-core-foundation = { workspace = true, features = [
     "std",
     "bitflags",
     "CFCGTypes",
@@ -138,7 +140,7 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
     "CFString",
     "CFURL",
 ] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+objc2-core-graphics = { workspace = true, features = [
     "std",
     "bitflags",
     "CGBitmapContext",
@@ -149,23 +151,5 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
     "CGImage",
 ] }
 
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
-
-[profile.release.build-override]
-strip = false
-
-[profile.dev.build-override]
-strip = false
-
-[profile.dev.package.serde_derive]
-strip = false
-
-[profile.dev.package.curve25519-dalek-derive]
-strip = false
-
 [dev-dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+ed25519-dalek = { workspace = true, features = ["fast"] }

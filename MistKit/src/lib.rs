@@ -23,6 +23,7 @@ pub fn background<T: Send + 'static>(
 pub mod release;
 pub mod signer;
 pub mod update;
+pub mod update_check;
 
 #[cfg(feature = "widgets")]
 pub mod widgets;

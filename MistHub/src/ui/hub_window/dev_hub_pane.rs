@@ -1291,8 +1291,8 @@ impl HubWindowController {
                 (0.145, 0.388, 0.922),
                 lang.pick("1. 纯 Rust 原生准入标准", "1. Pure-Rust Native Standard"),
                 lang.pick(
-                    "仅收录主体由 Rust 原生编写的 macOS 13+ 独立 .app 工具（拒绝 Electron / Tauri WebView 套壳）。支持 .dmg 与 .zip 发布包，需具备有效代码签名（ad-hoc 或 Developer ID）。",
-                    "Only native macOS 13+ .app tools primarily built in Rust (no Electron / WebView wrappers). Supports .dmg and .zip releases with valid code signatures.",
+                    "仅收录以 Rust 为主的 macOS 13+ 原生应用，不接受 Electron 或 WebView 套壳。请提交 ZIP 或 DMG。应用可用自签名、临时签名（ad hoc）或 Developer ID 签名，须通过完整性校验。",
+                    "Submit a native macOS 13+ Rust app in a ZIP or DMG. No Electron or WebView wrappers. Self-signed, ad hoc and Developer ID signatures are accepted and must pass integrity checks.",
                 ),
             ),
             (

@@ -456,7 +456,7 @@ impl VeloAppDelegate {
         // App menu
         let app_menu_item = NSMenuItem::new(mtm);
         let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Velo"));
-        let (ver, build, _) = updater::current_bundle_info();
+        let (ver, build, _) = updater::current_bundle_info(env!("CARGO_PKG_VERSION"));
         add_menu_item(
             &app_menu,
             lang.pick("关于 Velo", "About Velo"),

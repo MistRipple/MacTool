@@ -684,7 +684,7 @@ impl MenoSettingsController {
         ));
         pane_updates.addSubview(&updates_title_lbl);
 
-        let (ver, build_num, bundle_path) = current_bundle_info();
+        let (ver, build_num, bundle_path) = current_bundle_info(env!("CARGO_PKG_VERSION"));
         let arch = current_release_arch();
         let origin_label = install_origin_label(&bundle_path, resolved_lang);
 

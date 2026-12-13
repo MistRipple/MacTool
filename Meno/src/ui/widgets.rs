@@ -6,11 +6,10 @@ use objc2::{
     AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
-    NSAppearanceNameDarkAqua, NSApplication, NSBezelStyle, NSButton, NSButtonType, NSColor,
-    NSControlSize, NSEvent, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
-    NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSTextAlignment, NSTextField,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSAlertStyle, NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlSize, NSEvent, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView,
+    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -19,13 +18,7 @@ use objc2_foundation::{
 
 use meno::core::i18n::{ThemePref, current_lang};
 
-/// Detects whether `view` is currently rendering in macOS Dark Mode (MistHub HIG pattern).
-pub fn is_dark_appearance(view: &NSView) -> bool {
-    let appearance: Retained<NSAppearance> = view.effectiveAppearance();
-    let name = appearance.name();
-    let is_dark_aqua = unsafe { name.isEqualToString(NSAppearanceNameDarkAqua) };
-    is_dark_aqua || name.to_string().to_ascii_lowercase().contains("dark")
-}
+pub use mistkit::widgets::is_dark_appearance;
 
 /// Applies the user's `ThemePref` (`Auto` / `Light` / `Dark`) to `NSApplication` immediately.
 /// Every open window, sheet, alert, and `MenoCardView` updates instantaneously via AppKit.
@@ -603,8 +596,6 @@ impl MenoHoverRowView {
 // ---------------------------------------------------------------------------
 
 pub fn sf_symbol(name: &str, point_size: f64, semibold: bool) -> Option<Retained<NSImage>> {
-    let sym = NSString::from_str(name);
-    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)?;
     let weight = unsafe {
         if semibold {
             objc2_app_kit::NSFontWeightSemibold
@@ -612,8 +603,7 @@ pub fn sf_symbol(name: &str, point_size: f64, semibold: bool) -> Option<Retained
             objc2_app_kit::NSFontWeightRegular
         }
     };
-    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, weight);
-    img.imageWithSymbolConfiguration(&cfg).or(Some(img))
+    mistkit::widgets::symbol_with_style(name, point_size, weight, None)
 }
 
 /// Crisp 0.5pt Retina horizontal inset hairline divider.
@@ -650,32 +640,7 @@ pub fn make_sidebar_icon_badge(
     badge
 }
 
-pub fn make_label(
-    text: &str,
-    size: f64,
-    semibold: bool,
-    secondary: bool,
-    mtm: MainThreadMarker,
-) -> Retained<NSTextField> {
-    let lbl = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    let weight = unsafe {
-        if semibold {
-            objc2_app_kit::NSFontWeightSemibold
-        } else {
-            objc2_app_kit::NSFontWeightRegular
-        }
-    };
-    let font = NSFont::systemFontOfSize_weight(size, weight);
-    lbl.setFont(Some(&font));
-    lbl.setAlignment(NSTextAlignment::Left);
-    let color = if secondary {
-        NSColor::secondaryLabelColor()
-    } else {
-        NSColor::labelColor()
-    };
-    lbl.setTextColor(Some(&color));
-    lbl
-}
+pub use mistkit::widgets::make_label;
 
 pub fn make_file_type_title_label(
     display_name: &str,
@@ -882,10 +847,5 @@ impl AppleSegmentedPill {
 }
 
 pub fn show_alert(title: &str, body: &str, style: NSAlertStyle, mtm: MainThreadMarker) {
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(style);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str(current_lang().pick("好", "OK")));
-    let _ = alert.runModal();
+    mistkit::widgets::show_alert(title, body, style, current_lang().pick("好", "OK"), mtm);
 }

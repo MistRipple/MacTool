@@ -35,14 +35,13 @@ brew trust --cask mistripple/tap/capo
 
 # 2. 安装 Capo
 brew install --cask MistRipple/tap/capo
-
-# 3. 移除隔离标记（当前为免费本地签名，未购买 Apple 公证证书）
-xattr -dr com.apple.quarantine /Applications/Capo.app
 ```
+
+Capo 使用 MistRipple 自签名，未经 Apple 公证。请核对下载来源和 SHA-256，首次打开时按 macOS 的安全提示操作。
 
 **升级：**
 ```bash
-brew update && brew upgrade --cask MistRipple/tap/capo && xattr -dr com.apple.quarantine /Applications/Capo.app
+brew update && brew upgrade --cask MistRipple/tap/capo
 ```
 
 **卸载：**
@@ -56,10 +55,7 @@ brew uninstall --cask --zap capo
 
 ### 方式二：手动下载 DMG
 
-前往 [Releases](https://github.com/MistRipple/capo-releases/releases/latest) 下载 `Capo-v*-universal.dmg`，拖入「应用程序」后执行一次：
-```bash
-xattr -dr com.apple.quarantine /Applications/Capo.app
-```
+前往 [Releases](https://github.com/MistRipple/capo-releases/releases/latest) 下载 `Capo-v*-universal.dmg`，拖入「应用程序」。
 
 > **屏幕录制权限说明**：首次截屏、滚动截图或录屏时，macOS 会请求「屏幕与系统音频录制」权限。若未来通过本地签名版本升级后权限失效，请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中取消勾选并重新勾选 **Capo** 即可恢复。
 
@@ -115,4 +111,4 @@ xattr -dr com.apple.quarantine /Applications/Capo.app
 
 The native application targets macOS 13.0 on Apple Silicon and Intel. The first upgrade from an arm64-only release requires a new installer or Homebrew upgrade after publication. Subsequent updates use a single signed Universal 2 archive.
 
-For local development, place the private MistKit v1.0.0 checkout next to this repository. Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in `../MistKit/README.md`.
+For local development, use the `Capo/` member of the private [MacTool workspace](../README.md). Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in [MistKit](../MistKit/README.md).

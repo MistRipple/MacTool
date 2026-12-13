@@ -11,13 +11,13 @@
 
 ## Repositories & Distribution Model (Scheme A: 3-Repo Separation)
 
-- **Source Repo (Private)**: `MistRipple/Meno`
+- **Source Repo (Private)**: `MistRipple/MacTool` (directory `Meno/`)
 - **Public Distribution & Feedback Repo (Public)**: `MistRipple/meno-releases`
 - **Homebrew Tap Repo (Public, Pure Index)**: `MistRipple/homebrew-tap` (`Casks/meno.rb`)
 - **Bundle Identifiers**:
   - Main App: `dev.meno.app`
   - Finder Sync Extension: `dev.meno.app.finder-sync`
-- **Code signing** uses the stable MistRipple Code Signing identity for local packages. Sign inside out and verify both slices with the original bundle identifiers. Only an explicit development bundle may use `CODESIGN_IDENTITY=-`. For notarization, select the Developer ID identity and `MIST_NOTARY_PROFILE` before packaging. Keep private keys out of all repositories.
+- **Code signing** uses the stable MistRipple Code Signing identity for local packages. Sign inside out and verify both slices with the original bundle identifiers. Only an explicit development bundle may use `CODESIGN_IDENTITY=-`. Keep MistHub's Developer ID and notary profile out of this product. Keep private keys out of all repositories.
   1. `MenoFinderSync.appex/Contents/MacOS/MenoFinderSync` (`--identifier dev.meno.app.finder-sync`, with `assets/Extension.entitlements`)
   2. `MenoFinderSync.appex` (`--identifier dev.meno.app.finder-sync`, with `assets/Extension.entitlements`)
   3. `Meno.app/Contents/MacOS/meno` (`--identifier dev.meno.app`)
@@ -47,6 +47,6 @@ python3 scripts/generate_icon.py assets/AppIcon.icns
 
 ## Universal 2 build and release
 
-Use the sibling `../MistKit` v1.0.0 checkout and the locked toolchain described in its README. Build for macOS 13.0 with both Apple Silicon and Intel slices. `scripts/bundle_app.sh` writes a development bundle under `dist/build/v<version>/`. `scripts/package_release.sh <version>` builds a separate versioned package, signs it and verifies the ZIP, DMG, manifest and Cask. Use `scripts/verify_local.sh` to repeat verification.
-
-`scripts/release.sh <version>` publishes existing verified files only on explicit request. The manual CI workflow validates native tests and Universal 2 bundles with read-only access. It has no publication step.
+Follow the [workspace guide](../AGENTS.md) and [MistKit build instructions](../MistKit/README.md).
+Run the commands above from this member directory. Keep the shared root lockfile,
+macOS 13.0 deployment target, and both Apple Silicon and Intel slices.

@@ -771,7 +771,7 @@ impl HubWindowController {
         let target: &AnyObject = self;
         let (pane_w, win_h, pad_x, card_w) = self.content_metrics();
         let (_, updatable_count) = self.count_summary();
-        let (self_ver, self_build, _) = current_bundle_info();
+        let (self_ver, self_build, _) = current_bundle_info(env!("CARGO_PKG_VERSION"));
 
         let title = make_bold_title(lang.pick("软件更新", "Updates"), 24.0, mtm);
         title.setFrame(CGRect::new(

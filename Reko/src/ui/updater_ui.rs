@@ -1,9 +1,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::DispatchQueue;
@@ -21,11 +19,10 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSBundle, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSTimer,
-    NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
-    NSURLSessionConfiguration, NSURLSessionDataDelegate, NSURLSessionDataTask,
-    NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
-    NSURLSessionTaskDelegate, NSUserDefaults,
+    NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL, NSURLRequest,
+    NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
+    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
+    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 
 use crate::core::i18n::Lang;
@@ -37,10 +34,6 @@ use crate::core::updater::{
 };
 use crate::platform::pasteboard::{open_external_url, write_plain_text_to_pasteboard};
 use crate::ui::glass::activate_reko_app;
-
-const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
-const PREF_LAST_UPDATE_CHECK_TS: &str = "lastUpdateCheckTimestamp";
-const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static UPDATE_IN_ENGLISH: AtomicBool = AtomicBool::new(false);
@@ -62,96 +55,22 @@ fn text(zh: &'static str, en: &'static str) -> &'static str {
 }
 
 thread_local! {
-    static AUTO_CHECK_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
     static ACTIVE_PROGRESS: RefCell<Option<Retained<RekoUpdateProgressController>>> =
         const { RefCell::new(None) };
 }
 
-pub fn load_auto_check_pref() -> bool {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_AUTO_CHECK_UPDATES);
-    if defaults.objectForKey(&key).is_none() {
-        return false;
-    }
-    defaults.boolForKey(&key)
-}
+pub use mistkit::update_check::load_auto_check_pref;
+use mistkit::update_check::record_check_timestamp;
 
 pub fn save_auto_check_pref(enabled: bool) {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_AUTO_CHECK_UPDATES);
-    defaults.setBool_forKey(enabled, &key);
+    mistkit::update_check::save_auto_check_pref(enabled);
     maybe_schedule_daily_auto_check();
 }
 
-fn remaining_auto_check_delay(last: f64, now: f64) -> f64 {
-    if last > 0.0 && last <= now {
-        (AUTO_CHECK_INTERVAL_SECS - (now - last)).max(0.0)
-    } else {
-        0.0
-    }
-}
-
-fn auto_check_delay() -> f64 {
-    let key = NSString::from_str(PREF_LAST_UPDATE_CHECK_TS);
-    let last = NSUserDefaults::standardUserDefaults().doubleForKey(&key);
-    remaining_auto_check_delay(last, unix_now_secs())
-}
-
-fn record_check_timestamp() {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_LAST_UPDATE_CHECK_TS);
-    defaults.setDouble_forKey(unix_now_secs(), &key);
-}
-
-fn unix_now_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-pub fn current_bundle_info() -> (String, u32, PathBuf) {
-    let bundle = NSBundle::mainBundle();
-    let bundle_path = PathBuf::from(bundle.bundlePath().to_string());
-    let short_ver = read_bundle_string(&bundle, "CFBundleShortVersionString")
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    let build_num = read_bundle_string(&bundle, "CFBundleVersion")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(1);
-    (short_ver, build_num, bundle_path)
-}
-
-fn read_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
-    let ns_key = NSString::from_str(key);
-    let val = bundle.objectForInfoDictionaryKey(&ns_key)?;
-    val.downcast::<NSString>().ok().map(|s| s.to_string())
-}
+pub use mistkit::bundle::current_bundle_info;
 
 pub fn maybe_schedule_daily_auto_check() {
-    AUTO_CHECK_TIMER.with(|timer| {
-        if let Some(previous) = timer.borrow_mut().take() {
-            previous.invalidate();
-        }
-        if !load_auto_check_pref() {
-            return;
-        }
-        let retry_delay = if UPDATE_IN_PROGRESS.load(Ordering::SeqCst) {
-            60.0
-        } else {
-            4.0
-        };
-        let delay = auto_check_delay().max(retry_delay);
-        let callback = RcBlock::new(|_: NonNull<NSTimer>| {
-            if load_auto_check_pref() && auto_check_delay() <= 0.0 {
-                start_update_check(false);
-            }
-            maybe_schedule_daily_auto_check();
-        });
-        let next = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(delay, false, &callback)
-        };
-        *timer.borrow_mut() = Some(next);
-    });
+    mistkit::update_check::schedule_daily_check(&UPDATE_IN_PROGRESS, start_update_check);
 }
 
 pub fn start_update_check(interactive: bool) {
@@ -170,7 +89,8 @@ pub fn start_update_check(interactive: bool) {
     }
 
     record_check_timestamp();
-    let (current_version, current_build, bundle_path) = current_bundle_info();
+    let (current_version, current_build, bundle_path) =
+        current_bundle_info(env!("CARGO_PKG_VERSION"));
 
     let cancelled = if interactive && let Some(mtm) = MainThreadMarker::new() {
         let ctrl = RekoUpdateProgressController::new(
@@ -905,29 +825,5 @@ fn show_error_alert(title: &str, body: &str, with_releases: bool, mtm: MainThrea
     let resp = alert.runModal();
     if with_releases && resp == NSAlertSecondButtonReturn {
         open_external_url(RELEASES_PAGE_URL);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn daily_checks_observe_the_last_attempt_and_clock_changes() {
-        let now = 2.0 * AUTO_CHECK_INTERVAL_SECS;
-        assert_eq!(remaining_auto_check_delay(0.0, now), 0.0);
-        assert_eq!(
-            remaining_auto_check_delay(now, now),
-            AUTO_CHECK_INTERVAL_SECS
-        );
-        assert_eq!(remaining_auto_check_delay(now + 1.0, now), 0.0);
-        assert_eq!(
-            remaining_auto_check_delay(now - AUTO_CHECK_INTERVAL_SECS, now),
-            0.0
-        );
-        assert_eq!(
-            remaining_auto_check_delay(now - AUTO_CHECK_INTERVAL_SECS + 1.0, now),
-            1.0
-        );
     }
 }

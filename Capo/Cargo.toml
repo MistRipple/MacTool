@@ -1,7 +1,9 @@
 [package]
 name = "capo"
 version = "0.1.6"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 default-run = "capo"
 description = "Capo — Native macOS screenshot, annotation, pin, scrolling capture & screen recorder in pure Rust"
 
@@ -18,16 +20,16 @@ name = "overlay_presentation"
 harness = false # AppKit requires the process main thread.
 
 [dependencies]
-mistkit = { version = "=1.0.0", path = "../MistKit" }
+mistkit.workspace = true
 
-libc = "0.2"
-serde_json = "1"
+libc.workspace = true
+serde_json.workspace = true
 
-objc2 = "0.6.5"
-block2 = "0.6.2"
-dispatch2 = "0.3.1"
+objc2.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
 
-objc2-foundation = { version = "0.3.2", default-features = false, features = [
+objc2-foundation = { workspace = true, features = [
     "std",
     "block2",
     "objc2-core-foundation",
@@ -58,7 +60,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSValue",
 ] }
 
-objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+objc2-app-kit = { workspace = true, features = [
     "std",
     "bitflags",
     "block2",
@@ -126,7 +128,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSWorkspace",
 ] }
 
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+objc2-quartz-core = { workspace = true, features = [
     "std",
     "bitflags",
     "objc2-core-foundation",
@@ -137,7 +139,7 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
     "CATransform3D",
 ] }
 
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+objc2-core-foundation = { workspace = true, features = [
     "std",
     "bitflags",
     "CFArray",
@@ -150,7 +152,7 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
     "CFURL",
 ] }
 
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+objc2-core-graphics = { workspace = true, features = [
     "std",
     "bitflags",
     "CGBitmapContext",
@@ -173,7 +175,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
     "CGWindowLevel",
 ] }
 
-objc2-image-io = { version = "0.3.2", default-features = false, features = [
+objc2-image-io = { workspace = true, features = [
     "std",
     "objc2-core-graphics",
     "CGImageDestination",
@@ -181,7 +183,7 @@ objc2-image-io = { version = "0.3.2", default-features = false, features = [
     "CGImageSource",
 ] }
 
-objc2-core-text = { version = "0.3.2", default-features = false, features = [
+objc2-core-text = { workspace = true, features = [
     "std",
     "objc2-core-graphics",
     "CTFont",
@@ -191,7 +193,7 @@ objc2-core-text = { version = "0.3.2", default-features = false, features = [
     "CTStringAttributes",
 ] }
 
-objc2-core-media = { version = "0.3.2", default-features = false, features = [
+objc2-core-media = { workspace = true, features = [
     "std",
     "bitflags",
     "objc2-core-video",
@@ -203,7 +205,7 @@ objc2-core-media = { version = "0.3.2", default-features = false, features = [
     "CMTime",
 ] }
 
-objc2-core-video = { version = "0.3.2", default-features = false, features = [
+objc2-core-video = { workspace = true, features = [
     "std",
     "bitflags",
     "CVBase",
@@ -213,7 +215,7 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = [
     "CVReturn",
 ] }
 
-objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = [
+objc2-screen-capture-kit = { workspace = true, features = [
     "std",
     "bitflags",
     "block2",
@@ -227,7 +229,7 @@ objc2-screen-capture-kit = { version = "0.3.2", default-features = false, featur
     "SCStream",
 ] }
 
-objc2-vision = { version = "0.3.2", default-features = false, features = [
+objc2-vision = { workspace = true, features = [
     "std",
     "alloc",
     "objc2-core-foundation",
@@ -239,7 +241,7 @@ objc2-vision = { version = "0.3.2", default-features = false, features = [
     "VNTypes",
 ] }
 
-objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
+objc2-av-foundation = { workspace = true, features = [
     "std",
     "bitflags",
     "block2",
@@ -262,21 +264,6 @@ objc2-av-foundation = { version = "0.3.2", default-features = false, features = 
     "AVVideoSettings",
 ] }
 
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
-
-[profile.release.build-override]
-strip = false
-
-[profile.dev.build-override]
-strip = false
-
-[profile.dev.package.curve25519-dalek-derive]
-strip = false
-
 [dev-dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
-sha2 = "0.10"
+ed25519-dalek = { workspace = true, features = ["fast"] }
+sha2.workspace = true

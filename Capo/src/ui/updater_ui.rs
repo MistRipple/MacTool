@@ -7,7 +7,6 @@ use std::io::Read;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -17,8 +16,8 @@ use objc2_app_kit::{
     NSAlertThirdButtonReturn, NSApplication, NSWorkspace,
 };
 use objc2_foundation::{
-    NSBundle, NSError, NSHTTPURLResponse, NSNumber, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes,
-    NSString, NSTimer, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
+    NSError, NSHTTPURLResponse, NSNumber, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes, NSString,
+    NSTimer, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
     NSURLSessionConfiguration, NSURLVolumeSupportsSwapRenamingKey, NSUserDefaults,
 };
 
@@ -33,27 +32,12 @@ use crate::platform::pasteboard::copy_string_to_pasteboard;
 // Previous releases wrote this key before fetching the manifest, including failed checks.
 const PREF_LAST_ATTEMPT_TS: &str = "capoLastUpdateCheckTimestamp";
 const PREF_LAST_SUCCESS_TS: &str = "capoLastSuccessfulUpdateCheckTimestamp";
-const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
+use mistkit::update_check::{AUTO_CHECK_INTERVAL_SECS, remaining_delay, unix_now_secs};
 const RETRY_INTERVAL_SECS: f64 = 15.0 * 60.0;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-pub fn current_bundle_info() -> (String, u32, PathBuf) {
-    let bundle = NSBundle::mainBundle();
-    let bundle_path = PathBuf::from(bundle.bundlePath().to_string());
-    let short_ver = read_bundle_string(&bundle, "CFBundleShortVersionString")
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    let build_num = read_bundle_string(&bundle, "CFBundleVersion")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(1);
-    (short_ver, build_num, bundle_path)
-}
-
-fn read_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
-    let ns_key = NSString::from_str(key);
-    let val = bundle.objectForInfoDictionaryKey(&ns_key)?;
-    val.downcast::<NSString>().ok().map(|s| s.to_string())
-}
+pub use mistkit::bundle::current_bundle_info;
 
 fn open_external_url(url_str: &str) {
     let s = NSString::from_str(url_str);
@@ -64,7 +48,7 @@ fn open_external_url(url_str: &str) {
 
 pub fn show_about_dialog(mtm: MainThreadMarker) {
     let lang = current_lang();
-    let (ver, build, bundle_path) = current_bundle_info();
+    let (ver, build, bundle_path) = current_bundle_info(env!("CARGO_PKG_VERSION"));
     let arch = current_release_arch();
     let origin_label = match detect_install_origin(&bundle_path) {
         InstallOrigin::Homebrew => "Homebrew Cask",
@@ -133,15 +117,11 @@ thread_local! {
 }
 
 fn seconds_until_daily_check(last_success: f64, last_attempt: f64, now: f64) -> f64 {
-    let remaining = |last: f64, interval: f64| {
-        if last > 0.0 && last <= now {
-            (interval - (now - last)).max(0.0)
-        } else {
-            0.0
-        }
-    };
-    remaining(last_success, AUTO_CHECK_INTERVAL_SECS)
-        .max(remaining(last_attempt, RETRY_INTERVAL_SECS))
+    remaining_delay(last_success, now, AUTO_CHECK_INTERVAL_SECS).max(remaining_delay(
+        last_attempt,
+        now,
+        RETRY_INTERVAL_SECS,
+    ))
 }
 
 fn remaining_daily_delay() -> f64 {
@@ -220,7 +200,8 @@ pub fn start_update_check(interactive: bool) {
     refresh_daily_timer();
     NSUserDefaults::standardUserDefaults()
         .setDouble_forKey(unix_now_secs(), &NSString::from_str(PREF_LAST_ATTEMPT_TS));
-    let (current_version, current_build, bundle_path) = current_bundle_info();
+    let (current_version, current_build, bundle_path) =
+        current_bundle_info(env!("CARGO_PKG_VERSION"));
     fetch_url_bytes(
         LATEST_MANIFEST_URL,
         12.0,
@@ -644,13 +625,6 @@ fn show_error_with_releases_button(title: &str, body: &str, mtm: MainThreadMarke
     if alert.runModal() == NSAlertSecondButtonReturn {
         open_external_url(RELEASES_PAGE_URL);
     }
-}
-
-fn unix_now_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
 }
 
 #[cfg(test)]

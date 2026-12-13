@@ -1,9 +1,10 @@
+use mistkit::update_check::{record_check_timestamp, should_run_auto_check_now};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::DispatchQueue;
@@ -21,10 +22,10 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSBundle, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL,
-    NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
+    NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL, NSURLRequest,
+    NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
     NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
-    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate, NSUserDefaults,
+    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 
 use meno::core::format_file_size;
@@ -38,9 +39,6 @@ use meno::core::updater::{
 use crate::ui::widgets::show_alert;
 use crate::ui::{copy_text_to_pasteboard, dispatch_main_after, open_external_url};
 
-const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
-const PREF_LAST_UPDATE_CHECK_TS: &str = "lastUpdateCheckTimestamp";
-const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
 const NSURL_ERROR_CANCELLED: isize = -999;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -57,64 +55,9 @@ pub fn is_downloading_update() -> bool {
     UPDATE_DOWNLOADING.load(Ordering::SeqCst)
 }
 
-pub fn load_auto_check_pref() -> bool {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_AUTO_CHECK_UPDATES);
-    if defaults.objectForKey(&key).is_none() {
-        return false;
-    }
-    defaults.boolForKey(&key)
-}
+pub use mistkit::update_check::{load_auto_check_pref, save_auto_check_pref};
 
-pub fn save_auto_check_pref(enabled: bool) {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_AUTO_CHECK_UPDATES);
-    defaults.setBool_forKey(enabled, &key);
-}
-
-fn should_run_auto_check_now() -> bool {
-    if !load_auto_check_pref() {
-        return false;
-    }
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_LAST_UPDATE_CHECK_TS);
-    let last_ts = defaults.doubleForKey(&key);
-    let now = unix_now_secs();
-    last_ts <= 0.0 || (now - last_ts) >= AUTO_CHECK_INTERVAL_SECS
-}
-
-fn record_check_timestamp() {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_LAST_UPDATE_CHECK_TS);
-    defaults.setDouble_forKey(unix_now_secs(), &key);
-}
-
-fn unix_now_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-/// Reads the running app's `(CFBundleShortVersionString, CFBundleVersion, bundlePath)`.
-pub fn current_bundle_info() -> (String, u32, PathBuf) {
-    let bundle = NSBundle::mainBundle();
-    let bundle_path = PathBuf::from(bundle.bundlePath().to_string());
-
-    let short_ver = read_bundle_string(&bundle, "CFBundleShortVersionString")
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    let build_num = read_bundle_string(&bundle, "CFBundleVersion")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(1);
-
-    (short_ver, build_num, bundle_path)
-}
-
-fn read_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
-    let ns_key = NSString::from_str(key);
-    let val = bundle.objectForInfoDictionaryKey(&ns_key)?;
-    val.downcast::<NSString>().ok().map(|s| s.to_string())
-}
+pub use mistkit::bundle::current_bundle_info;
 
 pub fn maybe_schedule_daily_auto_check() {
     if !should_run_auto_check_now() {
@@ -155,7 +98,8 @@ pub fn start_update_check(interactive: bool) {
         return;
     }
 
-    let (current_version, current_build, bundle_path) = current_bundle_info();
+    let (current_version, current_build, bundle_path) =
+        current_bundle_info(env!("CARGO_PKG_VERSION"));
 
     let check_cancelled = if interactive && let Some(mtm) = MainThreadMarker::new() {
         let ctrl = MenoUpdateProgressController::new_checking(&current_version, mtm);

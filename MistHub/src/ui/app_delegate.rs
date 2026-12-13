@@ -158,7 +158,7 @@ impl MistHubAppDelegate {
         let app = NSApplication::sharedApplication(mtm);
         let main_menu = NSMenu::new(mtm);
         let target: &AnyObject = self;
-        let (ver, _, _) = current_bundle_info();
+        let (ver, _, _) = current_bundle_info(env!("CARGO_PKG_VERSION"));
 
         // 1. MistHub App Menu
         let app_item = NSMenuItem::new(mtm);

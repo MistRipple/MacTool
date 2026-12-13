@@ -13,7 +13,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSRunningApplication, NSWorkspace};
 use objc2_foundation::{
-    NSBundle, NSData, NSDictionary, NSFileManager, NSNumber, NSPropertyListMutabilityOptions,
+    NSData, NSDictionary, NSFileManager, NSNumber, NSPropertyListMutabilityOptions,
     NSPropertyListSerialization, NSString, NSURL, NSUserDefaults,
 };
 
@@ -40,23 +40,7 @@ pub fn save_language_pref(lang: Lang) {
     }
 }
 
-/// Reads MistHub's own `(CFBundleShortVersionString, CFBundleVersion, bundlePath)`.
-pub fn current_bundle_info() -> (String, u32, PathBuf) {
-    let bundle = NSBundle::mainBundle();
-    let bundle_path = PathBuf::from(bundle.bundlePath().to_string());
-    let short_ver = read_ns_bundle_string(&bundle, "CFBundleShortVersionString")
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    let build_num = read_ns_bundle_string(&bundle, "CFBundleVersion")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(1);
-    (short_ver, build_num, bundle_path)
-}
-
-fn read_ns_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
-    let ns_key = NSString::from_str(key);
-    let val = bundle.objectForInfoDictionaryKey(&ns_key)?;
-    val.downcast::<NSString>().ok().map(|s| s.to_string())
-}
+pub use mistkit::bundle::current_bundle_info;
 
 /// Reads any XML or binary `.plist` directly in-process via `NSPropertyListSerialization`
 /// (zero subprocess forks and zero `NSBundle` stale caching).
@@ -444,7 +428,7 @@ pub fn diagnose_all_installed_apps(
     let mut reports = Vec::new();
 
     // 1. MistHub itself (prefer /Applications/MistHub.app if installed, else running bundle)
-    let (_, _, running_bundle) = current_bundle_info();
+    let (_, _, running_bundle) = current_bundle_info(env!("CARGO_PKG_VERSION"));
     let self_path = if Path::new("/Applications/MistHub.app").is_dir() {
         PathBuf::from("/Applications/MistHub.app")
     } else {

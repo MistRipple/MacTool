@@ -74,11 +74,7 @@ brew trust --cask mistripple/tap/tido
 brew install --cask MistRipple/tap/tido
 ```
 
-> **提示**：当前尚未开启 Apple 开发者公证，Homebrew 安装或更新后若系统提示无法验证开发者，请执行去隔离命令后启动：
-> ```bash
-> xattr -dr com.apple.quarantine /Applications/Tido.app
-> open -a Tido
-> ```
+Tido 使用 MistRipple 自签名，未经 Apple 公证。请核对下载来源和 SHA-256，首次打开时按 macOS 的安全提示操作。
 
 升级与卸载：
 
@@ -91,11 +87,7 @@ brew uninstall --cask --zap MistRipple/tap/tido
 
 #### 方式二：手动下载 DMG
 
-前往 [Latest Release](https://github.com/MistRipple/tido-releases/releases/latest) 下载 `Tido-v<version>-universal.dmg`（或 `.zip`），拖入 `/Applications`，首次打开前执行一次去隔离命令：
-
-```bash
-xattr -dr com.apple.quarantine /Applications/Tido.app
-```
+前往 [Latest Release](https://github.com/MistRipple/tido-releases/releases/latest) 下载 `Tido-v<version>-universal.dmg`（或 `.zip`），拖入 `/Applications`。
 
 ### 安全边界与声明
 
@@ -137,16 +129,11 @@ brew trust --cask mistripple/tap/tido
 brew install --cask MistRipple/tap/tido
 ```
 
-Because the app is not Apple-notarized yet, strip the quarantine attribute after installing or upgrading:
-
-```bash
-xattr -dr com.apple.quarantine /Applications/Tido.app
-open -a Tido
-```
+Tido is self-signed and has not been notarized by Apple. Verify the download and follow the macOS security prompts.
 
 #### Manual Download
 
-Download `Tido-v<version>-universal.dmg` from [Latest Release](https://github.com/MistRipple/tido-releases/releases/latest), drag `Tido.app` into `/Applications`, and run `xattr -dr com.apple.quarantine /Applications/Tido.app`.
+Download `Tido-v<version>-universal.dmg` from [Latest Release](https://github.com/MistRipple/tido-releases/releases/latest) and drag `Tido.app` into `/Applications`.
 
 ### Requirements
 
@@ -159,4 +146,4 @@ Download `Tido-v<version>-universal.dmg` from [Latest Release](https://github.co
 
 The native application targets macOS 13.0 on Apple Silicon and Intel. The first upgrade from an arm64-only release requires a new installer or Homebrew upgrade after publication. Subsequent updates use a single signed Universal 2 archive.
 
-For local development, place the private MistKit v1.0.0 checkout next to this repository. Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in `../MistKit/README.md`.
+For local development, use the `Tido/` member of the private [MacTool workspace](../README.md). Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in [MistKit](../MistKit/README.md).

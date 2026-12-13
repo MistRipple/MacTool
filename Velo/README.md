@@ -43,17 +43,14 @@
 brew tap MistRipple/tap
 brew trust --cask mistripple/tap/velo
 
-# 2. 安装（Homebrew 7 已移除 --no-quarantine 参数）
-brew install --cask MistRipple/tap/velo
-
-# 3. 必做：移除隔离标记（当前版本为本地签名，未购买 Apple 公证证书）
-xattr -dr com.apple.quarantine /Applications/Velo.app
+brew install --cask mistripple/tap/velo
 ```
 
-**升级与卸载：**
+Velo 使用 MistRipple 自签名，未经 Apple 公证。请核对下载来源和 SHA-256，首次打开时按 macOS 的安全提示操作。
+
+**升级与卸载**
 ```bash
-# 升级（升级后若重新出现隔离标记，顺手执行一次 xattr 即可）
-brew upgrade --cask velo && xattr -dr com.apple.quarantine /Applications/Velo.app
+brew upgrade --cask mistripple/tap/velo
 
 # 卸载（如曾设为默认打开方式，建议先恢复系统默认再卸载）
 ./scripts/set_default_app.sh restore
@@ -95,4 +92,4 @@ open dist/build/v0.1.8/Velo.app
 
 The native application targets macOS 13.0 on Apple Silicon and Intel. The first upgrade from an arm64-only release requires a new installer or Homebrew upgrade after publication. Subsequent updates use a single signed Universal 2 archive.
 
-For local development, place the private MistKit v1.0.0 checkout next to this repository. Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in `../MistKit/README.md`.
+For local development, use the `Velo/` member of the private [MacTool workspace](../README.md). Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in [MistKit](../MistKit/README.md).

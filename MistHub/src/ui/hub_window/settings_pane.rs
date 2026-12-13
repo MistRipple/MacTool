@@ -5,7 +5,7 @@ impl HubWindowController {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
         let (pane_w, win_h, pad_x, card_w) = self.content_metrics();
-        let (ver, build, _) = current_bundle_info();
+        let (ver, build, _) = current_bundle_info(env!("CARGO_PKG_VERSION"));
 
         let title = make_bold_title(lang.pick("设置与关于", "Settings"), 24.0, mtm);
         title.setFrame(CGRect::new(

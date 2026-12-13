@@ -1,9 +1,9 @@
+use mistkit::update_check::{record_check_timestamp, should_run_auto_check_now};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
@@ -21,11 +21,11 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSBundle, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSOperationQueue,
+    NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSOperationQueue,
     NSProcessInfo, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL, NSURLRequest,
     NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
     NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
-    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate, NSUserDefaults,
+    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 use objc2_quartz_core::{
     CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransaction,
@@ -40,10 +40,6 @@ use crate::core::updater::{
     UpdateManifest, current_release_arch, detect_install_origin, format_download_progress,
 };
 use crate::ui::{copy_text_to_pasteboard, glass, open_external_url, screen_for_mouse, tile_layer};
-
-const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
-const PREF_LAST_UPDATE_CHECK_TS: &str = "lastUpdateCheckTimestamp";
-const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static UPDATE_APPLYING: AtomicBool = AtomicBool::new(false);
@@ -151,68 +147,18 @@ fn run_on_main_thread(f: impl FnOnce() + Send + 'static) {
     }
 }
 
-pub fn load_auto_check_pref() -> bool {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_AUTO_CHECK_UPDATES);
-    if defaults.objectForKey(&key).is_none() {
-        // Strictly opt-in by default to preserve zero background network calls.
-        return false;
-    }
-    defaults.boolForKey(&key)
-}
+pub use mistkit::update_check::{load_auto_check_pref, save_auto_check_pref};
 
-pub fn save_auto_check_pref(enabled: bool) {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_AUTO_CHECK_UPDATES);
-    defaults.setBool_forKey(enabled, &key);
-}
-
-fn should_run_auto_check_now() -> bool {
-    if !load_auto_check_pref() {
-        return false;
-    }
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_LAST_UPDATE_CHECK_TS);
-    let last_ts = defaults.doubleForKey(&key);
-    let now = unix_now_secs();
-    last_ts <= 0.0 || (now - last_ts) >= AUTO_CHECK_INTERVAL_SECS
-}
-
-fn record_check_timestamp() {
-    let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(PREF_LAST_UPDATE_CHECK_TS);
-    defaults.setDouble_forKey(unix_now_secs(), &key);
-}
-
-fn unix_now_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-/// Reads the running app's `(CFBundleShortVersionString, CFBundleVersion, bundlePath)`.
-pub fn current_bundle_info() -> (String, u32, PathBuf) {
-    let bundle = NSBundle::mainBundle();
-    let bundle_path = PathBuf::from(bundle.bundlePath().to_string());
-
-    let short_ver = read_bundle_string(&bundle, "CFBundleShortVersionString")
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    let build_num = read_bundle_string(&bundle, "CFBundleVersion")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(1);
-
-    (short_ver, build_num, bundle_path)
-}
+pub use mistkit::bundle::current_bundle_info;
 
 /// Returns a concise version string such as `"0.1.5"` for menus.
 pub fn app_short_version() -> String {
-    current_bundle_info().0
+    current_bundle_info(env!("CARGO_PKG_VERSION")).0
 }
 
 /// Returns a full version + build label such as `"v0.1.5 (Build 6)"` for product info surfaces.
 pub fn app_version_label() -> String {
-    let (ver, build, _) = current_bundle_info();
+    let (ver, build, _) = current_bundle_info(env!("CARGO_PKG_VERSION"));
     format!("v{ver} (Build {build})")
 }
 
@@ -220,7 +166,7 @@ pub fn app_version_label() -> String {
 /// macOS version, install origin, and one-click buttons to copy diagnostic info or open Issues.
 pub fn show_about_sheet(mtm: MainThreadMarker) {
     let lang = i18n::active_lang();
-    let (ver, build, bundle_path) = current_bundle_info();
+    let (ver, build, bundle_path) = current_bundle_info(env!("CARGO_PKG_VERSION"));
     let arch = current_release_arch();
     let os_ver = NSProcessInfo::processInfo()
         .operatingSystemVersionString()
@@ -280,12 +226,6 @@ pub fn show_about_sheet(mtm: MainThreadMarker) {
     });
 }
 
-fn read_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
-    let ns_key = NSString::from_str(key);
-    let val = bundle.objectForInfoDictionaryKey(&ns_key)?;
-    val.downcast::<NSString>().ok().map(|s| s.to_string())
-}
-
 /// Schedules a silent daily (24h) background update check after launch if the user opted in.
 pub fn maybe_schedule_daily_auto_check() {
     if !should_run_auto_check_now() {
@@ -321,7 +261,8 @@ pub fn start_update_check(interactive: bool) {
         return;
     }
 
-    let (current_version, current_build, bundle_path) = current_bundle_info();
+    let (current_version, current_build, bundle_path) =
+        current_bundle_info(env!("CARGO_PKG_VERSION"));
     let check_cancelled = Arc::new(AtomicBool::new(false));
     let check_task_slot: Rc<RefCell<Option<Retained<NSURLSessionDataTask>>>> =
         Rc::new(RefCell::new(None));

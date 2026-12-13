@@ -1408,7 +1408,7 @@ impl HubWindowController {
         self.set_feedback_loading("refresh_all");
         self.rescan_local_state();
 
-        let (ver, build, _) = current_bundle_info();
+        let (ver, build, _) = current_bundle_info(env!("CARGO_PKG_VERSION"));
         let started = std::time::Instant::now();
         std::thread::spawn(move || {
             let snap = fetch_all_updates_concurrent(ver, build);
@@ -1827,7 +1827,7 @@ impl HubWindowController {
         self.ivars().is_checking_self_update.set(true);
         self.set_feedback_loading("self_update");
 
-        let (cur_ver, cur_build, _) = current_bundle_info();
+        let (cur_ver, cur_build, _) = current_bundle_info(env!("CARGO_PKG_VERSION"));
         let started = std::time::Instant::now();
         std::thread::spawn(move || {
             let res = check_misthub_self_update_blocking(&cur_ver, cur_build);
@@ -1963,7 +1963,7 @@ impl HubWindowController {
 
     fn run_misthub_self_update(&self, manifest: UpdateManifest) {
         let lang = self.ivars().lang.get();
-        let (_, _, bundle_path) = current_bundle_info();
+        let (_, _, bundle_path) = current_bundle_info(env!("CARGO_PKG_VERSION"));
         self.rebuild_ui();
         self.show_toast(
             lang.pick(

@@ -5,7 +5,6 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
@@ -14,7 +13,7 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
     NSAlertThirdButtonReturn, NSApplication,
 };
-use objc2_foundation::{NSBundle, NSString};
+use objc2_foundation::NSString;
 
 use crate::core::i18n::{Lang, current_lang, tr};
 use crate::core::updater::{
@@ -22,15 +21,11 @@ use crate::core::updater::{
     RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome, UpdateManifest,
     current_release_arch, detect_install_origin,
 };
-use crate::ui::prefs_store::{
-    load_auto_check_pref, load_last_update_check_ts, save_last_update_check_ts,
-};
 use crate::ui::{copy_text_to_pasteboard, open_external_url};
+use mistkit::update_check::{record_check_timestamp, should_run_auto_check_now};
 
 use self::downloader::{download_and_apply_update, fetch_manifest_bytes};
 use self::progress_window::VeloUpdateProgressController;
-
-const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
 
 pub(super) static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 pub(super) static UPDATE_DOWNLOADING: AtomicBool = AtomicBool::new(false);
@@ -46,46 +41,12 @@ pub fn is_downloading_update() -> bool {
     UPDATE_DOWNLOADING.load(Ordering::SeqCst)
 }
 
-pub(super) fn unix_now_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-fn should_run_auto_check_now() -> bool {
-    if !load_auto_check_pref() {
-        return false;
-    }
-    let last_ts = load_last_update_check_ts();
-    let now = unix_now_secs();
-    last_ts <= 0.0 || (now - last_ts) >= AUTO_CHECK_INTERVAL_SECS
-}
-
-/// Reads the running app's `(CFBundleShortVersionString, CFBundleVersion, bundlePath)`.
-pub fn current_bundle_info() -> (String, u32, PathBuf) {
-    let bundle = NSBundle::mainBundle();
-    let bundle_path = PathBuf::from(bundle.bundlePath().to_string());
-
-    let short_ver = read_bundle_string(&bundle, "CFBundleShortVersionString")
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    let build_num = read_bundle_string(&bundle, "CFBundleVersion")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(1);
-
-    (short_ver, build_num, bundle_path)
-}
-
-pub(super) fn read_bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
-    let ns_key = NSString::from_str(key);
-    let val = bundle.objectForInfoDictionaryKey(&ns_key)?;
-    val.downcast::<NSString>().ok().map(|s| s.to_string())
-}
+pub use mistkit::bundle::current_bundle_info;
 
 /// Shows a clean native About Velo dialog with one-click version copy and issue reporting.
 pub fn show_about_dialog(mtm: MainThreadMarker) {
     let lang = current_lang();
-    let (ver, build, bundle_path) = current_bundle_info();
+    let (ver, build, bundle_path) = current_bundle_info(env!("CARGO_PKG_VERSION"));
     let arch = current_release_arch();
     let origin_label = match detect_install_origin(&bundle_path) {
         InstallOrigin::Homebrew => "Homebrew Cask",
@@ -164,7 +125,8 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
         return;
     }
 
-    let (current_version, current_build, bundle_path) = current_bundle_info();
+    let (current_version, current_build, bundle_path) =
+        current_bundle_info(env!("CARGO_PKG_VERSION"));
 
     let check_cancelled = if interactive && let Some(mtm) = MainThreadMarker::new() {
         let ctrl = VeloUpdateProgressController::new_checking(&current_version, mtm);
@@ -193,7 +155,7 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
                 return;
             };
 
-            save_last_update_check_ts(unix_now_secs());
+            record_check_timestamp();
             let lang = current_lang();
 
             match result {

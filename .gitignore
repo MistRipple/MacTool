@@ -1,0 +1,10 @@
+/target/
+**/dist/
+__pycache__/
+.DS_Store
+*.key
+*.p12
+*.pem
+*.swp
+*.swo
+*.rekobak

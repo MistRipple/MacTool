@@ -1,6 +1,6 @@
 use crate::{files::Identity, macho};
 use objc2_foundation::{
-    NSData, NSDictionary, NSNumber, NSProcessInfo, NSPropertyListMutabilityOptions,
+    NSBundle, NSData, NSDictionary, NSNumber, NSProcessInfo, NSPropertyListMutabilityOptions,
     NSPropertyListSerialization, NSString,
 };
 use std::{
@@ -10,6 +10,28 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+/// Read the running product's version, build number and path. The fallback
+/// belongs to the caller, never to the statically linked MistKit crate.
+pub fn current_bundle_info(fallback_version: &str) -> (String, u32, PathBuf) {
+    let bundle = NSBundle::mainBundle();
+    let value = |key: &str| {
+        let item = bundle.objectForInfoDictionaryKey(&NSString::from_str(key))?;
+        item.downcast::<NSString>().ok().map(|s| s.to_string())
+    };
+    let version = value("CFBundleShortVersionString")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_version.to_owned());
+    let build = value("CFBundleVersion")
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(1);
+    (
+        version,
+        build,
+        PathBuf::from(bundle.bundlePath().to_string()),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Info {
     pub id: String,

@@ -18,8 +18,6 @@ pub fn is_dark_appearance(view: &NSView) -> bool {
 }
 
 pub fn sf_symbol(name: &str, point_size: f64, semibold: bool) -> Option<Retained<NSImage>> {
-    let sym = NSString::from_str(name);
-    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)?;
     let weight = unsafe {
         if semibold {
             objc2_app_kit::NSFontWeightSemibold
@@ -27,8 +25,28 @@ pub fn sf_symbol(name: &str, point_size: f64, semibold: bool) -> Option<Retained
             objc2_app_kit::NSFontWeightMedium
         }
     };
-    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, weight);
-    img.imageWithSymbolConfiguration(&cfg).or(Some(img))
+    symbol_with_style(name, point_size, weight, None)
+}
+
+pub fn symbol_with_style(
+    name: &str,
+    point_size: f64,
+    weight: f64,
+    tint: Option<&NSColor>,
+) -> Option<Retained<NSImage>> {
+    let sym = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        None,
+    )?;
+    let size_cfg =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, weight);
+    let final_cfg = if let Some(color) = tint {
+        let tint_cfg = NSImageSymbolConfiguration::configurationWithHierarchicalColor(color);
+        size_cfg.configurationByApplyingConfiguration(&tint_cfg)
+    } else {
+        size_cfg
+    };
+    Some(sym.imageWithSymbolConfiguration(&final_cfg).unwrap_or(sym))
 }
 
 pub fn make_label(

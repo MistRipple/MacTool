@@ -2,14 +2,13 @@
 """Validate the complete local release set. Never publish, install or modify a checkout."""
 import json
 import os
-import plistlib
 import subprocess
 import sys
 from pathlib import Path
 
+from workspace import ROOT, inventory
 
-WORKSPACE = Path(__file__).resolve().parents[2]
-APPS = ("MistHub", "Zipo", "Capo", "Reko", "Meno", "Pano", "Velo", "Tido")
+REGISTRY = ROOT.parent / "misthub-registry"
 
 
 def check(condition, detail):
@@ -21,13 +20,14 @@ def load(path):
     return json.loads(path.read_bytes())
 
 
-def verify(name, index):
-    repo = WORKSPACE / name
-    product = name.lower()
-    info = plistlib.loads((repo / "assets/Info.plist").read_bytes())
-    version = info["CFBundleShortVersionString"]
-    package = repo / "dist" / ("v" + version)
-    subprocess.run(["./scripts/verify_local.sh"], cwd=repo, check=True)
+def verify(app, index):
+    name, product, info, version = app.name, app.slug, app.plist, app.version
+    repo = app.path
+    base = os.environ.get("MIST_SUITE_DIR")
+    dist = Path(base).resolve() / name if base else repo / "dist"
+    package = dist / app.public_tag
+    subprocess.run(["./scripts/verify_local.sh"], cwd=repo, check=True,
+                   env=dict(os.environ, MIST_DIST_DIR=str(dist)))
     subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS.txt"], cwd=package, check=True)
     doc = load(package / "latest.json")
     cask = (package / (product + ".rb")).read_text()
@@ -37,7 +37,7 @@ def verify(name, index):
           f"Cask asset or platform mismatch for {name}")
     if name != "MistHub":
         entry = index[product]
-        source = load(WORKSPACE / "misthub-registry/apps" / (product + ".json"))
+        source = load(REGISTRY / "apps" / (product + ".json"))
         channel = entry["install"]
         public = (repo / "assets/update-public-key.hex").read_text().strip()
         origin = f"https://github.com/MistRipple/{product}-releases/releases/"
@@ -61,14 +61,13 @@ def verify(name, index):
 
 
 def main():
-    os.environ.pop("MIST_DIST_DIR", None)
     os.environ["CARGO_NET_OFFLINE"] = "true"
-    registry = WORKSPACE / "misthub-registry"
     subprocess.run([sys.executable, "scripts/build_registry.py", "--check"],
-                   cwd=registry, check=True)
-    index = {app["id"]: app for app in load(registry / "registry.json")["apps"]}
-    for name in APPS:
-        verify(name, index)
+                   cwd=REGISTRY, check=True)
+    index = {app["id"]: app for app in load(REGISTRY / "registry.json")["apps"]}
+    apps, _ = inventory()
+    for app in apps.values():
+        verify(app, index)
 
 
 if __name__ == "__main__":

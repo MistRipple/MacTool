@@ -428,7 +428,7 @@ define_class!(
         #[unsafe(method(menoAboutCopyVersion:))]
         fn act_about_copy_version(&self, _sender: Option<&AnyObject>) {
             let lang = current_lang();
-            let (ver, build, bundle_path) = current_bundle_info();
+            let (ver, build, bundle_path) = current_bundle_info(env!("CARGO_PKG_VERSION"));
             let arch = current_release_arch();
             let origin_label = install_origin_label(&bundle_path, lang);
             let summary = format!("Meno v{ver} (Build {build}, {arch}, {origin_label})");
@@ -738,7 +738,7 @@ impl MenoSettingsController {
                 "纯 Rust 原生 macOS 访达右键「新建文件」工具",
                 "Lightweight native Rust Finder “New File” utility for macOS",
             )));
-        let (_ver, build_num, bundle_path) = current_bundle_info();
+        let (_ver, build_num, bundle_path) = current_bundle_info(env!("CARGO_PKG_VERSION"));
         let arch = current_release_arch();
         let origin_label = install_origin_label(&bundle_path, lang);
         iv.hero_meta_lbl

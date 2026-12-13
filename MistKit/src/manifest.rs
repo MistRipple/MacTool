@@ -200,23 +200,34 @@ pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     ))
 }
 
+pub fn compare_versions(
+    current: &str,
+    build: u32,
+    remote: &str,
+    new_build: Option<u32>,
+) -> Ordering {
+    let (Some(left), Some(right)) = (
+        parse_release_version(remote),
+        parse_release_version(current),
+    ) else {
+        return Ordering::Equal;
+    };
+    left.cmp_precedence(&right)
+        .then_with(|| new_build.unwrap_or(build).cmp(&build))
+}
 pub fn is_newer_version(
     current_version: &str,
     current_build: u32,
     candidate_version: &str,
     candidate_build: u32,
 ) -> bool {
-    let Some(cur) = parse_release_version(current_version) else {
-        return false;
-    };
-    let Some(cand) = parse_release_version(candidate_version) else {
-        return false;
-    };
-    match cand.cmp_precedence(&cur) {
-        Ordering::Greater => true,
-        Ordering::Less => false,
-        Ordering::Equal => candidate_build > current_build,
-    }
+    compare_versions(
+        current_version,
+        current_build,
+        candidate_version,
+        Some(candidate_build),
+    )
+    .is_gt()
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

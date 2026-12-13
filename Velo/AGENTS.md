@@ -14,11 +14,11 @@
 
 ## Repositories & Distribution Model (Scheme A: 3-Repo Separation)
 
-- **Source Repo (Private)**: `MistRipple/Velo` (`https://github.com/MistRipple/Velo`) — private Rust source code, scripts, and CI; keep private unless the user explicitly asks to make it public.
+- **Source Repo (Private)**: `MistRipple/MacTool` (directory `Velo/`) — private Rust source code, scripts, and CI; keep private unless the user explicitly asks to make it public.
 - **Public Release & Feedback Repo (Public)**: `MistRipple/velo-releases` (`https://github.com/MistRipple/velo-releases`) — public product homepage (`README.md`), public Issue tracker, and clean `v<version>` binary releases (`.zip`, `.dmg`, `SHA256SUMS.txt`).
 - **Homebrew Tap Repo (Public, Pure Index)**: `MistRipple/homebrew-tap` (`https://github.com/MistRipple/homebrew-tap`) — shared pure Cask/Formula index for all MistRipple macOS apps (`Casks/velo.rb`, `Casks/pano.rb`, etc.). Never upload release binaries into `homebrew-tap`; each app hosts releases in its own `<app>-releases` repo (or its own public repo if open-source).
 - **Bundle Identifier**: `dev.velo.viewer` (keep stable once notarized/released so user preferences and file associations never break).
-- **Code signing** uses the stable MistRipple Code Signing identity for local packages. Sign inside out and verify both slices with the original bundle identifiers. Only an explicit development bundle may use `CODESIGN_IDENTITY=-`. For notarization, select the Developer ID identity and `MIST_NOTARY_PROFILE` before packaging. Keep private keys out of all repositories.
+- **Code signing** uses the stable MistRipple Code Signing identity for local packages. Sign inside out and verify both slices with the original bundle identifiers. Only an explicit development bundle may use `CODESIGN_IDENTITY=-`. Keep MistHub's Developer ID and notary profile out of this product. Keep private keys out of all repositories.
 
 ## Daily Dev & Local Install Commands
 
@@ -57,10 +57,10 @@ cargo test
 - **Official Apple Signing & Notarization Migration Checklist**:
   - Keep `NSDesktopFolderUsageDescription` / `NSDownloadsFolderUsageDescription` / `NSDocumentsFolderUsageDescription` / `NSRemovableVolumesUsageDescription` in `assets/Info.plist` for Hardened Runtime TCC prompts.
   - Keep `default-features = false` on `objc2-*` crates in `Cargo.toml` so unused frameworks (`CloudKit`, `CoreData`) stay out of `otool -L`.
-  - The shared packaging tool handles notarization and stapling when configured. Verify the application and the DMG in the versioned release directory.
+  - Verify the application and the DMG in the versioned release directory.
 
 ## Universal 2 build and release
 
-Use the sibling `../MistKit` v1.0.0 checkout and the locked toolchain described in its README. Build for macOS 13.0 with both Apple Silicon and Intel slices. `scripts/bundle_app.sh` writes a development bundle under `dist/build/v<version>/`. `scripts/package_release.sh <version>` builds a separate versioned package, signs it and verifies the ZIP, DMG, manifest and Cask. Use `scripts/verify_local.sh` to repeat verification.
-
-`scripts/release.sh <version>` publishes existing verified files only on explicit request. The manual CI workflow validates native tests and Universal 2 bundles with read-only access. It has no publication step.
+Follow the [workspace guide](../AGENTS.md) and [MistKit build instructions](../MistKit/README.md).
+Run the commands above from this member directory. Keep the shared root lockfile,
+macOS 13.0 deployment target, and both Apple Silicon and Intel slices.
