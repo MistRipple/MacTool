@@ -405,6 +405,45 @@ fn remux_failure_keeps_original_bytes_available_on_close() {
     fs::remove_dir_all(scratch.path()).unwrap();
 }
 
+#[test]
+fn recovered_encoder_drains_before_replacing_the_waiting_frame() {
+    let scratch = StagedOutput::new(std::env::temp_dir().join("encoder-recovery.mp4")).unwrap();
+    let opts = options(RecordingQuality::Share);
+    let profile = Mp4Profile::share(64., 64.).unwrap();
+    let mut writer = Mp4WriterState::new(scratch.path(), &opts, &profile).unwrap();
+    let pixels = Pixels::new(64, 64, |y, _| y.fill(128), [128, 128]);
+    let sample = |i| pixels.sample(unsafe { CMTime::new(i, 30) }, SCFrameStatus::Complete);
+    // A full encoder cannot advance the pending frame. Frame 2 supersedes 1.
+    for i in 0..=2 {
+        writer.queue_video(VideoFrame {
+            sample: sample(i),
+            pts: unsafe { CMTime::new(i, 30) },
+            repeated: false,
+        });
+    }
+    assert_eq!(writer.skipped_frames, 1);
+    assert!(unsafe { writer.video_input.isReadyForMoreMediaData() });
+    writer
+        .append(
+            &sample(3),
+            SCStreamOutputType::Screen,
+            &RecordingClock::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        writer.finish(Duration::from_secs(1)).unwrap(),
+        RecordingStopReason::SkippedVideoFrames(1)
+    );
+    let mut pts = Vec::new();
+    assert_eq!(
+        decode(scratch.path(), 1., (64, 64), |time, _, _| {
+            pts.push((time * 30.).round() as i32);
+        }),
+        3
+    );
+    assert_eq!(pts, [0, 2, 3]);
+}
+
 fn keep_fixture(path: &Path, name: &str) {
     if let Some(dir) = std::env::var_os("CAPO_RECORDER_BENCH_DIR") {
         fs::copy(path, Path::new(&dir).join(name)).unwrap();
@@ -414,82 +453,118 @@ fn keep_fixture(path: &Path, name: &str) {
 #[test]
 #[ignore = "native encoder comparison with synthetic moving frames"]
 fn benchmark_recording_profiles() {
-    for quality in [RecordingQuality::Share, RecordingQuality::Original] {
-        let opts = options(quality);
-        let p = Mp4Profile::for_options(&opts).unwrap();
-        // Cache eight deterministic moving, textured desktop surfaces before timing. Same
-        // scene and angular motion at both sizes, sampled at each profile's frame rate.
-        let surfaces: Vec<_> = (0..8)
-            .map(|phase| {
-                Pixels::new(
-                    p.width,
-                    p.height,
-                    |y, stride| {
-                        for (row, scan) in y.chunks_mut(stride).enumerate() {
-                            for (x, v) in scan[..p.width].iter_mut().enumerate() {
-                                let x = (x * 1920 / p.width + phase * 11) % 1920;
-                                let y = (row * 1080 / p.height + phase * 7) % 1080;
-                                *v = if y % 48 < 4 || x % 160 < 2 {
-                                    55
-                                } else if x < 690 && (y % 23 < 8) && (x / 7 + y / 23) % 11 < 8 {
-                                    65
-                                } else if x < 690 {
-                                    224
-                                } else {
-                                    32 + (((x / 3) ^ (y / 5)) % 176) as u8
-                                };
-                            }
+    measure_profile(options(RecordingQuality::Share), false, "share.mp4");
+    measure_profile(options(RecordingQuality::Original), false, "original.mp4");
+}
+
+#[test]
+#[ignore = "paced native encoder measurement, requires an idle physical Mac"]
+fn paced_recording_profiles() {
+    measure_profile(options(RecordingQuality::Share), true, "share-paced.mp4");
+    let original = options(RecordingQuality::Original);
+    measure_profile(original.clone(), true, "h264-paced.mp4");
+    measure_profile(
+        RecordingOptions {
+            use_hevc: true,
+            ..original
+        },
+        true,
+        "hevc-paced.mp4",
+    );
+}
+
+fn measure_profile(opts: RecordingOptions, paced: bool, name: &str) {
+    let quality = opts.quality;
+    let p = Mp4Profile::for_options(&opts).unwrap();
+    // Cache eight deterministic moving, textured desktop surfaces before timing. Same
+    // scene and angular motion at both sizes, sampled at each profile's frame rate.
+    let surfaces: Vec<_> = (0..8)
+        .map(|phase| {
+            Pixels::new(
+                p.width,
+                p.height,
+                |y, stride| {
+                    for (row, scan) in y.chunks_mut(stride).enumerate() {
+                        for (x, v) in scan[..p.width].iter_mut().enumerate() {
+                            let x = (x * 1920 / p.width + phase * 11) % 1920;
+                            let y = (row * 1080 / p.height + phase * 7) % 1080;
+                            *v = if y % 48 < 4 || x % 160 < 2 {
+                                55
+                            } else if x < 690 && (y % 23 < 8) && (x / 7 + y / 23) % 11 < 8 {
+                                65
+                            } else if x < 690 {
+                                224
+                            } else {
+                                32 + (((x / 3) ^ (y / 5)) % 176) as u8
+                            };
                         }
-                    },
-                    [128, 128],
-                )
-            })
-            .collect();
-        let scratch = StagedOutput::new(std::env::temp_dir().join("bench.mp4")).unwrap();
-        let mut writer = Mp4WriterState::new(scratch.path(), &opts, &p).unwrap();
-        let count = p.fps * 6;
-        let clock = RecordingClock::new();
-        let start = Instant::now();
-        let mut append_times = Vec::new();
-        for i in 0..count {
+                    }
+                },
+                [128, 128],
+            )
+        })
+        .collect();
+    let scratch = StagedOutput::new(std::env::temp_dir().join("bench.mp4")).unwrap();
+    let mut writer = Mp4WriterState::new(scratch.path(), &opts, &p).unwrap();
+    let count = p.fps * 6;
+    let clock = RecordingClock::new();
+    let start = Instant::now();
+    let mut append_times = Vec::new();
+    for i in 0..count {
+        if paced {
+            let due = Duration::from_secs_f64(i as f64 / p.fps as f64);
+            std::thread::sleep(due.saturating_sub(start.elapsed()));
+        } else {
             while !unsafe { writer.video_input.isReadyForMoreMediaData() } {
                 assert!(start.elapsed() < Duration::from_secs(60));
                 std::thread::sleep(Duration::from_micros(250));
             }
-            let surface = &surfaces[(i * 30 / p.fps % 8) as usize];
-            let sample = surface.sample(
-                unsafe { CMTime::new(i.into(), p.fps as i32) },
-                SCFrameStatus::Complete,
-            );
-            let before = Instant::now();
-            writer
-                .append(&sample, SCStreamOutputType::Screen, &clock)
-                .unwrap();
-            append_times.push(before.elapsed());
         }
-        writer.finish(Duration::from_secs(6)).unwrap();
-        let elapsed = start.elapsed();
-        let bytes = fs::metadata(scratch.path()).unwrap().len();
-        let decoded = decode(scratch.path(), 6., (p.width, p.height), |_, _, _| {});
-        assert_eq!(decoded, count as usize);
-        append_times.sort();
-        eprintln!(
-            "{quality:?} {}x{} {}fps: {decoded} frames, {:.3}s encode+finish, {:.1} frames/s, {} us append p95, {bytes} bytes, {:.3} Mb/s",
-            p.width,
-            p.height,
-            p.fps,
-            elapsed.as_secs_f64(),
-            decoded as f64 / elapsed.as_secs_f64(),
-            append_times[append_times.len() * 95 / 100].as_micros(),
-            bytes as f64 * 8. / 6e6
+        let surface = &surfaces[(i * 30 / p.fps % 8) as usize];
+        let sample = surface.sample(
+            unsafe { CMTime::new(i.into(), p.fps as i32) },
+            SCFrameStatus::Complete,
         );
-        keep_fixture(
-            scratch.path(),
-            if quality == RecordingQuality::Share {
-                "share.mp4"
-            } else {
-                "original.mp4"
-            },
-        );
+        let before = Instant::now();
+        writer
+            .append(&sample, SCStreamOutputType::Screen, &clock)
+            .unwrap();
+        append_times.push(before.elapsed());
     }
+    let submitted = start.elapsed();
+    let reason = writer.finish(Duration::from_secs(6)).unwrap();
+    let elapsed = start.elapsed();
+    let bytes = fs::metadata(scratch.path()).unwrap().len();
+    let decoded = decode(scratch.path(), 6., (p.width, p.height), |_, _, _| {});
+    if paced {
+        let skipped = writer.skipped_frames;
+        assert_eq!(decoded as u64 + skipped, u64::from(count));
+        assert_eq!(
+            reason,
+            if skipped == 0 {
+                RecordingStopReason::UserStopped
+            } else {
+                RecordingStopReason::SkippedVideoFrames(skipped)
+            }
+        );
+        eprintln!(
+            "{name} submitted {count}, decoded {decoded}, skipped {skipped}, feed {:.3}s, finish {:.3}s",
+            submitted.as_secs_f64(),
+            (elapsed - submitted).as_secs_f64()
+        );
+    } else {
+        assert_eq!(decoded, count as usize);
+    }
+    append_times.sort();
+    eprintln!(
+        "{quality:?} {}x{} {}fps: {decoded} frames, {:.3}s encode+finish, {:.1} frames/s, {} us append p95, {bytes} bytes, {:.3} Mb/s",
+        p.width,
+        p.height,
+        p.fps,
+        elapsed.as_secs_f64(),
+        decoded as f64 / elapsed.as_secs_f64(),
+        append_times[append_times.len() * 95 / 100].as_micros(),
+        bytes as f64 * 8. / 6e6
+    );
+    keep_fixture(scratch.path(), name);
 }

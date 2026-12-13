@@ -132,7 +132,12 @@ impl PinState {
         let (new_w, new_h) = self.target_size_points(backing_scale);
         let cx = current_frame.mid_x();
         let cy = current_frame.mid_y();
-        Rect::new((cx - new_w * 0.5).round(), (cy - new_h * 0.5).round(), new_w, new_h)
+        Rect::new(
+            (cx - new_w * 0.5).round(),
+            (cy - new_h * 0.5).round(),
+            new_w,
+            new_h,
+        )
     }
 
     pub fn adjust_opacity(&mut self, delta: f64) -> f64 {

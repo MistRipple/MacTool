@@ -560,7 +560,10 @@ impl CapoToolbarView {
         // Secondary Bar A: Style Bar for Vector / Pen / Step / Text (8 color swatches + 3 stroke sizes)
         let attr_w = 324.0;
         let style_bg = create_floating_capsule_backdrop(
-            CGRect::new(CGPoint::new(0.0, attr_y), CGSize::new(attr_w, TOOLBAR_ATTR_HEIGHT)),
+            CGRect::new(
+                CGPoint::new(0.0, attr_y),
+                CGSize::new(attr_w, TOOLBAR_ATTR_HEIGHT),
+            ),
             11.0,
             mtm,
         );
@@ -621,7 +624,10 @@ impl CapoToolbarView {
                 mtm,
             );
             style_content.addSubview(&wb);
-            view.ivars().width_buttons.borrow_mut().push((*stroke_w, wb));
+            view.ivars()
+                .width_buttons
+                .borrow_mut()
+                .push((*stroke_w, wb));
             sx += 31.0;
         }
 
@@ -649,13 +655,19 @@ impl CapoToolbarView {
             (
                 RedactMode::Brush,
                 CapoIcon::Brush,
-                lang.pick("涂抹画笔模式（按住 Shift 临时切换）", "Brush Mode (hold Shift to toggle)"),
+                lang.pick(
+                    "涂抹画笔模式（按住 Shift 临时切换）",
+                    "Brush Mode (hold Shift to toggle)",
+                ),
                 TAG_REDACT_BRUSH,
             ),
             (
                 RedactMode::Rect,
                 CapoIcon::Rect,
-                lang.pick("矩形区域打码（按住 Shift 临时切换）", "Rectangle Redact (hold Shift to toggle)"),
+                lang.pick(
+                    "矩形区域打码（按住 Shift 临时切换）",
+                    "Rectangle Redact (hold Shift to toggle)",
+                ),
                 TAG_REDACT_RECT,
             ),
         ] {
@@ -670,7 +682,10 @@ impl CapoToolbarView {
                 mtm,
             );
             redact_content.addSubview(&mb);
-            view.ivars().redact_mode_buttons.borrow_mut().push((mode, mb));
+            view.ivars()
+                .redact_mode_buttons
+                .borrow_mut()
+                .push((mode, mb));
             rx += 34.0;
         }
 
@@ -740,13 +755,19 @@ impl CapoToolbarView {
             (
                 SpotlightShape::Rect,
                 CapoIcon::Rect,
-                lang.pick("矩形局部高亮（按住 Shift 正方形）", "Rectangle Spotlight (Shift for square)"),
+                lang.pick(
+                    "矩形局部高亮（按住 Shift 正方形）",
+                    "Rectangle Spotlight (Shift for square)",
+                ),
                 TAG_SPOTLIGHT_RECT,
             ),
             (
                 SpotlightShape::Ellipse,
                 CapoIcon::Ellipse,
-                lang.pick("椭圆局部高亮（按住 Shift 正圆）", "Ellipse Spotlight (Shift for circle)"),
+                lang.pick(
+                    "椭圆局部高亮（按住 Shift 正圆）",
+                    "Ellipse Spotlight (Shift for circle)",
+                ),
                 TAG_SPOTLIGHT_ELLIPSE,
             ),
         ] {
@@ -825,8 +846,7 @@ impl CapoToolbarView {
             11.0,
             mtm,
         );
-        let ocr_content =
-            FlippedCapsuleContent::new(CGSize::new(ocr_w, TOOLBAR_ATTR_HEIGHT), mtm);
+        let ocr_content = FlippedCapsuleContent::new(CGSize::new(ocr_w, TOOLBAR_ATTR_HEIGHT), mtm);
         set_glass_content_view(&ocr_bg, &ocr_content);
         ocr_bg.setHidden(true);
 
@@ -843,8 +863,18 @@ impl CapoToolbarView {
         view.ivars().ocr_result_buttons.borrow_mut().push(copy_btn);
 
         for (title, bx, bw, tag) in [
-            (lang.pick("全选 ⌘A", "All ⌘A"), 104.0, 68.0, TAG_OCR_SELECT_ALL),
-            (lang.pick("文本窗口", "Text Panel"), 178.0, 78.0, TAG_OCR_OPEN_PANEL),
+            (
+                lang.pick("全选 ⌘A", "All ⌘A"),
+                104.0,
+                68.0,
+                TAG_OCR_SELECT_ALL,
+            ),
+            (
+                lang.pick("文本窗口", "Text Panel"),
+                178.0,
+                78.0,
+                TAG_OCR_OPEN_PANEL,
+            ),
             (lang.pick("退出划字", "Exit OCR"), 262.0, 72.0, TAG_OCR_EXIT),
         ] {
             let b = make_pill_text_button(

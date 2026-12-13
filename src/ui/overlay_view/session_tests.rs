@@ -5,10 +5,20 @@ fn display(id: u32, x: f64, color: [u8; 4]) -> SharedOverlayState {
     let frame = Rect::new(x, 0.0, 32.0, 24.0);
     let pixels = RgbaBuffer::from_rgba(32, 24, color.repeat(32 * 24)).unwrap();
     let capture = DisplayCapture {
-        display_id: id, cg_bounds: frame, pixel_width: 32, pixel_height: 24,
-        backing_scale: 1.0, image: rgba_to_cgimage(&pixels, None).unwrap(),
+        display_id: id,
+        cg_bounds: frame,
+        pixel_width: 32,
+        pixel_height: 24,
+        backing_scale: 1.0,
+        image: rgba_to_cgimage(&pixels, None).unwrap(),
     };
-    SharedOverlayState::new(&capture, frame, Vec::new(), OverlayInitialMode::Snapshot, true)
+    SharedOverlayState::new(
+        &capture,
+        frame,
+        Vec::new(),
+        OverlayInitialMode::Snapshot,
+        true,
+    )
 }
 
 #[test]
@@ -17,14 +27,21 @@ fn passive_hover_preserves_the_explicit_display_for_all_image_shortcuts() {
     let mut b = display(2, 0.0, [0, 0, 255, 255]);
     a.selection = Some(Rect::new(1.0, 1.0, 10.0, 8.0));
     b.snap_candidates.push(SnapCandidate {
-        window_id: 44, label: "Window B".into(), local_rect: Rect::new(2.0, 1.0, 18.0, 14.0),
+        window_id: 44,
+        label: "Window B".into(),
+        local_rect: Rect::new(2.0, 1.0, 18.0, 14.0),
     });
     b.initialize_cursor(Point::new(6.0, 17.0));
     let export = |a: &SharedOverlayState, b: &SharedOverlayState, key, pointer, size, color| {
-        let active = [a, b].into_iter().max_by_key(|s| s.keyboard_focus(s.display_id == key, pointer)).unwrap();
+        let active = [a, b]
+            .into_iter()
+            .max_by_key(|s| s.keyboard_focus(s.display_id == key, pointer))
+            .unwrap();
         for verb in [ExportVerb::Copy, ExportVerb::Save, ExportVerb::Pin] {
             let image = match active.export_action(verb) {
-                OverlayAction::Copy(image) | OverlayAction::Save(image) | OverlayAction::Pin { image, .. } => image,
+                OverlayAction::Copy(image)
+                | OverlayAction::Save(image)
+                | OverlayAction::Pin { image, .. } => image,
                 _ => panic!("missing exported image"),
             };
             let rgba = cgimage_to_rgba(&image).unwrap();
@@ -56,10 +73,15 @@ fn replacing_a_picker_and_starting_a_live_crop_protect_document_state() {
     assert!(state.needs_discard_confirmation(false));
     state.active_text_origin_rel = None;
     state.doc.push(AnnotationItem {
-        id: 0, color: RgbaColor::RED, stroke_width: 1.0,
+        id: 0,
+        color: RgbaColor::RED,
+        stroke_width: 1.0,
         kind: AnnotationKind::Redact {
-            style: RedactStyle::Mosaic, bounds: Rect::new(1.0, 2.0, 8.0, 6.0),
-            points: Vec::new(), brush_radius: 4.0, intensity: 8,
+            style: RedactStyle::Mosaic,
+            bounds: Rect::new(1.0, 2.0, 8.0, 6.0),
+            points: Vec::new(),
+            brush_radius: 4.0,
+            intensity: 8,
         },
     });
     assert!(state.needs_discard_confirmation(false));

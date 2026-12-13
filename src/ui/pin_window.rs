@@ -12,7 +12,9 @@ use std::sync::mpsc;
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSDragOperation,
     NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags,
@@ -457,7 +459,9 @@ impl CapoPinView {
             CGPoint::new(8.0, (frame_size.height - 28.0).max(4.0)),
             CGSize::new(120.0, 20.0),
         ));
-        hud_label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(11.0, 0.23)));
+        hud_label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+            11.0, 0.23,
+        )));
         hud_label.setTextColor(Some(&NSColor::whiteColor()));
         hud_label.setDrawsBackground(true);
         hud_label.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
@@ -529,10 +533,7 @@ impl CapoPinView {
         let Some(win) = self.window() else {
             return;
         };
-        let bs = win
-            .screen()
-            .map(|s| s.backingScaleFactor())
-            .unwrap_or(2.0);
+        let bs = win.screen().map(|s| s.backingScaleFactor()).unwrap_or(2.0);
         let cur = win.frame();
         let cur_rect = Rect::new(cur.origin.x, cur.origin.y, cur.size.width, cur.size.height);
         let mouse = NSEvent::mouseLocation();
@@ -616,7 +617,8 @@ impl CapoPinView {
         );
         let pb_writer: &ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting> =
             ProtocolObject::from_ref(&*provider);
-        let drag_item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), pb_writer);
+        let drag_item =
+            NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), pb_writer);
         let bounds = self.bounds();
         let preview = cgimage_to_nsimage(&self.ivars().image, bounds.size);
         unsafe {
@@ -751,7 +753,11 @@ impl CapoPinView {
             let lang = current_lang();
             match result {
                 Ok(ocr) => {
-                    let text = NSString::from_str(if ocr.full_text.trim().is_empty() { "" } else { &ocr.full_text });
+                    let text = NSString::from_str(if ocr.full_text.trim().is_empty() {
+                        ""
+                    } else {
+                        &ocr.full_text
+                    });
                     view.ivars().ocr_text.replace(Some(text.clone()));
                     view.present_ocr_text(&text);
                 }
@@ -763,9 +769,8 @@ impl CapoPinView {
                 }
             }
         });
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.05, true, &block)
-        };
+        let timer =
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.05, true, &block) };
         *self.ivars().ocr_timer.borrow_mut() = Some(timer);
     }
 
@@ -780,7 +785,9 @@ impl CapoPinView {
     }
 
     fn show_hud(&self, text: &str) {
-        self.ivars().hud_label.setStringValue(&NSString::from_str(text));
+        self.ivars()
+            .hud_label
+            .setStringValue(&NSString::from_str(text));
         self.ivars().hud_label.setHidden(false);
         if let Some(old) = self.ivars().hud_timer.borrow_mut().take() {
             old.invalidate();
@@ -793,9 +800,8 @@ impl CapoPinView {
             view.ivars().hud_label.setHidden(true);
             *view.ivars().hud_timer.borrow_mut() = None;
         });
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.3, false, &block)
-        };
+        let timer =
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.3, false, &block) };
         *self.ivars().hud_timer.borrow_mut() = Some(timer);
     }
 
@@ -835,19 +841,30 @@ define_class!(
 
 impl OcrResultPanel {
     fn handle_text_shortcut(&self, event: &NSEvent) -> bool {
-        let modifiers = NSEventModifierFlags::Command | NSEventModifierFlags::Option
-            | NSEventModifierFlags::Control | NSEventModifierFlags::Shift | NSEventModifierFlags::Function;
+        let modifiers = NSEventModifierFlags::Command
+            | NSEventModifierFlags::Option
+            | NSEventModifierFlags::Control
+            | NSEventModifierFlags::Shift
+            | NSEventModifierFlags::Function;
         if event.modifierFlags() & modifiers != NSEventModifierFlags::Command {
             return false;
         }
-        let Some(text) = self.firstResponder().and_then(|r| r.downcast::<NSTextView>().ok()) else { return false };
-        let Some(key) = event.charactersIgnoringModifiers() else { return false };
+        let Some(text) = self
+            .firstResponder()
+            .and_then(|r| r.downcast::<NSTextView>().ok())
+        else {
+            return false;
+        };
+        let Some(key) = event.charactersIgnoringModifiers() else {
+            return false;
+        };
         match key.to_string().to_ascii_lowercase().as_str() {
             "a" => unsafe { text.selectAll(None) },
             "c" => {
                 if text.selectedRange().length > 0 {
                     let board = NSPasteboard::generalPasteboard();
-                    let copied = text.writeSelectionToPasteboard_types(&board, &text.writablePasteboardTypes());
+                    let copied = text
+                        .writeSelectionToPasteboard_types(&board, &text.writablePasteboardTypes());
                     self.setTitle(&ocr_panel_title(!copied));
                 }
             }
@@ -911,7 +928,10 @@ fn ocr_panel_title(copy_failed: bool) -> Retained<NSString> {
     NSString::from_str(if copy_failed {
         lang.pick("复制失败，请重试", "Copy failed. Please try again.")
     } else {
-        lang.pick("Capo · 文字识别结果 (Vision OCR)", "Capo · Text Recognition (Vision OCR)")
+        lang.pick(
+            "Capo · 文字识别结果 (Vision OCR)",
+            "Capo · Text Recognition (Vision OCR)",
+        )
     })
 }
 

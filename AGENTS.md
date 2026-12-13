@@ -16,7 +16,7 @@
 - **Public Release & Feedback Repo (Public)**: `MistRipple/capo-releases`
 - **Homebrew Tap Repo (Public, Pure Index)**: `MistRipple/homebrew-tap` (`Casks/capo.rb`)
 - **Bundle Identifier**: `dev.capo.app` (permanent)
-- **Signing**: Inside-out signing (no deprecated `--deep`). Automatically prefers the dedicated 10-year self-signed `"MistRipple Code Signing"` certificate with `--identifier dev.capo.app --timestamp=none` (backed up at `/Users/xie/Documents/AppleID授权文件/MistRipple-CodeSigning/`) so the Designated Requirement binds to `identifier + certificate root` instead of `cdhash` and macOS TCC permissions persist across rebuilds/updates; falls back to ad-hoc `"-"` in CI/environments without the cert. Never wildcard-match third-party `Developer ID Application` certs. Set `CODESIGN_IDENTITY="Developer ID Application: ..."` when upgrading to official Apple signing + Hardened Runtime (`--options runtime --timestamp`) + Notarization (notarized apps like MistHub keep their independent Apple Developer ID flow). Keep `xattr -dr com.apple.quarantine /Applications/Capo.app` in Homebrew Cask caveats & README until notarized.
+- **Code signing** uses the stable MistRipple Code Signing identity for local packages. Sign inside out and verify both slices with the original bundle identifiers. Only an explicit development bundle may use `CODESIGN_IDENTITY=-`. For notarization, select the Developer ID identity and `MIST_NOTARY_PROFILE` before packaging. Keep private keys out of all repositories.
 
 ## Daily Dev & Local Install Commands
 
@@ -25,13 +25,9 @@
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo clippy --all-targets -- -D warnings
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo test
 
-# Build release binary + assemble & inside-out sign dist/Capo.app
+# Build and verify a Universal 2 bundle under dist/build/v<version>
 ./scripts/bundle_app.sh
 
-# Install freshly built app to /Applications
-pkill -f "Capo.app/Contents/MacOS/capo" 2>/dev/null || true
-rm -rf /Applications/Capo.app && cp -R dist/Capo.app /Applications/
-open /Applications/Capo.app
 ```
 
 ## Critical Engineering & UX Invariants (Do Not Regress)
@@ -41,4 +37,10 @@ open /Applications/Capo.app
 - **Chinese IME Composition Protection**: In `overlay_view.rs`, always check `text_view.hasMarkedText()` inside `textView:doCommandBySelector:` before handling `Enter` / `Escape`.
 - **No `serde_derive` Proc-Macros**: Keep `serde_json` (`Value` + `json!`) without `serde_derive` and preserve `[profile.release.build-override] strip = false` for macOS 27 linker compatibility.
 - **Minimal Linked Frameworks & Deployment Target**: Keep `default-features = false` on all `objc2-*` crates and `MACOSX_DEPLOYMENT_TARGET=13.0`; audit `otool -L` and `otool -l` before every release.
-- **Homebrew 7 Cask Rules**: Use `depends_on macos: :ventura`, explicit `depends_on arch: :arm64`, never use `--no-quarantine` or silent `postflight` `xattr`.
+- **Homebrew 7 Cask Rules**: Use `depends_on macos: :ventura`, support both arm64 and x86_64, never use `--no-quarantine` or silent `postflight` `xattr`.
+
+## Universal 2 build and release
+
+Use the sibling `../MistKit` v1.0.0 checkout and the locked toolchain described in its README. Build for macOS 13.0 with both Apple Silicon and Intel slices. `scripts/bundle_app.sh` writes a development bundle under `dist/build/v<version>/`. `scripts/package_release.sh <version>` builds a separate versioned package, signs it and verifies the ZIP, DMG, manifest and Cask. Use `scripts/verify_local.sh` to repeat verification.
+
+`scripts/release.sh <version>` publishes existing verified files only on explicit request. The manual CI workflow validates native tests and Universal 2 bundles with read-only access. It has no publication step.

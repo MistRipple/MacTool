@@ -2,16 +2,12 @@
 //! Uses `NSURLSession` + `NSAlert` + atomic same-volume APFS swap (zero Sparkle, zero third-party HTTP crates).
 
 use std::cell::RefCell;
-use std::ffi::{CStr, CString, OsStr};
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::fs::File;
+use std::io::Read;
+
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -28,13 +24,11 @@ use objc2_foundation::{
 
 use crate::core::settings::{Lang, current_lang};
 use crate::core::updater::{
-    HOMEBREW_UPGRADE_CMD, ISSUES_PAGE_URL, InstallOrigin, LATEST_MANIFEST_URL, MAX_MANIFEST_BYTES,
-    RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome, UpdateManifest,
-    current_release_arch, detect_install_origin, evaluate_manifest_json, is_newer_version,
-    parse_macos_version, verify_archive_bytes, verify_release_manifest,
+    CHANNEL, HOMEBREW_UPGRADE_CMD, ISSUES_PAGE_URL, InstallOrigin, LATEST_MANIFEST_URL,
+    MAX_MANIFEST_BYTES, RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome,
+    UpdateManifest, current_release_arch, detect_install_origin, parse_macos_version,
 };
 use crate::platform::pasteboard::copy_string_to_pasteboard;
-use crate::platform::update_archive::{UpdateStage, bundle_metadata};
 
 // Previous releases wrote this key before fetching the manifest, including failed checks.
 const PREF_LAST_ATTEMPT_TS: &str = "capoLastUpdateCheckTimestamp";
@@ -213,7 +207,10 @@ pub fn start_update_check(interactive: bool) {
             let lang = current_lang();
             show_info_alert(
                 lang.pick("正在检查或下载更新", "Update in Progress"),
-                lang.pick("已有更新任务正在进行中，请稍候。", "Capo is already checking for or downloading an update. Please wait."),
+                lang.pick(
+                    "已有更新任务正在进行中，请稍候。",
+                    "Capo is already checking for or downloading an update. Please wait.",
+                ),
                 mtm,
             );
         }
@@ -221,10 +218,8 @@ pub fn start_update_check(interactive: bool) {
     }
 
     refresh_daily_timer();
-    NSUserDefaults::standardUserDefaults().setDouble_forKey(
-        unix_now_secs(),
-        &NSString::from_str(PREF_LAST_ATTEMPT_TS),
-    );
+    NSUserDefaults::standardUserDefaults()
+        .setDouble_forKey(unix_now_secs(), &NSString::from_str(PREF_LAST_ATTEMPT_TS));
     let (current_version, current_build, bundle_path) = current_bundle_info();
     fetch_url_bytes(
         LATEST_MANIFEST_URL,
@@ -252,13 +247,13 @@ pub fn start_update_check(interactive: bool) {
                         return;
                     }
                 };
-                let outcome = match evaluate_manifest_json(
+                let outcome = match CHANNEL.evaluate(
                     &bytes,
                     &current_version,
                     current_build,
                     UPDATE_PUBLIC_KEY_HEX,
                     current_release_arch(),
-                ) {
+                ).map_err(|e|e.localized(false)) {
                     Ok(outcome) => outcome,
                     Err(err) => {
                         if interactive {
@@ -313,18 +308,25 @@ fn build_update_alert(
     let version = &manifest.version;
     let size_mb = manifest.size as f64 / (1024.0 * 1024.0);
     let notes = if manifest.notes.trim().is_empty() {
-        lang.pick("包含性能改进与问题修复。", "This release includes performance improvements and bug fixes.")
+        lang.pick(
+            "包含性能改进与问题修复。",
+            "This release includes performance improvements and bug fixes.",
+        )
     } else {
         manifest.notes.trim()
     };
     let (title, summary) = match lang {
         Lang::Zh => (
             format!("发现新版本 Capo v{version}"),
-            format!("当前版本：v{current_version} → 最新版本：v{version}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes}"),
+            format!(
+                "当前版本：v{current_version} → 最新版本：v{version}（约 {size_mb:.1} MB）\n\n更新内容：\n{notes}"
+            ),
         ),
         Lang::En => (
             format!("Capo v{version} Is Available"),
-            format!("Installed: v{current_version} → Available: v{version} (about {size_mb:.1} MB)\n\nRelease notes:\n{notes}"),
+            format!(
+                "Installed: v{current_version} → Available: v{version} (about {size_mb:.1} MB)\n\nRelease notes:\n{notes}"
+            ),
         ),
     };
     let release_page = lang.pick("前往发布页", "View Release Page");
@@ -420,7 +422,10 @@ fn copy_upgrade_command(lang: Lang, confirm_success: bool, mtm: MainThreadMarker
     let (title, instruction) = if copied {
         (
             lang.pick("已复制升级命令", "Upgrade Command Copied"),
-            lang.pick("请在终端粘贴并执行：", "Paste this command into Terminal and run it:"),
+            lang.pick(
+                "请在终端粘贴并执行：",
+                "Paste this command into Terminal and run it:",
+            ),
         )
     } else {
         (
@@ -428,7 +433,11 @@ fn copy_upgrade_command(lang: Lang, confirm_success: bool, mtm: MainThreadMarker
             lang.pick("请在终端输入以下命令：", "Type this command in Terminal:"),
         )
     };
-    show_info_alert(title, &format!("{instruction}\n\n{HOMEBREW_UPGRADE_CMD}"), mtm);
+    show_info_alert(
+        title,
+        &format!("{instruction}\n\n{HOMEBREW_UPGRADE_CMD}"),
+        mtm,
+    );
 }
 
 // The verifier and helper also serve the command-line tools. Keep their diagnostics available
@@ -443,12 +452,20 @@ fn update_error_message<'a>(lang: Lang, detail: &'a str, english: &'a str) -> &'
     }
 }
 
-fn download_and_apply_update(manifest: UpdateManifest, bundle_path: PathBuf, mtm: MainThreadMarker) {
+fn download_and_apply_update(
+    manifest: UpdateManifest,
+    bundle_path: PathBuf,
+    mtm: MainThreadMarker,
+) {
     if let Err(err) = verify_install_location(&bundle_path) {
         let lang = current_lang();
         show_error_with_releases_button(
             lang.pick("无法在此位置更新", "Can’t Update in This Location"),
-            update_error_message(lang, &err, "Capo cannot replace this installation atomically. Download the update from the release page."),
+            update_error_message(
+                lang,
+                &err,
+                "Capo cannot replace this installation atomically. Download the update from the release page.",
+            ),
             mtm,
         );
         finish_update();
@@ -457,40 +474,30 @@ fn download_and_apply_update(manifest: UpdateManifest, bundle_path: PathBuf, mtm
     let url = manifest.url.clone();
     fetch_url_bytes(&url, 120.0, manifest.size as usize, move |result| {
         let prepared = result.and_then(|bytes| {
-            prepare_update(&bytes, &manifest, &bundle_path).map_err(|err| {
+            mistkit::update::prepare(&bundle_path,&bytes,&manifest.to_pretty_json()).map_err(|err| {
                 update_error_message(current_lang(), &err, "Capo could not verify or prepare the downloaded update. Check the release page to update manually.").to_owned()
             })
         });
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main dispatch queue");
             match prepared {
-                Ok((mut child, mut control)) => {
-                    if control.write_all(b"G").is_ok() {
-                        NSApplication::sharedApplication(mtm).terminate(None);
-                        // terminate returned: the delegate vetoed this quit (e.g. an active recording).
-                        let _ = control.write_all(b"C");
-                    }
-                    drop(control);
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                }
+                Ok(plan) => match plan.commit(&[PathBuf::from("--background")]) {
+                    Ok(()) => NSApplication::sharedApplication(mtm).terminate(None),
+                    Err(err) => show_error_with_releases_button(
+                        current_lang().pick("更新安装失败", "Couldn’t Install the Update"),
+                        &err,
+                        mtm,
+                    ),
+                },
                 Err(err) => show_error_with_releases_button(
-                    current_lang().pick("更新安装失败", "Couldn’t Install the Update"), &err, mtm,
+                    current_lang().pick("更新安装失败", "Couldn’t Install the Update"),
+                    &err,
+                    mtm,
                 ),
             }
             finish_update();
         });
     });
-}
-
-const HELPER_FLAG: &str = "--finish-capo-update";
-
-// LaunchServices can include the finalizer among applications with Capo’s identifier.
-// It has no UI and must not cause the relaunch to exit under the single-instance guard.
-pub fn is_update_helper_process(pid: i32) -> bool {
-    let output = Command::new("/bin/ps").args(["-p", &pid.to_string(), "-o", "args="]).output();
-    output.is_ok_and(|p| p.status.success() && String::from_utf8_lossy(&p.stdout).split_whitespace().next_back() == Some(HELPER_FLAG))
 }
 
 fn check_system_requirement(manifest: &UpdateManifest) -> Result<(), String> {
@@ -502,7 +509,10 @@ fn check_system_requirement(manifest: &UpdateManifest) -> Result<(), String> {
     ];
     let lang = current_lang();
     let required = &manifest.min_macos;
-    let min = parse_macos_version(required).ok_or(lang.pick("无效的最低系统版本", "The minimum macOS version is invalid."))?;
+    let min = parse_macos_version(required).ok_or(lang.pick(
+        "无效的最低系统版本",
+        "The minimum macOS version is invalid.",
+    ))?;
     if host < min {
         return Err(match lang {
             Lang::Zh => format!("此更新需要 macOS {required} 或更高版本。"),
@@ -510,163 +520,6 @@ fn check_system_requirement(manifest: &UpdateManifest) -> Result<(), String> {
         });
     }
     Ok(())
-}
-
-// Only a process launched by this very executable can activate the helper. No bundle or
-// staging path is accepted on the command line. The helper constructs both from its own image.
-pub fn run_update_helper_if_requested() -> Option<i32> {
-    if std::env::args_os().nth(1).as_deref() != Some(OsStr::new(HELPER_FLAG)) {
-        return None;
-    }
-    let result = (|| -> Result<(), String> {
-        let exe = std::env::current_exe()
-            .and_then(fs::canonicalize)
-            .map_err(|e| e.to_string())?;
-        let pid = unsafe { libc::getppid() };
-        let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-        if pid <= 1
-            || unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) } <= 0
-        {
-            return Err("无法确认父进程身份".into());
-        }
-        let path = CStr::from_bytes_until_nul(&buf).map_err(|e| e.to_string())?;
-        let parent_exe = Path::new(OsStr::from_bytes(path.to_bytes()));
-        if fs::canonicalize(parent_exe).ok().as_ref() != Some(&exe) {
-            return Err("更新必须由正在运行的 Capo 发起".into());
-        }
-        let app = exe.ancestors().nth(3).ok_or("无效的应用路径")?;
-        if app.extension() != Some(OsStr::new("app")) || app.join("Contents/MacOS/capo") != exe {
-            return Err("仅能更新当前 Capo.app".into());
-        }
-        let mut input = File::open("/dev/stdin").map_err(|e| e.to_string())?;
-        let mut length = [0; 4];
-        input.read_exact(&mut length).map_err(|e| e.to_string())?;
-        let length = u32::from_be_bytes(length) as usize;
-        if length > MAX_MANIFEST_BYTES {
-            return Err("更新清单过大".into());
-        }
-        let mut json = vec![0; length];
-        input.read_exact(&mut json).map_err(|e| e.to_string())?;
-        let manifest = UpdateManifest::from_json_bytes(&json)?;
-        verify_release_manifest(&manifest)?;
-        check_system_requirement(&manifest)?;
-        let mut archive = vec![0; manifest.size as usize];
-        input.read_exact(&mut archive).map_err(|e| e.to_string())?;
-        verify_archive_bytes(&archive, &manifest)?;
-
-        let _lock = lock_installation(app)?;
-        let stamp = fs::metadata(app).map_err(|e| e.to_string())?;
-        verify_upgrade_target(app, &manifest)?;
-        let mut stage = UpdateStage::create(app.parent().ok_or("无法定位应用所在目录")?)?;
-        let staged_app = stage.unpack(&archive, &manifest)?;
-        println!("READY");
-        io::stdout().flush().map_err(|e| e.to_string())?;
-        let mut decision = [0];
-        input.read_exact(&mut decision).map_err(|_| "更新已取消")?;
-        if decision != *b"G" {
-            return Err("更新已取消".into());
-        }
-        // Poll the parent-owned control pipe. EOF alone is not sufficient: verify that the
-        // original application has exited before replacing any files.
-        let mut pollfd = libc::pollfd {
-            fd: input.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut pollfd, 1, 30_000) } <= 0
-            || input.read(&mut decision).map_err(|e| e.to_string())? != 0
-        {
-            return Err("应用未完成退出，更新已取消".into());
-        }
-        wait_until_exit(|| unsafe { libc::getppid() != pid }, Duration::from_secs(2))?;
-        let current = fs::symlink_metadata(app).map_err(|e| e.to_string())?;
-        if (current.dev(), current.ino()) != (stamp.dev(), stamp.ino()) {
-            return Err("安装位置已发生变化，更新已取消".into());
-        }
-        verify_upgrade_target(app, &manifest)?;
-        install_and_relaunch(&mut stage, &staged_app, app, |target| {
-            Command::new("/usr/bin/open")
-                .arg(target)
-                .arg("-n")
-                .args(["--args", "--background"])
-                .status()
-                .is_ok_and(|s| s.success())
-        })
-    })();
-    match result {
-        Ok(()) => Some(0),
-        Err(err) => {
-            let _ = writeln!(io::stdout().lock(), "{err}");
-            Some(1)
-        }
-    }
-}
-
-fn prepare_update(
-    archive: &[u8],
-    manifest: &UpdateManifest,
-    app: &Path,
-) -> Result<(Child, ChildStdin), String> {
-    verify_archive_bytes(archive, manifest)?;
-    let exe = std::env::current_exe()
-        .and_then(fs::canonicalize)
-        .map_err(|e| e.to_string())?;
-    if fs::canonicalize(app.join("Contents/MacOS/capo"))
-        .ok()
-        .as_ref()
-        != Some(&exe)
-    {
-        return Err("当前应用路径已发生变化".into());
-    }
-    let json = manifest.to_pretty_json();
-    if json.len() > MAX_MANIFEST_BYTES {
-        return Err("更新清单过大".into());
-    }
-    let mut child = Command::new(exe)
-        .arg(HELPER_FLAG)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("启动更新进程失败：{e}"))?;
-    let mut input = child.stdin.take().expect("piped stdin");
-    let mut response = BufReader::new(child.stdout.take().expect("piped stdout"));
-    let write = input
-        .write_all(&(json.len() as u32).to_be_bytes())
-        .and_then(|()| input.write_all(json.as_bytes()))
-        .and_then(|()| input.write_all(archive));
-    let mut line = String::new();
-    if write.is_ok() && response.read_line(&mut line).is_ok() && line.trim_end() == "READY" {
-        return Ok((child, input));
-    }
-    drop(input);
-    let _ = child.wait();
-    Err(format!(
-        "无法准备更新：{}",
-        if line.trim().is_empty() {
-            "更新进程提前退出"
-        } else {
-            line.trim()
-        }
-    ))
-}
-
-fn wait_until_exit(exited: impl Fn() -> bool, timeout: Duration) -> Result<(), String> {
-    let until = Instant::now() + timeout;
-    while !exited() {
-        if Instant::now() >= until {
-            return Err("原应用仍在运行，更新已取消".into());
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    Ok(())
-}
-
-fn lock_installation(app: &Path) -> Result<File, String> {
-    let fd = File::open(app).map_err(|e| e.to_string())?;
-    if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("另一个更新任务正在使用此应用".into());
-    }
-    Ok(fd)
 }
 
 fn verify_install_location(app: &Path) -> Result<(), String> {
@@ -680,58 +533,16 @@ fn verify_install_location(app: &Path) -> Result<(), String> {
     let target = app.canonicalize().map_err(|e| e.to_string())?;
     let url = NSURL::from_directory_path(&target).ok_or("无法定位当前应用所在卷")?;
     let mut supported = None;
-    unsafe { url.getResourceValue_forKey_error(&mut supported, NSURLVolumeSupportsSwapRenamingKey) }
-        .map_err(|e| e.localizedDescription().to_string())?;
+    unsafe {
+        url.getResourceValue_forKey_error(&mut supported, NSURLVolumeSupportsSwapRenamingKey)
+    }
+    .map_err(|e| e.localizedDescription().to_string())?;
     if !supported
         .and_then(|v| v.downcast::<NSNumber>().ok())
         .is_some_and(|n| n.boolValue())
     {
         return Err("当前卷不支持原子交换应用，请从发布页手动更新".into());
     }
-    Ok(())
-}
-
-fn verify_upgrade_target(app: &Path, manifest: &UpdateManifest) -> Result<(), String> {
-    verify_install_location(app)?;
-    let info = bundle_metadata(app)?;
-    let version = info["CFBundleShortVersionString"]
-        .as_str()
-        .ok_or("缺少当前版本号")?;
-    let build = info["CFBundleVersion"]
-        .as_str()
-        .and_then(|v| v.parse().ok())
-        .ok_or("无效的当前构建号")?;
-    if !is_newer_version(version, build, &manifest.version, manifest.build) {
-        return Err("安装位置的版本已不需要此更新".into());
-    }
-    Ok(())
-}
-
-fn exchange(a: &Path, b: &Path) -> Result<(), String> {
-    let a = CString::new(a.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    let b = CString::new(b.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } != 0 {
-        return Err(format!("无法原子交换应用：{}", io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-fn install_and_relaunch(
-    stage: &mut UpdateStage,
-    staged: &Path,
-    target: &Path,
-    launch: impl Fn(&Path) -> bool,
-) -> Result<(), String> {
-    exchange(staged, target)?;
-    stage.keep_backup = true;
-    if !launch(target) {
-        exchange(staged, target)
-            .map_err(|err| format!("启动与回滚失败，原应用保存在 {}：{err}", staged.display()))?;
-        stage.keep_backup = false;
-        let _ = launch(target);
-        return Err("无法启动新版本，已恢复原应用".into());
-    }
-    stage.keep_backup = false;
     Ok(())
 }
 
@@ -742,7 +553,9 @@ fn fetch_url_bytes(
     on_done: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static,
 ) {
     let Some(url) = NSURL::URLWithString(&NSString::from_str(url_str)) else {
-        on_done(Err(current_lang().pick("无效的更新 URL", "The update URL is invalid.").to_owned()));
+        on_done(Err(current_lang()
+            .pick("无效的更新 URL", "The update URL is invalid.")
+            .to_owned()));
         return;
     };
     let req = NSURLRequest::requestWithURL_cachePolicy_timeoutInterval(
@@ -764,9 +577,17 @@ fn fetch_url_bytes(
                 let lang = current_lang();
                 let http = unsafe { resp.as_ref() }
                     .and_then(|r| r.downcast_ref::<NSHTTPURLResponse>())
-                    .ok_or(lang.pick("服务端未返回 HTTP 响应", "The server did not return an HTTP response."))?;
+                    .ok_or(lang.pick(
+                        "服务端未返回 HTTP 响应",
+                        "The server did not return an HTTP response.",
+                    ))?;
                 if !(200..=299).contains(&http.statusCode()) {
-                    return Err(lang.pick("服务端返回 HTTP 错误状态", "The server returned an HTTP error.").into());
+                    return Err(lang
+                        .pick(
+                            "服务端返回 HTTP 错误状态",
+                            "The server returned an HTTP error.",
+                        )
+                        .into());
                 }
                 let path = unsafe { location.as_ref() }
                     .and_then(NSURL::to_file_path)
@@ -776,7 +597,12 @@ fn fetch_url_bytes(
                     .and_then(|f| f.take(max_bytes as u64 + 1).read_to_end(&mut buf))
                     .map_err(|e| e.to_string())?;
                 if buf.len() > max_bytes {
-                    return Err(lang.pick("返回数据超过大小限制", "The download exceeds its size limit.").into());
+                    return Err(lang
+                        .pick(
+                            "返回数据超过大小限制",
+                            "The download exceeds its size limit.",
+                        )
+                        .into());
                 }
                 Ok(buf)
             })();
@@ -812,7 +638,9 @@ fn show_error_with_releases_button(title: &str, body: &str, mtm: MainThreadMarke
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(body));
     alert.addButtonWithTitle(&NSString::from_str(current_lang().pick("好", "OK")));
-    alert.addButtonWithTitle(&NSString::from_str(current_lang().pick("打开发布页", "Open Release Page")));
+    alert.addButtonWithTitle(&NSString::from_str(
+        current_lang().pick("打开发布页", "Open Release Page"),
+    ));
     if alert.runModal() == NSAlertSecondButtonReturn {
         open_external_url(RELEASES_PAGE_URL);
     }
@@ -828,78 +656,22 @@ fn unix_now_secs() -> f64 {
 #[cfg(test)]
 mod update_tests {
     use super::*;
-    use std::cell::Cell;
-
-    #[test]
-    fn replacement_is_exclusive_and_start_failure_restores_original() {
-        let root = UpdateStage::create(&fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
-        let nonce = root.dir.join("Capo old name.app");
-        fs::create_dir(&nonce).unwrap();
-        fs::write(nonce.join("id"), "original").unwrap();
-        let lock = lock_installation(&nonce).unwrap();
-        assert!(lock_installation(&nonce).is_err());
-        drop(lock);
-        for success in [false, true] {
-            let mut stage = UpdateStage::create(&root.dir).unwrap();
-            let staged = stage.dir.join("Capo.app");
-            fs::create_dir(&staged).unwrap();
-            fs::write(staged.join("id"), "candidate").unwrap();
-            let runs = Cell::new(0);
-            let result = install_and_relaunch(&mut stage, &staged, &nonce, |path| {
-                let attempt = runs.get();
-                runs.set(attempt + 1);
-                let content = fs::read_to_string(path.join("id")).unwrap();
-                assert_eq!(
-                    content,
-                    if attempt == 0 {
-                        "candidate"
-                    } else {
-                        "original"
-                    }
-                );
-                success || attempt > 0
-            });
-            assert_eq!(result.is_ok(), success);
-            assert_eq!(runs.get(), if success { 1 } else { 2 });
-            assert_eq!(
-                fs::read_to_string(nonce.join("id")).unwrap(),
-                if success { "candidate" } else { "original" }
-            );
-            let dir = stage.dir.clone();
-            drop(stage);
-            assert!(!dir.exists());
-        }
-    }
-
-    #[test]
-    fn lost_rollback_target_keeps_recoverable_backup() {
-        let root = UpdateStage::create(&fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
-        let mut stage = UpdateStage::create(&root.dir).unwrap();
-        let staged = stage.dir.join("Capo.app");
-        let target = root.dir.join("Original.app");
-        fs::create_dir(&staged).unwrap();
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("old data"), "safe").unwrap();
-        let error = install_and_relaunch(&mut stage, &staged, &target, |just_installed| {
-            fs::rename(just_installed, root.dir.join("moved during restart")).unwrap();
-            false
-        })
-        .unwrap_err();
-        assert!(error.contains("原应用保存"));
-        drop(stage);
-        assert_eq!(fs::read_to_string(staged.join("old data")).unwrap(), "safe");
-    }
+    use std::fs;
 
     #[test]
     fn install_preflight_checks_resolved_location_and_parent_permissions() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let root = UpdateStage::create(&std::env::temp_dir().canonicalize().unwrap()).unwrap();
-        let parent = root.dir.join("External SSD");
+        let root =
+            mistkit::files::Stage::new(&std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let parent = root.path().join("External SSD");
         let app = parent.join("Capo.app");
         fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         assert_eq!(detect_install_origin(&app), InstallOrigin::Development);
         fs::write(app.join("Contents/MacOS/capo"), []).unwrap();
-        assert_eq!(detect_install_origin(&app), InstallOrigin::StandaloneWritable);
+        assert_eq!(
+            detect_install_origin(&app),
+            InstallOrigin::StandaloneWritable
+        );
         assert!(verify_install_location(&app).is_ok());
 
         // Root can replace children even in a mode-0555 directory.
@@ -911,17 +683,11 @@ mod update_tests {
             assert_eq!(origin, InstallOrigin::ReadOnly);
             assert!(result.is_err());
         }
-        let relocated = root.dir.join("AppTranslocation");
+        let relocated = root.path().join("AppTranslocation");
         fs::rename(&parent, &relocated).unwrap();
         symlink(&relocated, &parent).unwrap();
         assert_eq!(detect_install_origin(&app), InstallOrigin::ReadOnly);
         assert!(verify_install_location(&app).is_err());
-    }
-
-    #[test]
-    fn exit_timeout() {
-        assert!(wait_until_exit(|| false, Duration::ZERO).is_err());
-        assert!(wait_until_exit(|| true, Duration::ZERO).is_ok());
     }
 
     #[test]
@@ -932,17 +698,35 @@ mod update_tests {
         assert_eq!(seconds_until_daily_check(now + 1.0, now + 1.0, now), 0.0);
         let mut attempt = now;
         for _ in 0..3 {
-            assert_eq!(seconds_until_daily_check(expired, attempt, attempt), RETRY_INTERVAL_SECS);
-            assert_eq!(seconds_until_daily_check(expired, attempt, attempt + RETRY_INTERVAL_SECS - 1.0), 1.0);
-            assert_eq!(seconds_until_daily_check(expired, attempt, attempt + RETRY_INTERVAL_SECS), 0.0);
+            assert_eq!(
+                seconds_until_daily_check(expired, attempt, attempt),
+                RETRY_INTERVAL_SECS
+            );
+            assert_eq!(
+                seconds_until_daily_check(expired, attempt, attempt + RETRY_INTERVAL_SECS - 1.0),
+                1.0
+            );
+            assert_eq!(
+                seconds_until_daily_check(expired, attempt, attempt + RETRY_INTERVAL_SECS),
+                0.0
+            );
             attempt += RETRY_INTERVAL_SECS;
         }
         let verified = attempt + 5.0;
-        assert_eq!(seconds_until_daily_check(verified, attempt, verified), AUTO_CHECK_INTERVAL_SECS);
-        assert_eq!(seconds_until_daily_check(verified, attempt, verified + AUTO_CHECK_INTERVAL_SECS), 0.0);
+        assert_eq!(
+            seconds_until_daily_check(verified, attempt, verified),
+            AUTO_CHECK_INTERVAL_SECS
+        );
+        assert_eq!(
+            seconds_until_daily_check(verified, attempt, verified + AUTO_CHECK_INTERVAL_SECS),
+            0.0
+        );
         // A failed manual check one hour later leaves the verified daily deadline in force.
         let manual = verified + 3600.0;
-        assert_eq!(seconds_until_daily_check(verified, manual, manual), AUTO_CHECK_INTERVAL_SECS - 3600.0);
+        assert_eq!(
+            seconds_until_daily_check(verified, manual, manual),
+            AUTO_CHECK_INTERVAL_SECS - 3600.0
+        );
     }
 
     #[test]

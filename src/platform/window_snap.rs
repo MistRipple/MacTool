@@ -10,9 +10,9 @@ use std::ffi::c_void;
 use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFString, CFType, CGRect};
 use objc2_core_graphics::{
-    CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
-    kCGWindowAlpha, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName,
-    kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
+    CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowAlpha,
+    kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName, kCGWindowNumber,
+    kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 
 use crate::core::geometry::{Point, Rect, global_cg_rect_to_display_local};
@@ -32,10 +32,8 @@ const ALWAYS_IGNORED_BUNDLE_IDS: &[&str] = &[
 
 /// Full-display transparent canvas processes whose visible UI islands (Dock pill, Notification
 /// banners) are extracted precisely via ScreenCaptureKit alpha-channel connected components.
-pub const TRANSPARENT_CANVAS_BUNDLE_IDS: &[&str] = &[
-    "com.apple.dock",
-    "com.apple.notificationcenterui",
-];
+pub const TRANSPARENT_CANVAS_BUNDLE_IDS: &[&str] =
+    &["com.apple.dock", "com.apple.notificationcenterui"];
 
 #[derive(Debug, Clone)]
 pub struct SnappableWindow {
@@ -82,8 +80,8 @@ impl WindowSnapSnapshot {
     /// excluding Capo's own process PID and invisible/system-chrome ghost windows.
     pub fn capture_now() -> Self {
         let self_pid = std::process::id() as i32;
-        let opts = CGWindowListOption::OptionOnScreenOnly
-            | CGWindowListOption::ExcludeDesktopElements;
+        let opts =
+            CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
         let Some(cf_arr) = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) else {
             return Self::default();
         };
@@ -155,7 +153,11 @@ impl WindowSnapSnapshot {
     /// into their proper Z-order slot by window layer.
     pub fn merge_overlay_windows(&mut self, overlays: Vec<SnappableWindow>) {
         for ov in overlays {
-            if self.windows.iter().any(|w| rects_nearly_equal(w.cg_bounds, ov.cg_bounds)) {
+            if self
+                .windows
+                .iter()
+                .any(|w| rects_nearly_equal(w.cg_bounds, ov.cg_bounds))
+            {
                 continue;
             }
             let pos = self
@@ -248,7 +250,8 @@ impl SnapProvider for WindowSnapSnapshot {
         let display_area = (display_cg_bounds.width * display_cg_bounds.height).max(1.0);
         let mut out: Vec<SnapCandidate> = Vec::new();
         for w in &self.windows {
-            if let Some(local_rect) = global_cg_rect_to_display_local(w.cg_bounds, display_cg_bounds)
+            if let Some(local_rect) =
+                global_cg_rect_to_display_local(w.cg_bounds, display_cg_bounds)
                 && local_rect.width >= 16.0
                 && local_rect.height >= 16.0
             {
@@ -263,7 +266,9 @@ impl SnapProvider for WindowSnapSnapshot {
 
                 // Deduplicate identical stacked helper surfaces from the same window bounds
                 // so Tab cycling never wastes steps on indistinguishable rects.
-                let duplicate = out.iter().any(|existing| rects_nearly_equal(existing.local_rect, local_rect));
+                let duplicate = out
+                    .iter()
+                    .any(|existing| rects_nearly_equal(existing.local_rect, local_rect));
                 if duplicate {
                     continue;
                 }
@@ -445,7 +450,11 @@ pub fn pick_snap_rect(
     let mut matching = candidates.iter().filter(|candidate| candidate.contains(pt));
     let count = matching.clone().count();
     let candidate = matching.nth(cycle_index % (count + 1));
-    (candidate.map_or(display_local_bounds, |c| c.local_rect), candidate, count)
+    (
+        candidate.map_or(display_local_bounds, |c| c.local_rect),
+        candidate,
+        count,
+    )
 }
 
 fn dict_raw(dict: &CFDictionary, key: &CFString) -> Option<*const c_void> {
@@ -459,7 +468,9 @@ fn dict_bool(dict: &CFDictionary, key: &CFString) -> Option<bool> {
     if let Some(b) = cf.downcast_ref::<CFBoolean>() {
         return Some(b.as_bool());
     }
-    cf.downcast_ref::<CFNumber>().and_then(|n| n.as_i32()).map(|v| v != 0)
+    cf.downcast_ref::<CFNumber>()
+        .and_then(|n| n.as_i32())
+        .map(|v| v != 0)
 }
 
 fn dict_i32(dict: &CFDictionary, key: &CFString) -> Option<i32> {
@@ -485,7 +496,9 @@ fn dict_cg_rect(dict: &CFDictionary, key: &CFString) -> Option<Rect> {
     let cf = unsafe { &*(raw as *const CFType) };
     let sub = cf.downcast_ref::<CFDictionary>()?;
     let mut cg_rect = CGRect::ZERO;
-    let ok = unsafe { objc2_core_graphics::CGRectMakeWithDictionaryRepresentation(Some(sub), &mut cg_rect) };
+    let ok = unsafe {
+        objc2_core_graphics::CGRectMakeWithDictionaryRepresentation(Some(sub), &mut cg_rect)
+    };
     if ok {
         Some(Rect::new(
             cg_rect.origin.x,
@@ -507,50 +520,154 @@ mod tests {
         let full = Rect::new(0.0, 0.0, 2560.0, 1440.0);
         // Raw full-screen Dock & Notification Center canvases are excluded (replaced by alpha islands)
         assert!(!should_include_window(
-            22330, 999, 20, 1.0, true, full, "程序坞", "Dock", Some("com.apple.dock")
+            22330,
+            999,
+            20,
+            1.0,
+            true,
+            full,
+            "程序坞",
+            "Dock",
+            Some("com.apple.dock")
         ));
         assert!(!should_include_window(
-            765, 999, 23, 1.0, true, full, "通知中心", "Notification Center", Some("com.apple.notificationcenterui")
+            765,
+            999,
+            23,
+            1.0,
+            true,
+            full,
+            "通知中心",
+            "Notification Center",
+            Some("com.apple.notificationcenterui")
         ));
         // Menubar IS included!
         assert!(should_include_window(
-            419, 999, 24, 1.0, true, Rect::new(0.0, 0.0, 2560.0, 30.0), "Window Server", "Menubar", None
+            419,
+            999,
+            24,
+            1.0,
+            true,
+            Rect::new(0.0, 0.0, 2560.0, 30.0),
+            "Window Server",
+            "Menubar",
+            None
         ));
         // Window Server StatusIndicator / Cursor / underbelly are excluded
         assert!(!should_include_window(
-            419, 999, 2147483630, 1.0, true, Rect::new(2536.0, 1.0, 28.0, 28.0), "Window Server", "StatusIndicator", None
+            419,
+            999,
+            2147483630,
+            1.0,
+            true,
+            Rect::new(2536.0, 1.0, 28.0, 28.0),
+            "Window Server",
+            "StatusIndicator",
+            None
         ));
         assert!(!should_include_window(
-            500, 999, 0, 1.0, true, full, "WindowManager", "Wallpaper", Some("com.apple.WindowManager")
+            500,
+            999,
+            0,
+            1.0,
+            true,
+            full,
+            "WindowManager",
+            "Wallpaper",
+            Some("com.apple.WindowManager")
         ));
         // Floating app popups & dropdown menus (layers 21..101) ARE included!
         assert!(should_include_window(
-            1467, 999, 21, 1.0, true, Rect::new(1331.0, 925.0, 210.0, 408.0), "微信", "", Some("com.tencent.xinWeChat")
+            1467,
+            999,
+            21,
+            1.0,
+            true,
+            Rect::new(1331.0, 925.0, 210.0, 408.0),
+            "微信",
+            "",
+            Some("com.tencent.xinWeChat")
         ));
         assert!(should_include_window(
-            800, 999, 101, 1.0, true, Rect::new(2100.0, 32.0, 320.0, 380.0), "Control Center", "Control Center", Some("com.apple.controlcenter")
+            800,
+            999,
+            101,
+            1.0,
+            true,
+            Rect::new(2100.0, 32.0, 320.0, 380.0),
+            "Control Center",
+            "Control Center",
+            Some("com.apple.controlcenter")
         ));
         // Desktop widgets ARE included!
         assert!(should_include_window(
-            765, 999, -2147483601, 1.0, true, Rect::new(8.0, 63.0, 180.0, 180.0), "通知中心", "com.apple.weather::widget", Some("com.apple.notificationcenterui")
+            765,
+            999,
+            -2147483601,
+            1.0,
+            true,
+            Rect::new(8.0, 63.0, 180.0, 180.0),
+            "通知中心",
+            "com.apple.weather::widget",
+            Some("com.apple.notificationcenterui")
         ));
         // Own normal app window (Settings, layer == 0) IS included so users can snap & screenshot it,
         // while own floating pins/overlays/HUDs (layer != 0) remain excluded.
         assert!(should_include_window(
-            999, 999, 0, 1.0, true, Rect::new(10.0, 10.0, 560.0, 640.0), "Capo", "Capo 偏好设置", Some("dev.capo.app")
+            999,
+            999,
+            0,
+            1.0,
+            true,
+            Rect::new(10.0, 10.0, 560.0, 640.0),
+            "Capo",
+            "Capo 偏好设置",
+            Some("dev.capo.app")
         ));
         assert!(!should_include_window(
-            999, 999, 3, 1.0, true, Rect::new(10.0, 10.0, 400.0, 300.0), "Capo", "Pin", Some("dev.capo.app")
+            999,
+            999,
+            3,
+            1.0,
+            true,
+            Rect::new(10.0, 10.0, 400.0, 300.0),
+            "Capo",
+            "Pin",
+            Some("dev.capo.app")
         ));
         assert!(!should_include_window(
-            999, 999, 1000, 1.0, true, full, "Capo", "", Some("dev.capo.app")
+            999,
+            999,
+            1000,
+            1.0,
+            true,
+            full,
+            "Capo",
+            "",
+            Some("dev.capo.app")
         ));
         assert!(!should_include_window(
-            1234, 999, 0, 1.0, false, Rect::new(10.0, 10.0, 400.0, 300.0), "Finder", "Finder", Some("com.apple.finder")
+            1234,
+            999,
+            0,
+            1.0,
+            false,
+            Rect::new(10.0, 10.0, 400.0, 300.0),
+            "Finder",
+            "Finder",
+            Some("com.apple.finder")
         ));
         // Real app windows & floating panels included
         assert!(should_include_window(
-            1467, 999, 0, 1.0, true, Rect::new(812.0, 289.0, 1018.0, 933.0), "微信", "微信", Some("com.tencent.xinWeChat")
+            1467,
+            999,
+            0,
+            1.0,
+            true,
+            Rect::new(812.0, 289.0, 1018.0, 933.0),
+            "微信",
+            "微信",
+            Some("com.tencent.xinWeChat")
         ));
     }
 
@@ -662,10 +779,16 @@ mod tests {
 
         let pt = Point::new(350.0, 250.0);
         let (r0, c0, n0) = pick_snap_rect(&cands, pt, display, 0);
-        assert_eq!((r0, c0.map(|c| c.window_id), n0), (cands[3].local_rect, Some(10), 2));
+        assert_eq!(
+            (r0, c0.map(|c| c.window_id), n0),
+            (cands[3].local_rect, Some(10), 2)
+        );
 
         let (r1, c1, n1) = pick_snap_rect(&cands, pt, display, 1);
-        assert_eq!((r1, c1.map(|c| c.window_id), n1), (cands[4].local_rect, Some(20), 2));
+        assert_eq!(
+            (r1, c1.map(|c| c.window_id), n1),
+            (cands[4].local_rect, Some(20), 2)
+        );
 
         let (r2, c2, n2) = pick_snap_rect(&cands, pt, display, 2);
         assert_eq!((r2, c2.map(|c| c.window_id), n2), (display, None, 2));

@@ -7,5 +7,5 @@ pub(crate) mod output;
 pub mod pasteboard;
 pub mod recorder;
 pub(crate) mod share_video;
-pub mod update_archive;
+
 pub mod window_snap;

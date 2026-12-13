@@ -14,7 +14,7 @@ use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_s
 use objc2_app_kit::{
     NSAlert, NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSButtonType, NSColor,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
-    NSFont, NSOpenPanel, NSPopUpButton, NSScreen, NSSegmentedControl, NSSegmentStyle, NSTextField,
+    NSFont, NSOpenPanel, NSPopUpButton, NSScreen, NSSegmentStyle, NSSegmentedControl, NSTextField,
     NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -336,10 +336,12 @@ impl SettingsWindowController {
             CGSize::new(w, h),
         );
 
-        let win_alloc = mtm.alloc::<CapoSettingsWindow>().set_ivars(HotkeyCaptureWindowIvars {
-            on_key: RefCell::new(None),
-            recording_slot: Cell::new(None),
-        });
+        let win_alloc = mtm
+            .alloc::<CapoSettingsWindow>()
+            .set_ivars(HotkeyCaptureWindowIvars {
+                on_key: RefCell::new(None),
+                recording_slot: Cell::new(None),
+            });
         let window: Retained<CapoSettingsWindow> = unsafe {
             msg_send![
                 super(win_alloc),
@@ -410,9 +412,9 @@ impl SettingsWindowController {
         let w = 540.0;
         let h = 656.0;
 
-        self.ivars()
-            .window
-            .setTitle(&NSString::from_str(lang.pick("Capo 偏好设置", "Capo Settings")));
+        self.ivars().window.setTitle(&NSString::from_str(
+            lang.pick("Capo 偏好设置", "Capo Settings"),
+        ));
 
         let root = NSView::initWithFrame(
             mtm.alloc::<NSView>(),
@@ -447,30 +449,34 @@ impl SettingsWindowController {
             b
         };
 
-        let make_segmented = |labels: &[&str], selected: isize, frame: CGRect, action: objc2::runtime::Sel| {
-            let ns_labels: Vec<Retained<NSString>> =
-                labels.iter().map(|t| NSString::from_str(t)).collect();
-            let arr = NSArray::from_retained_slice(&ns_labels);
-            let seg = unsafe {
-                NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
-                    &arr,
-                    objc2_app_kit::NSSegmentSwitchTracking::SelectOne,
-                    Some(self),
-                    Some(action),
-                    mtm,
-                )
+        let make_segmented =
+            |labels: &[&str], selected: isize, frame: CGRect, action: objc2::runtime::Sel| {
+                let ns_labels: Vec<Retained<NSString>> =
+                    labels.iter().map(|t| NSString::from_str(t)).collect();
+                let arr = NSArray::from_retained_slice(&ns_labels);
+                let seg = unsafe {
+                    NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                        &arr,
+                        objc2_app_kit::NSSegmentSwitchTracking::SelectOne,
+                        Some(self),
+                        Some(action),
+                        mtm,
+                    )
+                };
+                seg.setSegmentStyle(NSSegmentStyle::Rounded);
+                seg.setFrame(frame);
+                seg.setSelectedSegment(selected);
+                seg
             };
-            seg.setSegmentStyle(NSSegmentStyle::Rounded);
-            seg.setFrame(frame);
-            seg.setSelectedSegment(selected);
-            seg
-        };
 
         let mut y = h - 36.0;
 
         // Section 0: Appearance & Language (MistHub-inspired instant live controls)
         root.addSubview(&make_label(
-            lang.pick("外观与语言（即时生效，无需重启）", "Appearance & Language (Instant)"),
+            lang.pick(
+                "外观与语言（即时生效，无需重启）",
+                "Appearance & Language (Instant)",
+            ),
             22.0,
             y,
             480.0,
@@ -478,7 +484,13 @@ impl SettingsWindowController {
         ));
         y -= 30.0;
 
-        root.addSubview(&make_label(lang.pick("界面语言：", "Language:"), 22.0, y, 86.0, false));
+        root.addSubview(&make_label(
+            lang.pick("界面语言：", "Language:"),
+            22.0,
+            y,
+            86.0,
+            false,
+        ));
         let lang_idx = match s.language {
             LanguagePref::Auto => 0,
             LanguagePref::Zh => 1,
@@ -493,7 +505,13 @@ impl SettingsWindowController {
         root.addSubview(&lang_seg);
 
         y -= 32.0;
-        root.addSubview(&make_label(lang.pick("外观主题：", "Appearance:"), 22.0, y, 86.0, false));
+        root.addSubview(&make_label(
+            lang.pick("外观主题：", "Appearance:"),
+            22.0,
+            y,
+            86.0,
+            false,
+        ));
         let theme_idx = match s.theme {
             ThemePref::Auto => 0,
             ThemePref::Light => 1,
@@ -536,7 +554,9 @@ impl SettingsWindowController {
             mtm.alloc::<NSButton>(),
             CGRect::new(CGPoint::new(310.0, y - 3.0), CGSize::new(122.0, 26.0)),
         );
-        open_perm_btn.setTitle(&NSString::from_str(lang.pick("打开系统设置", "System Settings")));
+        open_perm_btn.setTitle(&NSString::from_str(
+            lang.pick("打开系统设置", "System Settings"),
+        ));
         open_perm_btn.setBezelStyle(NSBezelStyle::Push);
         root.addSubview(&open_perm_btn);
 
@@ -573,20 +593,44 @@ impl SettingsWindowController {
             b
         };
 
-        root.addSubview(&make_label(lang.pick("区域截图：", "Capture:"), 22.0, y, 92.0, false));
+        root.addSubview(&make_label(
+            lang.pick("区域截图：", "Capture:"),
+            22.0,
+            y,
+            92.0,
+            false,
+        ));
         let hk_capture_btn = make_hk_btn(s.hotkey_capture, 114.0, y, TAG_REC_CAPTURE);
         root.addSubview(&hk_capture_btn);
 
-        root.addSubview(&make_label(lang.pick("剪贴板贴图：", "Pin Clip:"), 258.0, y, 96.0, false));
+        root.addSubview(&make_label(
+            lang.pick("剪贴板贴图：", "Pin Clip:"),
+            258.0,
+            y,
+            96.0,
+            false,
+        ));
         let hk_pin_btn = make_hk_btn(s.hotkey_pin_clipboard, 354.0, y, TAG_REC_PIN);
         root.addSubview(&hk_pin_btn);
 
         y -= 32.0;
-        root.addSubview(&make_label(lang.pick("滚动长截图：", "Scroll:"), 22.0, y, 92.0, false));
+        root.addSubview(&make_label(
+            lang.pick("滚动长截图：", "Scroll:"),
+            22.0,
+            y,
+            92.0,
+            false,
+        ));
         let hk_scroll_btn = make_hk_btn(s.hotkey_scroll_capture, 114.0, y, TAG_REC_SCROLL);
         root.addSubview(&hk_scroll_btn);
 
-        root.addSubview(&make_label(lang.pick("录屏 / GIF：", "Record:"), 258.0, y, 96.0, false));
+        root.addSubview(&make_label(
+            lang.pick("录屏 / GIF：", "Record:"),
+            258.0,
+            y,
+            96.0,
+            false,
+        ));
         let hk_record_btn = make_hk_btn(s.hotkey_record, 354.0, y, TAG_REC_RECORD);
         root.addSubview(&hk_record_btn);
 
@@ -609,14 +653,24 @@ impl SettingsWindowController {
         ));
         y -= 28.0;
 
-        root.addSubview(&make_label(lang.pick("导出格式：", "Format:"), 22.0, y, 82.0, false));
+        root.addSubview(&make_label(
+            lang.pick("导出格式：", "Format:"),
+            22.0,
+            y,
+            82.0,
+            false,
+        ));
         let export_fmt_popup = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc::<NSPopUpButton>(),
             CGRect::new(CGPoint::new(106.0, y - 3.0), CGSize::new(158.0, 26.0)),
             false,
         );
-        export_fmt_popup.addItemWithTitle(&NSString::from_str(lang.pick("PNG（无损 P3）", "PNG (Lossless P3)")));
-        export_fmt_popup.addItemWithTitle(&NSString::from_str(lang.pick("JPEG（高压缩）", "JPEG (Compact)")));
+        export_fmt_popup.addItemWithTitle(&NSString::from_str(
+            lang.pick("PNG（无损 P3）", "PNG (Lossless P3)"),
+        ));
+        export_fmt_popup.addItemWithTitle(&NSString::from_str(
+            lang.pick("JPEG（高压缩）", "JPEG (Compact)"),
+        ));
         export_fmt_popup.selectItemAtIndex(if s.export_format == ExportImageFormat::Jpeg {
             1
         } else {
@@ -626,7 +680,10 @@ impl SettingsWindowController {
 
         let hdr_available = objc2::available!(macos = 15.0);
         let chk_hdr = make_checkbox(
-            lang.pick("保留 HDR 高光（macOS 15+）", "Preserve HDR highlights (macOS 15+)"),
+            lang.pick(
+                "保留 HDR 高光（macOS 15+）",
+                "Preserve HDR highlights (macOS 15+)",
+            ),
             276.0,
             y,
             245.0,
@@ -640,14 +697,15 @@ impl SettingsWindowController {
         root.addSubview(&chk_hdr);
 
         y -= 30.0;
-        root.addSubview(&make_label(lang.pick("保存目录：", "Save Dir:"), 22.0, y, 82.0, false));
-        let save_dir_label = make_label(
-            &s.save_directory.to_string_lossy(),
-            106.0,
+        root.addSubview(&make_label(
+            lang.pick("保存目录：", "Save Dir:"),
+            22.0,
             y,
-            312.0,
+            82.0,
             false,
-        );
+        ));
+        let save_dir_label =
+            make_label(&s.save_directory.to_string_lossy(), 106.0, y, 312.0, false);
         save_dir_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         root.addSubview(&save_dir_label);
 
@@ -709,7 +767,13 @@ impl SettingsWindowController {
         ));
         y -= 28.0;
 
-        root.addSubview(&make_label(lang.pick("录制模式", "Mode"), 22.0, y, 82.0, false));
+        root.addSubview(&make_label(
+            lang.pick("录制模式", "Mode"),
+            22.0,
+            y,
+            82.0,
+            false,
+        ));
         let rec_mode_popup = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc::<NSPopUpButton>(),
             CGRect::new(CGPoint::new(106.0, y - 3.0), CGSize::new(340.0, 26.0)),
@@ -717,8 +781,14 @@ impl SettingsWindowController {
         );
         for title in [
             lang.pick("MP4 · 分享（最高 1080p）", "MP4 · Share (up to 1080p)"),
-            lang.pick("MP4 · 原画质（原始分辨率）", "MP4 · Original (native resolution)"),
-            lang.pick("GIF 动图（长边最多 1280 像素）", "Animated GIF (up to 1280 px on the long edge)"),
+            lang.pick(
+                "MP4 · 原画质（原始分辨率）",
+                "MP4 · Original (native resolution)",
+            ),
+            lang.pick(
+                "GIF 动图（长边最多 1280 像素）",
+                "Animated GIF (up to 1280 px on the long edge)",
+            ),
         ] {
             rec_mode_popup.addItemWithTitle(&NSString::from_str(title));
         }
@@ -740,13 +810,25 @@ impl SettingsWindowController {
 
         y -= 28.0;
         let effective_fps = s.recording_quality.fps(s.recording_format, s.recording_fps);
-        root.addSubview(&make_label(lang.pick("帧率", "Frame rate"), 22.0, y, 82.0, false));
+        root.addSubview(&make_label(
+            lang.pick("帧率", "Frame rate"),
+            22.0,
+            y,
+            82.0,
+            false,
+        ));
         let rec_fps_popup = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc::<NSPopUpButton>(),
             CGRect::new(CGPoint::new(106.0, y - 3.0), CGSize::new(140.0, 26.0)),
             false,
         );
-        root.addSubview(&make_label(lang.pick("编码", "Codec"), 278.0, y, 66.0, false));
+        root.addSubview(&make_label(
+            lang.pick("编码", "Codec"),
+            278.0,
+            y,
+            66.0,
+            false,
+        ));
         let rec_codec_popup = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc::<NSPopUpButton>(),
             CGRect::new(CGPoint::new(344.0, y - 3.0), CGSize::new(174.0, 26.0)),
@@ -768,13 +850,28 @@ impl SettingsWindowController {
             rec_codec_popup.selectItemAtIndex(isize::from(s.recording_use_hevc));
             root.addSubview(&rec_codec_popup);
         } else {
-            root.addSubview(&make_label(&format!("{effective_fps} fps"), 106.0, y, 140.0, false));
-            root.addSubview(&make_label(if is_mp4 { "H.264" } else { "GIF" }, 344.0, y, 174.0, false));
+            root.addSubview(&make_label(
+                &format!("{effective_fps} fps"),
+                106.0,
+                y,
+                140.0,
+                false,
+            ));
+            root.addSubview(&make_label(
+                if is_mp4 { "H.264" } else { "GIF" },
+                344.0,
+                y,
+                174.0,
+                false,
+            ));
         }
 
         y -= 26.0;
         let chk_sys_audio = make_checkbox(
-            lang.pick("录制系统内录音频（macOS 13+）", "Capture System Audio (macOS 13+)"),
+            lang.pick(
+                "录制系统内录音频（macOS 13+）",
+                "Capture System Audio (macOS 13+)",
+            ),
             22.0,
             y,
             252.0,
@@ -785,7 +882,10 @@ impl SettingsWindowController {
 
         let mic_supported = objc2::available!(macos = 15.0);
         let chk_mic = make_checkbox(
-            lang.pick("同时录制麦克风（macOS 15+）", "Capture Microphone (macOS 15+)"),
+            lang.pick(
+                "同时录制麦克风（macOS 15+）",
+                "Capture Microphone (macOS 15+)",
+            ),
             280.0,
             y,
             240.0,
@@ -796,11 +896,20 @@ impl SettingsWindowController {
 
         // Section 5: General
         y -= 36.0;
-        root.addSubview(&make_label(lang.pick("通用与更新", "General & Updates"), 22.0, y, 220.0, true));
+        root.addSubview(&make_label(
+            lang.pick("通用与更新", "General & Updates"),
+            22.0,
+            y,
+            220.0,
+            true,
+        ));
         y -= 26.0;
 
         let chk_autostart = make_checkbox(
-            lang.pick("开机自动后台启动（LaunchAgents）", "Launch silently at login"),
+            lang.pick(
+                "开机自动后台启动（LaunchAgents）",
+                "Launch silently at login",
+            ),
             22.0,
             y,
             270.0,
@@ -846,7 +955,12 @@ impl SettingsWindowController {
                 b.setTarget(Some(self));
                 b.setAction(Some(sel!(optionChanged:)));
             }
-            for p in [&export_fmt_popup, &rec_mode_popup, &rec_fps_popup, &rec_codec_popup] {
+            for p in [
+                &export_fmt_popup,
+                &rec_mode_popup,
+                &rec_fps_popup,
+                &rec_codec_popup,
+            ] {
                 p.setTarget(Some(self));
                 p.setAction(Some(sel!(optionChanged:)));
             }

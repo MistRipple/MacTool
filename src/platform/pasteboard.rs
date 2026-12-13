@@ -2,30 +2,30 @@
 //! offscreen annotation + redaction compositing, clipboard image/text/color helpers,
 //! and plain-text-to-CGImage card rendering for pinning clipboard text.
 
+use crate::platform::output::{CommitMode, StagedOutput};
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
-use crate::platform::output::{CommitMode, StagedOutput};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, msg_send};
 use objc2_app_kit::{
-    NSColor, NSFont, NSGraphicsContext, NSImage, NSLayoutManager, NSPasteboard, NSTextContainer, NSTextStorage,
+    NSColor, NSFont, NSGraphicsContext, NSImage, NSLayoutManager, NSPasteboard,
     NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
-    NSStringDrawing,
+    NSStringDrawing, NSTextContainer, NSTextStorage,
 };
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CGPoint,
     CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetData, CGBitmapInfo, CGColor, CGColorSpace,
-    CGBlendMode, CGContext, CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
-    CGImageComponentInfo, kCGColorSpaceITUR_2100_PQ,
-    CGInterpolationQuality, CGLineCap, CGLineJoin, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetData, CGBitmapInfo,
+    CGBlendMode, CGColor, CGColorSpace, CGContext, CGDataProvider, CGImage, CGImageAlphaInfo,
+    CGImageByteOrderInfo, CGImageComponentInfo, CGInterpolationQuality, CGLineCap, CGLineJoin,
+    kCGColorSpaceDisplayP3, kCGColorSpaceITUR_2100_PQ, kCGColorSpaceSRGB,
 };
-use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
 use objc2_image_io::{
     CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality,
     kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFDictionary, kCGImagePropertyGIFLoopCount,
@@ -71,7 +71,11 @@ pub(crate) fn loupe_color_space(format: ColorFormat) -> Option<CFRetained<CGColo
 }
 
 pub(crate) fn sample_loupe_in_space(
-    image: &CGImage, cx: i32, cy: i32, grid_size: usize, color_space: &CGColorSpace,
+    image: &CGImage,
+    cx: i32,
+    cy: i32,
+    grid_size: usize,
+    color_space: &CGColorSpace,
 ) -> Option<(Rgb8, Vec<u8>)> {
     let img_w = CGImage::width(Some(image)) as i32;
     let img_h = CGImage::height(Some(image)) as i32;
@@ -108,7 +112,15 @@ pub(crate) fn sample_loupe_in_space(
     let mut sub_rgba = vec![0u8; cw * ch * 4];
     let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
     let ctx = unsafe {
-        CGBitmapContextCreate(sub_rgba.as_mut_ptr().cast(), cw, ch, 8, cw * 4, Some(color_space), bitmap_info)
+        CGBitmapContextCreate(
+            sub_rgba.as_mut_ptr().cast(),
+            cw,
+            ch,
+            8,
+            cw * 4,
+            Some(color_space),
+            bitmap_info,
+        )
     }?;
     CGContext::draw_image(
         Some(&ctx),
@@ -126,7 +138,9 @@ pub(crate) fn sample_loupe_in_space(
 
     let i = (half as usize * grid_size + half as usize) * 4;
     let alpha = u32::from(out[i + 3]);
-    if alpha == 0 { return None; }
+    if alpha == 0 {
+        return None;
+    }
     let channel = |c: u8| ((u32::from(c) * 255 + alpha / 2) / alpha).min(255) as u8;
     let rgb = Rgb8::new(channel(out[i]), channel(out[i + 1]), channel(out[i + 2]));
     Some((rgb, out))
@@ -145,10 +159,10 @@ fn create_rgba_bitmap_context(
     h: usize,
     preferred_cs: Option<CFRetained<CGColorSpace>>,
 ) -> Option<(CFRetained<CGContext>, CFRetained<CGColorSpace>)> {
-    let bitmap_info =
-        CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+    let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
     if let Some(cs) = preferred_cs
-        && !cs.uses_extended_range() && !cs.uses_itur_2100_tf()
+        && !cs.uses_extended_range()
+        && !cs.uses_itur_2100_tf()
         && let Some(ctx) = unsafe {
             CGBitmapContextCreate(
                 data.as_mut_ptr().cast::<c_void>(),
@@ -212,7 +226,10 @@ pub fn cgimage_to_rgba(image: &CGImage) -> Option<RgbaBuffer> {
 }
 
 /// Converts a tightly packed RGBA8 `RgbaBuffer` (top-to-bottom) into a `CGImage` with optional source color space.
-pub fn rgba_to_cgimage(buf: &RgbaBuffer, color_space: Option<&CGColorSpace>) -> Option<CFRetained<CGImage>> {
+pub fn rgba_to_cgimage(
+    buf: &RgbaBuffer,
+    color_space: Option<&CGColorSpace>,
+) -> Option<CFRetained<CGImage>> {
     if buf.width == 0 || buf.height == 0 {
         return None;
     }
@@ -226,9 +243,8 @@ pub fn rgba_to_cgimage(buf: &RgbaBuffer, color_space: Option<&CGColorSpace>) -> 
     };
     let cf_data = CFData::from_bytes(&buf.data);
     let provider = CGDataProvider::with_cf_data(Some(&cf_data))?;
-    let bitmap_info = CGBitmapInfo(
-        CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
-    );
+    let bitmap_info =
+        CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0);
     unsafe {
         CGImage::new(
             buf.width as usize,
@@ -247,12 +263,8 @@ pub fn rgba_to_cgimage(buf: &RgbaBuffer, color_space: Option<&CGColorSpace>) -> 
 }
 
 fn image_content_headroom(image: &CGImage) -> Option<f32> {
-    let get_headroom = unsafe {
-        libc::dlsym(
-            libc::RTLD_DEFAULT,
-            c"CGImageGetContentHeadroom".as_ptr(),
-        )
-    };
+    let get_headroom =
+        unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"CGImageGetContentHeadroom".as_ptr()) };
     if get_headroom.is_null() {
         return None;
     }
@@ -461,12 +473,20 @@ pub(crate) fn render_crop_with_draft(
         if hdr {
             let data =
                 unsafe { std::slice::from_raw_parts_mut(data.cast::<u16>().as_ptr(), samples) };
-            let mut pixels = RgbaRaster { width, height, data };
+            let mut pixels = RgbaRaster {
+                width,
+                height,
+                data,
+            };
             redact_pixels(&mut pixels, item, local_rect, work, scale);
         } else {
             let data =
                 unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>().as_ptr(), samples) };
-            let mut pixels = RgbaRaster { width, height, data };
+            let mut pixels = RgbaRaster {
+                width,
+                height,
+                data,
+            };
             redact_pixels(&mut pixels, item, local_rect, work, scale);
         }
     }
@@ -596,7 +616,9 @@ pub fn draw_spotlight_veil(
 
     // Intersect the area outside each spotlight, leaving their union undimmed.
     for &(shape, r, _) in spotlights {
-        if r.width < 1.0 || r.height < 1.0 { continue; }
+        if r.width < 1.0 || r.height < 1.0 {
+            continue;
+        }
         CGContext::begin_path(Some(ctx));
         CGContext::add_rect(Some(ctx), canvas);
         add_spotlight_path(ctx, shape, r);
@@ -764,13 +786,24 @@ pub fn draw_vector_annotation(ctx: &CGContext, item: &AnnotationItem) {
         } => {
             if !text.is_empty() {
                 let layout = TextLayout::new(
-                    text, *font_size, item.color, CGSize::new(measured_size.0, f64::MAX),
+                    text,
+                    *font_size,
+                    item.color,
+                    CGSize::new(measured_size.0, f64::MAX),
                     ANNOTATION_LINE_PADDING,
                 );
                 CGContext::save_g_state(Some(ctx));
                 let shadow = CGColor::new_srgb(0.0, 0.0, 0.0, 0.45);
-                CGContext::set_shadow_with_color(Some(ctx), CGSize::new(0.75, -0.75), 0.0, Some(&shadow));
-                layout.draw(ctx, CGPoint::new(origin.x, origin.y + ANNOTATION_VERTICAL_INSET));
+                CGContext::set_shadow_with_color(
+                    Some(ctx),
+                    CGSize::new(0.75, -0.75),
+                    0.0,
+                    Some(&shadow),
+                );
+                layout.draw(
+                    ctx,
+                    CGPoint::new(origin.x, origin.y + ANNOTATION_VERTICAL_INSET),
+                );
                 CGContext::restore_g_state(Some(ctx));
             }
         }
@@ -804,7 +837,12 @@ impl TextLayout {
     fn new(text: &str, font_size: f64, color: RgbaColor, size: CGSize, padding: f64) -> Self {
         let font = NSFont::systemFontOfSize(font_size);
         let fg = NSColor::colorWithSRGBRed_green_blue_alpha(color.r, color.g, color.b, color.a);
-        let keys = unsafe { [objc2_app_kit::NSFontAttributeName, objc2_app_kit::NSForegroundColorAttributeName] };
+        let keys = unsafe {
+            [
+                objc2_app_kit::NSFontAttributeName,
+                objc2_app_kit::NSForegroundColorAttributeName,
+            ]
+        };
         let values: [&objc2::runtime::AnyObject; 2] = [font.as_ref(), fg.as_ref()];
         let attrs = NSDictionary::from_slices(&keys, &values);
         let string = NSString::from_str(text);
@@ -817,7 +855,11 @@ impl TextLayout {
         manager.addTextContainer(&container);
         storage.addLayoutManager(&manager);
         manager.ensureLayoutForTextContainer(&container);
-        Self { storage, manager, container }
+        Self {
+            storage,
+            manager,
+            container,
+        }
     }
 
     fn draw(&self, ctx: &CGContext, origin: CGPoint) {
@@ -845,11 +887,7 @@ fn draw_step_number(ctx: &CGContext, text: &str, rect: CGRect, font_size: f64) {
     let k_para = unsafe { objc2_app_kit::NSParagraphStyleAttributeName };
 
     let keys = [k_font, k_color, k_para];
-    let vals: [&objc2::runtime::AnyObject; 3] = [
-        font.as_ref(),
-        ns_color.as_ref(),
-        para.as_ref(),
-    ];
+    let vals: [&objc2::runtime::AnyObject; 3] = [font.as_ref(), ns_color.as_ref(), para.as_ref()];
     let attrs: Retained<NSDictionary<NSString, objc2::runtime::AnyObject>> =
         NSDictionary::from_slices(&keys, &vals);
     let ns_str = NSString::from_str(text);
@@ -918,13 +956,9 @@ pub fn encode_cgimage(
     Some(slice.to_vec())
 }
 
-/// Encodes a sequence of `(CGImage, delay_secs)` frames into an animated GIF via native macOS ImageIO.
-pub fn encode_animated_gif(frames: &[(CFRetained<CGImage>, f64)], out_path: &Path) -> Result<(), String> {
-    let data = animated_gif_data(frames)?;
-    fs::write(out_path, unsafe { data.as_bytes_unchecked() }).map_err(|e| e.to_string())
-}
-
-pub(crate) fn animated_gif_data(frames: &[(CFRetained<CGImage>, f64)]) -> Result<CFRetained<CFMutableData>, String> {
+pub(crate) fn animated_gif_data(
+    frames: &[(CFRetained<CGImage>, f64)],
+) -> Result<CFRetained<CFMutableData>, String> {
     if frames.is_empty() {
         return Err("没有可编码的 GIF 帧".to_string());
     }
@@ -936,9 +970,13 @@ pub(crate) fn animated_gif_data(frames: &[(CFRetained<CGImage>, f64)]) -> Result
     let mut count = 0usize;
     let mut timings = Vec::with_capacity(frames.len());
     for (_, secs) in frames {
-        if !secs.is_finite() || *secs < 0.0 { return Err("无效的 GIF 帧时长".into()); }
+        if !secs.is_finite() || *secs < 0.0 {
+            return Err("无效的 GIF 帧时长".into());
+        }
         timeline += secs * 100.0;
-        let ticks = (timeline.round() as u64).saturating_sub(written_ticks).max(1);
+        let ticks = (timeline.round() as u64)
+            .saturating_sub(written_ticks)
+            .max(1);
         written_ticks = written_ticks.saturating_add(ticks);
         let parts = ticks.div_ceil(MAX_DELAY);
         count = count.checked_add(parts as usize).ok_or("GIF 帧数溢出")?;
@@ -963,7 +1001,10 @@ pub(crate) fn animated_gif_data(frames: &[(CFRetained<CGImage>, f64)]) -> Result
             for i in 0..parts {
                 let delay = ticks / parts + u64::from(i < ticks % parts);
                 let d = CFNumber::new_f64(delay as f64 / 100.0);
-                let f_keys = [kCGImagePropertyGIFUnclampedDelayTime, kCGImagePropertyGIFDelayTime];
+                let f_keys = [
+                    kCGImagePropertyGIFUnclampedDelayTime,
+                    kCGImagePropertyGIFDelayTime,
+                ];
                 let f_vals = [&*d, &*d];
                 let f_gif = CFDictionary::from_slices(&f_keys, &f_vals);
                 let p_keys = [kCGImagePropertyGIFDictionary];
@@ -981,25 +1022,50 @@ pub(crate) fn animated_gif_data(frames: &[(CFRetained<CGImage>, f64)]) -> Result
     Ok(data)
 }
 
-fn save_image(image: &CGImage, path: PathBuf, format: ExportImageFormat, quality: f64, mode: CommitMode) -> Result<PathBuf, String> {
-    let bytes = encode_cgimage(image, format, quality)
-        .ok_or_else(|| crate::core::settings::current_lang().pick("图像编码失败", "Image encoding failed").to_string())?;
+fn save_image(
+    image: &CGImage,
+    path: PathBuf,
+    format: ExportImageFormat,
+    quality: f64,
+    mode: CommitMode,
+) -> Result<PathBuf, String> {
+    let bytes = encode_cgimage(image, format, quality).ok_or_else(|| {
+        crate::core::settings::current_lang()
+            .pick("图像编码失败", "Image encoding failed")
+            .to_string()
+    })?;
     let staged = StagedOutput::new(path)?;
     fs::write(staged.path(), bytes).map_err(|e| e.to_string())?;
     staged.commit(mode)
 }
 
 /// The user has chosen this exact destination in a save panel, including replacement consent.
-pub fn save_cgimage_to_path(image: &CGImage, path: &Path, format: ExportImageFormat, quality: f64) -> Result<(), String> {
+pub fn save_cgimage_to_path(
+    image: &CGImage,
+    path: &Path,
+    format: ExportImageFormat,
+    quality: f64,
+) -> Result<(), String> {
     save_image(image, path.to_owned(), format, quality, CommitMode::Replace).map(|_| ())
 }
 
 /// A drag promise must produce the exact file requested by its receiver without replacing it.
-pub fn save_cgimage_to_new_path(image: &CGImage, path: &Path, format: ExportImageFormat, quality: f64) -> Result<(), String> {
+pub fn save_cgimage_to_new_path(
+    image: &CGImage,
+    path: &Path,
+    format: ExportImageFormat,
+    quality: f64,
+) -> Result<(), String> {
     save_image(image, path.to_owned(), format, quality, CommitMode::Exact).map(|_| ())
 }
 
-pub fn save_timestamped_cgimage(image: &CGImage, dir: &Path, prefix: &str, format: ExportImageFormat, quality: f64) -> Result<PathBuf, String> {
+pub fn save_timestamped_cgimage(
+    image: &CGImage,
+    dir: &Path,
+    prefix: &str,
+    format: ExportImageFormat,
+    quality: f64,
+) -> Result<PathBuf, String> {
     let path = timestamped_output_path(dir, prefix, format.extension());
     save_image(image, path, format, quality, CommitMode::Unique)
 }
@@ -1024,12 +1090,18 @@ pub fn copy_string_to_pasteboard(text: &str) -> bool {
 }
 
 fn write_file_url(pb: &NSPasteboard, path: &Path) -> Result<isize, String> {
-    let failed = || crate::core::settings::current_lang().pick("无法复制文件", "Could not copy file").to_owned();
+    let failed = || {
+        crate::core::settings::current_lang()
+            .pick("无法复制文件", "Could not copy file")
+            .to_owned()
+    };
     let url = objc2_foundation::NSURL::from_file_path(path).ok_or_else(failed)?;
     let obj: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*url);
     let arr = NSArray::from_slice(&[obj]);
     pb.clearContents();
-    pb.writeObjects(&arr).then(|| pb.changeCount()).ok_or_else(failed)
+    pb.writeObjects(&arr)
+        .then(|| pb.changeCount())
+        .ok_or_else(failed)
 }
 
 /// Copies an independently owned file URL to the general pasteboard.
@@ -1037,11 +1109,6 @@ pub(crate) fn copy_share_file(share: crate::platform::output::ShareFile) -> Resu
     share.publish(|path| write_file_url(&NSPasteboard::generalPasteboard(), path))?;
     maintain_recording_files();
     Ok(())
-}
-
-/// General file-URL helper for callers that already own a persistent file.
-pub fn copy_file_url_to_pasteboard(path: &Path) -> bool {
-    write_file_url(&NSPasteboard::generalPasteboard(), path).is_ok()
 }
 
 /// Scan only Capo's managed recording directories. A pasteboard generation is sufficient
@@ -1052,14 +1119,21 @@ pub(crate) fn maintain_recording_files() {
     static SCHEDULED: AtomicBool = AtomicBool::new(false);
     std::thread::spawn(|| {
         let shares_remain = objc2::rc::autoreleasepool(|_| {
-            crate::platform::output::sweep_recordings(|| NSPasteboard::generalPasteboard().changeCount())
+            crate::platform::output::sweep_recordings(|| {
+                NSPasteboard::generalPasteboard().changeCount()
+            })
         });
         if shares_remain && !SCHEDULED.swap(true, Ordering::Relaxed) {
-            let when = Duration::from_secs(12 * 60 * 60).try_into().expect("valid dispatch interval");
-            if dispatch2::DispatchQueue::main().after(when, || {
-                SCHEDULED.store(false, Ordering::Relaxed);
-                maintain_recording_files();
-            }).is_err() {
+            let when = Duration::from_secs(12 * 60 * 60)
+                .try_into()
+                .expect("valid dispatch interval");
+            if dispatch2::DispatchQueue::main()
+                .after(when, || {
+                    SCHEDULED.store(false, Ordering::Relaxed);
+                    maintain_recording_files();
+                })
+                .is_err()
+            {
                 SCHEDULED.store(false, Ordering::Relaxed);
             }
         }
@@ -1131,28 +1205,50 @@ pub fn render_text_card_cgimage(text: &str) -> Option<CFRetained<CGImage>> {
         return None;
     }
     let layout = TextLayout::new(
-        text, 14.0, RgbaColor::rgba(0.95, 0.96, 0.98, 1.0),
-        CGSize::new(WIDTH - 2.0 * PAD, MAX_SIDE - 2.0 * PAD), 0.0,
+        text,
+        14.0,
+        RgbaColor::rgba(0.95, 0.96, 0.98, 1.0),
+        CGSize::new(WIDTH - 2.0 * PAD, MAX_SIDE - 2.0 * PAD),
+        0.0,
     );
     let range = layout.manager.glyphRangeForTextContainer(&layout.container);
-    let characters = unsafe { layout.manager.characterRangeForGlyphRange_actualGlyphRange(range, std::ptr::null_mut()) };
+    let characters = unsafe {
+        layout
+            .manager
+            .characterRangeForGlyphRange_actualGlyphRange(range, std::ptr::null_mut())
+    };
     if characters.length != layout.storage.length() {
         return None;
     }
-    let used = layout.manager.usedRectForTextContainer(&layout.container).max();
+    let used = layout
+        .manager
+        .usedRectForTextContainer(&layout.container)
+        .max();
     let width = (used.x.ceil() + 2.0 * PAD).clamp(160.0, WIDTH);
-    let height = (used.y.max(layout.manager.extraLineFragmentUsedRect().max().y).ceil() + 2.0 * PAD).max(64.0);
+    let height = (used
+        .y
+        .max(layout.manager.extraLineFragmentUsedRect().max().y)
+        .ceil()
+        + 2.0 * PAD)
+        .max(64.0);
     // Prefer Retina, then native resolution. Both paths keep the same lines and full text.
-    let scale = [2.0, 1.0].into_iter().find(|s| height * s <= MAX_SIDE && width * height * s * s <= MAX_PIXELS)?;
+    let scale = [2.0, 1.0]
+        .into_iter()
+        .find(|s| height * s <= MAX_SIDE && width * height * s * s <= MAX_PIXELS)?;
     let (w, h) = ((width * scale) as usize, (height * scale) as usize);
     let color_space = display_p3_colorspace();
     let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
-    let ctx = unsafe { CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, 0, Some(&color_space), info) }?;
+    let ctx = unsafe {
+        CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, 0, Some(&color_space), info)
+    }?;
     CGContext::translate_ctm(Some(&ctx), 0.0, h as f64);
     CGContext::scale_ctm(Some(&ctx), scale, -scale);
     let bg = CGColor::new_srgb(0.11, 0.12, 0.15, 0.96);
     CGContext::set_fill_color_with_color(Some(&ctx), Some(&bg));
-    CGContext::fill_rect(Some(&ctx), CGRect::new(CGPoint::ZERO, CGSize::new(width, height)));
+    CGContext::fill_rect(
+        Some(&ctx),
+        CGRect::new(CGPoint::ZERO, CGSize::new(width, height)),
+    );
     layout.draw(&ctx, CGPoint::new(PAD, PAD));
     CGBitmapContextCreateImage(Some(&ctx))
 }
@@ -1170,7 +1266,12 @@ fn timestamped_stem(prefix: &str) -> String {
     }
     format!(
         "{prefix}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
-        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
     )
 }
 
@@ -1188,11 +1289,6 @@ pub fn timestamped_output_path(dir: &Path, prefix: &str, ext: &str) -> std::path
         suffix += 1;
     }
     candidate
-}
-
-#[allow(dead_code)]
-pub fn unused_ns_number_helper(v: f64) -> Retained<NSNumber> {
-    NSNumber::new_f64(v)
 }
 
 #[cfg(test)]

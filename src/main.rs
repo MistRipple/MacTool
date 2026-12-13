@@ -6,10 +6,11 @@ use objc2_foundation::{NSDistributedNotificationCenter, NSString};
 use capo::ui::app_delegate::{CapoAppDelegate, SINGLE_INSTANCE_NOTIFICATION};
 
 fn main() {
+    mistkit::update::run_if_requested(
+        env!("CARGO_PKG_NAME"),
+        capo::core::updater::UPDATE_PUBLIC_KEY_HEX,
+    );
     if let Some(status) = capo::platform::ocr_worker::run_if_requested() {
-        std::process::exit(status);
-    }
-    if let Some(status) = capo::ui::updater_ui::run_update_helper_if_requested() {
         std::process::exit(status);
     }
     let mtm = MainThreadMarker::new().expect("Capo must run on the macOS main thread");
@@ -21,8 +22,7 @@ fn main() {
     let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id);
     let my_pid = std::process::id() as i32;
     let already_running = running.iter().any(|app| {
-        app.processIdentifier() != my_pid
-            && !capo::ui::updater_ui::is_update_helper_process(app.processIdentifier())
+        app.processIdentifier() != my_pid && !mistkit::update::is_helper(app.processIdentifier())
     });
     if already_running {
         if !background {

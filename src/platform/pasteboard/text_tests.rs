@@ -29,8 +29,14 @@ fn narrow_annotations_keep_the_last_word_on_its_wrapped_line() {
         ("甲乙丙丁甲乙丙丁", "甲乙丙丁\n甲乙丙丁"),
     ] {
         let wrapped = draw(soft);
-        assert!(wrapped.data == draw(hard).data, "soft and explicit break differ for {soft}");
-        assert!((45..85).any(|y| (20..120).any(|x| wrapped.get_rgb(x, y).r > 100)), "{soft}");
+        assert!(
+            wrapped.data == draw(hard).data,
+            "soft and explicit break differ for {soft}"
+        );
+        assert!(
+            (45..85).any(|y| (20..120).any(|x| wrapped.get_rgb(x, y).r > 100)),
+            "{soft}"
+        );
     }
 }
 
@@ -47,9 +53,13 @@ fn long_clipboard_card_png_keeps_every_row_and_rejects_partial_layout() {
     let a = render_saved(&prefix, "AAAA");
     let b = render_saved(&prefix, "BBBB");
     assert_eq!((a.width, a.height), (b.width, b.height));
-    let rows: Vec<_> = a.data.chunks_exact(a.width as usize * 4).enumerate()
+    let rows: Vec<_> = a
+        .data
+        .chunks_exact(a.width as usize * 4)
+        .enumerate()
         .filter(|(_, row)| row.chunks_exact(4).any(|px| px[0] > 130))
-        .map(|(y, _)| y).collect();
+        .map(|(y, _)| y)
+        .collect();
     assert_eq!(rows.chunk_by(|a, b| *b == *a + 1).count(), 121);
     let last_line = (a.height as usize - 80) * a.width as usize * 4;
     assert!(a.data[..last_line] == b.data[..last_line]);

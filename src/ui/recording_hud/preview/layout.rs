@@ -39,7 +39,12 @@ impl Footer {
         }
 
         let mut place_btn = |size: CGSize, extra_leading_gap: f64| -> CGRect {
-            let need = size.width + if right < width - INSET { extra_leading_gap } else { 0.0 };
+            let need = size.width
+                + if right < width - INSET {
+                    extra_leading_gap
+                } else {
+                    0.0
+                };
             if right < width - INSET && right - need < INSET {
                 y += row_height + GAP;
                 right = width - INSET;
@@ -47,7 +52,12 @@ impl Footer {
                 right -= extra_leading_gap;
             }
             let w = size.width.min(inside);
-            let frame = rect(right - w, y + ((row_height - size.height) * 0.5).floor(), w, size.height);
+            let frame = rect(
+                right - w,
+                y + ((row_height - size.height) * 0.5).floor(),
+                w,
+                size.height,
+            );
             right -= w;
             frame
         };
@@ -143,7 +153,10 @@ impl RecordingPreviewController {
         ];
         let reveal_size = if iv.saved_path.borrow().is_some() {
             let s = iv.reveal_button.sizeThatFits(CGSize::new(1000.0, 1000.0));
-            Some(CGSize::new(s.width.max(30.0), sizes[1].height.max(s.height)))
+            Some(CGSize::new(
+                s.width.max(30.0),
+                sizes[1].height.max(s.height),
+            ))
         } else {
             None
         };
@@ -269,7 +282,10 @@ mod tests {
         assert_eq!(idle.height, 40.0);
         assert_eq!(idle.status, CGRect::ZERO);
         assert!(idle.metadata.origin.x + idle.metadata.size.width <= idle.buttons[2].origin.x);
-        assert!(idle.buttons[1].origin.x - (idle.buttons[2].origin.x + idle.buttons[2].size.width) >= DISCARD_GAP);
+        assert!(
+            idle.buttons[1].origin.x - (idle.buttons[2].origin.x + idle.buttons[2].size.width)
+                >= DISCARD_GAP
+        );
         assert_eq!(busy.buttons, idle.buttons);
         assert_eq!(busy.height - idle.height, GAP + SPINNER);
         assert!(busy.spinner.origin.x + SPINNER < busy.status.origin.x);

@@ -28,8 +28,8 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSURL};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
 use crate::core::geometry::Rect;
@@ -59,7 +59,8 @@ pub fn open_screen_capture_settings() -> bool {
     let url_str = objc2_foundation::NSString::from_str(
         "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     );
-    NSURL::URLWithString(&url_str).is_some_and(|url| objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url))
+    NSURL::URLWithString(&url_str)
+        .is_some_and(|url| objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url))
 }
 
 /// Opens System Settings directly to Privacy & Security -> Accessibility (only if user enables optional auto-scroll).
@@ -97,24 +98,8 @@ pub struct CaptureBatch {
     pub overlay_windows: mpsc::Receiver<Vec<SnappableWindow>>,
 }
 
-/// Send wrapper for passing `CaptureBatch` back from background capture threads.
-pub struct SendDisplayCaptures(pub CaptureBatch);
-
 mod still;
 pub use still::{capture_all_displays_blocking, prewarm_still_display_descriptors};
-
-/// Captures every online display asynchronously on a background thread (never blocks main thread,
-/// never shows an overlay before frames are ready — preventing deadlocks with macOS 15+ monthly TCC dialogs).
-pub fn capture_all_displays_async(
-    hdr_displays: Vec<CGDirectDisplayID>,
-) -> mpsc::Receiver<Result<SendDisplayCaptures, String>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let res = capture_all_displays_blocking(&hdr_displays).map(SendDisplayCaptures);
-        let _ = tx.send(res);
-    });
-    rx
-}
 
 struct SendShareableContent(Retained<SCShareableContent>);
 unsafe impl Send for SendShareableContent {}
@@ -199,7 +184,10 @@ fn extract_windows_from_canvas_target(target: CanvasProbeTarget) -> Vec<Snappabl
         .into_iter()
         .enumerate()
         .map(|(idx, rect)| SnappableWindow {
-            window_id: target.window_id.wrapping_mul(31).wrapping_add(idx as u32 + 1),
+            window_id: target
+                .window_id
+                .wrapping_mul(31)
+                .wrapping_add(idx as u32 + 1),
             owner_pid: target.owner_pid,
             owner_name: label.to_string(),
             title: String::new(),
@@ -276,12 +264,21 @@ fn capture_single_window_alpha_probe(
 
 fn capo_application(content: &SCShareableContent) -> Option<Retained<SCRunningApplication>> {
     let pid = std::process::id() as libc::pid_t;
-    unsafe { content.applications() }.iter().find(|app| unsafe { app.processID() } == pid)
-        .or_else(|| unsafe { content.windows() }.iter().filter_map(|window| unsafe { window.owningApplication() })
-            .find(|app| unsafe { app.processID() } == pid))
+    unsafe { content.applications() }
+        .iter()
+        .find(|app| unsafe { app.processID() } == pid)
+        .or_else(|| {
+            unsafe { content.windows() }
+                .iter()
+                .filter_map(|window| unsafe { window.owningApplication() })
+                .find(|app| unsafe { app.processID() } == pid)
+        })
 }
 
-fn display_filter(display: &SCDisplay, owner: Option<&SCRunningApplication>) -> Retained<SCContentFilter> {
+fn display_filter(
+    display: &SCDisplay,
+    owner: Option<&SCRunningApplication>,
+) -> Retained<SCContentFilter> {
     if let Some(owner) = owner {
         unsafe {
             SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
@@ -344,19 +341,31 @@ impl StillError {
 
     fn message(self) -> String {
         match self {
-            Self::Denied(message) => format!("{}: {message}", current_lang().pick("屏幕录制权限被拒绝", "Screen recording permission denied")),
-            Self::Timeout => current_lang().pick("等待系统截图超时，请重试。", "The screenshot request timed out. Please try again.").to_owned(),
+            Self::Denied(message) => format!(
+                "{}: {message}",
+                current_lang().pick("屏幕录制权限被拒绝", "Screen recording permission denied")
+            ),
+            Self::Timeout => current_lang()
+                .pick(
+                    "等待系统截图超时，请重试。",
+                    "The screenshot request timed out. Please try again.",
+                )
+                .to_owned(),
             Self::Other(message) => message,
         }
     }
 }
 
 impl From<String> for StillError {
-    fn from(value: String) -> Self { Self::Other(value) }
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
 }
 
 impl From<&str> for StillError {
-    fn from(value: &str) -> Self { Self::Other(value.to_owned()) }
+    fn from(value: &str) -> Self {
+        Self::Other(value.to_owned())
+    }
 }
 
 fn capture_single_display(
@@ -677,7 +686,9 @@ define_class!(
 );
 
 impl CapoStreamOutput {
-    pub fn new<F: Fn(&CMSampleBuffer, SCStreamOutputType) + Send + 'static>(on_sample: F) -> Retained<Self> {
+    pub fn new<F: Fn(&CMSampleBuffer, SCStreamOutputType) + Send + 'static>(
+        on_sample: F,
+    ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(StreamOutputIvars {
             on_sample: Box::new(on_sample),
             stream_error: Mutex::new(None),
@@ -711,7 +722,8 @@ fn capture_single_frame_via_scstream(
     let frames = tx.clone();
     let got_one = AtomicBool::new(false);
     let output = CapoStreamOutput::new(move |sample, kind| {
-        if kind == SCStreamOutputType::Screen && !got_one.load(Ordering::Relaxed)
+        if kind == SCStreamOutputType::Screen
+            && !got_one.load(Ordering::Relaxed)
             && let Some(img) = sample_buffer_to_cgimage(sample)
         {
             got_one.store(true, Ordering::Relaxed);
@@ -719,7 +731,14 @@ fn capture_single_frame_via_scstream(
         }
     });
     let delegate = ProtocolObject::from_ref(&*output);
-    let stream = unsafe { SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), filter, &cfg, Some(delegate)) };
+    let stream = unsafe {
+        SCStream::initWithFilter_configuration_delegate(
+            SCStream::alloc(),
+            filter,
+            &cfg,
+            Some(delegate),
+        )
+    };
     let queue = DispatchQueue::new("dev.capo.single-frame", None);
     let output_proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);
     unsafe {
@@ -742,8 +761,14 @@ fn capture_single_frame_via_scstream(
     }
 
     let img = rx.recv_timeout(STILL_CAPTURE_TIMEOUT).unwrap_or_else(|_| {
-        Err(output.ivars().stream_error.lock().ok().and_then(|err| err.clone())
-            .map(StillError::Other).unwrap_or(StillError::Timeout))
+        Err(output
+            .ivars()
+            .stream_error
+            .lock()
+            .ok()
+            .and_then(|err| err.clone())
+            .map(StillError::Other)
+            .unwrap_or(StillError::Timeout))
     });
 
     let stop_block = RcBlock::new(|_err: *mut NSError| {});
@@ -828,15 +853,23 @@ impl RegionStreamSession {
         let target_display: Retained<SCDisplay> = displays
             .iter()
             .find(|d| unsafe { d.displayID() } == config.display_id)
-            .ok_or_else(|| crate::core::settings::current_lang().pick(
-                "所选显示器已不可用，请重新选择录制区域。",
-                "The selected display is unavailable. Please select the region again.",
-            ).to_string())?;
+            .ok_or_else(|| {
+                crate::core::settings::current_lang()
+                    .pick(
+                        "所选显示器已不可用，请重新选择录制区域。",
+                        "The selected display is unavailable. Please select the region again.",
+                    )
+                    .to_string()
+            })?;
 
-        let owner = capo_application(&content).ok_or_else(|| current_lang().pick(
-            "无法从采集中排除 Capo 的控制面板，请重试。",
-            "Could not exclude Capo’s controls from the capture. Please try again.",
-        ).to_string())?;
+        let owner = capo_application(&content).ok_or_else(|| {
+            current_lang()
+                .pick(
+                    "无法从采集中排除 Capo 的控制面板，请重试。",
+                    "Could not exclude Capo’s controls from the capture. Please try again.",
+                )
+                .to_string()
+        })?;
         let filter = display_filter(&target_display, Some(&owner));
 
         let sc_cfg = unsafe { SCStreamConfiguration::new() };
@@ -855,7 +888,9 @@ impl RegionStreamSession {
                 ),
             ));
             if config.video_yuv {
-                sc_cfg.setPixelFormat(objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+                sc_cfg.setPixelFormat(
+                    objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                );
                 sc_cfg.setColorSpaceName(objc2_core_graphics::kCGColorSpaceITUR_709);
                 #[allow(deprecated)]
                 sc_cfg.setColorMatrix(objc2_core_graphics::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
@@ -873,7 +908,12 @@ impl RegionStreamSession {
                 let sel_mic = objc2::sel!(setCaptureMicrophone:);
                 let has_mic: bool = msg_send![&*sc_cfg, respondsToSelector: sel_mic];
                 if !has_mic {
-                    return Err(crate::core::settings::current_lang().pick("麦克风录制需要 macOS 15 或更高版本", "Microphone recording requires macOS 15 or later").into());
+                    return Err(crate::core::settings::current_lang()
+                        .pick(
+                            "麦克风录制需要 macOS 15 或更高版本",
+                            "Microphone recording requires macOS 15 or later",
+                        )
+                        .into());
                 }
                 let _: () = msg_send![&*sc_cfg, setCaptureMicrophone: true];
             }
@@ -882,10 +922,17 @@ impl RegionStreamSession {
         let accepting_samples = Arc::new(AtomicBool::new(true));
         let accepting = Arc::clone(&accepting_samples);
         let output = CapoStreamOutput::new(move |sample, kind| {
-            if accepting.load(Ordering::Acquire) { on_sample(sample, kind); }
+            if accepting.load(Ordering::Acquire) {
+                on_sample(sample, kind);
+            }
         });
         let stream = unsafe {
-            SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &sc_cfg, Some(ProtocolObject::from_ref(&*output)))
+            SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &sc_cfg,
+                Some(ProtocolObject::from_ref(&*output)),
+            )
         };
         let queue = DispatchQueue::new("dev.capo.region-stream", None);
         let proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);
@@ -900,16 +947,20 @@ impl RegionStreamSession {
                 .map_err(|e| format!("添加视频流输出失败: {}", e.localizedDescription()))?;
 
             if config.capture_system_audio {
-                stream.addStreamOutput_type_sampleHandlerQueue_error(
-                    proto, SCStreamOutputType::Audio, Some(&queue),
-                ).map_err(|e| format!("添加系统音频输出失败: {}", e.localizedDescription()))?;
+                stream
+                    .addStreamOutput_type_sampleHandlerQueue_error(
+                        proto,
+                        SCStreamOutputType::Audio,
+                        Some(&queue),
+                    )
+                    .map_err(|e| format!("添加系统音频输出失败: {}", e.localizedDescription()))?;
             }
             if config.capture_microphone {
                 // SCStreamOutputTypeMicrophone = 2 on macOS 15+
                 let mic_type = SCStreamOutputType(2);
-                stream.addStreamOutput_type_sampleHandlerQueue_error(
-                    proto, mic_type, Some(&queue),
-                ).map_err(|e| format!("添加麦克风输出失败: {}", e.localizedDescription()))?;
+                stream
+                    .addStreamOutput_type_sampleHandlerQueue_error(proto, mic_type, Some(&queue))
+                    .map_err(|e| format!("添加麦克风输出失败: {}", e.localizedDescription()))?;
             }
         }
 
@@ -943,12 +994,19 @@ impl RegionStreamSession {
             stopped: AtomicBool::new(false),
             accepting_samples,
         };
-        start_rx.recv_timeout(Duration::from_secs(6)).map_err(|_| "启动屏幕流超时".to_string())??;
+        start_rx
+            .recv_timeout(Duration::from_secs(6))
+            .map_err(|_| "启动屏幕流超时".to_string())??;
         Ok(session)
     }
 
     pub(crate) fn interruption(&self) -> Option<String> {
-        self.output.ivars().stream_error.lock().ok().and_then(|err| err.clone())
+        self.output
+            .ivars()
+            .stream_error
+            .lock()
+            .ok()
+            .and_then(|err| err.clone())
     }
 
     pub fn stop(&self) {
@@ -962,7 +1020,9 @@ impl RegionStreamSession {
     }
 
     fn stop_capture(&self, drain: bool) {
-        if !drain { self.accepting_samples.store(false, Ordering::Release); }
+        if !drain {
+            self.accepting_samples.store(false, Ordering::Release);
+        }
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -991,8 +1051,17 @@ impl RegionStreamSession {
             });
             let drained = rx.recv_timeout(Duration::from_secs(2)).is_ok();
             self.accepting_samples.store(false, Ordering::Release);
-            if (!stopped || !drained) && let Ok(mut error) = self.output.ivars().stream_error.lock() {
-                error.get_or_insert_with(|| current_lang().pick("等待录制流结束超时", "Timed out draining the capture stream").into());
+            if (!stopped || !drained)
+                && let Ok(mut error) = self.output.ivars().stream_error.lock()
+            {
+                error.get_or_insert_with(|| {
+                    current_lang()
+                        .pick(
+                            "等待录制流结束超时",
+                            "Timed out draining the capture stream",
+                        )
+                        .into()
+                });
             }
         }
     }

@@ -266,7 +266,9 @@ impl AnnotationItem {
                 } else {
                     let r = (*brush_radius).max(tol);
                     (points[0].x - pt.x).hypot(points[0].y - pt.y) <= r
-                        || points.windows(2).any(|pair| point_to_segment_distance(pt, pair[0], pair[1]) <= r)
+                        || points
+                            .windows(2)
+                            .any(|pair| point_to_segment_distance(pt, pair[0], pair[1]) <= r)
                 }
             }
             AnnotationKind::Spotlight { shape, rect, .. } => match shape {
@@ -626,13 +628,22 @@ mod tests {
         let mut after = before.clone();
         after.translate(20.0, 15.0);
         doc.commit_modify(id, before.clone(), after.clone());
-        assert_eq!(doc.get_by_id(id).unwrap().bounding_box(), Rect::new(30.0, 25.0, 80.0, 50.0));
+        assert_eq!(
+            doc.get_by_id(id).unwrap().bounding_box(),
+            Rect::new(30.0, 25.0, 80.0, 50.0)
+        );
 
         assert!(doc.undo());
-        assert_eq!(doc.get_by_id(id).unwrap().bounding_box(), Rect::new(10.0, 10.0, 80.0, 50.0));
+        assert_eq!(
+            doc.get_by_id(id).unwrap().bounding_box(),
+            Rect::new(10.0, 10.0, 80.0, 50.0)
+        );
 
         assert!(doc.redo());
-        assert_eq!(doc.get_by_id(id).unwrap().bounding_box(), Rect::new(30.0, 25.0, 80.0, 50.0));
+        assert_eq!(
+            doc.get_by_id(id).unwrap().bounding_box(),
+            Rect::new(30.0, 25.0, 80.0, 50.0)
+        );
 
         assert!(doc.remove_by_id(id));
         assert!(doc.is_empty());
@@ -715,7 +726,8 @@ mod tests {
         });
         assert_eq!(doc.next_step_number(), 2);
 
-        let poly = tapered_arrow_polygon(Point::new(0.0, 0.0), Point::new(100.0, 0.0), 3.0).unwrap();
+        let poly =
+            tapered_arrow_polygon(Point::new(0.0, 0.0), Point::new(100.0, 0.0), 3.0).unwrap();
         assert_eq!(poly[3], Point::new(100.0, 0.0));
         assert!(poly[2].y > poly[1].y);
     }

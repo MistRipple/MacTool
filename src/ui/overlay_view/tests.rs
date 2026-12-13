@@ -417,7 +417,10 @@ fn extended_colorspace_and_all_tools_render_real_pixels() {
         let live = render_live_redact_preview(&state.source_image, sel, 2.0, &[], style, 10)
             .expect("live redact preview must succeed on ExtendedDisplayP3");
         let live_rgba = cgimage_to_rgba(&live).unwrap();
-        assert_ne!(live_rgba.data, plain.data, "live {style:?} must alter pixels");
+        assert_ne!(
+            live_rgba.data, plain.data,
+            "live {style:?} must alter pixels"
+        );
     }
 
     // 2. Every annotation tool (Rect, Ellipse, Arrow, Freehand Pen, Mosaic, Blur, StepCounter, Text)
@@ -435,7 +438,11 @@ fn extended_colorspace_and_all_tools_render_real_pixels() {
             end: Point::new(48.0, 42.0),
         },
         AnnotationKind::Freehand {
-            points: vec![Point::new(8.0, 10.0), Point::new(26.0, 20.0), Point::new(48.0, 34.0)],
+            points: vec![
+                Point::new(8.0, 10.0),
+                Point::new(26.0, 20.0),
+                Point::new(48.0, 34.0),
+            ],
         },
         AnnotationKind::Redact {
             style: RedactStyle::Mosaic,
@@ -483,10 +490,16 @@ fn extended_colorspace_and_all_tools_render_real_pixels() {
             kind: kind.clone(),
         });
         let rendered = copied(&state);
-        assert_ne!(rendered.data, plain.data, "tool {kind:?} must render visible pixels");
+        assert_ne!(
+            rendered.data, plain.data,
+            "tool {kind:?} must render visible pixels"
+        );
         assert!(state.doc.undo());
         let undone = copied(&state);
-        assert_eq!(undone.data, plain.data, "undo for {kind:?} must restore original pixels");
+        assert_eq!(
+            undone.data, plain.data,
+            "undo for {kind:?} must restore original pixels"
+        );
     }
 }
 
@@ -514,8 +527,14 @@ fn multiple_spotlights_keep_both_cutouts_bright_without_double_dimming() {
     let one = copied(&state);
     let outside_one = one.get_rgb(56, 48).r;
     let inside_first = one.get_rgb(15, 15).r;
-    assert_eq!(inside_first, 240, "inside rect spotlight must stay full brightness");
-    assert!(outside_one < 140 && outside_one > 100, "outside must be dimmed ~50% (got {outside_one})");
+    assert_eq!(
+        inside_first, 240,
+        "inside rect spotlight must stay full brightness"
+    );
+    assert!(
+        outside_one < 140 && outside_one > 100,
+        "outside must be dimmed ~50% (got {outside_one})"
+    );
 
     // Adding a second Ellipse spotlight must keep BOTH spotlights at 240 and NOT double-dim outside!
     state.doc.push(AnnotationItem {
@@ -529,9 +548,21 @@ fn multiple_spotlights_keep_both_cutouts_bright_without_double_dimming() {
         },
     });
     let two = copied(&state);
-    assert_eq!(two.get_rgb(12, 15).r, 240, "first spotlight must remain full brightness");
-    assert_eq!(two.get_rgb(30, 18).r, 240, "second spotlight must be full brightness");
-    assert_eq!(two.get_rgb(20, 15).r, 240, "overlapping spotlights must stay bright");
+    assert_eq!(
+        two.get_rgb(12, 15).r,
+        240,
+        "first spotlight must remain full brightness"
+    );
+    assert_eq!(
+        two.get_rgb(30, 18).r,
+        240,
+        "second spotlight must be full brightness"
+    );
+    assert_eq!(
+        two.get_rgb(20, 15).r,
+        240,
+        "overlapping spotlights must stay bright"
+    );
     assert_eq!(
         two.get_rgb(56, 48).r,
         outside_one,
@@ -688,17 +719,29 @@ fn stacked_multicolor_annotations_all_persist_together() {
 
     // Verify Blue Rect top edge has strong blue (b > r + 100)
     let blue_edge = rgba.get_rgb(160, 48);
-    assert!(blue_edge.b > blue_edge.r.saturating_add(100), "blue rect edge: {blue_edge:?}");
+    assert!(
+        blue_edge.b > blue_edge.r.saturating_add(100),
+        "blue rect edge: {blue_edge:?}"
+    );
 
     // Verify Green Ellipse top edge has strong green (g > r + 80)
     let green_edge = rgba.get_rgb(460, 48);
-    assert!(green_edge.g > green_edge.r.saturating_add(80), "green ellipse edge: {green_edge:?}");
+    assert!(
+        green_edge.g > green_edge.r.saturating_add(80),
+        "green ellipse edge: {green_edge:?}"
+    );
 
     // Verify StepCounter 1 (Red) & StepCounter 2 (Blue) both persist
     let step1_bg = rgba.get_rgb(464, 300);
-    assert!(step1_bg.r > step1_bg.b.saturating_add(80), "red step 1: {step1_bg:?}");
+    assert!(
+        step1_bg.r > step1_bg.b.saturating_add(80),
+        "red step 1: {step1_bg:?}"
+    );
     let step2_bg = rgba.get_rgb(564, 300);
-    assert!(step2_bg.b > step2_bg.r.saturating_add(80), "blue step 2: {step2_bg:?}");
+    assert!(
+        step2_bg.b > step2_bg.r.saturating_add(80),
+        "blue step 2: {step2_bg:?}"
+    );
 
     if let Ok(out) = std::env::var("CAPO_TEST_RENDER_OUT") {
         let png = encode_cgimage(&img, ExportImageFormat::Png, 1.0).unwrap();

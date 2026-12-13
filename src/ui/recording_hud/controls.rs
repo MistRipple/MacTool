@@ -256,10 +256,8 @@ impl RecordingControls {
             frame(grip_x, center_y(16.0), 8.0, 16.0),
             mtm,
         ));
-        let indicator = NSImageView::initWithFrame(
-            mtm.alloc(),
-            frame(indicator_x, center_y(14.0), 14.0, 14.0),
-        );
+        let indicator =
+            NSImageView::initWithFrame(mtm.alloc(), frame(indicator_x, center_y(14.0), 14.0, 14.0));
         root.addSubview(&indicator);
         status.setFrame(frame(
             text_x,

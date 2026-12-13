@@ -111,11 +111,15 @@ pub trait PixelChannel: Copy + Default + Into<u64> {
 }
 
 impl PixelChannel for u8 {
-    fn from_average(value: u64) -> Self { value as u8 }
+    fn from_average(value: u64) -> Self {
+        value as u8
+    }
 }
 
 impl PixelChannel for u16 {
-    fn from_average(value: u64) -> Self { value as u16 }
+    fn from_average(value: u64) -> Self {
+        value as u16
+    }
 }
 
 impl RgbaBuffer {
@@ -128,7 +132,9 @@ impl RgbaBuffer {
     }
 
     pub fn from_rgba(width: u32, height: u32, data: Vec<u8>) -> Option<Self> {
-        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
         if data.len() != expected {
             return None;
         }
@@ -442,7 +448,10 @@ mod tests {
         let c = Rgb8::new(255, 128, 0);
         assert_eq!(c.format(ColorFormat::Hex), "#FF8000");
         assert_eq!(c.format(ColorFormat::Rgb), "rgb(255, 128, 0)");
-        assert!(c.format(ColorFormat::DisplayP3).starts_with("color(display-p3 1.000"));
+        assert!(
+            c.format(ColorFormat::DisplayP3)
+                .starts_with("color(display-p3 1.000")
+        );
         assert_eq!(c.format(ColorFormat::Hsl), "hsl(30, 100%, 50%)");
     }
 

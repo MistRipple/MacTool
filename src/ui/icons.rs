@@ -12,9 +12,7 @@ use objc2_app_kit::{
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{
-    CGColor, CGContext, CGLineCap, CGLineJoin, CGPath,
-};
+use objc2_core_graphics::{CGColor, CGContext, CGLineCap, CGLineJoin, CGPath};
 use objc2_foundation::{NSDictionary, NSObjectProtocol, NSString};
 
 use crate::ui::glass::{is_dark_effective, is_dark_view};
@@ -173,7 +171,10 @@ fn draw_icon_geometry(cg: &CGContext, icon: CapoIcon) {
                         CGContext::fill_rect(
                             Some(cg),
                             CGRect::new(
-                                CGPoint::new(origin + col as f64 * cell, origin + row as f64 * cell),
+                                CGPoint::new(
+                                    origin + col as f64 * cell,
+                                    origin + row as f64 * cell,
+                                ),
                                 CGSize::new(cell, cell),
                             ),
                         );
@@ -495,8 +496,10 @@ pub fn show_tooltip_for_view(anchor_view: &NSView, text: &str, mtm: MainThreadMa
     let tip_w = tip_w.min(screen_frame.size.width);
     let extra = (screen_frame.size.width - tip_w).max(0.0);
     let inset = (extra * 0.5).min(8.0);
-    let x = screen_frame.origin.x + (anchor_screen.origin.x - screen_frame.origin.x
-        + (anchor_screen.size.width - tip_w) * 0.5).clamp(inset, extra - inset);
+    let x = screen_frame.origin.x
+        + (anchor_screen.origin.x - screen_frame.origin.x
+            + (anchor_screen.size.width - tip_w) * 0.5)
+            .clamp(inset, extra - inset);
 
     // Prefer placing above the icon; flip below if near top edge of display
     let above_y = anchor_screen.origin.y + anchor_screen.size.height + 7.0;
@@ -693,7 +696,16 @@ impl CapoIconButton {
         action: objc2::runtime::Sel,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
-        Self::new_with_image(render_icon(icon), tooltip, frame, tag, style, target, action, mtm)
+        Self::new_with_image(
+            render_icon(icon),
+            tooltip,
+            frame,
+            tag,
+            style,
+            target,
+            action,
+            mtm,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

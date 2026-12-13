@@ -1,6 +1,6 @@
 [package]
 name = "capo"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 default-run = "capo"
 description = "Capo — Native macOS screenshot, annotation, pin, scrolling capture & screen recorder in pure Rust"
@@ -18,10 +18,11 @@ name = "overlay_presentation"
 harness = false # AppKit requires the process main thread.
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+mistkit = { version = "=1.0.0", path = "../MistKit" }
+
 libc = "0.2"
 serde_json = "1"
-sha2 = "0.10"
+
 objc2 = "0.6.5"
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
@@ -269,3 +270,13 @@ strip = "symbols"
 
 [profile.release.build-override]
 strip = false
+
+[profile.dev.build-override]
+strip = false
+
+[profile.dev.package.curve25519-dalek-derive]
+strip = false
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+sha2 = "0.10"

@@ -84,7 +84,9 @@ impl ScrollStitcher {
             if frame.width < 16 || frame.height < 16 {
                 return StitchOutcome::NoMovement;
             }
-            if frame.height > max_stitched_height(frame.width) { return StitchOutcome::HeightLimitReached; }
+            if frame.height > max_stitched_height(frame.width) {
+                return StitchOutcome::HeightLimitReached;
+            }
             self.width = frame.width;
             self.body_height = frame.height;
             self.body_rows = frame.data.clone();
@@ -121,7 +123,12 @@ impl ScrollStitcher {
                 // A footer may finish collapsing after scrolling stops. The identical
                 // prefix anchors the replacement at the same document position.
                 let (_, bottom) = detect_sticky_bands(prev, &frame, x_start, x_end);
-                return self.splice_frame(frame, 0, self.largest_footer, bottom.min(self.sticky_bottom));
+                return self.splice_frame(
+                    frame,
+                    0,
+                    self.largest_footer,
+                    bottom.min(self.sticky_bottom),
+                );
             }
         }
         if frames_nearly_identical(prev, &frame, x_start, x_end, h / 6, (h * 5) / 6) {
@@ -153,9 +160,8 @@ impl ScrollStitcher {
         };
         let largest_footer = self.largest_footer.max(cur_bottom);
         let known_bottom = self.sticky_bottom.max(cur_bottom);
-        let align = |footer| {
-            find_vertical_down_shift(prev, &frame, x_start, x_end, cur_top, h - footer)
-        };
+        let align =
+            |footer| find_vertical_down_shift(prev, &frame, x_start, x_end, cur_top, h - footer);
         // During a resize the old footer may no longer match at any screen coordinate.
         // Use the last known clear region. If a faster scroll needs the formerly covered
         // rows too, require a fresh match in that wider region before accepting the frame.
@@ -203,7 +209,13 @@ impl ScrollStitcher {
         self.splice_frame(frame, shift, h - old_end, cur_bottom)
     }
 
-    fn splice_frame(&mut self, frame: RgbaBuffer, shift: u32, seam_footer: u32, cur_bottom: u32) -> StitchOutcome {
+    fn splice_frame(
+        &mut self,
+        frame: RgbaBuffer,
+        shift: u32,
+        seam_footer: u32,
+        cur_bottom: u32,
+    ) -> StitchOutcome {
         let row_bytes = self.width as usize * 4;
         let new_start_row = frame.height - seam_footer - shift;
         let old_total = self.total_height();
@@ -211,7 +223,8 @@ impl ScrollStitcher {
         let max_body = max_stitched_height(self.width) - cur_bottom;
         let available_rows = frame.height - cur_bottom - new_start_row;
         let to_append = available_rows.min(max_body - retained_height);
-        self.body_rows.truncate(retained_height as usize * row_bytes);
+        self.body_rows
+            .truncate(retained_height as usize * row_bytes);
         self.sticky_bottom = cur_bottom;
         self.largest_footer = self.largest_footer.max(seam_footer);
 
@@ -219,10 +232,14 @@ impl ScrollStitcher {
         let src_end = (new_start_row + to_append) as usize * row_bytes;
         let needed = self.body_rows.len() + src_end - src_start;
         if needed > self.body_rows.capacity() {
-            let capacity = needed.max(self.body_rows.capacity().saturating_mul(2)).min(max_body as usize * row_bytes);
-            self.body_rows.reserve_exact(capacity - self.body_rows.len());
+            let capacity = needed
+                .max(self.body_rows.capacity().saturating_mul(2))
+                .min(max_body as usize * row_bytes);
+            self.body_rows
+                .reserve_exact(capacity - self.body_rows.len());
         }
-        self.body_rows.extend_from_slice(&frame.data[src_start..src_end]);
+        self.body_rows
+            .extend_from_slice(&frame.data[src_start..src_end]);
         self.body_height = retained_height + to_append;
         self.last_frame = Some(frame);
         self.alignment_lost = false;
@@ -283,7 +300,9 @@ impl ScrollStitcher {
     }
 
     fn footer(&self) -> &[u8] {
-        let Some(last) = &self.last_frame else { return &[]; };
+        let Some(last) = &self.last_frame else {
+            return &[];
+        };
         let start = (last.height - self.sticky_bottom) as usize * self.width as usize * 4;
         &last.data[start..]
     }
@@ -291,13 +310,19 @@ impl ScrollStitcher {
     /// Lend the completed canvas directly to the exporter. Keep the original body usable
     /// if image creation fails and the caller leaves the capture panel open for retry.
     pub fn with_image<T>(&mut self, export: impl FnOnce(&RgbaBuffer) -> Option<T>) -> Option<T> {
-        if self.body_height == 0 { return None; }
+        if self.body_height == 0 {
+            return None;
+        }
         let mut pixels = std::mem::take(&mut self.body_rows);
         let body_len = pixels.len();
         let footer = self.footer();
         pixels.reserve_exact(footer.len());
         pixels.extend_from_slice(footer);
-        let image = RgbaBuffer { width: self.width, height: self.total_height(), data: pixels };
+        let image = RgbaBuffer {
+            width: self.width,
+            height: self.total_height(),
+            data: pixels,
+        };
         let result = export(&image);
         self.body_rows = image.data;
         self.body_rows.truncate(body_len);
@@ -311,7 +336,15 @@ impl Default for ScrollStitcher {
     }
 }
 
-fn row_sad(a: &RgbaBuffer, ay: u32, b: &RgbaBuffer, by: u32, x_start: u32, x_end: u32, step: u32) -> f64 {
+fn row_sad(
+    a: &RgbaBuffer,
+    ay: u32,
+    b: &RgbaBuffer,
+    by: u32,
+    x_start: u32,
+    x_end: u32,
+    step: u32,
+) -> f64 {
     let a_row = ay as usize * a.width as usize * 4;
     let b_row = by as usize * b.width as usize * 4;
     let mut sum: u64 = 0;
@@ -592,7 +625,13 @@ mod tests {
             let mut st = ScrollStitcher::new();
             st.push_frame(render_viewport(&page, 0, 400, 0, initial_footer));
             let outcome = st.push_frame(render_viewport(&page, 80, 400, 0, 0));
-            assert_eq!(outcome, StitchOutcome::Appended { added_rows: 80, total_height: 480 });
+            assert_eq!(
+                outcome,
+                StitchOutcome::Appended {
+                    added_rows: 80,
+                    total_height: 480
+                }
+            );
             assert_eq!(st.build_image().unwrap().data, page.data[..480 * 120 * 4]);
         }
     }
@@ -608,16 +647,24 @@ mod tests {
         let frame = |offset, bottom| render_viewport(&page, offset, 400, 0, bottom);
         let mut st = ScrollStitcher::new();
         st.push_frame(frame(0, 16));
-        assert_eq!(st.push_frame(frame(81, 16)), StitchOutcome::Appended {
-            added_rows: 81, total_height: 481,
-        });
+        assert_eq!(
+            st.push_frame(frame(81, 16)),
+            StitchOutcome::Appended {
+                added_rows: 81,
+                total_height: 481,
+            }
+        );
         let saved = st.build_image().unwrap();
         assert_eq!(st.push_frame(frame(165, 0)), StitchOutcome::AlignmentLost);
         assert_eq!(st.sticky_bands(), (0, 16));
         assert_eq!(st.build_image().unwrap().data, saved.data);
-        assert_eq!(st.push_frame(frame(98, 0)), StitchOutcome::Appended {
-            added_rows: 17, total_height: 498,
-        });
+        assert_eq!(
+            st.push_frame(frame(98, 0)),
+            StitchOutcome::Appended {
+                added_rows: 17,
+                total_height: 498,
+            }
+        );
         assert_eq!(st.build_image().unwrap().data, page.data[..498 * stride]);
     }
 
@@ -629,12 +676,24 @@ mod tests {
         let stride = page.width as usize * 4;
         let mut st = ScrollStitcher::new();
         let mut last_offset = 0;
-        for (offset, bottom) in [(0, 72), (80, 72), (160, 40), (240, 15), (320, 8), (400, 8), (400, 0), (480, 0)] {
+        for (offset, bottom) in [
+            (0, 72),
+            (80, 72),
+            (160, 40),
+            (240, 15),
+            (320, 8),
+            (400, 8),
+            (400, 0),
+            (480, 0),
+        ] {
             let mut viewport = render_viewport(&page, offset, HEIGHT, HEADER, bottom);
             let body_end = (HEIGHT - bottom) as usize * stride;
             // Repainting from the top of the shrinking footer moves its gradient.
             // The faint upper edge also blends with the scrolling page underneath.
-            for (y, row) in viewport.data[body_end..].chunks_exact_mut(stride).enumerate() {
+            for (y, row) in viewport.data[body_end..]
+                .chunks_exact_mut(stride)
+                .enumerate()
+            {
                 if y < 4 {
                     let start = (offset + HEIGHT - bottom - HEADER) as usize * stride + y * stride;
                     row.copy_from_slice(&page.data[start..start + stride]);
@@ -656,13 +715,19 @@ mod tests {
             } else if offset == last_offset {
                 StitchOutcome::NoMovement
             } else {
-                StitchOutcome::Appended { added_rows: offset - last_offset, total_height: HEIGHT + offset }
+                StitchOutcome::Appended {
+                    added_rows: offset - last_offset,
+                    total_height: HEIGHT + offset,
+                }
             };
             assert_eq!(st.push_frame(viewport), expected_outcome);
             let image = st.build_image().unwrap();
             assert_eq!(image.height, HEIGHT + offset);
             assert_eq!(image.data.len(), expected.len());
-            let rows = image.data.chunks_exact(stride).zip(expected.chunks_exact(stride));
+            let rows = image
+                .data
+                .chunks_exact(stride)
+                .zip(expected.chunks_exact(stride));
             for (y, (actual, wanted)) in rows.enumerate() {
                 assert_eq!(actual, wanted, "offset {offset}, footer {bottom}, row {y}");
             }
@@ -682,11 +747,20 @@ mod tests {
         let mut offset = 0;
         while offset + height + 240 < limit {
             offset += 240;
-            assert!(matches!(st.push_frame(frame(offset, 16)), StitchOutcome::Appended { .. }));
+            assert!(matches!(
+                st.push_frame(frame(offset, 16)),
+                StitchOutcome::Appended { .. }
+            ));
         }
         let last = limit - height + 13;
-        assert_eq!(st.push_frame(frame(last, 0)), StitchOutcome::HeightLimitReached);
-        assert_eq!(st.push_frame(frame(last + 10, 0)), StitchOutcome::HeightLimitReached);
+        assert_eq!(
+            st.push_frame(frame(last, 0)),
+            StitchOutcome::HeightLimitReached
+        );
+        assert_eq!(
+            st.push_frame(frame(last + 10, 0)),
+            StitchOutcome::HeightLimitReached
+        );
         let image = st.build_image().unwrap();
         assert_eq!(image.height, limit);
         assert_eq!(image.data, page.data[..limit as usize * width as usize * 4]);
@@ -727,9 +801,13 @@ mod tests {
         assert_eq!(st.total_height(), 250);
         assert_eq!(st.push_frame(frame(400)), StitchOutcome::AlignmentLost);
         assert!(st.alignment_lost());
-        assert_eq!(st.push_frame(frame(85)), StitchOutcome::Appended {
-            added_rows: 35, total_height: 285,
-        });
+        assert_eq!(
+            st.push_frame(frame(85)),
+            StitchOutcome::Appended {
+                added_rows: 35,
+                total_height: 285,
+            }
+        );
         assert!(!st.alignment_lost());
         assert_eq!(st.build_image().unwrap().data, page.data[..285 * 120 * 4]);
     }
@@ -771,7 +849,12 @@ mod tests {
         assert_eq!(stitcher.sticky_bands(), (sticky_top, sticky_bottom));
         let stitched = stitcher.build_image().unwrap();
         assert!(stitcher.with_image::<()>(|_| None).is_none());
-        assert_eq!(stitcher.with_image(|image| Some(image.data.clone())).unwrap(), stitched.data);
+        assert_eq!(
+            stitcher
+                .with_image(|image| Some(image.data.clone()))
+                .unwrap(),
+            stitched.data
+        );
         assert_eq!(stitched.width, 200);
         assert_eq!(stitched.height, 335);
 
@@ -779,8 +862,14 @@ mod tests {
         assert!(thumb.width <= 100 && thumb.height <= 100 && thumb.width > 0 && thumb.height > 0);
 
         // Verify top sticky header is preserved at y=0, body is continuous, and footer appears at the bottom.
-        assert_eq!(stitched.get_rgb(50, 5), crate::core::pixel_ops::Rgb8::new(24, 36, 64));
-        assert_eq!(stitched.get_rgb(50, 330), crate::core::pixel_ops::Rgb8::new(42, 42, 48));
+        assert_eq!(
+            stitched.get_rgb(50, 5),
+            crate::core::pixel_ops::Rgb8::new(24, 36, 64)
+        );
+        assert_eq!(
+            stitched.get_rgb(50, 330),
+            crate::core::pixel_ops::Rgb8::new(42, 42, 48)
+        );
         // Check pixel inside appended region matches original page at exact offset
         assert_eq!(
             stitched.get_rgb(80, (sticky_top + 180) as i32),

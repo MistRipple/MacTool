@@ -11,15 +11,18 @@ use std::sync::{Arc, Mutex};
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
-use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{
+    DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
-    NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSBackingStoreType, NSColor, NSFont,
-    NSPanel, NSScreen, NSTextField, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSBackingStoreType, NSColor, NSFont, NSPanel,
+    NSScreen, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGDirectDisplayID, CGImage, CGRectContainsPoint};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer};
+use objc2_foundation::{
+    NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
+};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
 use objc2_screen_capture_kit::SCStreamOutputType;
 
@@ -109,13 +112,24 @@ impl ScrollingCaptureController {
     ) -> Result<Retained<Self>, String> {
         let screens = NSScreen::screens(mtm);
         let center = CGPoint::new(global_appkit_rect.mid_x(), global_appkit_rect.mid_y());
-        let screen = screens.iter()
+        let screen = screens
+            .iter()
             .find(|screen| CGRectContainsPoint(screen.frame(), center))
-            .ok_or_else(|| current_lang().pick("找不到选区所在的屏幕", "Capture display unavailable").to_string())?;
+            .ok_or_else(|| {
+                current_lang()
+                    .pick("找不到选区所在的屏幕", "Capture display unavailable")
+                    .to_string()
+            })?;
         let visible = screen.visibleFrame();
-        let panel_rect = place_scroll_panel(global_appkit_rect, Rect::new(
-            visible.origin.x, visible.origin.y, visible.size.width, visible.size.height,
-        ));
+        let panel_rect = place_scroll_panel(
+            global_appkit_rect,
+            Rect::new(
+                visible.origin.x,
+                visible.origin.y,
+                visible.size.width,
+                visible.size.height,
+            ),
+        );
         let stitcher = Arc::new(Mutex::new(ScrollStitcher::new()));
         let last_height = Arc::new(AtomicU32::new(0));
         let limit_hit = Arc::new(AtomicBool::new(false));
@@ -126,7 +140,12 @@ impl ScrollingCaptureController {
         let px_h = (local_rect.height * backing_scale).round().max(16.0) as usize;
 
         if px_h > max_stitched_height(px_w as u32) as usize {
-            return Err(current_lang().pick("选区太大，请缩小后重试", "Select a smaller area for scrolling capture").into());
+            return Err(current_lang()
+                .pick(
+                    "选区太大，请缩小后重试",
+                    "Select a smaller area for scrolling capture",
+                )
+                .into());
         }
         let cfg = RegionStreamConfig {
             display_id,
@@ -178,7 +197,10 @@ impl ScrollingCaptureController {
         // 1. Click-through green frame window outlining the exact scrolling region
         let border_frame = CGRect::new(
             CGPoint::new(global_appkit_rect.x - 3.0, global_appkit_rect.y - 3.0),
-            CGSize::new(global_appkit_rect.width + 6.0, global_appkit_rect.height + 6.0),
+            CGSize::new(
+                global_appkit_rect.width + 6.0,
+                global_appkit_rect.height + 6.0,
+            ),
         );
         let border_window: Retained<NSWindow> = unsafe {
             msg_send![
@@ -262,7 +284,9 @@ impl ScrollingCaptureController {
             CGPoint::new(12.0, panel_h - 32.0),
             CGSize::new(panel_w - 24.0, 20.0),
         ));
-        status_label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(12.0, 0.23)));
+        status_label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+            12.0, 0.23,
+        )));
         let status_col = if dark {
             NSColor::whiteColor()
         } else {
@@ -273,7 +297,10 @@ impl ScrollingCaptureController {
 
         let preview_host = NSView::initWithFrame(
             mtm.alloc::<NSView>(),
-            CGRect::new(CGPoint::new(12.0, 56.0), CGSize::new(panel_w - 24.0, panel_h - 94.0)),
+            CGRect::new(
+                CGPoint::new(12.0, 56.0),
+                CGSize::new(panel_w - 24.0, panel_h - 94.0),
+            ),
         );
         let preview_layer = CALayer::layer();
         CATransaction::begin();
@@ -292,7 +319,8 @@ impl ScrollingCaptureController {
         preview_host.setWantsLayer(true);
         root.addSubview(&preview_host);
 
-        let primary_h = screens.firstObject()
+        let primary_h = screens
+            .firstObject()
             .map(|s| s.frame().size.height)
             .unwrap_or(1080.0);
         let center_cg_x = global_appkit_rect.mid_x();
@@ -367,8 +395,15 @@ impl ScrollingCaptureController {
             let h = last_height.load(Ordering::Relaxed);
             let hit = limit_hit.load(Ordering::Relaxed);
             let lost = alignment_lost.load(Ordering::Relaxed);
-            let interrupted = this.ivars().stream.borrow().as_ref().and_then(|s| s.interruption());
-            if interrupted.is_some() { this.ivars().auto_scroll.store(false, Ordering::Relaxed); }
+            let interrupted = this
+                .ivars()
+                .stream
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.interruption());
+            if interrupted.is_some() {
+                this.ivars().auto_scroll.store(false, Ordering::Relaxed);
+            }
             if h != last_rendered_h.get() {
                 idle_pulses.set(0);
                 stopped_at_height.set(None);
@@ -384,29 +419,46 @@ impl ScrollingCaptureController {
             }
             if interrupted.is_some() {
                 let status = if h > 0 {
-                    lang.pick("采集已停止，可导出已有画面", "Capture stopped. Partial image ready.")
+                    lang.pick(
+                        "采集已停止，可导出已有画面",
+                        "Capture stopped. Partial image ready.",
+                    )
                 } else {
-                    lang.pick("采集已停止，请取消后重试", "Capture stopped. Cancel and retry.")
+                    lang.pick(
+                        "采集已停止，请取消后重试",
+                        "Capture stopped. Cancel and retry.",
+                    )
                 };
-                this.ivars().status_label.setStringValue(&NSString::from_str(status));
+                this.ivars()
+                    .status_label
+                    .setStringValue(&NSString::from_str(status));
             } else if lost {
-                this.ivars().status_label.setStringValue(&NSString::from_str(
-                    lang.pick("拼接中断，请滚回预览末尾", "Lost overlap. Scroll back."),
-                ));
+                this.ivars()
+                    .status_label
+                    .setStringValue(&NSString::from_str(
+                        lang.pick("拼接中断，请滚回预览末尾", "Lost overlap. Scroll back."),
+                    ));
             } else if hit {
                 let s = format!("{}: {h} px", lang.pick("已达上限", "Max height"));
-                this.ivars().status_label.setStringValue(&NSString::from_str(&s));
+                this.ivars()
+                    .status_label
+                    .setStringValue(&NSString::from_str(&s));
             } else if stopped_at_height.get() == Some(h) {
-                this.ivars().status_label.setStringValue(&NSString::from_str(lang.pick(
-                    "画面未移动，自动滚动已暂停", "No movement · auto-scroll paused",
-                )));
+                this.ivars()
+                    .status_label
+                    .setStringValue(&NSString::from_str(lang.pick(
+                        "画面未移动，自动滚动已暂停",
+                        "No movement · auto-scroll paused",
+                    )));
             } else if h > 0 {
                 let s = format!(
                     "{}: {h} px · {}",
                     lang.pick("已拼接", "Stitched"),
                     lang.pick("继续滚屏", "Keep scrolling")
                 );
-                this.ivars().status_label.setStringValue(&NSString::from_str(&s));
+                this.ivars()
+                    .status_label
+                    .setStringValue(&NSString::from_str(&s));
             }
 
             if h != last_rendered_h.get()
@@ -415,7 +467,6 @@ impl ScrollingCaptureController {
             {
                 last_rendered_h.set(h);
             }
-
         });
         let timer = unsafe {
             let timer = NSTimer::timerWithTimeInterval_repeats_block(0.2, true, &timer_block);
@@ -428,7 +479,10 @@ impl ScrollingCaptureController {
     }
 
     fn update_preview(&self, stitcher: &ScrollStitcher) -> bool {
-        let Some(image) = stitcher.build_thumbnail(240, 240).and_then(|buf| rgba_to_cgimage(&buf, None)) else {
+        let Some(image) = stitcher
+            .build_thumbnail(240, 240)
+            .and_then(|buf| rgba_to_cgimage(&buf, None))
+        else {
             return false;
         };
         CATransaction::begin();
@@ -439,12 +493,25 @@ impl ScrollingCaptureController {
         true
     }
 
-    fn snapshot_for_export(&self, export: ScrollExport, allow_partial: bool) -> Option<CFRetained<CGImage>> {
+    fn snapshot_for_export(
+        &self,
+        export: ScrollExport,
+        allow_partial: bool,
+    ) -> Option<CFRetained<CGImage>> {
         let stitcher = self.ivars().stitcher.borrow().clone()?;
-        let interrupted = self.ivars().stream.borrow().as_ref().and_then(|stream| stream.interruption());
+        let interrupted = self
+            .ivars()
+            .stream
+            .borrow()
+            .as_ref()
+            .and_then(|stream| stream.interruption());
         // Check alignment and take the export snapshot under the same lock.
         let snapshot = match stitcher.lock() {
-            Ok(st) if st.total_height() > 0 && (st.alignment_lost() || interrupted.is_some()) && !allow_partial => {
+            Ok(st)
+                if st.total_height() > 0
+                    && (st.alignment_lost() || interrupted.is_some())
+                    && !allow_partial =>
+            {
                 let height = st.total_height();
                 drop(st);
                 self.confirm_partial_export(export, height, interrupted.as_deref());
@@ -456,24 +523,34 @@ impl ScrollingCaptureController {
                     self.update_preview(&st);
                 }
                 image
-            },
+            }
             Err(_) => None,
         };
         if snapshot.is_some() {
             self.stop_capture();
         } else {
-            self.ivars().status_label.setStringValue(&NSString::from_str(current_lang().pick(
-                "还没有可导出的画面，请重试", "No image to export yet. Try again.",
-            )));
+            self.ivars()
+                .status_label
+                .setStringValue(&NSString::from_str(current_lang().pick(
+                    "还没有可导出的画面，请重试",
+                    "No image to export yet. Try again.",
+                )));
         }
         snapshot
     }
 
     fn finish_with(&self, export: ScrollExport, allow_partial: bool) {
-        let Some(image) = self.ivars().retry_image.take().or_else(|| self.snapshot_for_export(export, allow_partial)) else {
+        let Some(image) = self
+            .ivars()
+            .retry_image
+            .take()
+            .or_else(|| self.snapshot_for_export(export, allow_partial))
+        else {
             return;
         };
-        let Some(deliver) = self.ivars().on_finish.take() else { return };
+        let Some(deliver) = self.ivars().on_finish.take() else {
+            return;
+        };
         let action = match export {
             ScrollExport::Copy => ScrollFinishAction::Copy(image.clone()),
             ScrollExport::Save => ScrollFinishAction::Save(image.clone()),
@@ -486,13 +563,22 @@ impl ScrollingCaptureController {
         } else {
             controller.ivars().retry_image.replace(Some(image));
             controller.ivars().on_finish.replace(Some(deliver));
-            controller.ivars().status_label.setStringValue(&NSString::from_str(current_lang().pick(
-                "导出失败，可重试或换一种方式", "Export failed. Retry or switch actions.",
-            )));
+            controller
+                .ivars()
+                .status_label
+                .setStringValue(&NSString::from_str(current_lang().pick(
+                    "导出失败，可重试或换一种方式",
+                    "Export failed. Retry or switch actions.",
+                )));
         }
     }
 
-    fn confirm_partial_export(&self, export: ScrollExport, height: u32, interruption: Option<&str>) {
+    fn confirm_partial_export(
+        &self,
+        export: ScrollExport,
+        height: u32,
+        interruption: Option<&str>,
+    ) {
         let panel = &self.ivars().control_panel;
         if panel.attachedSheet().is_some() {
             return;
@@ -500,16 +586,25 @@ impl ScrollingCaptureController {
         let lang = current_lang();
         let alert = NSAlert::new(self.mtm());
         alert.setAlertStyle(NSAlertStyle::Warning);
-        alert.setMessageText(&NSString::from_str(lang.pick(
-            "长截图拼接已中断", "The screenshot has a gap",
-        )));
-        let instruction = interruption.unwrap_or_else(|| lang.pick(
+        alert.setMessageText(&NSString::from_str(
+            lang.pick("长截图拼接已中断", "The screenshot has a gap"),
+        ));
+        let instruction = interruption.unwrap_or_else(|| {
+            lang.pick(
             "请滚回预览图末尾继续拼接，或仅导出已拼接部分。",
             "Scroll back to the end of the preview to continue, or export the stitched portion.",
-        ));
-        let text = format!("{}: {height} px\n{instruction}", lang.pick("已拼接", "Stitched"));
+        )
+        });
+        let text = format!(
+            "{}: {height} px\n{instruction}",
+            lang.pick("已拼接", "Stitched")
+        );
         alert.setInformativeText(&NSString::from_str(&text));
-        let back = if interruption.is_some() { lang.pick("返回", "Back") } else { lang.pick("继续拼接", "Keep Capturing") };
+        let back = if interruption.is_some() {
+            lang.pick("返回", "Back")
+        } else {
+            lang.pick("继续拼接", "Keep Capturing")
+        };
         alert.addButtonWithTitle(&NSString::from_str(back));
         let title = match export {
             ScrollExport::Copy => lang.pick("仅复制已拼接部分", "Copy Stitched Portion"),

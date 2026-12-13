@@ -138,7 +138,13 @@ pub struct HotkeySpec {
 }
 
 impl HotkeySpec {
-    pub const fn new(key_code: u32, command: bool, option: bool, control: bool, shift: bool) -> Self {
+    pub const fn new(
+        key_code: u32,
+        command: bool,
+        option: bool,
+        control: bool,
+        shift: bool,
+    ) -> Self {
         Self {
             key_code,
             command,
@@ -216,7 +222,25 @@ impl HotkeySpec {
 pub fn is_function_keycode(code: u32) -> bool {
     matches!(
         code,
-        122 | 120 | 99 | 118 | 96 | 97 | 98 | 100 | 101 | 109 | 103 | 111 | 105 | 107 | 113 | 106 | 64 | 79 | 80 | 90
+        122 | 120
+            | 99
+            | 118
+            | 96
+            | 97
+            | 98
+            | 100
+            | 101
+            | 109
+            | 103
+            | 111
+            | 105
+            | 107
+            | 113
+            | 106
+            | 64
+            | 79
+            | 80
+            | 90
     )
 }
 
@@ -515,10 +539,16 @@ impl CapoSettings {
         if let Some(hk) = obj.get("hotkey_capture").and_then(HotkeySpec::from_json) {
             s.hotkey_capture = hk;
         }
-        if let Some(hk) = obj.get("hotkey_pin_clipboard").and_then(HotkeySpec::from_json) {
+        if let Some(hk) = obj
+            .get("hotkey_pin_clipboard")
+            .and_then(HotkeySpec::from_json)
+        {
             s.hotkey_pin_clipboard = hk;
         }
-        if let Some(hk) = obj.get("hotkey_scroll_capture").and_then(HotkeySpec::from_json) {
+        if let Some(hk) = obj
+            .get("hotkey_scroll_capture")
+            .and_then(HotkeySpec::from_json)
+        {
             s.hotkey_scroll_capture = hk;
         }
         if let Some(hk) = obj.get("hotkey_record").and_then(HotkeySpec::from_json) {
@@ -541,10 +571,16 @@ impl CapoSettings {
         {
             s.save_directory = PathBuf::from(v);
         }
-        if let Some(v) = obj.get("double_click_selection_copies").and_then(Value::as_bool) {
+        if let Some(v) = obj
+            .get("double_click_selection_copies")
+            .and_then(Value::as_bool)
+        {
             s.double_click_selection_copies = v;
         }
-        if let Some(v) = obj.get("double_click_pin_collapses").and_then(Value::as_bool) {
+        if let Some(v) = obj
+            .get("double_click_pin_collapses")
+            .and_then(Value::as_bool)
+        {
             s.double_click_pin_collapses = v;
         }
         if let Some(v) = obj.get("auto_scroll_capture").and_then(Value::as_bool) {
@@ -559,10 +595,16 @@ impl CapoSettings {
         if let Some(v) = obj.get("recording_fps").and_then(Value::as_u64) {
             s.recording_fps = v.clamp(10, 60) as u32;
         }
-        if let Some(v) = obj.get("recording_capture_system_audio").and_then(Value::as_bool) {
+        if let Some(v) = obj
+            .get("recording_capture_system_audio")
+            .and_then(Value::as_bool)
+        {
             s.recording_capture_system_audio = v;
         }
-        if let Some(v) = obj.get("recording_capture_microphone").and_then(Value::as_bool) {
+        if let Some(v) = obj
+            .get("recording_capture_microphone")
+            .and_then(Value::as_bool)
+        {
             s.recording_capture_microphone = v;
         }
         if let Some(v) = obj.get("recording_use_hevc").and_then(Value::as_bool) {
@@ -657,8 +699,14 @@ mod tests {
             }"#,
         );
         assert_eq!(s.recording_quality, RecordingQuality::Share);
-        assert_eq!(s.recording_quality.fps(s.recording_format, s.recording_fps), 30);
-        assert_eq!(RecordingQuality::Original.fps(s.recording_format, s.recording_fps), 24);
+        assert_eq!(
+            s.recording_quality.fps(s.recording_format, s.recording_fps),
+            30
+        );
+        assert_eq!(
+            RecordingQuality::Original.fps(s.recording_format, s.recording_fps),
+            24
+        );
         assert!(s.recording_use_hevc);
         assert!(!s.recording_capture_system_audio);
         assert!(s.recording_capture_microphone);
@@ -669,7 +717,10 @@ mod tests {
     fn legacy_gif_keeps_its_format_and_custom_rate() {
         let s = CapoSettings::from_json_str(r#"{"recording_format":"gif","recording_fps":12}"#);
         assert_eq!(s.recording_format, RecordingFormat::Gif);
-        assert_eq!(s.recording_quality.fps(s.recording_format, s.recording_fps), 12);
+        assert_eq!(
+            s.recording_quality.fps(s.recording_format, s.recording_fps),
+            12
+        );
         assert_eq!(s, CapoSettings::from_json_str(&s.to_json_string()));
     }
 
@@ -679,8 +730,14 @@ mod tests {
             let s = CapoSettings::from_json_str(raw);
             assert_eq!(s.recording_format, RecordingFormat::Mp4);
             assert_eq!(s.recording_quality, RecordingQuality::Share);
-            assert_eq!(s.recording_quality.fps(s.recording_format, s.recording_fps), 30);
-            assert_eq!(RecordingQuality::Original.fps(s.recording_format, s.recording_fps), 60);
+            assert_eq!(
+                s.recording_quality.fps(s.recording_format, s.recording_fps),
+                30
+            );
+            assert_eq!(
+                RecordingQuality::Original.fps(s.recording_format, s.recording_fps),
+                60
+            );
             assert!(!s.recording_use_hevc);
         }
     }

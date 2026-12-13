@@ -412,12 +412,8 @@ fn confirm_discard_active_recording(elapsed_secs: u64, mtm: MainThreadMarker) ->
         }
     };
     alert.setInformativeText(&NSString::from_str(&info));
-    alert.addButtonWithTitle(&NSString::from_str(
-        lang.pick("继续录制", "Keep Recording"),
-    ));
-    let discard = alert.addButtonWithTitle(&NSString::from_str(
-        lang.pick("放弃录制", "Discard"),
-    ));
+    alert.addButtonWithTitle(&NSString::from_str(lang.pick("继续录制", "Keep Recording")));
+    let discard = alert.addButtonWithTitle(&NSString::from_str(lang.pick("放弃录制", "Discard")));
     discard.setKeyEquivalent(&NSString::from_str(""));
     alert.runModal() == NSAlertSecondButtonReturn
 }

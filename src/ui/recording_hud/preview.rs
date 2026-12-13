@@ -397,15 +397,13 @@ impl RecordingPreviewController {
                 // Inline button feedback avoids jarring window-height jumps for short success confirmations.
                 match action {
                     Operation::Copy => {
-                        iv.copy_button.setTitle(&NSString::from_str(
-                            lang.pick("✓ 已复制", "✓ Copied"),
-                        ));
+                        iv.copy_button
+                            .setTitle(&NSString::from_str(lang.pick("✓ 已复制", "✓ Copied")));
                         iv.save_button.setTitle(&NSString::from_str(&iv.save_title));
                     }
                     Operation::Save => {
-                        iv.save_button.setTitle(&NSString::from_str(
-                            lang.pick("✓ 已保存", "✓ Saved"),
-                        ));
+                        iv.save_button
+                            .setTitle(&NSString::from_str(lang.pick("✓ 已保存", "✓ Saved")));
                         iv.copy_button.setTitle(&NSString::from_str(&iv.copy_title));
                     }
                     Operation::Idle => {}
@@ -576,6 +574,13 @@ fn stop_notice(reason: RecordingStopReason, lang: Lang) -> String {
                 "Capture was interrupted. The recorded portion is available.",
             )
             .into(),
+        RecordingStopReason::SkippedVideoFrames(n) => match lang {
+            Lang::Zh => format!("编码器繁忙，跳过了 {n} 帧。下次可降低帧率或缩小选区。"),
+            Lang::En => format!(
+                "The encoder skipped {n} {}. Try a lower frame rate or a smaller area.",
+                if n == 1 { "frame" } else { "frames" }
+            ),
+        },
         RecordingStopReason::MissingAudioSamples => lang
             .pick(
                 "所选音轨中的部分或全部音频缺失。",
@@ -772,7 +777,10 @@ fn build_preview(
         let fb = button.sizeThatFits(CGSize::new(1000.0, 1000.0));
         button.setTitle(&NSString::from_str(normal));
         let norm = button.sizeThatFits(CGSize::new(1000.0, 1000.0));
-        CGSize::new(norm.width.max(fb.width).ceil(), norm.height.max(fb.height).ceil())
+        CGSize::new(
+            norm.width.max(fb.width).ceil(),
+            norm.height.max(fb.height).ceil(),
+        )
     };
     let close_button = make_button(lang.pick("丢弃…", "Discard…"));
     close_button.setKeyEquivalent(&NSString::from_str("\u{1b}"));
@@ -789,15 +797,21 @@ fn build_preview(
     let copy_button = make_button(copy_title);
     copy_button.setKeyEquivalent(&NSString::from_str("\r"));
     copy_button.setToolTip(Some(&NSString::from_str(match format {
-        RecordingFormat::Mp4 => lang.pick("复制视频文件（Enter / ⌘C）", "Copy video file (Enter / ⌘C)"),
-        RecordingFormat::Gif => lang.pick("复制 GIF 文件（Enter / ⌘C）", "Copy GIF file (Enter / ⌘C)"),
+        RecordingFormat::Mp4 => {
+            lang.pick("复制视频文件（Enter / ⌘C）", "Copy video file (Enter / ⌘C)")
+        }
+        RecordingFormat::Gif => {
+            lang.pick("复制 GIF 文件（Enter / ⌘C）", "Copy GIF file (Enter / ⌘C)")
+        }
     })));
     let copy_size = measure_dual(&copy_button, copy_title, lang.pick("✓ 已复制", "✓ Copied"));
 
     let reveal_button = make_button("");
     if let Some(sym) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str("folder"),
-        Some(&NSString::from_str(lang.pick("在访达中显示", "Reveal in Finder"))),
+        Some(&NSString::from_str(
+            lang.pick("在访达中显示", "Reveal in Finder"),
+        )),
     ) {
         reveal_button.setImage(Some(&sym));
         reveal_button.setImagePosition(NSCellImagePosition::ImageOnly);

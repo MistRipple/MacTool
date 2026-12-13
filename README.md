@@ -24,7 +24,7 @@
 - **区域录屏**默认生成适合分享的 H.264 MP4，最高 1080p、30 fps。录制结束后可先预览，再复制到聊天窗口或另存文件。需要保留 Retina 文字细节或高速画面时，可切换到原画质 MP4，按选区原始分辨率录制，最高 60 fps。另支持无声 GIF 动图。
 - **原生双语、外观自适应与安全自更新**支持语言和外观跟随系统，也可即时切换简体中文或 English、浅色或深色外观。应用内更新使用 Ed25519 验证签名。
 
-## 安装方式（macOS 13+ / Apple Silicon）
+## 安装方式（macOS 13+ / Apple Silicon 和 Intel）
 
 ### 方式一：Homebrew 安装（推荐，Homebrew 7+）
 
@@ -56,7 +56,7 @@ brew uninstall --cask --zap capo
 
 ### 方式二：手动下载 DMG
 
-前往 [Releases](https://github.com/MistRipple/capo-releases/releases/latest) 下载 `Capo-v*-arm64.dmg`，拖入「应用程序」后执行一次：
+前往 [Releases](https://github.com/MistRipple/capo-releases/releases/latest) 下载 `Capo-v*-universal.dmg`，拖入「应用程序」后执行一次：
 ```bash
 xattr -dr com.apple.quarantine /Applications/Capo.app
 ```
@@ -105,6 +105,14 @@ xattr -dr com.apple.quarantine /Applications/Capo.app
 | 原画质 MP4 | 选区原始分辨率，超出编码器上限时等比缩小 | 可选 15、30 或 60 fps，H.264 或 HEVC |
 | GIF 动图 | 长边最多 1280 像素 | 最高 15 fps，无声 |
 
+录制前会检查当前设备能否初始化所选编码参数。系统音频要求 macOS 13 或更新版本，麦克风录制要求 macOS 15 或更新版本。实际录制帧率还受显示器和机器负载影响。 编码器繁忙时优先保留最近的画面。预览会提示因编码过载跳过的帧数。发生采集中断或缺少音轨时，预览会优先提示该问题。可缩小录制区域或降低帧率后重试。
+
 ## 反馈与建议
 
 欢迎在本仓库 [Issues](https://github.com/MistRipple/capo-releases/issues/new/choose) 中提交 Bug 反馈或新功能建议。
+
+## Universal 2
+
+The native application targets macOS 13.0 on Apple Silicon and Intel. The first upgrade from an arm64-only release requires a new installer or Homebrew upgrade after publication. Subsequent updates use a single signed Universal 2 archive.
+
+For local development, place the private MistKit v1.0.0 checkout next to this repository. Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in `../MistKit/README.md`.

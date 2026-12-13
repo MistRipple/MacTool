@@ -98,14 +98,23 @@ impl Rect {
     pub fn union(self, other: Rect) -> Rect {
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
-        Rect::new(x, y, self.max_x().max(other.max_x()) - x, self.max_y().max(other.max_y()) - y)
+        Rect::new(
+            x,
+            y,
+            self.max_x().max(other.max_x()) - x,
+            self.max_y().max(other.max_y()) - y,
+        )
     }
 
     pub fn clamp_within(self, bounds: Rect) -> Rect {
         let w = self.width.clamp(0.0, bounds.width);
         let h = self.height.clamp(0.0, bounds.height);
-        let x = self.x.clamp(bounds.min_x(), (bounds.max_x() - w).max(bounds.min_x()));
-        let y = self.y.clamp(bounds.min_y(), (bounds.max_y() - h).max(bounds.min_y()));
+        let x = self
+            .x
+            .clamp(bounds.min_x(), (bounds.max_x() - w).max(bounds.min_x()));
+        let y = self
+            .y
+            .clamp(bounds.min_y(), (bounds.max_y() - h).max(bounds.min_y()));
         Rect::new(x, y, w, h)
     }
 
@@ -324,8 +333,10 @@ pub fn place_toolbar_rect(
     display_bounds: Rect,
     margin: f64,
 ) -> Rect {
-    let preferred_x = (selection.max_x() - toolbar_size.width)
-        .clamp(display_bounds.min_x() + margin, (display_bounds.max_x() - toolbar_size.width - margin).max(display_bounds.min_x() + margin));
+    let preferred_x = (selection.max_x() - toolbar_size.width).clamp(
+        display_bounds.min_x() + margin,
+        (display_bounds.max_x() - toolbar_size.width - margin).max(display_bounds.min_x() + margin),
+    );
 
     let below_y = selection.max_y() + margin;
     let above_y = selection.min_y() - toolbar_size.height - margin;
@@ -335,8 +346,11 @@ pub fn place_toolbar_rect(
     } else if above_y >= display_bounds.min_y() + margin {
         above_y
     } else {
-        (selection.max_y() - toolbar_size.height - margin)
-            .clamp(display_bounds.min_y() + margin, (display_bounds.max_y() - toolbar_size.height - margin).max(display_bounds.min_y() + margin))
+        (selection.max_y() - toolbar_size.height - margin).clamp(
+            display_bounds.min_y() + margin,
+            (display_bounds.max_y() - toolbar_size.height - margin)
+                .max(display_bounds.min_y() + margin),
+        )
     };
 
     Rect::new(preferred_x, y, toolbar_size.width, toolbar_size.height)
@@ -357,8 +371,14 @@ pub fn place_loupe_rect(cursor: Point, loupe_size: Size, display_bounds: Rect) -
     }
     let min_x = display_bounds.min_x() + MARGIN;
     let min_y = display_bounds.min_y() + MARGIN;
-    x = x.clamp(min_x, (display_bounds.max_x() - loupe_size.width - MARGIN).max(min_x));
-    y = y.clamp(min_y, (display_bounds.max_y() - loupe_size.height - MARGIN).max(min_y));
+    x = x.clamp(
+        min_x,
+        (display_bounds.max_x() - loupe_size.width - MARGIN).max(min_x),
+    );
+    y = y.clamp(
+        min_y,
+        (display_bounds.max_y() - loupe_size.height - MARGIN).max(min_y),
+    );
     Rect::new(x, y, loupe_size.width, loupe_size.height)
 }
 

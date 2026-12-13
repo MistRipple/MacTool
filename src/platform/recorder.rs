@@ -60,6 +60,8 @@ pub(crate) struct Mp4Profile {
     bitrate: Option<u32>,
 }
 
+mod encoder;
+
 impl Mp4Profile {
     pub(crate) fn share(w: f64, h: f64) -> Result<Self, String> {
         let (long, short) = (1920., 1080.);
@@ -82,8 +84,8 @@ impl Mp4Profile {
         if opts.quality == RecordingQuality::Share {
             return Self::share(w, h);
         }
-        // Apple Silicon H.264 supports 4K and HEVC supports 8K. Also bound the pixel
-        // count so a square or rotated region stays inside the same encoder budget.
+        // Pixel ceilings bound memory allocation. The native encoder separately
+        // validates the requested dimensions, codec and frame rate on this Mac.
         let (max_edge, max_pixels) = if opts.use_hevc {
             (8192., 8192. * 4320.)
         } else {
@@ -347,6 +349,8 @@ fn screen_has_new_image(sample: &CMSampleBuffer) -> bool {
 
 struct VideoFrame {
     sample: CFRetained<CMSampleBuffer>,
+    // A repeated still for audio interleaving does not represent a new screen update.
+    repeated: bool,
     pts: CMTime,
 }
 
@@ -447,6 +451,7 @@ struct Mp4WriterState {
     frame_interval: CMTime,
     error: Option<String>,
     frame_count: u64,
+    skipped_frames: u64,
 }
 // Accessed exclusively from inside `Mutex<Mp4WriterState>` on the serial dispatch queue & stop().
 unsafe impl Send for Mp4WriterState {}
@@ -464,6 +469,13 @@ impl Mp4WriterState {
         .map_err(|e| format!("创建 AVAssetWriter 失败: {}", e.localizedDescription()))?;
 
         let video_settings = profile.video_settings();
+        let accepted = unsafe {
+            writer.canApplyOutputSettings_forMediaType(
+                Some(&video_settings),
+                AVMediaTypeVideo.expect("AVMediaTypeVideo"),
+            )
+        };
+        encoder::validate(profile, accepted, encoder::probe)?;
 
         let video_input = unsafe {
             AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
@@ -529,6 +541,7 @@ impl Mp4WriterState {
             newest: None,
             error: None,
             frame_count: 0,
+            skipped_frames: 0,
         })
     }
 
@@ -553,7 +566,11 @@ impl Mp4WriterState {
 
     fn queue_video(&mut self, mut frame: VideoFrame) {
         if let Some(last) = self.newest.as_ref().or(self.pending.as_ref()) {
-            if unsafe { frame.pts.compare(last.pts) } >= 0 {
+            let order = unsafe { frame.pts.compare(last.pts) };
+            if order > 0 && self.newest.is_some() && !last.repeated {
+                self.skipped_frames += 1;
+            }
+            if order >= 0 {
                 self.newest = Some(frame);
             }
         } else {
@@ -601,8 +618,14 @@ impl Mp4WriterState {
             if let Some(offset) = offset
                 && screen_has_new_image(sample)
             {
+                // A previous callback may have found a full encoder. Give both waiting
+                // pictures a chance to advance before the new sample can supersede one.
+                if self.newest.is_some() {
+                    self.flush_video(None)?;
+                }
                 self.queue_video(VideoFrame {
                     sample: sample.retain(),
+                    repeated: false,
                     pts: unsafe { pts.subtract(offset) },
                 });
             }
@@ -620,6 +643,7 @@ impl Mp4WriterState {
                 {
                     self.newest = Some(VideoFrame {
                         sample: pending.sample.clone(),
+                        repeated: true,
                         pts: active,
                     });
                 }
@@ -736,6 +760,8 @@ impl Mp4WriterState {
             .any(|track| track.input.is_some() && (!track.received || track.overflowed))
         {
             Ok(RecordingStopReason::MissingAudioSamples)
+        } else if self.skipped_frames > 0 {
+            Ok(RecordingStopReason::SkippedVideoFrames(self.skipped_frames))
         } else {
             Ok(RecordingStopReason::UserStopped)
         }
@@ -805,6 +831,7 @@ pub enum RecordingStopReason {
     GifFrameLimit,
     GifMemoryLimit,
     MissingAudioSamples,
+    SkippedVideoFrames(u64),
     CaptureInterrupted,
 }
 
