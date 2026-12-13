@@ -66,18 +66,18 @@ brew uninstall --cask velo
 # 运行单元测试
 cargo test
 
-# 打包为 macOS 原生 Velo.app（位于 dist/Velo.app）
+# 打包为 macOS 原生 Velo.app（位于 dist/build/v0.1.8/Velo.app）
 ./scripts/bundle_app.sh
 
-# 安装到“应用程序”目录
-cp -R dist/Velo.app /Applications/
+# 打开本地构建
+open dist/build/v0.1.8/Velo.app
 ```
 
-### 一键发布新版本并同步 Homebrew Tap
+### 本地打包
 
 ```bash
-# 本地编译打包 .zip/.dmg、推送 tag、发布 Release 并自动更新 MistRipple/homebrew-tap
-./scripts/release.sh 0.1.0
+# 构建和验证本地分发包
+./scripts/package_release.sh 0.1.8
 ```
 
 ### 设为默认照片与视频查看器
@@ -90,3 +90,9 @@ cp -R dist/Velo.app /Applications/
 ./scripts/set_default_app.sh images
 ./scripts/set_default_app.sh restore
 ```
+
+## Universal 2
+
+The native application targets macOS 13.0 on Apple Silicon and Intel. The first upgrade from an arm64-only release requires a new installer or Homebrew upgrade after publication. Subsequent updates use a single signed Universal 2 archive.
+
+For local development, place the private MistKit v1.0.0 checkout next to this repository. Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in `../MistKit/README.md`.

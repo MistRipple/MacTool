@@ -1,10 +1,8 @@
 use std::cell::RefCell;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::DispatchQueue;
@@ -13,27 +11,21 @@ use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DeclaredClass, MainThreadMarker, define_class, msg_send};
 use objc2_app_kit::NSApplication;
 use objc2_foundation::{
-    NSBundle, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL,
-    NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
-    NSURLSessionConfiguration, NSURLSessionDataDelegate, NSURLSessionDataTask,
-    NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
-    NSURLSessionTaskDelegate,
+    NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL, NSURLRequest,
+    NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
+    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
+    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 
 use crate::core::i18n::{Lang, current_lang, tr};
-use crate::core::updater::{
-    EXPECTED_BUNDLE_ID, MAX_UPDATE_ARCHIVE_BYTES, UPDATE_PUBLIC_KEY_HEX, UpdateManifest,
-    current_release_arch, verify_archive_bytes, verify_manifest_with_pubkey,
-};
+use crate::core::updater::{MAX_UPDATE_ARCHIVE_BYTES, UpdateManifest};
 
 use super::progress_window::VeloUpdateProgressController;
 use super::{
     ACTIVE_PROGRESS, UPDATE_DOWNLOADING, UPDATE_IN_PROGRESS, close_progress_window,
-    read_bundle_string, show_error_with_releases_button, terminate_if_no_visible_windows,
-    unix_now_secs,
+    show_error_with_releases_button, terminate_if_no_visible_windows,
 };
 
-const STALE_STAGE_MAX_AGE_SECS: u64 = 3600;
 const NSURL_ERROR_CANCELLED: isize = -999;
 
 struct DownloadSharedState {
@@ -111,7 +103,9 @@ define_class!(
             if let Some(err) = error {
                 let msg = match lang {
                     Lang::Zh => format!("下载更新包失败：{}", err.localizedDescription()),
-                    Lang::En => format!("Failed to download update: {}", err.localizedDescription()),
+                    Lang::En => {
+                        format!("Failed to download update: {}", err.localizedDescription())
+                    }
                 };
                 finish_download_with_error(msg);
                 return;
@@ -119,8 +113,11 @@ define_class!(
 
             let Some(manifest) = manifest_opt else {
                 finish_download_with_error(
-                    lang.pick("内部状态异常：缺少更新清单", "Internal error: missing manifest")
-                        .to_string(),
+                    lang.pick(
+                        "内部状态异常：缺少更新清单",
+                        "Internal error: missing manifest",
+                    )
+                    .to_string(),
                 );
                 return;
             };
@@ -134,7 +131,8 @@ define_class!(
             });
 
             std::thread::spawn(move || {
-                let staged = stage_verified_update(&bytes, &manifest, &target_app);
+                let staged =
+                    mistkit::update::prepare(&target_app, &bytes, &manifest.to_pretty_json());
                 DispatchQueue::main().exec_async(move || {
                     let Some(mtm) = MainThreadMarker::new() else {
                         UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
@@ -164,19 +162,17 @@ define_class!(
                                 std::thread::sleep(std::time::Duration::from_millis(350));
                                 DispatchQueue::main().exec_async(move || {
                                     let Some(mtm) = MainThreadMarker::new() else {
-                                        cleanup_staged_plan(&plan);
                                         UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                                         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                                         return;
                                     };
-                                    match spawn_atomic_swap_helper(&plan, &open_files) {
+                                    match plan.commit(&open_files) {
                                         Ok(()) => {
                                             close_progress_window(false);
                                             UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                                             NSApplication::sharedApplication(mtm).terminate(None);
                                         }
                                         Err(err) => {
-                                            cleanup_staged_plan(&plan);
                                             close_progress_window(false);
                                             UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                                             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -230,9 +226,8 @@ define_class!(
                         }
                     }
                 } else {
-                    st.http_error = Some(
-                        tr("未收到有效的 HTTP 响应", "Invalid HTTP response").to_string(),
-                    );
+                    st.http_error =
+                        Some(tr("未收到有效的 HTTP 响应", "Invalid HTTP response").to_string());
                     allow = false;
                 }
             }
@@ -378,224 +373,6 @@ pub(super) fn download_and_apply_update(
     });
 
     task.resume();
-}
-
-/// Removes orphaned `.Velo.app.update-*` sibling directories left behind by a hard kill/power loss.
-pub(super) fn cleanup_stale_staged_updates(target_app: &Path) {
-    let Some(parent_dir) = target_app.parent() else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(parent_dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !name_str.starts_with(".Velo.app.update-") {
-            continue;
-        }
-        let is_stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|mtime| now.duration_since(mtime).ok())
-            .is_some_and(|age| age.as_secs() >= STALE_STAGE_MAX_AGE_SECS);
-        if is_stale {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-struct StagedUpdatePlan {
-    target_app: PathBuf,
-    staged_sibling_app: PathBuf,
-    temp_dir: PathBuf,
-}
-
-fn cleanup_staged_plan(plan: &StagedUpdatePlan) {
-    let _ = fs::remove_dir_all(&plan.staged_sibling_app);
-    let _ = fs::remove_dir_all(&plan.temp_dir);
-}
-
-fn stage_verified_update(
-    zip_bytes: &[u8],
-    manifest: &UpdateManifest,
-    target_app: &Path,
-) -> Result<StagedUpdatePlan, String> {
-    let is_en = current_lang() == Lang::En;
-    verify_manifest_with_pubkey(manifest, UPDATE_PUBLIC_KEY_HEX, current_release_arch())
-        .map_err(|e| e.localized(is_en))?;
-    verify_archive_bytes(zip_bytes, manifest).map_err(|e| e.localized(is_en))?;
-
-    let parent_dir = target_app
-        .parent()
-        .ok_or_else(|| tr("无法确定 Velo.app 所在目录", "Cannot determine Velo.app directory").to_string())?;
-    let pid = std::process::id();
-    let ts = unix_now_secs() as u64;
-    let temp_dir = std::env::temp_dir().join(format!("velo-update-{pid}-{ts}"));
-    let unpack_dir = temp_dir.join("unpacked");
-    fs::create_dir_all(&unpack_dir).map_err(|e| format!("Failed to create staging dir: {e}"))?;
-
-    let zip_path = temp_dir.join("update.zip");
-    if let Err(e) = fs::write(&zip_path, zip_bytes) {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(format!("Failed to write staging archive: {e}"));
-    }
-
-    let ditto_out = Command::new("/usr/bin/ditto")
-        .arg("-x")
-        .arg("-k")
-        .arg(&zip_path)
-        .arg(&unpack_dir)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&temp_dir);
-            format!("Failed to run ditto: {e}")
-        })?;
-    if !ditto_out.status.success() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        let stderr = String::from_utf8_lossy(&ditto_out.stderr);
-        return Err(format!("ditto extract failed: {}", stderr.trim()));
-    }
-
-    let unpacked_app = unpack_dir.join("Velo.app");
-    if !unpacked_app.join("Contents/MacOS/velo").is_file() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(tr(
-            "更新包内未找到有效的 Velo.app 可执行文件",
-            "No valid Velo.app executable found in archive",
-        )
-        .to_string());
-    }
-
-    let ns_path = NSString::from_str(&unpacked_app.to_string_lossy());
-    let Some(new_bundle) = NSBundle::bundleWithPath(&ns_path) else {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(tr(
-            "无法读取新版 Velo.app 的 Bundle 元数据",
-            "Unable to read updated Velo.app bundle metadata",
-        )
-        .to_string());
-    };
-    let bundle_id = new_bundle
-        .bundleIdentifier()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    if bundle_id != EXPECTED_BUNDLE_ID {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(format!("Bundle ID mismatch: {bundle_id}"));
-    }
-    let unpacked_ver =
-        read_bundle_string(&new_bundle, "CFBundleShortVersionString").unwrap_or_default();
-    if unpacked_ver.trim() != manifest.version.trim() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(format!(
-            "Version mismatch (bundle {unpacked_ver}, manifest {})",
-            manifest.version
-        ));
-    }
-
-    let cs_out = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--strict"])
-        .arg(&unpacked_app)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&temp_dir);
-            format!("Failed to invoke codesign: {e}")
-        })?;
-    if !cs_out.status.success() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        let stderr = String::from_utf8_lossy(&cs_out.stderr);
-        return Err(format!("codesign verification failed: {}", stderr.trim()));
-    }
-
-    let staged_sibling_app = parent_dir.join(format!(".Velo.app.update-{pid}-{ts}"));
-    let _ = fs::remove_dir_all(&staged_sibling_app);
-    let stage_out = Command::new("/usr/bin/ditto")
-        .arg(&unpacked_app)
-        .arg(&staged_sibling_app)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&temp_dir);
-            format!("Failed to stage updated bundle: {e}")
-        })?;
-    if !stage_out.status.success() {
-        let _ = fs::remove_dir_all(&staged_sibling_app);
-        let _ = fs::remove_dir_all(&temp_dir);
-        let stderr = String::from_utf8_lossy(&stage_out.stderr);
-        return Err(format!(
-            "{}: {}",
-            tr(
-                "无法写入应用目录（可能缺少权限或空间不足）",
-                "Cannot write to application directory (permission denied or disk full)",
-            ),
-            stderr.trim()
-        ));
-    }
-
-    Ok(StagedUpdatePlan {
-        target_app: target_app.to_path_buf(),
-        staged_sibling_app,
-        temp_dir,
-    })
-}
-
-fn spawn_atomic_swap_helper(
-    plan: &StagedUpdatePlan,
-    open_files: &[PathBuf],
-) -> Result<(), String> {
-    let script = r#"
-pid="$1"
-target_app="$2"
-staged_app="$3"
-temp_dir="$4"
-shift 4
-
-i=0
-while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
-    sleep 0.1
-    i=$((i + 1))
-done
-
-backup="${target_app}.velo-backup.$$"
-rm -rf "$backup"
-
-if mv "$target_app" "$backup"; then
-    if mv "$staged_app" "$target_app"; then
-        rm -rf "$backup" "$temp_dir"
-        if [ "$#" -gt 0 ]; then
-            /usr/bin/open -n "$target_app" --args "$@"
-        else
-            /usr/bin/open -n "$target_app"
-        fi
-    else
-        mv "$backup" "$target_app" 2>/dev/null || true
-        rm -rf "$staged_app" "$temp_dir"
-    fi
-else
-    rm -rf "$staged_app" "$temp_dir"
-fi
-"#;
-
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(script)
-        .arg("velo-updater")
-        .arg(std::process::id().to_string())
-        .arg(&plan.target_app)
-        .arg(&plan.staged_sibling_app)
-        .arg(&plan.temp_dir);
-    for file in open_files {
-        cmd.arg(file);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to spawn updater helper: {e}"))
 }
 
 pub(super) fn fetch_manifest_bytes(

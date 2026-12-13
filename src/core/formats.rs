@@ -3,12 +3,11 @@ use std::path::Path;
 /// Image file extensions supported natively by macOS ImageIO.
 pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
     // Common raster & modern formats
-    "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "dib", "tif", "tiff",
-    "heic", "heif", "hif", "avif", "jxl", "ico", "icns", "jp2", "j2k", "psd", "tga",
-    "exr", "hdr", "dds", "pbm", "pgm", "ppm", "pnm",
-    // Camera RAW formats
-    "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "orf", "raf", "rw2",
-    "pef", "srw", "3fr", "rwl", "iiq", "mrw", "erf", "kdc", "dcr",
+    "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "dib", "tif", "tiff", "heic", "heif",
+    "hif", "avif", "jxl", "ico", "icns", "jp2", "j2k", "psd", "tga", "exr", "hdr", "dds", "pbm",
+    "pgm", "ppm", "pnm", // Camera RAW formats
+    "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "orf", "raf", "rw2", "pef", "srw",
+    "3fr", "rwl", "iiq", "mrw", "erf", "kdc", "dcr",
 ];
 
 /// Common video file extensions supported natively with hardware decoding via macOS AVFoundation.
@@ -93,12 +92,30 @@ mod tests {
 
     #[test]
     fn recognizes_images_and_common_videos_case_insensitively() {
-        assert_eq!(media_kind(Path::new("/tmp/photo.JPG")), Some(MediaKind::Image));
-        assert_eq!(media_kind(Path::new("/tmp/IMG_1024.HEIC")), Some(MediaKind::Image));
-        assert_eq!(media_kind(Path::new("/tmp/shot.cr3")), Some(MediaKind::Image));
-        assert_eq!(media_kind(Path::new("/tmp/clip.MP4")), Some(MediaKind::Video));
-        assert_eq!(media_kind(Path::new("/tmp/iphone.mov")), Some(MediaKind::Video));
-        assert_eq!(media_kind(Path::new("/tmp/movie.m4v")), Some(MediaKind::Video));
+        assert_eq!(
+            media_kind(Path::new("/tmp/photo.JPG")),
+            Some(MediaKind::Image)
+        );
+        assert_eq!(
+            media_kind(Path::new("/tmp/IMG_1024.HEIC")),
+            Some(MediaKind::Image)
+        );
+        assert_eq!(
+            media_kind(Path::new("/tmp/shot.cr3")),
+            Some(MediaKind::Image)
+        );
+        assert_eq!(
+            media_kind(Path::new("/tmp/clip.MP4")),
+            Some(MediaKind::Video)
+        );
+        assert_eq!(
+            media_kind(Path::new("/tmp/iphone.mov")),
+            Some(MediaKind::Video)
+        );
+        assert_eq!(
+            media_kind(Path::new("/tmp/movie.m4v")),
+            Some(MediaKind::Video)
+        );
         assert_eq!(media_kind(Path::new("/tmp/readme.md")), None);
         assert_eq!(media_kind(Path::new("/tmp/no_extension")), None);
         assert!(is_supported_media_path(Path::new("/tmp/clip.mp4")));

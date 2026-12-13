@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use objc2::rc::Retained;
@@ -16,7 +15,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
 
-use crate::core::gallery::GalleryBatch;
+use crate::core::gallery::entry_path;
 use crate::core::i18n::{LangPref, current_lang};
 use crate::core::prefs::ThemeMode;
 use crate::decode::cache::ImageLoader;
@@ -319,7 +318,7 @@ impl VeloAppDelegate {
         let mut seen = HashSet::new();
         let unique_paths: Vec<_> = paths
             .iter()
-            .map(|p| canonicalize_loose(p))
+            .map(|p| entry_path(p))
             .filter(|p| seen.insert(p.clone()))
             .collect();
         let total = unique_paths.len();
@@ -330,14 +329,14 @@ impl VeloAppDelegate {
         for entry in self.ivars().windows.borrow().iter() {
             if let Some(path) = entry.canvas.current_file_path() {
                 open_files
-                    .entry(canonicalize_loose(&path))
+                    .entry(entry_path(&path))
                     .or_insert_with(|| entry.window.retain());
             } else if entry.canvas.is_empty() {
                 empty_windows.push_back(entry.clone());
             }
         }
 
-        let mut galleries = GalleryBatch::default();
+        let mut requests = Vec::new();
         let last_new_idx = unique_paths
             .iter()
             .rposition(|p| !open_files.contains_key(p));
@@ -362,23 +361,10 @@ impl VeloAppDelegate {
                 .unwrap_or_else(|| self.create_window_entry(mtm));
 
             let should_prefetch = Some(idx) == last_new_idx;
-            let last = idx + 1 == total;
-            entry
-                .canvas
-                .open_gallery_with_prefetch(galleries.open_resolved(&path), should_prefetch);
+            requests.push((entry.canvas, path, should_prefetch));
             entry.window.makeKeyAndOrderFront(None);
-            if !last {
-                if let Some(current) = entry.canvas.current_file_path() {
-                    if current != path {
-                        open_files
-                            .entry(canonicalize_loose(&current))
-                            .or_insert(entry.window);
-                    }
-                } else if entry.canvas.is_empty() {
-                    empty_windows.push_front(entry);
-                }
-            }
         }
+        VeloCanvasView::open_batch(requests, mtm)
     }
 
     fn create_window(&self, mtm: MainThreadMarker) -> Retained<NSWindow> {
@@ -401,10 +387,14 @@ impl VeloAppDelegate {
             let vf = screen.visibleFrame();
             let w = (vf.size.width * 0.72).clamp(840.0, 1240.0);
             let h = (vf.size.height * 0.76).clamp(580.0, 820.0);
-            let x = (vf.origin.x + (vf.size.width - w) * 0.5 + offset)
-                .clamp(vf.origin.x, (vf.origin.x + vf.size.width - w).max(vf.origin.x));
-            let y = (vf.origin.y + (vf.size.height - h) * 0.5 - offset)
-                .clamp(vf.origin.y, (vf.origin.y + vf.size.height - h).max(vf.origin.y));
+            let x = (vf.origin.x + (vf.size.width - w) * 0.5 + offset).clamp(
+                vf.origin.x,
+                (vf.origin.x + vf.size.width - w).max(vf.origin.x),
+            );
+            let y = (vf.origin.y + (vf.size.height - h) * 0.5 - offset).clamp(
+                vf.origin.y,
+                (vf.origin.y + vf.size.height - h).max(vf.origin.y),
+            );
             CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
         } else {
             CGRect::new(
@@ -797,10 +787,6 @@ impl VeloAppDelegate {
         app.setMainMenu(Some(&main_menu));
         app.setWindowsMenu(Some(&window_menu));
     }
-}
-
-fn canonicalize_loose(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn add_menu_item(

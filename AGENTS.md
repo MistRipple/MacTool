@@ -18,7 +18,7 @@
 - **Public Release & Feedback Repo (Public)**: `MistRipple/velo-releases` (`https://github.com/MistRipple/velo-releases`) — public product homepage (`README.md`), public Issue tracker, and clean `v<version>` binary releases (`.zip`, `.dmg`, `SHA256SUMS.txt`).
 - **Homebrew Tap Repo (Public, Pure Index)**: `MistRipple/homebrew-tap` (`https://github.com/MistRipple/homebrew-tap`) — shared pure Cask/Formula index for all MistRipple macOS apps (`Casks/velo.rb`, `Casks/pano.rb`, etc.). Never upload release binaries into `homebrew-tap`; each app hosts releases in its own `<app>-releases` repo (or its own public repo if open-source).
 - **Bundle Identifier**: `dev.velo.viewer` (keep stable once notarized/released so user preferences and file associations never break).
-- **Signing**: Inside-out signing (no deprecated `--deep`). Automatically prefers the dedicated 10-year self-signed `"MistRipple Code Signing"` certificate with `--identifier dev.velo.viewer --timestamp=none` (backed up at `/Users/xie/Documents/AppleID授权文件/MistRipple-CodeSigning/`) so the Designated Requirement binds to `identifier + certificate root` instead of `cdhash` and macOS TCC permissions persist across rebuilds/updates; falls back to ad-hoc `"-"` in CI/environments without the cert. Never wildcard-match third-party `Developer ID Application` certs. Set `CODESIGN_IDENTITY="Developer ID Application: ..."` when moving to official Apple signing + Hardened Runtime (`--options runtime --timestamp`) + Notarization (notarized apps like MistHub keep their independent Apple Developer ID flow). Keep `xattr -dr com.apple.quarantine /Applications/Velo.app` in Homebrew Cask caveats & README until notarized.
+- **Code signing** uses the stable MistRipple Code Signing identity for local packages. Sign inside out and verify both slices with the original bundle identifiers. Only an explicit development bundle may use `CODESIGN_IDENTITY=-`. For notarization, select the Developer ID identity and `MIST_NOTARY_PROFILE` before packaging. Keep private keys out of all repositories.
 
 ## Daily Dev & Local Install Commands
 
@@ -26,53 +26,14 @@
 # Run unit tests (includes real macOS ImageIO PNG decode test)
 cargo test
 
-# Build release binary + assemble & ad-hoc sign dist/Velo.app
+# Build and verify a Universal 2 bundle under dist/build/v<version>
 ./scripts/bundle_app.sh
-
-# Install freshly built app to /Applications
-rm -rf /Applications/Velo.app && cp -R dist/Velo.app /Applications/
 
 # Set / restore macOS default file handlers
 ./scripts/set_default_app.sh all      # Images + MP4/MOV/M4V -> Velo
 ./scripts/set_default_app.sh images   # Images only -> Velo
 ./scripts/set_default_app.sh restore  # Preview + QuickTime
 ```
-
-## Release & Homebrew Publish SOP (Fast Path)
-
-When asked to package & release a new version (e.g. `0.1.1`):
-
-1. **Bump version** in `Cargo.toml` (`version = "0.1.1"`) and `assets/Info.plist` (`CFBundleShortVersionString` and increment `CFBundleVersion`).
-2. **Commit & push to `main`**:
-   ```bash
-   git add Cargo.toml Cargo.lock assets/Info.plist
-   git commit -m "chore(release): bump version to 0.1.1"
-   git push origin main
-   ```
-3. **Run the one-command release script** (requires authenticated `gh` CLI):
-   ```bash
-   ./scripts/release.sh 0.1.1
-   ```
-   This automatically:
-   - runs `cargo test` and `./scripts/bundle_app.sh`
-   - builds `dist/Velo-v0.1.1-arm64.zip` (`ditto`), `dist/Velo-v0.1.1-arm64.dmg` (`hdiutil`), and `dist/SHA256SUMS.txt`
-   - signs `dist/latest.json` using Ed25519 private key `${VELO_UPDATE_KEY:-~/.config/velo/update_signing.key}` (set `VELO_RELEASE_NOTES="..."` for custom Chinese changelog notes)
-   - creates & pushes annotated git tag `v0.1.1`
-   - publishes GitHub Release `v0.1.1` (including `latest.json`) on private `MistRipple/Velo`
-   - publishes public GitHub Release `v0.1.1` (including `latest.json`) on `MistRipple/velo-releases`
-   - updates `Casks/velo.rb` in `MistRipple/homebrew-tap` with the new `version` and `sha256` pointing to `MistRipple/velo-releases`
-4. **Verify Homebrew Cask locally**:
-   ```bash
-   git -C /opt/homebrew/Library/Taps/mistripple/homebrew-tap pull --ff-only
-   HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask mistripple/tap/velo
-   HOMEBREW_NO_AUTO_UPDATE=1 brew fetch --cask mistripple/tap/velo
-   ```
-5. **Update local `/Applications/Velo.app`** if requested:
-   ```bash
-   rm -rf /Applications/Velo.app && cp -R dist/Velo.app /Applications/
-   ```
-
-> **CI Note**: `.github/workflows/release.yml` is intentionally `workflow_dispatch`-only (manual cloud fallback) so local `./scripts/release.sh` tag pushes do not consume 10x private-repo macOS Actions minutes or race with local uploads. If `HOMEBREW_TAP_TOKEN` is configured in repo secrets, manual CI runs can sync `MistRipple/velo-releases` and `MistRipple/homebrew-tap` as well.
 
 ## Critical Engineering & UX Invariants (Do Not Regress)
 
@@ -96,4 +57,10 @@ When asked to package & release a new version (e.g. `0.1.1`):
 - **Official Apple Signing & Notarization Migration Checklist**:
   - Keep `NSDesktopFolderUsageDescription` / `NSDownloadsFolderUsageDescription` / `NSDocumentsFolderUsageDescription` / `NSRemovableVolumesUsageDescription` in `assets/Info.plist` for Hardened Runtime TCC prompts.
   - Keep `default-features = false` on `objc2-*` crates in `Cargo.toml` so unused frameworks (`CloudKit`, `CoreData`) stay out of `otool -L`.
-  - When Apple Developer ID notarization is enabled: sign inside-out (`--options runtime --timestamp`, no `--deep`) -> submit to `xcrun notarytool submit --wait` -> `xcrun stapler staple dist/Velo.app` **before** creating `.zip`/`.dmg` (also sign/notarize/staple `.dmg`) -> remove the `xattr` quarantine `caveats` from `Casks/velo.rb`.
+  - The shared packaging tool handles notarization and stapling when configured. Verify the application and the DMG in the versioned release directory.
+
+## Universal 2 build and release
+
+Use the sibling `../MistKit` v1.0.0 checkout and the locked toolchain described in its README. Build for macOS 13.0 with both Apple Silicon and Intel slices. `scripts/bundle_app.sh` writes a development bundle under `dist/build/v<version>/`. `scripts/package_release.sh <version>` builds a separate versioned package, signs it and verifies the ZIP, DMG, manifest and Cask. Use `scripts/verify_local.sh` to repeat verification.
+
+`scripts/release.sh <version>` publishes existing verified files only on explicit request. The manual CI workflow validates native tests and Universal 2 bundles with read-only access. It has no publication step.

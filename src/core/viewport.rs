@@ -138,9 +138,15 @@ impl Viewport {
     /// Original EXIF-upright pixel dimensions (for HUD display, before temporary rotation).
     pub fn exif_pixel_size(&self) -> (u32, u32) {
         if self.exif.swaps_dimensions() {
-            (self.raw_height.round() as u32, self.raw_width.round() as u32)
+            (
+                self.raw_height.round() as u32,
+                self.raw_width.round() as u32,
+            )
         } else {
-            (self.raw_width.round() as u32, self.raw_height.round() as u32)
+            (
+                self.raw_width.round() as u32,
+                self.raw_height.round() as u32,
+            )
         }
     }
 
@@ -234,7 +240,13 @@ impl Viewport {
             return;
         }
         let cur = self.current_scale(view_w, view_h, backing_scale);
-        self.zoom_to(cur * factor, view_w, view_h, backing_scale, anchor_from_center);
+        self.zoom_to(
+            cur * factor,
+            view_w,
+            view_h,
+            backing_scale,
+            anchor_from_center,
+        );
     }
 
     pub fn zoom_to(
@@ -356,10 +368,7 @@ pub fn compute_initial_window_size(
         ((nat_w * s).round(), (nat_h * s).round())
     };
 
-    (
-        target_w.clamp(MIN_W, max_w),
-        target_h.clamp(MIN_H, max_h),
-    )
+    (target_w.clamp(MIN_W, max_w), target_h.clamp(MIN_H, max_h))
 }
 
 #[cfg(test)]

@@ -91,7 +91,10 @@ impl VeloUpdateProgressController {
         let lang = current_lang();
         let detail = if total_bytes > 0 {
             match lang {
-                Lang::Zh => format!("正在连接下载服务器…（共 {}）", format_file_size(total_bytes)),
+                Lang::Zh => format!(
+                    "正在连接下载服务器…（共 {}）",
+                    format_file_size(total_bytes)
+                ),
                 Lang::En => format!("Connecting… ({} total)", format_file_size(total_bytes)),
             }
         } else {
@@ -198,9 +201,8 @@ impl VeloUpdateProgressController {
         vfx.addSubview(&status_badge);
 
         let title_label = NSTextField::labelWithString(&NSString::from_str(heading), mtm);
-        let title_font = NSFont::systemFontOfSize_weight(14.0, unsafe {
-            objc2_app_kit::NSFontWeightSemibold
-        });
+        let title_font =
+            NSFont::systemFontOfSize_weight(14.0, unsafe { objc2_app_kit::NSFontWeightSemibold });
         title_label.setFont(Some(&title_font));
         title_label.setTextColor(Some(&NSColor::labelColor()));
         title_label.setAlignment(NSTextAlignment::Left);
@@ -211,9 +213,8 @@ impl VeloUpdateProgressController {
         vfx.addSubview(&title_label);
 
         let stage_label = NSTextField::labelWithString(&NSString::from_str(stage_text), mtm);
-        let stage_font = NSFont::systemFontOfSize_weight(11.0, unsafe {
-            objc2_app_kit::NSFontWeightMedium
-        });
+        let stage_font =
+            NSFont::systemFontOfSize_weight(11.0, unsafe { objc2_app_kit::NSFontWeightMedium });
         stage_label.setFont(Some(&stage_font));
         stage_label.setTextColor(Some(&NSColor::controlAccentColor()));
         stage_label.setAlignment(NSTextAlignment::Left);
@@ -361,12 +362,12 @@ impl VeloUpdateProgressController {
             lang.pick("正在校验签名并准备安装…", "Verifying Signature & Staging…"),
         ));
         self.ivars().stage_label.setHidden(false);
-        self.ivars().stage_label.setStringValue(&NSString::from_str(
-            lang.pick(
+        self.ivars()
+            .stage_label
+            .setStringValue(&NSString::from_str(lang.pick(
                 "✓ 下载更新   ›   ● 校验签名   ›   重启安装",
                 "✓ Download   ›   ● Verify   ›   Relaunch",
-            ),
-        ));
+            )));
         self.ivars()
             .detail_label
             .setStringValue(&NSString::from_str(lang.pick(
@@ -386,16 +387,19 @@ impl VeloUpdateProgressController {
         self.ivars()
             .stage_label
             .setTextColor(Some(&NSColor::systemGreenColor()));
-        self.ivars().title_label.setStringValue(&NSString::from_str(
-            lang.pick("更新准备就绪，即将重启 Velo…", "Update Ready — Relaunching Velo…"),
-        ));
+        self.ivars()
+            .title_label
+            .setStringValue(&NSString::from_str(lang.pick(
+                "更新准备就绪，即将重启 Velo…",
+                "Update Ready — Relaunching Velo…",
+            )));
         self.ivars().stage_label.setHidden(false);
-        self.ivars().stage_label.setStringValue(&NSString::from_str(
-            lang.pick(
+        self.ivars()
+            .stage_label
+            .setStringValue(&NSString::from_str(lang.pick(
                 "✓ 下载更新   ›   ✓ 校验签名   ›   ● 重启安装",
                 "✓ Download   ›   ✓ Verify   ›   ● Relaunch",
-            ),
-        ));
+            )));
         self.ivars()
             .detail_label
             .setStringValue(&NSString::from_str(lang.pick(
@@ -426,12 +430,12 @@ impl VeloUpdateProgressController {
         self.ivars()
             .stage_label
             .setTextColor(Some(&NSColor::systemGreenColor()));
-        self.ivars().stage_label.setStringValue(&NSString::from_str(
-            lang.pick(
+        self.ivars()
+            .stage_label
+            .setStringValue(&NSString::from_str(lang.pick(
                 "✓ 已完成 Ed25519 签名清单校验",
                 "✓ Verified Ed25519 signed release manifest",
-            ),
-        ));
+            )));
         let detail = match lang {
             Lang::Zh => format!("Velo v{version} (Build {build}) 已经是最新版本。"),
             Lang::En => format!("Velo v{version} (Build {build}) is already the latest version."),
@@ -452,10 +456,10 @@ impl VeloUpdateProgressController {
         let sym = NSString::from_str("checkmark.circle.fill");
         if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)
             .and_then(|img| {
-                let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(
-                    16.0,
-                    unsafe { objc2_app_kit::NSFontWeightSemibold },
-                );
+                let cfg =
+                    NSImageSymbolConfiguration::configurationWithPointSize_weight(16.0, unsafe {
+                        objc2_app_kit::NSFontWeightSemibold
+                    });
                 img.imageWithSymbolConfiguration(&cfg)
             })
         {

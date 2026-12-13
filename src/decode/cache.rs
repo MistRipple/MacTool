@@ -209,6 +209,30 @@ impl ImageLoader {
             });
         }
 
+        Self::queue_neighbors(&mut q, requester_id, &path, gen_id, prefetch);
+        self.queue.1.notify_all();
+        cached
+    }
+
+    pub(crate) fn prefetch(&self, requester_id: u64, path: &Path, paths: Vec<PathBuf>) {
+        if let Ok(mut q) = self.queue.0.lock()
+            && q.pinned_by_requester
+                .get(&requester_id)
+                .map(PathBuf::as_path)
+                == Some(path)
+            && let Some(&seq) = q.latest_gen_by_requester.get(&requester_id)
+        {
+            Self::queue_neighbors(&mut q, requester_id, path, seq, paths);
+            self.queue.1.notify_all();
+        }
+    }
+    fn queue_neighbors(
+        q: &mut QueueState,
+        requester_id: u64,
+        path: &Path,
+        gen_id: u64,
+        prefetch: Vec<PathBuf>,
+    ) {
         for neighbor in prefetch {
             if neighbor == path
                 || q.cache.entries.contains_key(&neighbor)
@@ -223,10 +247,7 @@ impl ImageLoader {
                 callback: None,
             });
         }
-        self.queue.1.notify_all();
-        cached
     }
-
     pub fn invalidate(&self, path: &Path) {
         if let Ok(mut q) = self.queue.0.lock() {
             q.cache.remove(path);

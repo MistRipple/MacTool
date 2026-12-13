@@ -56,6 +56,7 @@ impl VeloCanvasView {
         let (hud_timer, toast_timer, loader, req_id) = {
             let mut st = self.ivars().state.borrow_mut();
             st.presented = PresentedMedia::Empty;
+            st.open_seq = st.open_seq.wrapping_add(1);
             st.gallery = None;
             st.viewport = Viewport::default();
             (
@@ -85,10 +86,77 @@ impl VeloCanvasView {
     }
 
     pub fn open_path_with_prefetch(&self, path: &Path, should_prefetch: bool) {
-        self.open_gallery_with_prefetch(Gallery::open_path(path), should_prefetch);
+        Self::open_batch(
+            vec![(
+                self.retain(),
+                crate::core::gallery::entry_path(path),
+                should_prefetch,
+            )],
+            MainThreadMarker::from(self),
+        );
     }
 
-    pub(crate) fn open_gallery_with_prefetch(
+    pub(crate) fn open_batch(
+        requests: Vec<(objc2::rc::Retained<Self>, PathBuf, bool)>,
+        mtm: MainThreadMarker,
+    ) {
+        if requests.is_empty() {
+            return;
+        }
+        let mut paths = Vec::with_capacity(requests.len());
+        let mut windows = Vec::with_capacity(requests.len());
+        for (view, path, prefetch) in requests {
+            let immediate = path.is_file();
+            if immediate {
+                view.open_gallery_with_prefetch(Ok(Some(Gallery::single(&path))), false)
+            }
+            let seq = {
+                let mut st = view.ivars().state.borrow_mut();
+                st.open_seq = st.open_seq.wrapping_add(1);
+                st.open_seq
+            };
+            paths.push(path);
+            windows.push((view, seq, immediate, prefetch));
+        }
+        mistkit::background(
+            mtm,
+            move || {
+                let mut batch = crate::core::gallery::GalleryBatch::default();
+                paths
+                    .iter()
+                    .map(|p| batch.open_resolved(p))
+                    .collect::<Vec<_>>()
+            },
+            move |results, _| {
+                for ((view, seq, immediate, prefetch), result) in windows.into_iter().zip(results) {
+                    if view.ivars().state.borrow().open_seq != seq {
+                        continue;
+                    }
+                    if !immediate {
+                        view.open_gallery_with_prefetch(result, prefetch);
+                        continue;
+                    }
+                    if let Ok(Some(gallery)) = result {
+                        let mut st = view.ivars().state.borrow_mut();
+                        if gallery.current_path().map(PathBuf::as_path) != st.selected_path() {
+                            continue;
+                        }
+                        if prefetch && let Some(path) = gallery.current_path() {
+                            st.loader.prefetch(
+                                st.requester_id,
+                                path,
+                                gallery.prefetch_paths(super::PREFETCH_RADIUS),
+                            );
+                        }
+                        st.gallery = Some(gallery);
+                        drop(st);
+                        view.setNeedsDisplay(true);
+                    }
+                }
+            },
+        );
+    }
+    fn open_gallery_with_prefetch(
         &self,
         gallery: std::io::Result<Option<Gallery>>,
         should_prefetch: bool,
@@ -286,11 +354,7 @@ impl VeloCanvasView {
                     .currentItem()
                     .map(|item| item.duration().seconds())
                     .unwrap_or(0.0);
-                if dur.is_finite()
-                    && dur > 0.0
-                    && cur.is_finite()
-                    && cur >= (dur - 0.15).max(0.0)
-                {
+                if dur.is_finite() && dur > 0.0 && cur.is_finite() && cur >= (dur - 0.15).max(0.0) {
                     player.seekToTime(CMTime::with_seconds(0.0, 600));
                 }
                 player.play();
@@ -371,7 +435,11 @@ impl VeloCanvasView {
 
         let target = unsafe {
             let cur = player.currentTime().seconds();
-            let cur_clean = if cur.is_finite() && cur > 0.0 { cur } else { 0.0 };
+            let cur_clean = if cur.is_finite() && cur > 0.0 {
+                cur
+            } else {
+                0.0
+            };
             let dur = player
                 .currentItem()
                 .map(|item| item.duration().seconds())
@@ -389,9 +457,17 @@ impl VeloCanvasView {
         self.tick_video_progress();
         self.flash_top_pill();
         let label = if delta_secs >= 0.0 {
-            format!("+{}s  {}", delta_secs.round() as i32, format_duration(target))
+            format!(
+                "+{}s  {}",
+                delta_secs.round() as i32,
+                format_duration(target)
+            )
         } else {
-            format!("{}s  {}", delta_secs.round() as i32, format_duration(target))
+            format!(
+                "{}s  {}",
+                delta_secs.round() as i32,
+                format_duration(target)
+            )
         };
         self.show_toast(&label);
     }
@@ -401,6 +477,14 @@ impl VeloCanvasView {
             return;
         };
 
+        let entry = self.ivars().state.borrow().entry;
+        if entry.is_none() || entry != crate::core::gallery::PresentedEntry::read(&path) {
+            self.show_toast(tr(
+                "文件已变更，请重新打开",
+                "File changed. Reopen it first.",
+            ));
+            return;
+        }
         let was_video = self.ivars().state.borrow().presented.is_video();
         if was_video {
             self.stop_video_player();
@@ -670,10 +754,8 @@ impl VeloCanvasView {
                         .is_some_and(|h| h.point_in_bottom_bar(loc, is_video)));
             let near_top = loc.y >= bounds.size.height - 80.0;
             let has_multiple = st.gallery.as_ref().is_some_and(|g| g.len() > 1);
-            let near_left = has_multiple
-                && loc.x <= 88.0
-                && loc.y > 90.0
-                && loc.y < bounds.size.height - 70.0;
+            let near_left =
+                has_multiple && loc.x <= 88.0 && loc.y > 90.0 && loc.y < bounds.size.height - 70.0;
             let near_right = has_multiple
                 && loc.x >= bounds.size.width - 88.0
                 && loc.y > 90.0
@@ -681,7 +763,13 @@ impl VeloCanvasView {
 
             let top_visible = st.info_pinned || near_top || near_bottom || reschedule_hide;
             if let Some(ref hud) = st.hud {
-                hud.set_chrome_visibility(top_visible, near_bottom, near_left, near_right, is_video);
+                hud.set_chrome_visibility(
+                    top_visible,
+                    near_bottom,
+                    near_left,
+                    near_right,
+                    is_video,
+                );
             }
 
             reschedule_hide && !near_bottom && !near_left && !near_right
@@ -805,10 +893,7 @@ impl VeloCanvasView {
                 (vf.origin.y + vf.size.height - target_h).max(vf.origin.y),
             )
             .round();
-        let frame = CGRect::new(
-            CGPoint::new(new_x, new_y),
-            CGSize::new(target_w, target_h),
-        );
+        let frame = CGRect::new(CGPoint::new(new_x, new_y), CGSize::new(target_w, target_h));
         win.setFrame_display(frame, true);
     }
 

@@ -29,6 +29,11 @@ impl VeloCanvasView {
     }
 
     pub(super) fn load_path_with_prefetch(&self, path: &Path, should_prefetch: bool) {
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            st.open_seq = st.open_seq.wrapping_add(1);
+            st.entry = crate::core::gallery::PresentedEntry::read(path);
+        }
         if media_kind(path) == Some(MediaKind::Video) {
             self.load_video(path);
             return;
@@ -95,7 +100,10 @@ impl VeloCanvasView {
                 CATransaction::commit();
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let (card_sub, toast_msg) = match current_lang() {
-                    Lang::Zh => (format!("无法显示 {name}"), format!("无法解码 {name}: {err}")),
+                    Lang::Zh => (
+                        format!("无法显示 {name}"),
+                        format!("无法解码 {name}: {err}"),
+                    ),
                     Lang::En => (
                         format!("Unable to display {name}"),
                         format!("Failed to decode {name}: {err}"),

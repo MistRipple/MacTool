@@ -7,6 +7,37 @@ use std::sync::Arc;
 
 use crate::core::formats::{is_supported_image_path, is_supported_media_path};
 
+/// Resolve the parent, never the selected directory entry. A symlink stays a
+/// distinct gallery item even when its target also appears in the directory.
+pub(crate) fn entry_path(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(base) = parent.canonicalize()
+    {
+        return base.join(name);
+    }
+    path.to_owned()
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentedEntry {
+    dev: u64,
+    ino: u64,
+    changed: (i64, i64),
+    target: mistkit::files::Identity,
+}
+impl PresentedEntry {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = path.symlink_metadata().ok()?;
+        let target = mistkit::files::Identity::read(&path.canonicalize().ok()?).ok()?;
+        Some(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            changed: (m.ctime(), m.ctime_nsec()),
+            target,
+        })
+    }
+}
+
 /// Manages the ordered list of images inside a directory and tracks the current photo.
 #[derive(Debug, Clone)]
 pub struct Gallery {
@@ -25,7 +56,7 @@ pub(crate) struct GalleryBatch {
 }
 
 impl GalleryBatch {
-    /// The caller resolves symlinks once when deduplicating the requested paths.
+    /// The caller normalizes the parent once when deduplicating the requested paths.
     pub(crate) fn open_resolved(&mut self, path: &Path) -> io::Result<Option<Gallery>> {
         let metadata = fs::metadata(path);
         let directory = metadata.as_ref().is_ok_and(fs::Metadata::is_dir);
@@ -36,7 +67,8 @@ impl GalleryBatch {
         } else {
             return Ok(None);
         };
-        let snapshot = self.directories
+        let snapshot = self
+            .directories
             .entry(dir.to_owned())
             .or_insert_with(|| scan_directory(dir).map(Arc::new));
         let items = snapshot.as_ref().map_err(|err| match err.raw_os_error() {
@@ -68,10 +100,18 @@ impl GalleryBatch {
 impl Gallery {
     /// Opens a file or the first media item in a directory.
     pub fn open_path(path: &Path) -> io::Result<Option<Self>> {
-        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let resolved = entry_path(path);
         GalleryBatch::default().open_resolved(&resolved)
     }
 
+    pub(crate) fn single(path: &Path) -> Self {
+        Self {
+            dir: path.parent().unwrap_or(Path::new(".")).to_owned(),
+            items: Arc::new(vec![path.to_owned()]),
+            explicit_item: None,
+            current: 0,
+        }
+    }
     fn path_at(&self, mut index: usize) -> Option<&PathBuf> {
         if let Some((insert_at, path)) = &self.explicit_item {
             match index.cmp(insert_at) {
@@ -150,7 +190,11 @@ impl Gallery {
         if self.is_empty() {
             return None;
         }
-        if self.explicit_item.as_ref().is_some_and(|(idx, _)| *idx == self.current) {
+        if self
+            .explicit_item
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx == self.current)
+        {
             self.explicit_item = None;
         } else {
             let items = Arc::make_mut(&mut self.items);
@@ -178,7 +222,8 @@ impl Gallery {
             let next_idx = (self.current + step) % len;
             let prev_idx = (self.current + len - (step % len)) % len;
             for idx in [next_idx, prev_idx] {
-                if seen.insert(idx) && let Some(path) = self.path_at(idx)
+                if seen.insert(idx)
+                    && let Some(path) = self.path_at(idx)
                     && is_supported_image_path(path)
                 {
                     result.push(path.clone());
@@ -406,17 +451,11 @@ mod tests {
             "img2.jpg"
         );
 
-        assert_eq!(
-            gallery.next().unwrap().file_name().unwrap(),
-            "img10.jpg"
-        );
+        assert_eq!(gallery.next().unwrap().file_name().unwrap(), "img10.jpg");
         // Wraps around from last to first (video included seamlessly)
         assert_eq!(gallery.next().unwrap().file_name().unwrap(), "clip3.mp4");
         // Wraps around backwards from first to last
-        assert_eq!(
-            gallery.prev().unwrap().file_name().unwrap(),
-            "img10.jpg"
-        );
+        assert_eq!(gallery.prev().unwrap().file_name().unwrap(), "img10.jpg");
 
         // Prefetch order prioritizes +1 then -1 and skips video files
         let prefetch = gallery.prefetch_paths(2);
@@ -430,5 +469,27 @@ mod tests {
         assert_eq!(gallery.len(), 3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_identity_survives_browse_but_not_replacement() {
+        let root = mistkit::files::Stage::new(&std::env::temp_dir()).unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let orig = dir.join("original.jpg");
+        let folder = dir.join("album");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&orig, "original").unwrap();
+        let link = folder.join("link.jpg");
+        std::os::unix::fs::symlink(&orig, &link).unwrap();
+        for path in [&folder, &link] {
+            assert_eq!(
+                Gallery::open_path(path).unwrap().unwrap().current_path(),
+                Some(&link)
+            )
+        }
+        let previous = PresentedEntry::read(&link).unwrap();
+        fs::rename(&link, folder.join("old")).unwrap();
+        fs::write(&link, "new").unwrap();
+        assert_ne!(PresentedEntry::read(&link), Some(previous));
     }
 }

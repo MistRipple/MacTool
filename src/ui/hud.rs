@@ -72,12 +72,7 @@ pub struct HudOverlay {
 }
 
 impl HudOverlay {
-    pub fn new(
-        parent: &NSView,
-        target: &AnyObject,
-        is_dark: bool,
-        mtm: MainThreadMarker,
-    ) -> Self {
+    pub fn new(parent: &NSView, target: &AnyObject, is_dark: bool, mtm: MainThreadMarker) -> Self {
         let lang = current_lang();
         let vibrant = vibrant_appearance(is_dark);
 
@@ -340,10 +335,7 @@ impl HudOverlay {
         vx += 166.0 + 8.0;
 
         let video_time_label = make_mono_label("00:00 / 00:00", 11.0, mtm);
-        video_time_label.setFrame(CGRect::new(
-            CGPoint::new(vx, 14.0),
-            CGSize::new(92.0, 16.0),
-        ));
+        video_time_label.setFrame(CGRect::new(CGPoint::new(vx, 14.0), CGSize::new(92.0, 16.0)));
         video_bar.addSubview(&video_time_label);
         vx += 92.0 + 4.0;
 
@@ -826,7 +818,11 @@ impl HudOverlay {
             self.last_play_state.set(Some(is_playing));
             set_button_symbol(
                 &self.play_pause_btn,
-                if is_playing { "pause.fill" } else { "play.fill" },
+                if is_playing {
+                    "pause.fill"
+                } else {
+                    "play.fill"
+                },
             );
         }
         if self.last_mute_state.get() != Some(is_muted) {
@@ -1071,16 +1067,13 @@ fn make_mono_label(text: &str, size: f64, mtm: MainThreadMarker) -> Retained<NST
 
 fn set_button_symbol(btn: &NSButton, symbol: &str) {
     let sym_name = NSString::from_str(symbol);
-    if let Some(img) =
-        NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym_name, None).and_then(
-            |img| {
-                let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(
-                    14.5,
-                    unsafe { objc2_app_kit::NSFontWeightMedium },
-                );
-                img.imageWithSymbolConfiguration(&cfg)
-            },
-        )
+    if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym_name, None)
+        .and_then(|img| {
+            let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(14.5, unsafe {
+                objc2_app_kit::NSFontWeightMedium
+            });
+            img.imageWithSymbolConfiguration(&cfg)
+        })
     {
         btn.setImage(Some(&img));
     }
@@ -1109,10 +1102,10 @@ fn make_large_symbol_button(
     let sym_name = NSString::from_str(symbol);
     let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym_name, None)
         .and_then(|img| {
-            let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(
-                point_size,
-                unsafe { objc2_app_kit::NSFontWeightMedium },
-            );
+            let cfg =
+                NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, unsafe {
+                    objc2_app_kit::NSFontWeightMedium
+                });
             img.imageWithSymbolConfiguration(&cfg)
         });
 

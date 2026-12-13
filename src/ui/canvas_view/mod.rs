@@ -70,6 +70,8 @@ impl PresentedMedia {
 }
 
 pub struct CanvasState {
+    open_seq: u64,
+    entry: Option<crate::core::gallery::PresentedEntry>,
     pub(super) gallery: Option<Gallery>,
     pub(super) viewport: Viewport,
     pub(super) presented: PresentedMedia,
@@ -679,10 +681,8 @@ impl VeloCanvasView {
         image_layer.setAllowsEdgeAntialiasing(true);
         image_root_layer.addSublayer(&image_layer);
 
-        let image_host_view = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            CGRect::new(CGPoint::ZERO, frame.size),
-        );
+        let image_host_view =
+            NSView::initWithFrame(NSView::alloc(mtm), CGRect::new(CGPoint::ZERO, frame.size));
         image_host_view.setLayer(Some(&image_root_layer));
         image_host_view.setWantsLayer(true);
 
@@ -691,10 +691,8 @@ impl VeloCanvasView {
         video_root_layer.setBackgroundColor(Some(&bg));
         video_root_layer.setMasksToBounds(true);
 
-        let video_host_view = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            CGRect::new(CGPoint::ZERO, frame.size),
-        );
+        let video_host_view =
+            NSView::initWithFrame(NSView::alloc(mtm), CGRect::new(CGPoint::ZERO, frame.size));
         video_host_view.setLayer(Some(&video_root_layer));
         video_host_view.setWantsLayer(true);
         video_host_view.setHidden(true);
@@ -707,6 +705,8 @@ impl VeloCanvasView {
             video_root_layer,
             last_is_dark: Cell::new(None),
             state: RefCell::new(CanvasState {
+                open_seq: 0,
+                entry: None,
                 gallery: None,
                 viewport: Viewport::default(),
                 presented: PresentedMedia::Empty,
@@ -786,8 +786,12 @@ impl VeloCanvasView {
         if let Some(layer) = self.layer() {
             layer.setBackgroundColor(Some(&cg_bg));
         }
-        self.ivars().image_root_layer.setBackgroundColor(Some(&cg_bg));
-        self.ivars().video_root_layer.setBackgroundColor(Some(&cg_bg));
+        self.ivars()
+            .image_root_layer
+            .setBackgroundColor(Some(&cg_bg));
+        self.ivars()
+            .video_root_layer
+            .setBackgroundColor(Some(&cg_bg));
         {
             let st = self.ivars().state.borrow();
             if let Some(ref vlayer) = st.video_layer {

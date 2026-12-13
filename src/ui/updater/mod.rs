@@ -18,18 +18,16 @@ use objc2_foundation::{NSBundle, NSString};
 
 use crate::core::i18n::{Lang, current_lang, tr};
 use crate::core::updater::{
-    HOMEBREW_UPGRADE_CMD, ISSUES_PAGE_URL, InstallOrigin, LATEST_MANIFEST_URL, RELEASES_PAGE_URL,
-    UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome, UpdateManifest, current_release_arch,
-    detect_install_origin, evaluate_manifest_json,
+    CHANNEL, HOMEBREW_UPGRADE_CMD, ISSUES_PAGE_URL, InstallOrigin, LATEST_MANIFEST_URL,
+    RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome, UpdateManifest,
+    current_release_arch, detect_install_origin,
 };
 use crate::ui::prefs_store::{
     load_auto_check_pref, load_last_update_check_ts, save_last_update_check_ts,
 };
 use crate::ui::{copy_text_to_pasteboard, open_external_url};
 
-use self::downloader::{
-    cleanup_stale_staged_updates, download_and_apply_update, fetch_manifest_bytes,
-};
+use self::downloader::{download_and_apply_update, fetch_manifest_bytes};
 use self::progress_window::VeloUpdateProgressController;
 
 const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
@@ -109,7 +107,9 @@ pub fn show_about_dialog(mtm: MainThreadMarker) {
     };
     alert.setInformativeText(&NSString::from_str(&info));
     alert.addButtonWithTitle(&NSString::from_str(lang.pick("好", "OK")));
-    alert.addButtonWithTitle(&NSString::from_str(lang.pick("复制版本信息", "Copy Version")));
+    alert.addButtonWithTitle(&NSString::from_str(
+        lang.pick("复制版本信息", "Copy Version"),
+    ));
     alert.addButtonWithTitle(&NSString::from_str(lang.pick("反馈问题…", "Report Issue…")));
 
     let resp = alert.runModal();
@@ -165,8 +165,6 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
     }
 
     let (current_version, current_build, bundle_path) = current_bundle_info();
-    let cleanup_target = bundle_path.clone();
-    std::thread::spawn(move || cleanup_stale_staged_updates(&cleanup_target));
 
     let check_cancelled = if interactive && let Some(mtm) = MainThreadMarker::new() {
         let ctrl = VeloUpdateProgressController::new_checking(&current_version, mtm);
@@ -217,7 +215,7 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
                     }
                 }
                 Ok(bytes) => {
-                    match evaluate_manifest_json(
+                    match CHANNEL.evaluate(
                         &bytes,
                         &current_version,
                         current_build,
@@ -252,7 +250,9 @@ pub fn start_update_check(interactive: bool, open_files: Vec<PathBuf>) {
                                             format!("Velo v{current_version} 已经是最新版本。")
                                         }
                                         Lang::En => {
-                                            format!("Velo v{current_version} is already up to date.")
+                                            format!(
+                                                "Velo v{current_version} is already up to date."
+                                            )
                                         }
                                     };
                                     show_info_alert(
@@ -304,8 +304,11 @@ fn prompt_for_update(
     let origin = detect_install_origin(&bundle_path);
     let size_mb = manifest.size as f64 / (1024.0 * 1024.0);
     let notes_section = if manifest.notes.trim().is_empty() {
-        lang.pick("包含性能改进与问题修复。", "Includes performance improvements and bug fixes.")
-            .to_string()
+        lang.pick(
+            "包含性能改进与问题修复。",
+            "Includes performance improvements and bug fixes.",
+        )
+        .to_string()
     } else {
         manifest.notes.trim().to_string()
     };

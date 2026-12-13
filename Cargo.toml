@@ -1,6 +1,6 @@
 [package]
 name = "velo"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 default-run = "velo"
 description = "Velo — Ultra-fast native macOS photo viewer in pure Rust"
@@ -14,10 +14,11 @@ name = "velo-sign"
 path = "src/bin/velo-sign.rs"
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+mistkit = { version = "=1.0.0", path = "../MistKit" }
+
 natord = "1.0.9"
 serde_json = "1"
-sha2 = "0.10"
+
 objc2 = "0.6.5"
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
@@ -149,3 +150,12 @@ strip = "symbols"
 
 [profile.release.build-override]
 strip = false
+
+[profile.dev.build-override]
+strip = false
+
+[profile.dev.package.curve25519-dalek-derive]
+strip = false
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }

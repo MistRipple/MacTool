@@ -8,11 +8,11 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::CGImage;
 use objc2_image_io::{
-    kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFDictionary,
+    CGImageSource, kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFDictionary,
     kCGImagePropertyGIFUnclampedDelayTime, kCGImagePropertyOrientation,
     kCGImagePropertyPNGDictionary, kCGImagePropertyWebPDelayTime, kCGImagePropertyWebPDictionary,
     kCGImagePropertyWebPUnclampedDelayTime, kCGImageSourceShouldCache,
-    kCGImageSourceShouldCacheImmediately, CGImageSource,
+    kCGImageSourceShouldCacheImmediately,
 };
 
 use crate::core::viewport::ExifOrientation;
@@ -67,7 +67,10 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
 
     let count = unsafe { source.count() };
     if count == 0 {
-        return Err(format!("Image contains no readable frames: {}", path.display()));
+        return Err(format!(
+            "Image contains no readable frames: {}",
+            path.display()
+        ));
     }
 
     // Eagerly decode pixel buffers off the main thread so layer swap is 0ms with no stutter.
@@ -93,9 +96,7 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
     if is_animated {
         let frame_limit = count.min(MAX_ANIMATION_FRAMES);
         for idx in 0..frame_limit {
-            if let Some(cg_img) =
-                unsafe { source.image_at_index(idx, Some(options.as_opaque())) }
-            {
+            if let Some(cg_img) = unsafe { source.image_at_index(idx, Some(options.as_opaque())) } {
                 let delay = unsafe { source.properties_at_index(idx, None) }
                     .as_deref()
                     .and_then(extract_frame_delay)
@@ -147,7 +148,10 @@ fn decoded_frame_bytes(image: &CGImage) -> usize {
 
 fn build_decode_options() -> CFRetained<CFDictionary<CFString, CFBoolean>> {
     unsafe {
-        let keys = [kCGImageSourceShouldCache, kCGImageSourceShouldCacheImmediately];
+        let keys = [
+            kCGImageSourceShouldCache,
+            kCGImageSourceShouldCacheImmediately,
+        ];
         let yes = CFBoolean::new(true);
         let values = [yes, yes];
         CFDictionary::from_slices(&keys, &values)
@@ -156,11 +160,7 @@ fn build_decode_options() -> CFRetained<CFDictionary<CFString, CFBoolean>> {
 
 fn dict_get_raw(dict: &CFDictionary, key: &CFString) -> Option<*const c_void> {
     let val = unsafe { dict.value(key as *const CFString as *const c_void) };
-    if val.is_null() {
-        None
-    } else {
-        Some(val)
-    }
+    if val.is_null() { None } else { Some(val) }
 }
 
 fn extract_exif_orientation(props: &CFDictionary) -> ExifOrientation {
