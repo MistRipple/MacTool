@@ -9,6 +9,12 @@ use std::{
 };
 // Multiple panel workers may finish together. Serialize the full read/modify/rename.
 static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[derive(Debug)]
+pub struct Snapshot {
+    pub root: PathBuf,
+    pub minimum: u64,
+    pub ignored: Vec<PathBuf>,
+}
 fn path(s: &Scope) -> PathBuf {
     s.home.join("Library/Application Support/Tido/usage.json")
 }
@@ -119,6 +125,12 @@ pub fn changes(s: &Scope) -> Report {
             Kind::Change,
             0,
         );
+        let snapshot = std::sync::Arc::new(Snapshot {
+            root: summary.path.clone(),
+            minimum: frame["min"].as_u64().unwrap_or(s.minimum),
+            ignored: serde_json::from_value(frame["ignore"].clone()).unwrap_or_default(),
+        });
+        summary.snapshot = Some(snapshot.clone());
         summary.group = *m as usize;
         summary.modified = frame["time"].as_i64().unwrap_or_default();
         summary.bytes = entries
@@ -146,6 +158,7 @@ pub fn changes(s: &Scope) -> Report {
             row.delta = d;
             row.modified = captured;
             row.group = *m as usize;
+            row.snapshot = Some(snapshot.clone());
             report.rows.push(row)
         }
     }

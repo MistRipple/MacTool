@@ -80,7 +80,7 @@ const CHAT: &[(&str, &[&str])] = &[
     ),
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scope {
     pub home: PathBuf,
     pub root: PathBuf,
@@ -506,6 +506,9 @@ impl<'a> Scanner<'a> {
                         continue;
                     };
                     if meta.is_symlink() {
+                        if !is_app && p.metadata().map_or(true, |m| m.is_dir()) {
+                            inv.incomplete = true;
+                        }
                         // A linked bundle can establish ownership, but is never
                         // traversed for cleanup or offered as an uninstall target.
                         if is_app {
@@ -547,7 +550,7 @@ impl<'a> Scanner<'a> {
                         } else {
                             inv.incomplete = true;
                         }
-                    } else if dir == *root && !package(&p) && !dirs.push((), p, &mut self.out) {
+                    } else if !package(&p) && !dirs.push((), p, &mut self.out) {
                         break;
                     }
                 }

@@ -1,8 +1,5 @@
 use std::cell::RefCell;
-use std::fs;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,8 +21,8 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSBundle, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSProcessInfo,
-    NSString, NSTimer, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
+    NSBundle, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSTimer,
+    NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
     NSURLSessionConfiguration, NSURLSessionDataDelegate, NSURLSessionDataTask,
     NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
     NSURLSessionTaskDelegate, NSUserDefaults,
@@ -40,17 +37,15 @@ pub fn busy() -> bool {
 }
 use super::activate_tido_app;
 use crate::core::updater::{
-    EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, InstallOrigin, LATEST_MANIFEST_URL,
-    MAX_UPDATE_ARCHIVE_BYTES, RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome,
-    UpdateManifest, current_release_arch, detect_install_origin, evaluate_manifest_json_in,
-    parse_semver, verify_archive_bytes_in,
+    HOMEBREW_UPGRADE_CMD, InstallOrigin, LATEST_MANIFEST_URL, MAX_UPDATE_ARCHIVE_BYTES,
+    RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome, UpdateManifest,
+    current_release_arch, detect_install_origin, evaluate_manifest_json_in,
 };
 use crate::platform::{open_external_url, write_plain_text_to_pasteboard};
 
 const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
 const PREF_LAST_UPDATE_CHECK_TS: &str = "lastUpdateCheckTimestamp";
 const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
-const STALE_STAGE_MAX_AGE_SECS: u64 = 3600;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static UPDATE_IN_ENGLISH: AtomicBool = AtomicBool::new(false);
@@ -181,8 +176,6 @@ pub fn start_update_check(interactive: bool) {
 
     record_check_timestamp();
     let (current_version, current_build, bundle_path) = current_bundle_info();
-    let cleanup_target = bundle_path.clone();
-    std::thread::spawn(move || cleanup_stale_staged_updates(&cleanup_target));
 
     use super::{app::checking, widgets::InlineFeedbackState};
     if interactive {
@@ -814,7 +807,7 @@ fn download_and_apply_update(
                         });
                         std::thread::spawn(move || {
                             let stage_res =
-                                stage_and_spawn_swap(&bytes, &manifest_clone, &bundle_path);
+                                mistkit::update::prepare(&bundle_path,&bytes,&manifest_clone.to_pretty_json()).and_then(|plan|plan.commit(&[]));
                             DispatchQueue::main().exec_async(move || match stage_res {
                                 Ok(()) => {
                                     if let Some(m) = MainThreadMarker::new() {
@@ -858,235 +851,6 @@ fn download_and_apply_update(
     );
     let task = session.dataTaskWithRequest(&req);
     task.resume();
-}
-
-fn stage_and_spawn_swap(
-    archive_bytes: &[u8],
-    manifest: &UpdateManifest,
-    target_bundle: &Path,
-) -> Result<(), String> {
-    verify_archive_bytes_in(archive_bytes, manifest, update_language())?;
-    let parent = target_bundle.parent().ok_or_else(|| {
-        text(
-            "无法定位应用所在目录",
-            "Couldn’t locate the application folder.",
-        )
-        .to_string()
-    })?;
-    let pid = std::process::id();
-    let seq = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let stage_dir = parent.join(format!(".Tido.app.update-{pid}-{seq}"));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&stage_dir)
-        .map_err(|e| {
-            format!(
-                "{}: {e}",
-                text("创建临时目录失败", "Couldn’t create the staging folder")
-            )
-        })?;
-    let result = prepare_update(archive_bytes, manifest, &stage_dir).and_then(|()| {
-        Command::new("/bin/sh")
-            .arg("-c")
-            .arg(SWAP_SCRIPT)
-            .arg("tido-updater")
-            .arg(pid.to_string())
-            .arg(target_bundle)
-            .arg(&stage_dir)
-            .arg("/usr/bin/open")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| {
-                format!(
-                    "{}: {e}",
-                    text("启动替换脚本失败", "Couldn’t start the update helper")
-                )
-            })
-    });
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&stage_dir);
-    }
-    result
-}
-
-fn prepare_update(
-    archive_bytes: &[u8],
-    manifest: &UpdateManifest,
-    stage_dir: &Path,
-) -> Result<(), String> {
-    let zip_path = stage_dir.join("update.zip");
-    fs::write(&zip_path, archive_bytes).map_err(|e| {
-        format!(
-            "{}: {e}",
-            text("写入更新包失败", "Couldn’t write the update archive")
-        )
-    })?;
-
-    let ditto = Command::new("/usr/bin/ditto")
-        .args(["-x", "-k"])
-        .arg(&zip_path)
-        .arg(stage_dir)
-        .status()
-        .map_err(|e| {
-            format!(
-                "{}: {e}",
-                text("解压更新包失败", "Couldn’t extract the update")
-            )
-        })?;
-    if !ditto.success() {
-        return Err(text(
-            "ditto 解压更新包失败",
-            "Couldn’t extract the update archive.",
-        )
-        .to_string());
-    }
-
-    let extracted_app = stage_dir.join("Tido.app");
-    if !extracted_app.is_dir() {
-        return Err(text(
-            "更新包内未找到 Tido.app",
-            "The update archive is missing Tido.app.",
-        )
-        .to_string());
-    }
-
-    let plist = Command::new("/usr/bin/plutil")
-        .args(["-convert", "json", "-o", "-"])
-        .arg(extracted_app.join("Contents/Info.plist"))
-        .output()
-        .map_err(|e| {
-            format!(
-                "{}: {e}",
-                text("读取更新包信息失败", "Couldn’t read the app metadata")
-            )
-        })?;
-    if !plist.status.success() {
-        return Err(text(
-            "更新包 Info.plist 无效",
-            "The update contains an invalid Info.plist.",
-        )
-        .to_string());
-    }
-    let info: serde_json::Value = serde_json::from_slice(&plist.stdout).map_err(|e| {
-        format!(
-            "{}: {e}",
-            text("解析更新包信息失败", "Couldn’t parse the app metadata")
-        )
-    })?;
-    if info["CFBundleIdentifier"].as_str() != Some(EXPECTED_BUNDLE_ID)
-        || info["CFBundleShortVersionString"].as_str() != Some(&manifest.version)
-        || info["CFBundleVersion"]
-            .as_str()
-            .and_then(|s| s.parse::<u32>().ok())
-            != Some(manifest.build)
-    {
-        return Err(text(
-            "更新包标识、版本或构建号与签名清单不一致",
-            "The app identifier, version or build differs from the signed manifest.",
-        )
-        .to_string());
-    }
-    let minimum = info["LSMinimumSystemVersion"]
-        .as_str()
-        .and_then(parse_semver)
-        .ok_or(text(
-            "更新包缺少有效的最低系统版本",
-            "The update has no valid minimum macOS version.",
-        ))?;
-    let system = NSProcessInfo::processInfo().operatingSystemVersion();
-    if (
-        system.majorVersion,
-        system.minorVersion,
-        system.patchVersion,
-    ) < (minimum.0 as isize, minimum.1 as isize, minimum.2 as isize)
-    {
-        return Err(text(
-            "更新包需要更高版本的 macOS",
-            "This update requires a newer version of macOS.",
-        )
-        .to_string());
-    }
-
-    let cs = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--strict"])
-        .arg(&extracted_app)
-        .status()
-        .map_err(|e| {
-            format!(
-                "{}: {e}",
-                text(
-                    "无法执行 codesign 校验",
-                    "Couldn’t run code signature verification"
-                )
-            )
-        })?;
-    if !cs.success() {
-        return Err(text(
-            "更新包代码签名校验失败",
-            "The updated app failed code signature verification.",
-        )
-        .to_string());
-    }
-
-    Ok(())
-}
-
-const SWAP_SCRIPT: &str = r#"
-PID="$1"; TARGET="$2"; STAGE_ROOT="$3"; OPEN="$4"
-STAGED="$STAGE_ROOT/Tido.app"; BACKUP="$STAGE_ROOT/previous.app"
-i=0
-while kill -0 "$PID" 2>/dev/null; do
-  if [ "$i" -ge 100 ]; then /bin/rm -rf "$STAGE_ROOT"; exit 1; fi
-  /bin/sleep 0.1
-  i=$((i + 1))
-done
-[ ! -e "$BACKUP" ] && /bin/mv "$TARGET" "$BACKUP" || exit 1
-if /bin/mv "$STAGED" "$TARGET"; then
-  if "$OPEN" -n "$TARGET"; then /bin/rm -rf "$STAGE_ROOT"; exit 0; fi
-  /bin/mv "$TARGET" "$STAGED" || exit 1
-fi
-if /bin/mv "$BACKUP" "$TARGET"; then
-  /bin/rm -rf "$STAGE_ROOT"
-  "$OPEN" -n "$TARGET"
-fi
-exit 1
-"#;
-
-fn cleanup_stale_staged_updates(bundle_path: &Path) {
-    if bundle_path.extension().and_then(|ext| ext.to_str()) != Some("app") {
-        return;
-    }
-    let Some(parent) = bundle_path.parent() else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(parent) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(suffix) = name.strip_prefix(".Tido.app.update-") else {
-            continue;
-        };
-        let (pid, sequence) = suffix.split_once('-').unwrap_or((suffix, "0"));
-        if pid.parse::<u32>().is_ok()
-            && sequence.parse::<u128>().is_ok()
-            && entry.file_type().is_ok_and(|ty| ty.is_dir())
-            && matches!(entry.path().join("previous.app").try_exists(), Ok(false))
-            && let Ok(modified) = entry.metadata().and_then(|meta| meta.modified())
-            && now
-                .duration_since(modified)
-                .is_ok_and(|age| age.as_secs() > STALE_STAGE_MAX_AGE_SECS)
-        {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
 }
 
 pub(super) fn show_info_alert(title: &str, body: &str, mtm: MainThreadMarker) {
@@ -1136,43 +900,5 @@ mod tests {
             remaining_auto_check_delay(now - AUTO_CHECK_INTERVAL_SECS + 1.0, now),
             1.0
         );
-    }
-
-    #[test]
-    fn swap_replaces_or_restores_the_fixture_bundle() {
-        let root = std::env::temp_dir().join(format!(
-            "tido-swap-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&root).unwrap();
-        for (name, open, expected) in [
-            ("success", "/usr/bin/true", "new"),
-            ("rollback", "/usr/bin/false", "old"),
-        ] {
-            let target = root.join(format!("{name} Tido.app"));
-            let stage = root.join(name);
-            fs::create_dir(&target).unwrap();
-            fs::create_dir_all(stage.join("Tido.app")).unwrap();
-            fs::write(target.join("version"), "old").unwrap();
-            fs::write(stage.join("Tido.app/version"), "new").unwrap();
-            let result = Command::new("/bin/sh")
-                .args(["-c", SWAP_SCRIPT, "test-swap", "99999999"])
-                .arg(&target)
-                .arg(&stage)
-                .arg(open)
-                .status()
-                .unwrap();
-            assert_eq!(result.success(), expected == "new");
-            assert_eq!(
-                fs::read_to_string(target.join("version")).unwrap(),
-                expected
-            );
-            assert!(!stage.exists());
-        }
-        fs::remove_dir_all(root).unwrap();
     }
 }

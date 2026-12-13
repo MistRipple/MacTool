@@ -58,6 +58,47 @@ pub(super) fn suspicious(category: Kind, root: &Path, child: &Path, meta: &fs::M
     }
     let direct = child.parent() == Some(root);
     let kind = root.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    if direct && meta.is_dir() {
+        let recognized = match kind {
+            "target" => {
+                matches!(
+                    name,
+                    "debug"
+                        | "release"
+                        | "doc"
+                        | "package"
+                        | "tmp"
+                        | "criterion"
+                        | "llvm-cov-target"
+                        | "nextest"
+                        | "generated"
+                        | "debug-assertions"
+                ) || name.starts_with("aarch64-")
+                    || name.starts_with("x86_64-")
+                    || name.starts_with("wasm32-")
+            }
+            "build" => matches!(
+                name,
+                "classes"
+                    | "generated"
+                    | "intermediates"
+                    | "libs"
+                    | "reports"
+                    | "resources"
+                    | "outputs"
+                    | "test-results"
+                    | "tmp"
+                    | "kotlin"
+                    | "distributions"
+                    | "docs"
+                    | "kotlinToolingMetadata"
+            ),
+            _ => true,
+        };
+        if !recognized {
+            return true;
+        }
+    }
     if kind == "__pycache__" {
         return !direct
             || !meta.is_file()
@@ -119,7 +160,7 @@ pub(super) fn suspicious(category: Kind, root: &Path, child: &Path, meta: &fs::M
             | "sqlite3"
             | "kdbx"
             | "pem"
-    ) || (direct
+    ) || ((direct || matches!(kind, "target" | "build"))
         && matches!(
             ext.as_str(),
             "rs" | "py"

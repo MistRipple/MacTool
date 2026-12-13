@@ -1,27 +1,17 @@
+pub use mistkit::widgets::*;
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSButton, NSButtonType,
-    NSCellImagePosition, NSColor, NSControlSize, NSEvent, NSFont, NSImage, NSImageScaling,
-    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSMenu, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSView, NSWindow,
+    NSButton, NSButtonType, NSColor, NSControlSize, NSEvent, NSFont, NSImageScaling, NSImageView,
+    NSLineBreakMode, NSProgressIndicator, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CAGradientLayer, CALayer, kCAGradientLayerRadial};
-
-/// Detects whether a view is currently rendering in macOS Dark Mode.
-pub fn is_dark_appearance(view: &NSView) -> bool {
-    let appearance: Retained<NSAppearance> = view.effectiveAppearance();
-    let name = appearance.name();
-    let is_dark_aqua = unsafe { name.isEqualToString(NSAppearanceNameDarkAqua) };
-    is_dark_aqua || name.to_string().to_ascii_lowercase().contains("dark")
-}
 
 // ---------------------------------------------------------------------------
 // Flipped NSView for clean top-down coordinates
@@ -1026,51 +1016,6 @@ impl InlineFeedbackSlot {
     }
 }
 
-/// Native macOS `NSProgressIndicator` (Spinning) centered inside `slot_frame`.
-/// - `NSControlSize::Small`: 16×16 for toolbar & button slots.
-/// - `NSControlSize::Mini`: 12×12 for compact status-dot slots.
-pub fn make_native_spinner(
-    slot_frame: CGRect,
-    control_size: NSControlSize,
-    start_now: bool,
-    mtm: MainThreadMarker,
-) -> Retained<NSProgressIndicator> {
-    let dim = if control_size == NSControlSize::Mini {
-        12.0
-    } else {
-        16.0
-    };
-    let x = slot_frame.origin.x + (slot_frame.size.width - dim) * 0.5;
-    let y = slot_frame.origin.y + (slot_frame.size.height - dim) * 0.5;
-    let spin = NSProgressIndicator::initWithFrame(
-        NSProgressIndicator::alloc(mtm),
-        CGRect::new(CGPoint::new(x, y), CGSize::new(dim, dim)),
-    );
-    spin.setStyle(NSProgressIndicatorStyle::Spinning);
-    spin.setControlSize(control_size);
-    spin.setIndeterminate(true);
-    spin.setDisplayedWhenStopped(false);
-    if start_now {
-        unsafe { spin.startAnimation(None) };
-    }
-    spin
-}
-
-/// Native green `checkmark.circle.fill` (`systemGreenColor`) centered inside `slot_frame`.
-pub fn make_confirmed_check_icon(
-    slot_frame: CGRect,
-    dim: f64,
-    mtm: MainThreadMarker,
-) -> Retained<NSImageView> {
-    let iv = NSImageView::initWithFrame(NSImageView::alloc(mtm), slot_frame);
-    iv.setImageScaling(NSImageScaling::ScaleNone);
-    if let Some(img) = sf_symbol("checkmark.circle.fill", (dim - 1.0).max(12.0), false) {
-        iv.setImage(Some(&img));
-        iv.setContentTintColor(Some(&NSColor::systemGreenColor()));
-    }
-    iv
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapsuleTone {
     /// Vivid Apple Blue fill + crisp white semibold text (Get / Update / Primary CTA).
@@ -1372,68 +1317,6 @@ impl TidoCapsuleButton {
 // Native AppKit Typography & Widget Helpers
 // ---------------------------------------------------------------------------
 
-pub fn sf_symbol(name: &str, point_size: f64, semibold: bool) -> Option<Retained<NSImage>> {
-    let sym = NSString::from_str(name);
-    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)?;
-    let weight = unsafe {
-        if semibold {
-            objc2_app_kit::NSFontWeightSemibold
-        } else {
-            objc2_app_kit::NSFontWeightMedium
-        }
-    };
-    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, weight);
-    img.imageWithSymbolConfiguration(&cfg).or(Some(img))
-}
-
-pub fn make_label(
-    text: &str,
-    size: f64,
-    semibold: bool,
-    secondary: bool,
-    mtm: MainThreadMarker,
-) -> Retained<NSTextField> {
-    let lbl = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    let weight = unsafe {
-        if semibold {
-            objc2_app_kit::NSFontWeightSemibold
-        } else {
-            objc2_app_kit::NSFontWeightRegular
-        }
-    };
-    let font = NSFont::systemFontOfSize_weight(size, weight);
-    lbl.setFont(Some(&font));
-    lbl.setAlignment(NSTextAlignment::Left);
-    let color = if secondary {
-        NSColor::secondaryLabelColor()
-    } else {
-        NSColor::labelColor()
-    };
-    lbl.setTextColor(Some(&color));
-    lbl
-}
-
-pub fn make_bold_title(text: &str, size: f64, mtm: MainThreadMarker) -> Retained<NSTextField> {
-    let lbl = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    let font = NSFont::systemFontOfSize_weight(size, unsafe { objc2_app_kit::NSFontWeightBold });
-    lbl.setFont(Some(&font));
-    lbl.setAlignment(NSTextAlignment::Left);
-    lbl.setTextColor(Some(&NSColor::labelColor()));
-    lbl
-}
-
-pub fn make_colored_label(
-    text: &str,
-    size: f64,
-    semibold: bool,
-    color: &NSColor,
-    mtm: MainThreadMarker,
-) -> Retained<NSTextField> {
-    let lbl = make_label(text, size, semibold, false, mtm);
-    lbl.setTextColor(Some(color));
-    lbl
-}
-
 pub fn make_mono_digit_label(
     text: &str,
     size: f64,
@@ -1459,67 +1342,6 @@ pub fn make_mono_digit_label(
     };
     lbl.setTextColor(Some(&color));
     lbl
-}
-
-pub fn make_wrapped_label(
-    text: &str,
-    size: f64,
-    secondary: bool,
-    frame: CGRect,
-    mtm: MainThreadMarker,
-) -> Retained<NSTextField> {
-    let lbl = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    let font = NSFont::systemFontOfSize_weight(size, unsafe { objc2_app_kit::NSFontWeightRegular });
-    lbl.setFont(Some(&font));
-    lbl.setFrame(frame);
-    let color = if secondary {
-        NSColor::secondaryLabelColor()
-    } else {
-        NSColor::labelColor()
-    };
-    lbl.setTextColor(Some(&color));
-    lbl
-}
-
-pub fn make_mono_wrapped_label(
-    text: &str,
-    size: f64,
-    frame: CGRect,
-    mtm: MainThreadMarker,
-) -> Retained<NSTextField> {
-    let lbl = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    let font = NSFont::monospacedSystemFontOfSize_weight(size, unsafe {
-        objc2_app_kit::NSFontWeightRegular
-    });
-    lbl.setFont(Some(&font));
-    lbl.setFrame(frame);
-    lbl.setSelectable(true);
-    lbl.setTextColor(Some(&NSColor::labelColor()));
-    lbl
-}
-
-/// Authentic macOS System Settings borderless right-aligned inline row text field.
-pub fn make_inline_form_field(
-    value: &str,
-    placeholder: &str,
-    frame: CGRect,
-    mtm: MainThreadMarker,
-) -> Retained<NSTextField> {
-    let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), frame);
-    field.setEditable(true);
-    field.setSelectable(true);
-    field.setBezeled(false);
-    field.setBordered(false);
-    field.setDrawsBackground(false);
-    field.setUsesSingleLineMode(true);
-    field.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
-    field.setAlignment(NSTextAlignment::Right);
-    let font = NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightRegular });
-    field.setFont(Some(&font));
-    field.setTextColor(Some(&NSColor::labelColor()));
-    field.setStringValue(&NSString::from_str(value));
-    field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
-    field
 }
 
 /// Authentic macOS Sequoia soft-gray-track + crisp-white-thumb segmented switcher.
@@ -1837,190 +1659,4 @@ pub fn make_floating_toast(
     ));
     toast.addSubview(&lbl);
     toast
-}
-
-pub fn show_alert(
-    title: &str,
-    body: &str,
-    style: NSAlertStyle,
-    ok_label: &str,
-    mtm: MainThreadMarker,
-) {
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(style);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str(ok_label));
-    let _ = alert.runModal();
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreeWayChoice {
-    First,
-    Second,
-    Cancel,
-}
-
-pub fn three_way_alert(
-    title: &str,
-    body: &str,
-    first_label: &str,
-    second_label: &str,
-    cancel_label: &str,
-    style: NSAlertStyle,
-    mtm: MainThreadMarker,
-) -> ThreeWayChoice {
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(style);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str(first_label));
-    alert.addButtonWithTitle(&NSString::from_str(second_label));
-    alert.addButtonWithTitle(&NSString::from_str(cancel_label));
-    let resp = alert.runModal();
-    if resp == NSAlertFirstButtonReturn {
-        ThreeWayChoice::First
-    } else if resp == NSAlertSecondButtonReturn {
-        ThreeWayChoice::Second
-    } else {
-        ThreeWayChoice::Cancel
-    }
-}
-
-pub fn confirm_alert(
-    title: &str,
-    body: &str,
-    confirm_label: &str,
-    cancel_label: &str,
-    style: NSAlertStyle,
-    mtm: MainThreadMarker,
-) -> bool {
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(style);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str(confirm_label));
-    alert.addButtonWithTitle(&NSString::from_str(cancel_label));
-    alert.runModal() == NSAlertFirstButtonReturn
-}
-
-/// Native macOS System Settings style borderless inline picker button (right-aligned text
-/// with trailing up/down chevron). Opens a window-clamped `NSMenu` on click instead of
-/// `NSPopUpButton`'s default left-anchored menu that can overflow past the right window edge.
-pub fn make_inline_picker_button(
-    title: &str,
-    is_placeholder: bool,
-    frame: CGRect,
-    target: &AnyObject,
-    action: objc2::runtime::Sel,
-    mtm: MainThreadMarker,
-) -> Retained<NSButton> {
-    let btn = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
-    btn.setBordered(false);
-    btn.setButtonType(NSButtonType::MomentaryChange);
-    btn.setTitle(&NSString::from_str(&format!("{title} ")));
-    btn.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
-        objc2_app_kit::NSFontWeightRegular
-    })));
-    btn.setAlignment(NSTextAlignment::Right);
-    btn.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-    btn.setImagePosition(NSCellImagePosition::ImageTrailing);
-    if let Some(img) = sf_symbol("chevron.up.chevron.down", 10.5, false) {
-        btn.setImage(Some(&img));
-    }
-    let tint = if is_placeholder {
-        NSColor::secondaryLabelColor()
-    } else {
-        NSColor::labelColor()
-    };
-    btn.setContentTintColor(Some(&tint));
-    unsafe {
-        btn.setTarget(Some(target));
-        btn.setAction(Some(action));
-    }
-    btn
-}
-
-/// Native macOS System Settings style borderless right-aligned row action button
-/// (e.g., "Choose .app…" with a subtle trailing SF Symbol).
-pub fn make_inline_row_button(
-    title: &str,
-    symbol: &str,
-    accent: bool,
-    frame: CGRect,
-    target: &AnyObject,
-    action: objc2::runtime::Sel,
-    mtm: MainThreadMarker,
-) -> Retained<NSButton> {
-    let btn = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
-    btn.setBordered(false);
-    btn.setButtonType(NSButtonType::MomentaryChange);
-    btn.setTitle(&NSString::from_str(&format!("{title} ")));
-    btn.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
-        objc2_app_kit::NSFontWeightRegular
-    })));
-    btn.setAlignment(NSTextAlignment::Right);
-    btn.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-    btn.setImagePosition(NSCellImagePosition::ImageTrailing);
-    if let Some(img) = sf_symbol(symbol, 12.0, false) {
-        btn.setImage(Some(&img));
-    }
-    let tint = if accent {
-        NSColor::controlAccentColor()
-    } else {
-        NSColor::labelColor()
-    };
-    btn.setContentTintColor(Some(&tint));
-    unsafe {
-        btn.setTarget(Some(target));
-        btn.setAction(Some(action));
-    }
-    btn
-}
-
-/// Pops up a native `NSMenu` guaranteed to stay strictly within `window`'s content bounds
-/// horizontally (right-aligned inward from `anchor`'s right edge) and vertically
-/// (opening below `anchor`, flipping above if near the bottom edge, and never crossing
-/// the titlebar or bottom margin).
-pub fn popup_menu_inside_window(menu: &NSMenu, anchor: &NSView, window: &NSWindow) {
-    menu.update();
-    let sz = menu.size();
-    let menu_w = if sz.width > 10.0 { sz.width } else { 260.0 };
-    let menu_h = if sz.height > 10.0 { sz.height } else { 200.0 };
-
-    let win_size = window
-        .contentView()
-        .map(|v| v.bounds().size)
-        .unwrap_or_else(|| window.frame().size);
-    let win_w = win_size.width;
-    let win_h = win_size.height;
-
-    // Anchor rect in window coordinates (bottom-left origin, y increases upward).
-    let anchor_in_win = anchor.convertRect_toView(anchor.bounds(), None);
-    let anchor_right = anchor_in_win.origin.x + anchor_in_win.size.width;
-    let anchor_bottom = anchor_in_win.origin.y;
-    let anchor_top = anchor_in_win.origin.y + anchor_in_win.size.height;
-
-    let margin = 12.0;
-    let top_inset = 40.0;
-
-    // Right-align menu flush with anchor's right edge, strictly clamped inside window.
-    let max_left = (win_w - margin - menu_w).max(margin);
-    let target_left = (anchor_right - menu_w).clamp(margin, max_left);
-
-    // `popUpMenuPositioningItem(None, origin, inView)` places the menu's TOP-LEFT at `origin`.
-    // Prefer opening below anchor; flip upward if below would overflow the window bottom.
-    let below_top = anchor_bottom - 4.0;
-    let target_top = if below_top - menu_h >= margin {
-        below_top
-    } else {
-        let above_top = anchor_top + 4.0 + menu_h;
-        let max_top = (win_h - top_inset).max(margin + menu_h);
-        let min_top = (margin + menu_h).min(max_top);
-        above_top.clamp(min_top, max_top)
-    };
-
-    // Convert back into anchor's local coordinate system (handles flipped & non-flipped views).
-    let origin = anchor.convertPoint_fromView(CGPoint::new(target_left, target_top), None);
-    let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, origin, Some(anchor));
 }

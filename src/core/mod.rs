@@ -205,6 +205,7 @@ pub struct Row {
     tree: Option<[u8; 32]>,
     pub modified: i64,
     pub hold: Option<Hold>,
+    pub snapshot: Option<std::sync::Arc<history::Snapshot>>,
 }
 impl Row {
     fn display(path: PathBuf, kind: Kind, bytes: u64) -> Self {
@@ -222,6 +223,7 @@ impl Row {
             tree: None,
             modified: 0,
             hold: None,
+            snapshot: None,
         }
     }
     pub fn keeper_path(&self) -> Option<&Path> {

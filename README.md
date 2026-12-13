@@ -5,7 +5,7 @@
 **纯粹 Rust 编写的轻量级 macOS 原生磁盘空间分析与安全清理工具**
 
 [![Release](https://img.shields.io/github/v/release/MistRipple/tido-releases?label=Release&color=0a84ff)](https://github.com/MistRipple/tido-releases/releases/latest)
-[![Platform](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-black?logo=apple)](https://github.com/MistRipple/tido-releases)
+[![Platform](https://img.shields.io/badge/macOS-13.0%2B%20Universal%202-black?logo=apple)](https://github.com/MistRipple/tido-releases)
 [![Tech](https://img.shields.io/badge/Rust-Pure%20Native%20AppKit-orange?logo=rust)](https://github.com/MistRipple/tido-releases)
 [![Feedback](https://img.shields.io/badge/Issues-问题反馈与建议-green)](https://github.com/MistRipple/tido-releases/issues/new/choose)
 
@@ -91,7 +91,7 @@ brew uninstall --cask --zap MistRipple/tap/tido
 
 #### 方式二：手动下载 DMG
 
-前往 [Latest Release](https://github.com/MistRipple/tido-releases/releases/latest) 下载 `Tido-v<version>-arm64.dmg`（或 `.zip`），拖入 `/Applications`，首次打开前执行一次去隔离命令：
+前往 [Latest Release](https://github.com/MistRipple/tido-releases/releases/latest) 下载 `Tido-v<version>-universal.dmg`（或 `.zip`），拖入 `/Applications`，首次打开前执行一次去隔离命令：
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Tido.app
@@ -146,9 +146,17 @@ open -a Tido
 
 #### Manual Download
 
-Download `Tido-v<version>-arm64.dmg` from [Latest Release](https://github.com/MistRipple/tido-releases/releases/latest), drag `Tido.app` into `/Applications`, and run `xattr -dr com.apple.quarantine /Applications/Tido.app`.
+Download `Tido-v<version>-universal.dmg` from [Latest Release](https://github.com/MistRipple/tido-releases/releases/latest), drag `Tido.app` into `/Applications`, and run `xattr -dr com.apple.quarantine /Applications/Tido.app`.
 
 ### Requirements
 
 - macOS 13.0 (Ventura) or newer
-- Apple Silicon (`arm64`)
+- Apple Silicon (`arm64`) and Intel (`x86_64`)
+
+清理前会复查项目标记与应用安装情况。应用目录扫描不完整、构建产物混有文档或源码时，相关项目只读。标准应用目录外的便携应用可能无法识别。空间变化复查沿用快照的目录和大小门槛，并采用当前保护规则。
+
+## Universal 2
+
+The native application targets macOS 13.0 on Apple Silicon and Intel. The first upgrade from an arm64-only release requires a new installer or Homebrew upgrade after publication. Subsequent updates use a single signed Universal 2 archive.
+
+For local development, place the private MistKit v1.0.0 checkout next to this repository. Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in `../MistKit/README.md`.

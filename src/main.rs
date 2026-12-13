@@ -1,3 +1,7 @@
 fn main() {
+    mistkit::update::run_if_requested(
+        env!("CARGO_PKG_NAME"),
+        tido::core::updater::UPDATE_PUBLIC_KEY_HEX,
+    );
     tido::ui::run();
 }

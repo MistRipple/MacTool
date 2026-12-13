@@ -302,6 +302,26 @@ struct Panels {
     parked: HashMap<Mode, State>,
 }
 impl Panels {
+    fn prepare_recheck(
+        &mut self,
+        mode: Mode,
+        root: Option<PathBuf>,
+        snapshot: Option<&history::Snapshot>,
+    ) -> bool {
+        self.switch(mode);
+        let panel = &mut self.current;
+        if let Some(path) = root {
+            panel.scope.root = path;
+        }
+        let changed = snapshot.is_some_and(|snap| snap.ignored != panel.scope.ignored);
+        if let Some(snap) = snapshot {
+            panel.scope.minimum = snap.minimum;
+        }
+        panel.reset();
+        panel.report = None;
+        changed
+    }
+
     fn switch(&mut self, mode: Mode) {
         if self.current.mode == mode {
             return;
@@ -1171,60 +1191,21 @@ impl Controller {
                             );
                             return;
                         };
-                        let label = dir
-                            .file_name()
-                            .unwrap_or(dir.as_os_str())
-                            .to_string_lossy()
-                            .into_owned();
                         drop(s);
-                        {
-                            let mut panels = v.panels.borrow_mut();
-                            panels.switch(Mode::Space);
-                            panels.current.scope.root = dir;
-                            panels.current.reset();
-                            panels.current.report = None;
-                        }
-                        self.render();
-                        self.show_toast(
-                            format!(
-                                "{} · {label}",
-                                l.t("正在空间分析中排查", "Inspecting in Disk Usage")
-                            ),
-                            ToastTone::Info,
-                        );
-                        if !self.current_busy() {
-                            self.launch(vec![]);
-                        }
+                        self.inspect_snapshot(Mode::Space, Some(dir), None);
                         return;
                     }
                     8 if row.kind == Kind::Change => {
-                        let target_mode = MODES.get(row.group).copied().unwrap_or(Mode::Smart);
-                        let summary_root = (row.id == "summary" && target_mode.folder())
-                            .then(|| row.path.canonicalize().ok())
-                            .flatten()
-                            .filter(|p| p.is_dir());
+                        let Some(&mode) = MODES.get(row.group) else {
+                            return;
+                        };
+                        let Some(snapshot) = row.snapshot else { return };
                         drop(s);
-                        {
-                            let mut panels = v.panels.borrow_mut();
-                            panels.switch(target_mode);
-                            if let Some(root) = summary_root {
-                                panels.current.scope.root = root;
-                                panels.current.reset();
-                                panels.current.report = None;
-                            }
-                        }
-                        self.render();
-                        self.show_toast(
-                            format!(
-                                "{}「{}」",
-                                l.t("已跳转至", "Rescanning in"),
-                                target_mode.title(l)
-                            ),
-                            ToastTone::Info,
+                        self.inspect_snapshot(
+                            mode,
+                            mode.folder().then(|| snapshot.root.clone()),
+                            Some(&snapshot),
                         );
-                        if !self.current_busy() {
-                            self.launch(vec![]);
-                        }
                         return;
                     }
                     2 if row.kind == Kind::Folder => s.navigate(Some(index)),
@@ -1311,6 +1292,53 @@ impl Controller {
         drop(s);
         self.render()
     }
+    fn inspect_snapshot(
+        &self,
+        mode: Mode,
+        root: Option<PathBuf>,
+        snapshot: Option<&history::Snapshot>,
+    ) {
+        let v = self.ivars();
+        let l = language();
+        let mut panels = v.panels.borrow_mut();
+        if v.jobs.borrow().running(mode) {
+            panels.switch(mode);
+            drop(panels);
+            self.render();
+            self.show_toast(
+                l.t(
+                    "已返回正在扫描的目录，完成后可复查历史记录",
+                    "Scan still running. Revisit this snapshot after it finishes.",
+                ),
+                ToastTone::Info,
+            );
+            return;
+        }
+        if root
+            .as_ref()
+            .is_some_and(|p| !p.is_dir() || p.canonicalize().ok().as_ref() != Some(p))
+        {
+            drop(panels);
+            self.show_toast(
+                l.t("原目录已变更，无法复查", "Original folder has changed"),
+                ToastTone::Warning,
+            );
+            return;
+        }
+        let changed = panels.prepare_recheck(mode, root, snapshot);
+        drop(panels);
+        self.render();
+        self.launch(vec![]);
+        if changed {
+            self.show_toast(
+                l.t(
+                    "保护路径已变化，本次使用当前保护规则",
+                    "Protected paths changed. Using current protections.",
+                ),
+                ToastTone::Info,
+            );
+        }
+    }
     fn launch(&self, rows: Vec<Row>) {
         let v = self.ivars();
         let mut s = self.state();
@@ -1372,6 +1400,14 @@ impl Controller {
                     let Some(s) = panels.get_mut(mode) else {
                         return;
                     };
+                    if !removing && s.scope != scope {
+                        drop(panels);
+                        c.indicate(mode, InlineFeedbackState::Idle);
+                        if active {
+                            c.render()
+                        }
+                        return;
+                    }
                     let mut ok = !p.stop();
                     let mut problems = String::new();
                     let mut finish_toast: Option<(String, ToastTone)> = None;
@@ -1603,6 +1639,31 @@ mod tests {
         assert_eq!(panels.current.scroll_y, 307.5);
         assert_eq!(panels.current.sort.field, sort::Field::Time);
         assert!(panels.current.selected.contains(&5));
+    }
+    #[test]
+    fn history_restores_its_threshold_and_keeps_current_protection() {
+        let mut panels = panel_set();
+        panels.current.scope.ignored = vec![PathBuf::from("/example/protected")];
+        panels.current.scope.minimum = 99;
+        panels.switch(Mode::Large);
+        panels.current.report = Some(Report::default());
+        panels.current.selected.insert(0);
+        panels.switch(Mode::Space);
+        let frame = history::Snapshot {
+            root: "/example/other".into(),
+            minimum: 1234,
+            ignored: vec![],
+        };
+        assert!(panels.prepare_recheck(Mode::Large, Some(frame.root.clone()), Some(&frame)));
+        assert_eq!(panels.current.scope.root, frame.root);
+        assert_eq!(panels.current.scope.minimum, 1234);
+        assert_eq!(
+            panels.current.scope.ignored,
+            vec![PathBuf::from("/example/protected")]
+        );
+        assert!(panels.current.report.is_none() && panels.current.selected.is_empty());
+        panels.switch(Mode::Space);
+        assert_eq!(panels.current.scope.minimum, 99);
     }
     #[test]
     fn review_scroll_is_independent_and_reset_clears_both_positions() {

@@ -771,4 +771,23 @@ mod tests {
             assert!(report.rows.iter().all(|r| r.path == visible));
         }
     }
+
+    #[test]
+    fn nested_owners_and_unrecognized_products_are_never_disposable() {
+        let f = Fixture::new();
+        let app = f.app("Creative/Suite/Designer", "org.sample.designer");
+        let protected = f.file(
+            "Library/Application Support/org.sample.designer/project",
+            b"mine",
+        );
+        assert!(f.scan(Mode::Apps).rows.iter().any(|row| row.path == app));
+        assert!(
+            approved_paths(&f, &f.scan(Mode::Orphans).rows)
+                .iter()
+                .all(|p| !protected.starts_with(p))
+        );
+        f.file("Downloads/team/Cargo.toml", b"[workspace]");
+        f.file("Downloads/team/target/notes/client-notes.txt", b"notes");
+        assert!(approved_paths(&f, &f.scan(Mode::Dev).rows).is_empty());
+    }
 }
