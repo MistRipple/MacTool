@@ -16,7 +16,9 @@ pub fn template_bytes(
         TemplateKind::Rtf => Ok(MINIMAL_RTF.as_bytes().to_vec()),
         TemplateKind::Html => Ok(MINIMAL_HTML.as_bytes().to_vec()),
         TemplateKind::Json => Ok(b"{\n  \n}\n".to_vec()),
-        TemplateKind::Xml => Ok(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root>\n</root>\n".to_vec()),
+        TemplateKind::Xml => {
+            Ok(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root>\n</root>\n".to_vec())
+        }
         TemplateKind::Svg => Ok(MINIMAL_SVG.as_bytes().to_vec()),
         TemplateKind::Shell => Ok(b"#!/usr/bin/env bash\nset -euo pipefail\n\n".to_vec()),
         TemplateKind::Drawio => Ok(MINIMAL_DRAWIO.as_bytes().to_vec()),
@@ -38,7 +40,42 @@ pub fn template_bytes(
     }
 }
 
-/// Atomically create a new file inside `dir` using `create_new(true)` with language-aware default naming.
+/// The template belongs to its pending configuration transaction.
+pub struct PendingTemplate {
+    path: PathBuf,
+    identity: mistkit::files::Identity,
+    committed: bool,
+}
+impl PendingTemplate {
+    pub fn copy(src: &Path, dir: &Path, name: &str) -> std::io::Result<Self> {
+        if Path::new(name).file_name() != Some(name.as_ref()) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        fs::create_dir_all(dir)?;
+        let stage = mistkit::files::Stage::new(dir)?;
+        let file = stage.path().join("template");
+        fs::copy(src, &file)?;
+        let path = dir.join(name);
+        mistkit::files::publish(&file, &path)?;
+        Ok(Self {
+            identity: mistkit::files::Identity::read(&path)?,
+            path,
+            committed: false,
+        })
+    }
+    pub fn commit(mut self) {
+        self.committed = true
+    }
+}
+impl Drop for PendingTemplate {
+    fn drop(&mut self) {
+        if !self.committed && self.identity.matches(&self.path) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Publish only a complete file, without replacing an existing entry.
 pub fn create_file_in_dir_with_lang(
     dir: &Path,
     entry: &FileTypeEntry,
@@ -52,33 +89,28 @@ pub fn create_file_in_dir_with_lang(
     let payload = template_bytes(entry, custom_templates_dir)?;
     let stem = base_stem_for_lang(entry, naming_style, lang);
 
+    let stage = mistkit::files::Stage::new(dir).map_err(|e| e.to_string())?;
+    let staged = stage.path().join("new");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .map_err(|e| e.to_string())?;
+    file.write_all(&payload)
+        .and_then(|()| file.sync_data())
+        .map_err(|e| e.to_string())?;
+    drop(file);
     for attempt in 0..10_000u32 {
         let filename = candidate_filename(&stem, &entry.extension, naming_style, attempt);
         let target = dir.join(filename);
-        match OpenOptions::new().write(true).create_new(true).open(&target) {
-            Ok(mut file) => {
-                if !payload.is_empty() {
-                    file.write_all(&payload)
-                        .map_err(|e| format!("写入新建文件失败: {e}"))?;
-                }
-                return Ok(target);
-            }
+        match mistkit::files::publish(&staged, &target) {
+            Ok(()) => return Ok(target),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("创建文件失败: {e}")),
         }
     }
 
     Err("无法生成不重名的文件名（重名次数过多）".to_string())
-}
-
-/// Atomically create a new file inside `dir` using Chinese defaults (backwards compatible).
-pub fn create_file_in_dir(
-    dir: &Path,
-    entry: &FileTypeEntry,
-    naming_style: NamingStyle,
-    custom_templates_dir: &Path,
-) -> Result<PathBuf, String> {
-    create_file_in_dir_with_lang(dir, entry, naming_style, Lang::Zh, custom_templates_dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -504,12 +536,29 @@ mod tests {
             custom_template_filename: None,
         };
 
-        let p1 = create_file_in_dir(&dir, &entry, NamingStyle::MacOS, &dir).unwrap();
-        let p2 = create_file_in_dir(&dir, &entry, NamingStyle::MacOS, &dir).unwrap();
+        let p1 =
+            create_file_in_dir_with_lang(&dir, &entry, NamingStyle::MacOS, Lang::Zh, &dir).unwrap();
+        let p2 =
+            create_file_in_dir_with_lang(&dir, &entry, NamingStyle::MacOS, Lang::Zh, &dir).unwrap();
         assert_eq!(p1.file_name().unwrap(), "未命名.docx");
         assert_eq!(p2.file_name().unwrap(), "未命名 2.docx");
         assert!(fs::read(&p1).unwrap().starts_with(b"PK\x03\x04"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_copy_belongs_only_to_this_save() {
+        let tmp = mistkit::files::Stage::new(&std::env::temp_dir()).unwrap();
+        let d = tmp.path();
+        let src = d.join("source");
+        let dst = d.join("copy");
+        fs::write(&src, "ok").unwrap();
+        let pending = PendingTemplate::copy(&src, d, "copy").unwrap();
+        assert!(PendingTemplate::copy(&src, d, "copy").is_err());
+        drop(pending);
+        assert!(!dst.exists());
+        PendingTemplate::copy(&src, d, "copy").unwrap().commit();
+        assert_eq!(fs::read(dst).unwrap(), b"ok");
     }
 }

@@ -195,11 +195,8 @@ impl LayoutPreviewCard {
         }
         card.addSubview(&check_iv);
 
-        let hit = make_transparent_hit_button(
-            CGRect::new(CGPoint::ZERO, CGSize::new(w, h)),
-            0,
-            mtm,
-        );
+        let hit =
+            make_transparent_hit_button(CGRect::new(CGPoint::ZERO, CGSize::new(w, h)), 0, mtm);
         hit.setToolTip(Some(&NSString::from_str(if is_submenu {
             "将所有新建类型收起为「新建文件 ▶」二级菜单"
         } else {

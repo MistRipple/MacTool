@@ -333,7 +333,11 @@ thread_local! {
 /// Returns a crisp, memory-bounded Retina bitmap document icon (e.g. 48×48px for 24pt)
 /// instead of keeping multi-megabyte 1024×1024 `NSWorkspace` icon reps alive in CoreAnimation.
 pub fn icon_for_extension(ext: &str, size_pt: f64) -> Retained<NSImage> {
-    let key = format!("{}:{:.0}", if ext.is_empty() { "txt" } else { ext }, size_pt);
+    let key = format!(
+        "{}:{:.0}",
+        if ext.is_empty() { "txt" } else { ext },
+        size_pt
+    );
     if let Some(cached) = ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return cached;
     }
@@ -376,10 +380,8 @@ pub fn icon_for_extension(ext: &str, size_pt: f64) -> Retained<NSImage> {
                 );
                 NSGraphicsContext::setCurrentContext(prev_ctx.as_deref());
 
-                let compact = NSImage::initWithSize(
-                    NSImage::alloc(),
-                    CGSize::new(size_pt, size_pt),
-                );
+                let compact =
+                    NSImage::initWithSize(NSImage::alloc(), CGSize::new(size_pt, size_pt));
                 compact.addRepresentation(&rep);
                 return compact;
             }

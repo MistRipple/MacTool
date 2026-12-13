@@ -156,17 +156,32 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "meno"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "block2",
  "dispatch2",
  "ed25519-dalek",
+ "mistkit",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-quartz-core",
+ "serde_json",
+]
+
+[[package]]
+name = "mistkit"
+version = "1.0.0"
+dependencies = [
+ "dispatch2",
+ "ed25519-dalek",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "semver",
  "serde_json",
  "sha2",
 ]
@@ -188,6 +203,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags",
  "block2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",

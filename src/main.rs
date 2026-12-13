@@ -7,6 +7,10 @@ use objc2_app_kit::{NSApplication, NSApplicationDelegate};
 use crate::ui::app_delegate::MenoAppDelegate;
 
 fn main() {
+    mistkit::update::run_if_requested(
+        env!("CARGO_PKG_NAME"),
+        meno::core::updater::UPDATE_PUBLIC_KEY_HEX,
+    );
     let mtm = MainThreadMarker::new().expect("Meno must launch on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     let delegate = MenoAppDelegate::new(mtm);

@@ -387,7 +387,9 @@ fn extensions_for_uti(uti: &str) -> &'static [&'static str] {
 fn inferred_extensions_for_bundle(bundle_id: &str) -> &'static [&'static str] {
     let lower = bundle_id.to_ascii_lowercase();
     if lower.contains("wpsoffice") || lower.contains("kingsoft") {
-        return &["docx", "xlsx", "pptx", "wps", "et", "dps", "txt", "rtf", "csv"];
+        return &[
+            "docx", "xlsx", "pptx", "wps", "et", "dps", "txt", "rtf", "csv",
+        ];
     }
     if lower == "com.microsoft.word" {
         return &["docx", "rtf", "txt"];
@@ -419,7 +421,10 @@ fn inferred_extensions_for_bundle(bundle_id: &str) -> &'static [&'static str] {
         || lower.contains("typora")
         || lower.contains("obsidian")
     {
-        return &["md", "txt", "json", "yaml", "html", "xml", "sh", "py", "js", "ts", "rs", "sql", "toml", "css"];
+        return &[
+            "md", "txt", "json", "yaml", "html", "xml", "sh", "py", "js", "ts", "rs", "sql",
+            "toml", "css",
+        ];
     }
     if lower == "com.apple.textedit" {
         return &["txt", "rtf", "html"];

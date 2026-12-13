@@ -17,7 +17,7 @@
 - **Bundle Identifiers**:
   - Main App: `dev.meno.app`
   - Finder Sync Extension: `dev.meno.app.finder-sync`
-- **Code Signing**: Always sign **inside-out** (never `codesign --deep`). Automatically prefers the dedicated 10-year self-signed `"MistRipple Code Signing"` certificate with `--timestamp=none` (backed up at `/Users/xie/Documents/AppleID授权文件/MistRipple-CodeSigning/`) so the Designated Requirement binds to `identifier + certificate root` instead of `cdhash` and permissions persist across rebuilds/updates; falls back to ad-hoc `"-"` in CI/environments without the cert. Never wildcard-match third-party `Developer ID Application` certs. Set `CODESIGN_IDENTITY="Developer ID Application: ..."` when upgrading to official Apple signing + Hardened Runtime (`--options runtime --timestamp`) + Notarization (notarized apps like MistHub keep their independent Apple Developer ID flow). Keep `xattr -dr com.apple.quarantine /Applications/Meno.app` in Homebrew Cask caveats & README until notarized.
+- **Code signing** uses the stable MistRipple Code Signing identity for local packages. Sign inside out and verify both slices with the original bundle identifiers. Only an explicit development bundle may use `CODESIGN_IDENTITY=-`. For notarization, select the Developer ID identity and `MIST_NOTARY_PROFILE` before packaging. Keep private keys out of all repositories.
   1. `MenoFinderSync.appex/Contents/MacOS/MenoFinderSync` (`--identifier dev.meno.app.finder-sync`, with `assets/Extension.entitlements`)
   2. `MenoFinderSync.appex` (`--identifier dev.meno.app.finder-sync`, with `assets/Extension.entitlements`)
   3. `Meno.app/Contents/MacOS/meno` (`--identifier dev.meno.app`)
@@ -33,20 +33,9 @@ cargo test
 # Generate AppIcon.icns
 python3 scripts/generate_icon.py assets/AppIcon.icns
 
-# Build release binary + FinderSync extension + assemble & sign dist/Meno.app
+# Build and verify a Universal 2 bundle under dist/build/v<version>
 ./scripts/bundle_app.sh
 
-# Install locally and cleanly re-register/enable Finder Sync extension (avoids duplicate PlugInKit UUIDs & dual processes)
-pluginkit -e ignore -i dev.meno.app.finder-sync 2>/dev/null || true
-pkill -x MenoFinderSync 2>/dev/null || true
-sleep 0.25
-rm -rf /Applications/Meno.app && cp -R dist/Meno.app /Applications/
-pluginkit -r /Applications/Meno.app/Contents/PlugIns/MenoFinderSync.appex 2>/dev/null || true
-pluginkit -r dist/Meno.app/Contents/PlugIns/MenoFinderSync.appex 2>/dev/null || true
-pluginkit -a /Applications/Meno.app/Contents/PlugIns/MenoFinderSync.appex
-pkill -x MenoFinderSync 2>/dev/null || true
-sleep 0.25
-pluginkit -e use -i dev.meno.app.finder-sync
 ```
 
 ## Critical Engineering Invariants
@@ -55,3 +44,9 @@ pluginkit -e use -i dev.meno.app.finder-sync
 - Always export `MACOSX_DEPLOYMENT_TARGET=13.0` for both `cargo build --release` and `clang` when building `MenoFinderSync`, and verify `otool -l` (`minos 13.0`) and `otool -L` (minimal frameworks).
 - Keep `com.apple.security.app-sandbox = true` on `MenoFinderSync.appex` (required by macOS PlugInKit).
 - Built-in `.docx`, `.xlsx`, and `.pptx` templates must always generate valid OOXML ZIP archives verified by `unzip -t` in `cargo test`.
+
+## Universal 2 build and release
+
+Use the sibling `../MistKit` v1.0.0 checkout and the locked toolchain described in its README. Build for macOS 13.0 with both Apple Silicon and Intel slices. `scripts/bundle_app.sh` writes a development bundle under `dist/build/v<version>/`. `scripts/package_release.sh <version>` builds a separate versioned package, signs it and verifies the ZIP, DMG, manifest and Cask. Use `scripts/verify_local.sh` to repeat verification.
+
+`scripts/release.sh <version>` publishes existing verified files only on explicit request. The manual CI workflow validates native tests and Universal 2 bundles with read-only access. It has no publication step.

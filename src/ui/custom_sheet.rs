@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::fs;
 use std::path::PathBuf;
 
 use block2::RcBlock;
@@ -13,20 +12,18 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 
-use meno::core::config::{EntrySource, FileTypeEntry, TemplateKind, custom_templates_dir};
+use meno::core::config::{EntrySource, FileTypeEntry, TemplateKind};
 use meno::core::i18n::{Lang, current_lang};
 use meno::core::naming::normalize_extension;
 
-use crate::ui::widgets::{
-    MenoFlippedView, make_inset_separator, make_label, make_push_button,
-};
+use crate::ui::widgets::{MenoFlippedView, make_inset_separator, make_label, make_push_button};
 
 thread_local! {
     static ACTIVE_SHEET: RefCell<Option<Retained<CustomTypeSheetController>>> =
         const { RefCell::new(None) };
 }
 
-type OnAddCallback = Box<dyn FnOnce(FileTypeEntry)>;
+type OnAddCallback = Box<dyn FnOnce(FileTypeEntry, Option<PathBuf>)>;
 
 struct SheetIvars {
     parent: Retained<NSWindow>,
@@ -178,39 +175,14 @@ define_class!(
 
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let id = format!("custom-{ext}-{ts}");
 
-            let (template_kind, custom_template_filename) =
-                if let Some(src_path) = self.ivars().selected_template.borrow().clone() {
-                    let tpl_dir = custom_templates_dir();
-                    if let Err(e) = fs::create_dir_all(&tpl_dir) {
-                        let msg = match lang {
-                            Lang::Zh => format!("创建模板目录失败：{e}"),
-                            Lang::En => format!("Failed to create templates directory: {e}"),
-                        };
-                        self.ivars()
-                            .error_label
-                            .setStringValue(&NSString::from_str(&msg));
-                        return;
-                    }
-                    let filename = format!("{id}.{ext}");
-                    let dest = tpl_dir.join(&filename);
-                    if let Err(e) = fs::copy(&src_path, &dest) {
-                        let msg = match lang {
-                            Lang::Zh => format!("复制模板失败：{e}"),
-                            Lang::En => format!("Failed to copy template: {e}"),
-                        };
-                        self.ivars()
-                            .error_label
-                            .setStringValue(&NSString::from_str(&msg));
-                        return;
-                    }
-                    (TemplateKind::CustomFile, Some(filename))
-                } else {
-                    (TemplateKind::Empty, None)
-                };
+            let source=self.ivars().selected_template.borrow().clone();
+            let (template_kind,custom_template_filename)=if source.is_some(){
+                (TemplateKind::CustomFile,Some(format!("{id}.{ext}")))
+            }else{(TemplateKind::Empty,None)};
 
             let windows_stem = match lang {
                 Lang::Zh => format!("新建 {display_name}"),
@@ -230,7 +202,7 @@ define_class!(
             };
 
             if let Some(cb) = self.ivars().on_add.borrow_mut().take() {
-                cb(entry);
+                cb(entry,source);
             }
             self.ivars().parent.endSheet(&self.ivars().panel);
         }
@@ -241,7 +213,7 @@ define_class!(
 pub fn present_custom_type_sheet(
     parent_window: &NSWindow,
     mtm: MainThreadMarker,
-    on_add: impl FnOnce(FileTypeEntry) + 'static,
+    on_add: impl FnOnce(FileTypeEntry, Option<PathBuf>) + 'static,
 ) {
     let lang = current_lang();
     let w = 440.0;
@@ -266,7 +238,10 @@ pub fn present_custom_type_sheet(
         false,
         mtm,
     );
-    heading.setFrame(CGRect::new(CGPoint::new(22.0, 18.0), CGSize::new(w - 44.0, 20.0)));
+    heading.setFrame(CGRect::new(
+        CGPoint::new(22.0, 18.0),
+        CGSize::new(w - 44.0, 20.0),
+    ));
     root.addSubview(&heading);
 
     let sub = make_label(
@@ -279,13 +254,25 @@ pub fn present_custom_type_sheet(
         true,
         mtm,
     );
-    sub.setFrame(CGRect::new(CGPoint::new(22.0, 40.0), CGSize::new(w - 44.0, 16.0)));
+    sub.setFrame(CGRect::new(
+        CGPoint::new(22.0, 40.0),
+        CGSize::new(w - 44.0, 16.0),
+    ));
     root.addSubview(&sub);
 
     // Right-aligned macOS form labels
-    let ext_lbl = make_label(lang.pick("文件后缀：", "Extension:"), 12.5, false, false, mtm);
+    let ext_lbl = make_label(
+        lang.pick("文件后缀：", "Extension:"),
+        12.5,
+        false,
+        false,
+        mtm,
+    );
     ext_lbl.setAlignment(NSTextAlignment::Right);
-    ext_lbl.setFrame(CGRect::new(CGPoint::new(22.0, 74.0), CGSize::new(82.0, 18.0)));
+    ext_lbl.setFrame(CGRect::new(
+        CGPoint::new(22.0, 74.0),
+        CGSize::new(82.0, 18.0),
+    ));
     root.addSubview(&ext_lbl);
 
     let ext_field = NSTextField::initWithFrame(
@@ -298,9 +285,18 @@ pub fn present_custom_type_sheet(
     )));
     root.addSubview(&ext_field);
 
-    let name_lbl = make_label(lang.pick("菜单名称：", "Menu Name:"), 12.5, false, false, mtm);
+    let name_lbl = make_label(
+        lang.pick("菜单名称：", "Menu Name:"),
+        12.5,
+        false,
+        false,
+        mtm,
+    );
     name_lbl.setAlignment(NSTextAlignment::Right);
-    name_lbl.setFrame(CGRect::new(CGPoint::new(22.0, 110.0), CGSize::new(82.0, 18.0)));
+    name_lbl.setFrame(CGRect::new(
+        CGPoint::new(22.0, 110.0),
+        CGSize::new(82.0, 18.0),
+    ));
     root.addSubview(&name_lbl);
 
     let name_field = NSTextField::initWithFrame(
@@ -313,9 +309,18 @@ pub fn present_custom_type_sheet(
     )));
     root.addSubview(&name_field);
 
-    let tpl_lbl = make_label(lang.pick("空白模板：", "Template:"), 12.5, false, false, mtm);
+    let tpl_lbl = make_label(
+        lang.pick("空白模板：", "Template:"),
+        12.5,
+        false,
+        false,
+        mtm,
+    );
     tpl_lbl.setAlignment(NSTextAlignment::Right);
-    tpl_lbl.setFrame(CGRect::new(CGPoint::new(22.0, 147.0), CGSize::new(82.0, 18.0)));
+    tpl_lbl.setFrame(CGRect::new(
+        CGPoint::new(22.0, 147.0),
+        CGSize::new(82.0, 18.0),
+    ));
     root.addSubview(&tpl_lbl);
 
     let pick_btn = make_push_button(
@@ -326,7 +331,10 @@ pub fn present_custom_type_sheet(
     root.addSubview(&pick_btn);
 
     let template_label = make_label(
-        lang.pick("默认创建纯文本空白文件", "Creates an empty plain file by default"),
+        lang.pick(
+            "默认创建纯文本空白文件",
+            "Creates an empty plain file by default",
+        ),
         11.5,
         false,
         true,

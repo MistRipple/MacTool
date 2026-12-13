@@ -253,7 +253,9 @@ impl MenoAppDelegate {
 
             let auto_update = NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str(lang.pick("自动检查更新（每天）", "Check Automatically (Daily)")),
+                &NSString::from_str(
+                    lang.pick("自动检查更新（每天）", "Check Automatically (Daily)"),
+                ),
                 Some(objc2::sel!(menoToggleAutoUpdates:)),
                 &NSString::from_str(""),
             );
@@ -272,7 +274,9 @@ impl MenoAppDelegate {
 
             let ext_settings = NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str(lang.pick("打开系统访达扩展设置…", "Open Finder Extension Settings…")),
+                &NSString::from_str(
+                    lang.pick("打开系统访达扩展设置…", "Open Finder Extension Settings…"),
+                ),
                 Some(objc2::sel!(menoOpenExtSettingsFromMenu:)),
                 &NSString::from_str(""),
             );
@@ -312,7 +316,11 @@ impl MenoAppDelegate {
                 (lang.pick("剪切", "Cut"), objc2::sel!(cut:), "x"),
                 (lang.pick("复制", "Copy"), objc2::sel!(copy:), "c"),
                 (lang.pick("粘贴", "Paste"), objc2::sel!(paste:), "v"),
-                (lang.pick("全选", "Select All"), objc2::sel!(selectAll:), "a"),
+                (
+                    lang.pick("全选", "Select All"),
+                    objc2::sel!(selectAll:),
+                    "a",
+                ),
             ] {
                 let item = NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm),
@@ -334,9 +342,21 @@ impl MenoAppDelegate {
         );
         unsafe {
             for (title, sel, key) in [
-                (lang.pick("通用", "General"), objc2::sel!(menoTabGeneralFromMenu:), "1"),
-                (lang.pick("文件类型", "File Types"), objc2::sel!(menoTabTypesFromMenu:), "2"),
-                (lang.pick("关于与更新", "About & Updates"), objc2::sel!(menoTabUpdatesFromMenu:), "3"),
+                (
+                    lang.pick("通用", "General"),
+                    objc2::sel!(menoTabGeneralFromMenu:),
+                    "1",
+                ),
+                (
+                    lang.pick("文件类型", "File Types"),
+                    objc2::sel!(menoTabTypesFromMenu:),
+                    "2",
+                ),
+                (
+                    lang.pick("关于与更新", "About & Updates"),
+                    objc2::sel!(menoTabUpdatesFromMenu:),
+                    "3",
+                ),
             ] {
                 let item = NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm),
@@ -351,9 +371,21 @@ impl MenoAppDelegate {
             view_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
             for (title, sel, key) in [
-                (lang.pick("搜索文件类型", "Search File Types"), objc2::sel!(menoFocusSearchFromMenu:), "f"),
-                (lang.pick("添加自定义类型…", "Add Custom Type…"), objc2::sel!(menoAddCustomFromMenu:), "n"),
-                (lang.pick("重新扫描本机软件", "Rescan Installed Apps"), objc2::sel!(menoRescanFromMenu:), "r"),
+                (
+                    lang.pick("搜索文件类型", "Search File Types"),
+                    objc2::sel!(menoFocusSearchFromMenu:),
+                    "f",
+                ),
+                (
+                    lang.pick("添加自定义类型…", "Add Custom Type…"),
+                    objc2::sel!(menoAddCustomFromMenu:),
+                    "n",
+                ),
+                (
+                    lang.pick("重新扫描本机软件", "Rescan Installed Apps"),
+                    objc2::sel!(menoRescanFromMenu:),
+                    "r",
+                ),
             ] {
                 let item = NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm),

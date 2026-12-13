@@ -1,7 +1,5 @@
 use std::cell::RefCell;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,19 +22,17 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSBundle, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL,
-    NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
-    NSURLSessionConfiguration, NSURLSessionDataDelegate, NSURLSessionDataTask,
-    NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
-    NSURLSessionTaskDelegate, NSUserDefaults,
+    NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
+    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
+    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate, NSUserDefaults,
 };
 
 use meno::core::format_file_size;
 use meno::core::i18n::{Lang, current_lang};
 use meno::core::updater::{
-    EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, InstallOrigin, LATEST_MANIFEST_URL,
-    MAX_UPDATE_ARCHIVE_BYTES, RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome,
-    UpdateManifest, current_release_arch, detect_install_origin, evaluate_manifest_json,
-    verify_archive_bytes, verify_manifest_with_pubkey,
+    CHANNEL, HOMEBREW_UPGRADE_CMD, InstallOrigin, LATEST_MANIFEST_URL, MAX_UPDATE_ARCHIVE_BYTES,
+    RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome, UpdateManifest,
+    current_release_arch, detect_install_origin,
 };
 
 use crate::ui::widgets::show_alert;
@@ -45,7 +41,6 @@ use crate::ui::{copy_text_to_pasteboard, dispatch_main_after, open_external_url}
 const PREF_AUTO_CHECK_UPDATES: &str = "autoCheckUpdates";
 const PREF_LAST_UPDATE_CHECK_TS: &str = "lastUpdateCheckTimestamp";
 const AUTO_CHECK_INTERVAL_SECS: f64 = 24.0 * 3600.0;
-const STALE_STAGE_MAX_AGE_SECS: u64 = 3600;
 const NSURL_ERROR_CANCELLED: isize = -999;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -161,8 +156,6 @@ pub fn start_update_check(interactive: bool) {
     }
 
     let (current_version, current_build, bundle_path) = current_bundle_info();
-    let cleanup_target = bundle_path.clone();
-    std::thread::spawn(move || cleanup_stale_staged_updates(&cleanup_target));
 
     let check_cancelled = if interactive && let Some(mtm) = MainThreadMarker::new() {
         let ctrl = MenoUpdateProgressController::new_checking(&current_version, mtm);
@@ -211,13 +204,16 @@ pub fn start_update_check(interactive: bool) {
                     }
                 }
                 Ok(bytes) => {
-                    match evaluate_manifest_json(
-                        &bytes,
-                        &current_version,
-                        current_build,
-                        UPDATE_PUBLIC_KEY_HEX,
-                        current_release_arch(),
-                    ) {
+                    match CHANNEL
+                        .evaluate(
+                            &bytes,
+                            &current_version,
+                            current_build,
+                            UPDATE_PUBLIC_KEY_HEX,
+                            current_release_arch(),
+                        )
+                        .map_err(|e| e.localized(false))
+                    {
                         Err(err) => {
                             close_progress_window(false);
                             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -244,8 +240,12 @@ pub fn start_update_check(interactive: bool) {
                                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                                     let lang = current_lang();
                                     let body = match lang {
-                                        Lang::Zh => format!("Meno v{current_version} 已经是最新版本。"),
-                                        Lang::En => format!("Meno v{current_version} is already up to date."),
+                                        Lang::Zh => {
+                                            format!("Meno v{current_version} 已经是最新版本。")
+                                        }
+                                        Lang::En => format!(
+                                            "Meno v{current_version} is already up to date."
+                                        ),
                                     };
                                     show_alert(
                                         lang.pick("当前已是最新版本", "You’re Up to Date"),
@@ -290,8 +290,11 @@ fn prompt_for_update(
     let origin = detect_install_origin(&bundle_path);
     let size_mb = manifest.size as f64 / (1024.0 * 1024.0);
     let notes_section = if manifest.notes.trim().is_empty() {
-        lang.pick("包含性能改进与问题修复。", "Includes performance improvements and bug fixes.")
-            .to_string()
+        lang.pick(
+            "包含性能改进与问题修复。",
+            "Includes performance improvements and bug fixes.",
+        )
+        .to_string()
     } else {
         manifest.notes.trim().to_string()
     };
@@ -493,7 +496,10 @@ impl MenoUpdateProgressController {
         let lang = current_lang();
         let detail = if total_bytes > 0 {
             match lang {
-                Lang::Zh => format!("正在连接下载服务器…（共 {}）", format_file_size(total_bytes)),
+                Lang::Zh => format!(
+                    "正在连接下载服务器…（共 {}）",
+                    format_file_size(total_bytes)
+                ),
                 Lang::En => format!("Connecting to server… ({})", format_file_size(total_bytes)),
             }
         } else {
@@ -582,9 +588,8 @@ impl MenoUpdateProgressController {
 
         // Heading label (shifts right cleanly when status_badge becomes visible)
         let title_label = NSTextField::labelWithString(&NSString::from_str(heading), mtm);
-        let title_font = NSFont::systemFontOfSize_weight(14.5, unsafe {
-            objc2_app_kit::NSFontWeightSemibold
-        });
+        let title_font =
+            NSFont::systemFontOfSize_weight(14.5, unsafe { objc2_app_kit::NSFontWeightSemibold });
         title_label.setFont(Some(&title_font));
         title_label.setTextColor(Some(&NSColor::labelColor()));
         title_label.setAlignment(NSTextAlignment::Left);
@@ -596,9 +601,8 @@ impl MenoUpdateProgressController {
 
         // 3-step stage indicator
         let stage_label = NSTextField::labelWithString(&NSString::from_str(stage_text), mtm);
-        let stage_font = NSFont::systemFontOfSize_weight(11.0, unsafe {
-            objc2_app_kit::NSFontWeightMedium
-        });
+        let stage_font =
+            NSFont::systemFontOfSize_weight(11.0, unsafe { objc2_app_kit::NSFontWeightMedium });
         stage_label.setFont(Some(&stage_font));
         stage_label.setTextColor(Some(&NSColor::controlAccentColor()));
         stage_label.setAlignment(NSTextAlignment::Left);
@@ -745,11 +749,9 @@ impl MenoUpdateProgressController {
     fn set_phase_verifying(&self) {
         let lang = current_lang();
         self.clear_session();
-        self.ivars()
-            .title_label
-            .setStringValue(&NSString::from_str(
-                lang.pick("正在校验签名并准备安装…", "Verifying signature & staging…"),
-            ));
+        self.ivars().title_label.setStringValue(&NSString::from_str(
+            lang.pick("正在校验签名并准备安装…", "Verifying signature & staging…"),
+        ));
         self.ivars().stage_label.setHidden(false);
         self.ivars()
             .stage_label
@@ -810,11 +812,9 @@ impl MenoUpdateProgressController {
         self.show_green_checkmark();
         self.ivars().progress_bar.setIndeterminate(false);
         self.ivars().progress_bar.setDoubleValue(100.0);
-        self.ivars()
-            .title_label
-            .setStringValue(&NSString::from_str(
-                lang.pick("当前已是最新版本", "You’re Up to Date"),
-            ));
+        self.ivars().title_label.setStringValue(&NSString::from_str(
+            lang.pick("当前已是最新版本", "You’re Up to Date"),
+        ));
         self.ivars().stage_label.setHidden(false);
         self.ivars()
             .stage_label
@@ -849,10 +849,10 @@ impl MenoUpdateProgressController {
         let sym = NSString::from_str("checkmark.circle.fill");
         if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)
             .and_then(|img| {
-                let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(
-                    16.0,
-                    unsafe { objc2_app_kit::NSFontWeightSemibold },
-                );
+                let cfg =
+                    NSImageSymbolConfiguration::configurationWithPointSize_weight(16.0, unsafe {
+                        objc2_app_kit::NSFontWeightSemibold
+                    });
                 img.imageWithSymbolConfiguration(&cfg)
             })
         {
@@ -1008,7 +1008,8 @@ define_class!(
             });
 
             std::thread::spawn(move || {
-                let staged = stage_verified_update(&bytes, &manifest, &target_app);
+                let staged =
+                    mistkit::update::prepare(&target_app, &bytes, &manifest.to_pretty_json());
                 DispatchQueue::main().exec_async(move || {
                     let Some(mtm) = MainThreadMarker::new() else {
                         UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
@@ -1036,27 +1037,23 @@ define_class!(
                             });
                             dispatch_main_after(350, move || {
                                 let Some(mtm) = MainThreadMarker::new() else {
-                                    cleanup_staged_plan(&plan);
                                     UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                                     return;
                                 };
-                                match spawn_atomic_swap_helper(&plan) {
+                                match plan.commit(&[]) {
                                     Ok(()) => {
                                         close_progress_window(false);
                                         UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                                         NSApplication::sharedApplication(mtm).terminate(None);
                                     }
                                     Err(err) => {
-                                        cleanup_staged_plan(&plan);
                                         close_progress_window(false);
                                         UPDATE_DOWNLOADING.store(false, Ordering::SeqCst);
                                         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                                         show_error_with_releases_button(
-                                            current_lang().pick(
-                                                "启动更新器失败",
-                                                "Failed to Launch Updater",
-                                            ),
+                                            current_lang()
+                                                .pick("启动更新器失败", "Failed to Launch Updater"),
                                             &err,
                                             mtm,
                                         );
@@ -1180,18 +1177,17 @@ fn finish_download_with_error(err: String) {
     });
 }
 
-fn download_and_apply_update(
-    manifest: UpdateManifest,
-    target_app: PathBuf,
-    mtm: MainThreadMarker,
-) {
+fn download_and_apply_update(manifest: UpdateManifest, target_app: PathBuf, mtm: MainThreadMarker) {
     let ns_url_str = NSString::from_str(&manifest.url);
     let Some(url) = NSURL::URLWithString(&ns_url_str) else {
         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
         let lang = current_lang();
         show_error_with_releases_button(
             lang.pick("自动更新失败", "Update Failed"),
-            lang.pick("无效的更新包下载地址。", "Invalid update package download URL."),
+            lang.pick(
+                "无效的更新包下载地址。",
+                "Invalid update package download URL.",
+            ),
             mtm,
         );
         return;
@@ -1250,215 +1246,6 @@ fn terminate_if_no_visible_windows(mtm: MainThreadMarker) {
     if !has_visible {
         app.terminate(None);
     }
-}
-
-fn cleanup_stale_staged_updates(target_app: &Path) {
-    let Some(parent_dir) = target_app.parent() else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(parent_dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !name_str.starts_with(".Meno.app.update-") {
-            continue;
-        }
-        let is_stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|mtime| now.duration_since(mtime).ok())
-            .is_some_and(|age| age.as_secs() >= STALE_STAGE_MAX_AGE_SECS);
-        if is_stale {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-struct StagedUpdatePlan {
-    target_app: PathBuf,
-    staged_sibling_app: PathBuf,
-    temp_dir: PathBuf,
-}
-
-fn cleanup_staged_plan(plan: &StagedUpdatePlan) {
-    let _ = fs::remove_dir_all(&plan.staged_sibling_app);
-    let _ = fs::remove_dir_all(&plan.temp_dir);
-}
-
-fn stage_verified_update(
-    zip_bytes: &[u8],
-    manifest: &UpdateManifest,
-    target_app: &Path,
-) -> Result<StagedUpdatePlan, String> {
-    verify_manifest_with_pubkey(manifest, UPDATE_PUBLIC_KEY_HEX, current_release_arch())?;
-    verify_archive_bytes(zip_bytes, manifest)?;
-
-    let parent_dir = target_app
-        .parent()
-        .ok_or_else(|| "无法确定 Meno.app 所在目录".to_string())?;
-    let pid = std::process::id();
-    let ts = unix_now_secs() as u64;
-    let temp_dir = std::env::temp_dir().join(format!("meno-update-{pid}-{ts}"));
-    let unpack_dir = temp_dir.join("unpacked");
-    fs::create_dir_all(&unpack_dir).map_err(|e| format!("创建临时更新目录失败：{e}"))?;
-
-    let zip_path = temp_dir.join("update.zip");
-    if let Err(e) = fs::write(&zip_path, zip_bytes) {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(format!("写入临时更新包失败：{e}"));
-    }
-
-    let ditto_out = Command::new("/usr/bin/ditto")
-        .arg("-x")
-        .arg("-k")
-        .arg(&zip_path)
-        .arg(&unpack_dir)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&temp_dir);
-            format!("调用 ditto 解压失败：{e}")
-        })?;
-    if !ditto_out.status.success() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        let stderr = String::from_utf8_lossy(&ditto_out.stderr);
-        return Err(format!("解压更新包失败：{}", stderr.trim()));
-    }
-
-    let unpacked_app = unpack_dir.join("Meno.app");
-    if !unpacked_app.join("Contents/MacOS/meno").is_file() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err("更新包内未找到有效的 Meno.app 可执行文件".to_string());
-    }
-
-    let ns_path = NSString::from_str(&unpacked_app.to_string_lossy());
-    let Some(new_bundle) = NSBundle::bundleWithPath(&ns_path) else {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err("无法读取新版 Meno.app 的 Bundle 元数据".to_string());
-    };
-    let bundle_id = new_bundle
-        .bundleIdentifier()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    if bundle_id != EXPECTED_BUNDLE_ID {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(format!("新版 Bundle ID 不匹配：{bundle_id}"));
-    }
-    let unpacked_ver =
-        read_bundle_string(&new_bundle, "CFBundleShortVersionString").unwrap_or_default();
-    if unpacked_ver.trim() != manifest.version.trim() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(format!(
-            "新版版本号与清单不一致（包内 {unpacked_ver}，清单 {}）",
-            manifest.version
-        ));
-    }
-
-    let cs_out = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(&unpacked_app)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&temp_dir);
-            format!("调用 codesign 校验失败：{e}")
-        })?;
-    if !cs_out.status.success() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        let stderr = String::from_utf8_lossy(&cs_out.stderr);
-        return Err(format!("新版应用签名完整性校验失败：{}", stderr.trim()));
-    }
-
-    let staged_sibling_app = parent_dir.join(format!(".Meno.app.update-{pid}-{ts}"));
-    let _ = fs::remove_dir_all(&staged_sibling_app);
-    let stage_out = Command::new("/usr/bin/ditto")
-        .arg(&unpacked_app)
-        .arg(&staged_sibling_app)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&temp_dir);
-            format!("准备更新目标目录失败：{e}")
-        })?;
-    if !stage_out.status.success() {
-        let _ = fs::remove_dir_all(&staged_sibling_app);
-        let _ = fs::remove_dir_all(&temp_dir);
-        let stderr = String::from_utf8_lossy(&stage_out.stderr);
-        return Err(format!(
-            "无法写入应用目录（可能缺少权限或空间不足）：{}",
-            stderr.trim()
-        ));
-    }
-
-    Ok(StagedUpdatePlan {
-        target_app: target_app.to_path_buf(),
-        staged_sibling_app,
-        temp_dir,
-    })
-}
-
-fn spawn_atomic_swap_helper(plan: &StagedUpdatePlan) -> Result<(), String> {
-    let script = r#"
-pid="$1"
-target_app="$2"
-staged_app="$3"
-temp_dir="$4"
-
-i=0
-while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
-    sleep 0.1
-    i=$((i + 1))
-done
-
-backup="${target_app}.meno-backup.$$"
-rm -rf "$backup"
-
-# Detach Finder's active XPC session cleanly before swapping the bundle so macOS
-# never leaves two live MenoFinderSync processes serving duplicate menus.
-/usr/bin/pluginkit -e ignore -i dev.meno.app.finder-sync 2>/dev/null || true
-/usr/bin/pkill -x MenoFinderSync 2>/dev/null || true
-sleep 0.25
-
-if mv "$target_app" "$backup"; then
-    if mv "$staged_app" "$target_app"; then
-        rm -rf "$backup" "$temp_dir"
-        if [ -d "$target_app/Contents/PlugIns/MenoFinderSync.appex" ]; then
-            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target_app" 2>/dev/null || true
-            sleep 0.3
-            /usr/bin/pluginkit -r "$target_app/Contents/PlugIns/MenoFinderSync.appex" 2>/dev/null || true
-            /usr/bin/pluginkit -a "$target_app/Contents/PlugIns/MenoFinderSync.appex" 2>/dev/null || true
-            /usr/bin/pkill -x MenoFinderSync 2>/dev/null || true
-            sleep 0.25
-            /usr/bin/pluginkit -e use -i dev.meno.app.finder-sync 2>/dev/null || true
-        fi
-        /usr/bin/open -n "$target_app"
-    else
-        mv "$backup" "$target_app" 2>/dev/null || true
-        rm -rf "$staged_app" "$temp_dir"
-        /usr/bin/pluginkit -e use -i dev.meno.app.finder-sync 2>/dev/null || true
-    fi
-else
-    rm -rf "$staged_app" "$temp_dir"
-    /usr/bin/pluginkit -e use -i dev.meno.app.finder-sync 2>/dev/null || true
-fi
-"#;
-
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(script)
-        .arg("meno-updater")
-        .arg(std::process::id().to_string())
-        .arg(&plan.target_app)
-        .arg(&plan.staged_sibling_app)
-        .arg(&plan.temp_dir);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("无法拉起原子替换进程：{e}"))
 }
 
 fn fetch_manifest_bytes(

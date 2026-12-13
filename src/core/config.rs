@@ -296,8 +296,7 @@ impl MenoConfig {
     }
 
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, String> {
-        let v: Value =
-            serde_json::from_slice(raw).map_err(|e| format!("解析配置文件失败: {e}"))?;
+        let v: Value = serde_json::from_slice(raw).map_err(|e| format!("解析配置文件失败: {e}"))?;
         let obj = v
             .as_object()
             .ok_or_else(|| "配置文件格式无效：根节点必须为 JSON 对象".to_string())?;
@@ -383,10 +382,7 @@ impl MenoConfig {
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
                     .unwrap_or_else(|| format!("新建{display_name}"));
-                let enabled = map
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let enabled = map.get("enabled").and_then(Value::as_bool).unwrap_or(false);
                 let app_name = map
                     .get("app_name")
                     .and_then(Value::as_str)

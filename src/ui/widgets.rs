@@ -213,28 +213,43 @@ impl MenoCardView {
             CardStyle::WarningBanner => {
                 layer.setCornerRadius(10.0);
                 layer.setBorderWidth(0.5);
-                let fill = NSColor::systemOrangeColor()
-                    .colorWithAlphaComponent(if dark { 0.16 } else { 0.11 });
-                let border = NSColor::systemOrangeColor()
-                    .colorWithAlphaComponent(if dark { 0.38 } else { 0.32 });
+                let fill = NSColor::systemOrangeColor().colorWithAlphaComponent(if dark {
+                    0.16
+                } else {
+                    0.11
+                });
+                let border = NSColor::systemOrangeColor().colorWithAlphaComponent(if dark {
+                    0.38
+                } else {
+                    0.32
+                });
                 layer.setBackgroundColor(Some(&fill.CGColor()));
                 layer.setBorderColor(Some(&border.CGColor()));
             }
             CardStyle::InfoBanner => {
                 layer.setCornerRadius(10.0);
                 layer.setBorderWidth(0.5);
-                let fill = NSColor::systemBlueColor()
-                    .colorWithAlphaComponent(if dark { 0.16 } else { 0.09 });
-                let border = NSColor::systemBlueColor()
-                    .colorWithAlphaComponent(if dark { 0.36 } else { 0.28 });
+                let fill = NSColor::systemBlueColor().colorWithAlphaComponent(if dark {
+                    0.16
+                } else {
+                    0.09
+                });
+                let border = NSColor::systemBlueColor().colorWithAlphaComponent(if dark {
+                    0.36
+                } else {
+                    0.28
+                });
                 layer.setBackgroundColor(Some(&fill.CGColor()));
                 layer.setBorderColor(Some(&border.CGColor()));
             }
             CardStyle::SelectableCard { selected } => {
                 layer.setCornerRadius(10.0);
                 if selected {
-                    let fill = NSColor::controlAccentColor()
-                        .colorWithAlphaComponent(if dark { 0.12 } else { 0.055 });
+                    let fill = NSColor::controlAccentColor().colorWithAlphaComponent(if dark {
+                        0.12
+                    } else {
+                        0.055
+                    });
                     layer.setBackgroundColor(Some(&fill.CGColor()));
                     layer.setBorderWidth(1.5);
                     layer.setBorderColor(Some(&NSColor::controlAccentColor().CGColor()));
@@ -291,16 +306,22 @@ impl MenoCardView {
             CardStyle::MiniPlaceholderBar => {
                 layer.setCornerRadius(2.5);
                 layer.setBorderWidth(0.0);
-                let col = NSColor::tertiaryLabelColor()
-                    .colorWithAlphaComponent(if dark { 0.42 } else { 0.32 });
+                let col = NSColor::tertiaryLabelColor().colorWithAlphaComponent(if dark {
+                    0.42
+                } else {
+                    0.32
+                });
                 layer.setBackgroundColor(Some(&col.CGColor()));
             }
             CardStyle::NavRow { selected } => {
                 layer.setCornerRadius(7.0);
                 layer.setBorderWidth(0.0);
                 let bg = if selected {
-                    NSColor::controlAccentColor()
-                        .colorWithAlphaComponent(if dark { 0.22 } else { 0.15 })
+                    NSColor::controlAccentColor().colorWithAlphaComponent(if dark {
+                        0.22
+                    } else {
+                        0.15
+                    })
                 } else {
                     NSColor::clearColor()
                 };
@@ -672,9 +693,8 @@ pub fn make_file_type_title_label(
     let name_utf16_len = display_name.encode_utf16().count();
     let total_utf16_len = full.encode_utf16().count();
 
-    let name_font = NSFont::systemFontOfSize_weight(13.0, unsafe {
-        objc2_app_kit::NSFontWeightSemibold
-    });
+    let name_font =
+        NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightSemibold });
     let name_color = NSColor::labelColor();
     let ext_font = NSFont::monospacedSystemFontOfSize_weight(11.5, unsafe {
         objc2_app_kit::NSFontWeightRegular
@@ -706,12 +726,8 @@ pub fn make_file_type_title_label(
 
 pub fn make_push_button(title: &str, frame: CGRect, mtm: MainThreadMarker) -> Retained<NSButton> {
     unsafe {
-        let btn = NSButton::buttonWithTitle_target_action(
-            &NSString::from_str(title),
-            None,
-            None,
-            mtm,
-        );
+        let btn =
+            NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm);
         btn.setBezelStyle(NSBezelStyle::Push);
         btn.setControlSize(NSControlSize::Regular);
         btn.setFrame(frame);
@@ -845,12 +861,10 @@ impl AppleSegmentedPill {
             CGPoint::new(pad + (clamped as f64) * self.seg_w, pad),
             CGSize::new(self.seg_w, self.seg_h),
         ));
-        let semi = NSFont::systemFontOfSize_weight(11.5, unsafe {
-            objc2_app_kit::NSFontWeightSemibold
-        });
-        let reg = NSFont::systemFontOfSize_weight(11.5, unsafe {
-            objc2_app_kit::NSFontWeightRegular
-        });
+        let semi =
+            NSFont::systemFontOfSize_weight(11.5, unsafe { objc2_app_kit::NSFontWeightSemibold });
+        let reg =
+            NSFont::systemFontOfSize_weight(11.5, unsafe { objc2_app_kit::NSFontWeightRegular });
         let active_col = NSColor::labelColor();
         let idle_col = NSColor::secondaryLabelColor();
         for (i, lbl) in self.labels.iter().enumerate() {

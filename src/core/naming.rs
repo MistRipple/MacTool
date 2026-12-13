@@ -11,11 +11,6 @@ pub fn base_stem_for_lang(entry: &FileTypeEntry, style: NamingStyle, lang: Lang)
     }
 }
 
-/// Compute the initial filename (without collision suffix) using Chinese defaults (backwards compatible).
-pub fn base_stem(entry: &FileTypeEntry, style: NamingStyle) -> String {
-    base_stem_for_lang(entry, style, Lang::Zh)
-}
-
 /// Normalize an extension by trimming whitespace, leading dots, and lowercasing.
 pub fn normalize_extension(raw: &str) -> String {
     raw.trim()

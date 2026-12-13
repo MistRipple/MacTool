@@ -136,7 +136,9 @@ pub unsafe extern "C" fn meno_ext_create_file(
     let cfg = load_effective_config();
     let Some(entry) = cfg.file_types.iter().find(|e| e.id == type_id) else {
         if !out_err_utf8.is_null() {
-            unsafe { *out_err_utf8 = to_c_string(&format!("未找到对应的文件类型: {type_id}")) };
+            unsafe {
+                *out_err_utf8 = to_c_string(&format!("未找到对应的文件类型: {type_id}"))
+            };
         }
         return std::ptr::null_mut();
     };
@@ -184,15 +186,19 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert!(parsed.get("menu_layout").is_some());
         assert!(parsed.get("items").and_then(|v| v.as_array()).is_some());
-        assert!(parsed.get("watched_paths").and_then(|v| v.as_array()).is_some());
+        assert!(
+            parsed
+                .get("watched_paths")
+                .and_then(|v| v.as_array())
+                .is_some()
+        );
     }
 
     #[test]
     fn create_file_ffi_handles_null_and_missing_type_gracefully() {
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let res = unsafe {
-            meno_ext_create_file(std::ptr::null(), std::ptr::null(), &raw mut err_ptr)
-        };
+        let res =
+            unsafe { meno_ext_create_file(std::ptr::null(), std::ptr::null(), &raw mut err_ptr) };
         assert!(res.is_null());
         assert!(!err_ptr.is_null());
         unsafe { meno_ext_free_string(err_ptr) };
