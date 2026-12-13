@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       app:
-        description: Application to verify (or all)
+        description: Lowercase Cargo package name (or all)
         required: true
         default: all
         type: string
@@ -30,6 +30,7 @@ jobs:
       RUST_TEST_THREADS: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,9 +44,9 @@ jobs:
       - name: Run native tests
         env:
           APP: ${{ inputs.app }}
-        run: python3 MistKit/scripts/verify_workspace.py "$APP" --stage native
+        run: cargo xtask verify "$APP" --stage native
       - name: Build and verify both slices of every Universal 2 bundle
         if: matrix.cpu == 'arm64'
         env:
           APP: ${{ inputs.app }}
-        run: python3 MistKit/scripts/verify_workspace.py "$APP" --stage bundles
+        run: cargo xtask verify "$APP" --stage bundles

@@ -1,0 +1,152 @@
+[package]
+name = "velo"
+version = "0.1.8"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+default-run = "velo"
+description = "Velo — Ultra-fast native macOS photo viewer in pure Rust"
+
+[[bin]]
+name = "velo"
+path = "src/main.rs"
+
+[dependencies]
+mistkit = { workspace = true, features = ["widgets","transfer"] }
+
+natord.workspace = true
+serde_json.workspace = true
+
+objc2.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSFileManager",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSString",
+    "NSTimer",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSUserDefaults",
+] }
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSAlert",
+    "NSAnimation",
+    "NSAnimationContext",
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSDragging",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSScreen",
+    "NSSlider",
+    "NSText",
+    "NSTextField",
+    "NSTrackingArea",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-quartz-core = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "CALayer",
+    "CATransaction",
+    "CATransform3D",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "CFCGTypes",
+    "CFBase",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+    "CFURL",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "CGColor",
+    "CGGeometry",
+    "CGImage",
+] }
+objc2-image-io = { workspace = true, features = [
+    "std",
+    "objc2-core-graphics",
+    "CGImageProperties",
+    "CGImageSource",
+] }
+objc2-core-media = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "CMTime",
+] }
+objc2-av-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "objc2-core-foundation",
+    "objc2-core-media",
+    "objc2-quartz-core",
+    "AVAnimation",
+    "AVAsset",
+    "AVAssetTrack",
+    "AVMediaFormat",
+    "AVPlayer",
+    "AVPlayerItem",
+    "AVPlayerLayer",
+] }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true, features = ["fast"] }
+
+[package.metadata.distribution]
+description = "Ultra-fast native macOS photo & video viewer in Rust"
+launch_agent = false
+trash = [
+    "~/Library/Preferences/dev.velo.viewer.plist",
+]
+note = "If you set Velo as your default image/video viewer, restore macOS defaults before uninstalling so Finder file associations do not point to a removed app."

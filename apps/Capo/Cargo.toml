@@ -1,0 +1,276 @@
+[package]
+name = "capo"
+version = "0.1.6"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+default-run = "capo"
+description = "Capo — Native macOS screenshot, annotation, pin, scrolling capture & screen recorder in pure Rust"
+
+[[bin]]
+name = "capo"
+path = "src/main.rs"
+
+[[test]]
+name = "overlay_presentation"
+harness = false # AppKit requires the process main thread.
+
+[dependencies]
+mistkit = { workspace = true, features = ["transfer"] }
+
+libc.workspace = true
+serde_json.workspace = true
+
+objc2.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSAttributedString",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSDistributedNotificationCenter",
+    "NSEnumerator",
+    "NSError",
+    "NSFileManager",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSRange",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSUserDefaults",
+    "NSValue",
+] }
+
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "libc",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSAlert",
+    "NSAnimation",
+    "NSAnimationContext",
+    "NSAppearance",
+    "NSApplication",
+    "NSAttributedString",
+    "NSBezierPath",
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSColor",
+    "NSColorSpace",
+    "NSControl",
+    "NSCursor",
+    "NSDragging",
+    "NSDraggingItem",
+    "NSDraggingSession",
+    "NSEvent",
+    "NSFilePromiseProvider",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSImageView",
+    "NSLayoutManager",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSPopUpButton",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSScreen",
+    "NSScrollView",
+    "NSSegmentedControl",
+    "NSShadow",
+    "NSSlider",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSStringDrawing",
+    "NSText",
+    "NSTextContainer",
+    "NSTextField",
+    "NSTextStorage",
+    "NSTextView",
+    "NSTrackingArea",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+
+objc2-quartz-core = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "CALayer",
+    "CAShapeLayer",
+    "CATransaction",
+    "CATransform3D",
+] }
+
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+    "CFURL",
+] }
+
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "CGBitmapContext",
+    "CGColor",
+    "CGColorSpace",
+    "CGContext",
+    "CGDataConsumer",
+    "CGDataProvider",
+    "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "CGDisplayStream",
+    "CGError",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGImage",
+    "CGPath",
+    "CGWindow",
+    "CGWindowLevel",
+] }
+
+objc2-image-io = { workspace = true, features = [
+    "std",
+    "objc2-core-graphics",
+    "CGImageDestination",
+    "CGImageProperties",
+    "CGImageSource",
+] }
+
+objc2-core-text = { workspace = true, features = [
+    "std",
+    "objc2-core-graphics",
+    "CTFont",
+    "CTFrame",
+    "CTFramesetter",
+    "CTLine",
+    "CTStringAttributes",
+] }
+
+objc2-core-media = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "objc2-core-video",
+    "objc2-core-audio-types",
+    "CMAttachment",
+    "CMBlockBuffer",
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMTime",
+] }
+
+objc2-core-video = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVReturn",
+] }
+
+objc2-screen-capture-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "dispatch2",
+    "libc",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+    "SCError",
+    "SCShareableContent",
+    "SCStream",
+] }
+
+objc2-vision = { workspace = true, features = [
+    "std",
+    "alloc",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "VNObservation",
+    "VNRecognizeTextRequest",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNTypes",
+] }
+
+objc2-av-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-media",
+    "objc2-core-video",
+    "objc2-quartz-core",
+    "AVAnimation",
+    "AVAsset",
+    "AVAssetReader",
+    "AVAssetReaderOutput",
+    "AVAssetTrack",
+    "AVAssetWriter",
+    "AVAssetWriterInput",
+    "AVAudioSettings",
+    "AVMediaFormat",
+    "AVPlayer",
+    "AVPlayerItem",
+    "AVPlayerLayer",
+    "AVVideoSettings",
+] }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true, features = ["fast"] }
+sha2.workspace = true
+
+[package.metadata.distribution]
+description = "Native macOS screenshot, annotation, pin, scrolling capture & screen recorder in Rust"
+launch_agent = true
+trash = [
+    "~/Library/Application Support/Capo",
+    "~/Library/Caches/dev.capo.app",
+    "~/Library/LaunchAgents/dev.capo.app.plist",
+    "~/Library/Preferences/dev.capo.app.plist",
+]
+note = "If upgrading from an older ad-hoc build and Screen Recording stops working, uncheck and re-check Capo once in System Settings > Privacy & Security > Screen & System Audio Recording (subsequent updates signed with the same certificate preserve permissions)."

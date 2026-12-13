@@ -1,0 +1,162 @@
+use super::*;
+
+impl PanoAppDelegate {
+    pub(super) fn open_settings(&self, mtm: MainThreadMarker) {
+        // Keep Pano Launchpad visible behind the floating Settings popup for live real-time preview!
+        if self.ivars().settings_ctrl.borrow().is_none() {
+            let initial = self.ivars().settings.borrow().clone();
+            let delegate_ref: Retained<PanoAppDelegate> = self.retain();
+            let ctrl = SettingsWindowController::new(
+                initial,
+                move |ev| {
+                    let mtm = MainThreadMarker::from(&*delegate_ref);
+                    delegate_ref.handle_settings_event(ev, mtm);
+                },
+                mtm,
+            );
+            *self.ivars().settings_ctrl.borrow_mut() = Some(ctrl);
+        }
+
+        let current = self.ivars().settings.borrow().clone();
+        let hidden_count = self
+            .ivars()
+            .launchpad_view
+            .borrow()
+            .as_ref()
+            .map(|v| v.snapshot_layout().hidden_apps.len())
+            .unwrap_or(0);
+
+        let can_undo = self.ivars().pre_optimize_layout.borrow().is_some();
+        if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
+            ctrl.show(&current, hidden_count, can_undo, mtm);
+        }
+        if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
+            view.set_settings_open(true);
+        }
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+
+    pub(super) fn close_settings(&self) {
+        if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
+            view.set_settings_open(false);
+        }
+        if let Some(ref win) = *self.ivars().window.borrow() {
+            win.makeKeyAndOrderFront(None);
+        }
+    }
+
+    pub(super) fn handle_settings_event(&self, ev: SettingsEvent, mtm: MainThreadMarker) {
+        match ev {
+            SettingsEvent::SettingsChanged(next) => self.apply_settings(next, mtm),
+            SettingsEvent::RestoreHiddenApps => {
+                if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
+                    let mut layout = view.snapshot_layout();
+                    let hidden: Vec<String> = layout.hidden_apps.drain(..).collect();
+                    let per_page = self.ivars().settings.borrow().per_page();
+                    for path in hidden {
+                        layout.unhide_app(&path, per_page);
+                    }
+                    self.save_layout(&layout);
+                    let apps = Rc::clone(&self.ivars().apps.borrow());
+                    let settings = self.ivars().settings.borrow().clone();
+                    view.set_data(&*apps, layout, settings);
+                    if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
+                        ctrl.update_hidden_count(0);
+                    }
+                }
+            }
+            SettingsEvent::OptimizeLayout => self.optimize_layout_interactive(mtm),
+            SettingsEvent::UndoOptimizeLayout => self.undo_optimize_layout(mtm),
+            SettingsEvent::ImportLegacyLayout => self.import_legacy_layout_interactive(mtm),
+            SettingsEvent::ExportLayout => self.export_layout_dialog(mtm),
+            SettingsEvent::ImportLayout => self.import_layout_dialog(mtm),
+            SettingsEvent::ResetLayout => self.confirm_and_reset_layout(mtm),
+            SettingsEvent::CheckForUpdates => updater_ui::start_update_check(true),
+            SettingsEvent::AutoCheckUpdatesChanged(enabled) => {
+                self.set_auto_check_updates(enabled);
+            }
+            SettingsEvent::RequestClose => {
+                if !self.ivars().modal_open.get() {
+                    self.close_settings();
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_auto_check_updates(&self, enabled: bool) {
+        self.ivars().auto_check_updates.set(enabled);
+        updater_ui::save_auto_check_pref(enabled);
+        if let Some(ref item) = *self.ivars().auto_update_pref_item.borrow() {
+            item.setState(if enabled {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
+        if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
+            ctrl.update_auto_check_updates(enabled);
+        }
+    }
+
+    pub(super) fn allows_terminate_without_windows(&self) -> bool {
+        false
+    }
+
+    /// Ensures a visible Pano host window exists for an updater Sheet (if Pano is hidden in
+    /// `--background` when a daily update arrives, opens Launchpad first so the Sheet is visible).
+    pub(super) fn prepare_update_sheet_host(
+        &self,
+        mtm: MainThreadMarker,
+    ) -> Option<Retained<NSWindow>> {
+        if !self.ivars().is_launchpad_open.get() {
+            self.show_launchpad(mtm);
+        }
+        self.sheet_host_window()
+    }
+
+    /// Returns the topmost visible Pano window to host native sheets (`Settings` at level 28
+    /// if open, otherwise `PanoWindow` at level 19). Sheets ALWAYS render strictly above their
+    /// host window — unlike `runModal()` which AppKit resets down to level 8 behind Pano!
+    pub(super) fn sheet_host_window(&self) -> Option<Retained<NSWindow>> {
+        if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow()
+            && ctrl.is_visible()
+            && let Some(w) = ctrl.window()
+        {
+            return Some(w);
+        }
+        self.ivars()
+            .window
+            .borrow()
+            .as_ref()
+            .map(|w| Retained::into_super(w.clone()))
+    }
+
+    pub(super) fn show_info_sheet(
+        &self,
+        style: NSAlertStyle,
+        title: &str,
+        body: &str,
+        mtm: MainThreadMarker,
+    ) {
+        let Some(host) = self.sheet_host_window() else {
+            return;
+        };
+        self.ivars().modal_open.set(true);
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(style);
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setInformativeText(&NSString::from_str(body));
+        alert.addButtonWithTitle(&NSString::from_str(i18n::t("好", "OK")));
+
+        let delegate_ref: Retained<PanoAppDelegate> = self.retain();
+        let alert_win = alert.window();
+        alert_win.setAppearance(crate::ui::system_ns_appearance().as_deref());
+        let block = RcBlock::new(move |_resp: NSModalResponse| {
+            alert_win.orderOut(None);
+            delegate_ref.ivars().modal_open.set(false);
+        });
+        alert.beginSheetModalForWindow_completionHandler(&host, Some(&block));
+    }
+}

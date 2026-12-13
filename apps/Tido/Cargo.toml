@@ -1,0 +1,116 @@
+[package]
+name = "tido"
+version = "1.0.1"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+default-run = "tido"
+description = "Tido — Native Mac disk analysis and cleanup in Rust"
+
+[lib]
+name = "tido"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tido"
+path = "src/main.rs"
+
+[dependencies]
+mistkit = { workspace = true, features = ["update-ui","controls"] }
+
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+libc.workspace = true
+
+sha2.workspace = true
+objc2.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSError",
+    "NSFileManager",
+    "NSNotification",
+    "NSObject",
+    "NSOperation","NSProcessInfo","NSTimer","NSDate","NSGeometry",
+    "NSPropertyList",
+    "NSString",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSUserDefaults",
+    "NSValue",
+] }
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSAlert",
+    "NSAnimation",
+    "NSAnimationContext",
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel","NSScreen","NSBezierPath",
+    "NSScrollView",
+    "NSScroller",
+    "NSSearchField",
+    "NSText",
+    "NSTextField",
+    "NSTrackingArea",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "CFCGTypes",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "CGColor",
+    "CGGeometry",
+] }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true, features = ["fast"] }
+
+[package.metadata.distribution]
+description = "Native macOS disk analyzer and cleanup utility in Rust"
+launch_agent = false
+trash = [
+    "~/Library/Application Support/Tido",
+    "~/Library/Caches/dev.tido.app",
+    "~/Library/Preferences/dev.tido.app.plist",
+]

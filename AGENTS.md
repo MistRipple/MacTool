@@ -1,16 +1,10 @@
-# MistRipple MacTool Monorepo
+# MacTool engineering guide
 
-- This repository is a single Cargo Workspace (`resolver = "3"`) containing the shared `MistKit` crate and all MistRipple native macOS applications (`Capo`, `Meno`, `MistHub`, `Pano`, `Reko`, `Tido`, `Velo`, `Zipo`).
-- Workspace-level `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `.gitignore`, and `.github/workflows/verify.yml` live at the repository root. Do not add duplicate `[profile.*]` blocks or separate `Cargo.lock` files inside member directories.
-- Each app keeps its own `AGENTS.md`, `assets/`, `scripts/`, `src/`, and optional `tests/` and `extension/`. Follow the product-specific rules in `<App>/AGENTS.md` when editing that app.
-- Shared build and distribution entrypoint: `MistKit/scripts/distribute.py` (invoked either via `./<App>/scripts/*.sh` or directly from the root as `python3 MistKit/scripts/distribute.py <action> <App> [version]`).
-- Git tag boundary:
-  - Source monorepo tags are namespaced per product (`<product>-v<version>`, e.g. `tido-v1.0.1`). Imported pre-monorepo tags are preserved under `archive/<product>/<tag>`.
-  - Public distribution repositories (`MistRipple/<app>-releases`), `MistRipple/homebrew-tap`, and `MistRipple/misthub-registry` remain separate and keep unprefixed `v<version>` release tags so existing update URLs stay compatible.
+Follow the product-specific guide in `apps/<Name>/AGENTS.md` as well as this file. Preserve each app's Bundle ID, signing key, public release URL, installation paths, language and stored preferences. Keep product behavior in the app. Shared macOS infrastructure lives in [MistKit](crates/mistkit/README.md).
 
-## Verification and publishing
-
-- Use `python3 MistKit/scripts/verify_workspace.py all` or pass the exact product directory name. It reads Cargo metadata, tests each product separately, and uses temporary ad hoc bundles. Only the workspace root owns CI.
-- Release packages use macOS 13.0, native arm64 and x86_64 slices, and each product's existing update key. MistHub requires Developer ID, with notarization and stapling for publication. All other first-party products use the stable `MistRipple Code Signing` identity without a notary profile. Never commit secrets.
-- Run `./<App>/scripts/package_release.sh <version>` and verify the immutable version directory with `./<App>/scripts/verify_local.sh`. Publish verified artifacts only on explicit request after source is pushed to the private `MistRipple/MacTool` main branch.
-- Leave historical `archive/<product>/...` branches and tags intact. The [history inventory](docs/history.md) documents how they map back to their original repositories.
+- Use Rust 2024, objc2 and native AppKit. Scope frameworks to the features that use them. Preserve the two Finder bridges and Zipo's UnRAR dependency. Keep file and network work off AppKit's main thread. Cancellation, rollback and application termination must remain safe.
+- One root manifest, lockfile, Cargo configuration and manual CI workflow. Use `cargo xtask` from the root for every build and release operation. Resolve products via Cargo metadata. Avoid per-product scripts, duplicate CLI targets and local paths in source.
+- `cargo xtask verify <slug>` checks the selected package in isolation with strict Clippy, tests and Universal 2 bundling. For shared changes run `cargo xtask verify all` and `cargo xtask transactions`. The manual CI matrix runs native tests on Apple Silicon and Intel. Distinguish hosted runners, physical Macs and cross-builds in reports.
+- Use `cargo xtask audit all` to inspect existing local packages. Never modify or republish a historical package to make it pass a current source check. Treat `dist/releases` and `dist/archive` as retained data.
+- Keep credentials and binaries out of Git. Only perform signing submissions, publishing, installations, trust changes and file association changes within the user's authorization. See [distribution](docs/distribution.md) for the certificate and release policy.
+- The private source repository is `MistRipple/MacTool`. Preserve `archive/<slug>/...` refs and use `<slug>-v<version>` for new private source tags. Public repositories retain `v<version>`. See [history](docs/history/history.md).

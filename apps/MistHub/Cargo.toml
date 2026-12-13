@@ -1,0 +1,114 @@
+[package]
+name = "misthub"
+version = "0.2.12"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+default-run = "misthub"
+description = "MistHub — Pure-Rust native macOS App Store & manager for pure-Rust utilities"
+
+[lib]
+name = "misthub"
+path = "src/lib.rs"
+
+[[bin]]
+name = "misthub"
+path = "src/main.rs"
+
+[dependencies]
+mistkit = { workspace = true, features = ["controls"] }
+
+serde_json.workspace = true
+
+objc2.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSError",
+    "NSFileManager",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSPropertyList",
+    "NSString",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSUserDefaults",
+    "NSValue",
+] }
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSAlert",
+    "NSAnimation",
+    "NSAnimationContext",
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSScrollView",
+    "NSScroller",
+    "NSSearchField",
+    "NSText",
+    "NSTextField",
+    "NSTrackingArea",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "CFCGTypes",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "CGColor",
+    "CGGeometry",
+] }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true, features = ["fast"] }
+
+[package.metadata.distribution]
+description = "Lightweight pure-Rust macOS native app store for curated Rust utilities"
+launch_agent = false
+trash = [
+    "~/Library/Application Support/MistHub",
+    "~/Library/Preferences/dev.misthub.app.plist",
+    "~/Library/Caches/dev.misthub.app",
+]

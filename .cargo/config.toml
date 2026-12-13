@@ -1,3 +1,6 @@
 [env]
 MACOSX_DEPLOYMENT_TARGET = { value = "13.0", force = false }
 SCCACHE_CACHE_SIZE = { value = "4G", force = false }
+
+[alias]
+xtask = "run --locked --quiet -p xtask --"
