@@ -41,7 +41,13 @@ unsafe extern "C" {
 /// Locates macOS's legacy Launchpad SQLite database (`$DARWIN_USER_DIR/com.apple.dock.launchpad/db/db`).
 pub fn legacy_launchpad_db_path() -> Option<PathBuf> {
     let mut buf = vec![0u8; 1024];
-    let len = unsafe { confstr(CS_DARWIN_USER_DIR, buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    let len = unsafe {
+        confstr(
+            CS_DARWIN_USER_DIR,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len(),
+        )
+    };
     if len == 0 || len > buf.len() {
         return None;
     }
@@ -273,7 +279,9 @@ fn read_db_rows(db_path: &Path) -> Result<Vec<DbRow>, String> {
         }
         return Err(match i18n::active_lang() {
             Lang::Zh => format!("无法只读打开原版启动台数据库 (SQLite rc={rc})"),
-            Lang::En => format!("Unable to open classic Launchpad database read-only (SQLite rc={rc})"),
+            Lang::En => {
+                format!("Unable to open classic Launchpad database read-only (SQLite rc={rc})")
+            }
         });
     }
 
@@ -287,14 +295,15 @@ fn read_db_rows(db_path: &Path) -> Result<Vec<DbRow>, String> {
     .expect("valid SQL");
 
     let mut stmt: *mut c_void = std::ptr::null_mut();
-    let prep_rc = unsafe {
-        sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
-    };
+    let prep_rc =
+        unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) };
     if prep_rc != SQLITE_OK || stmt.is_null() {
         unsafe { sqlite3_close(db) };
         return Err(match i18n::active_lang() {
             Lang::Zh => format!("原版启动台数据库表结构不兼容 (SQLite rc={prep_rc})"),
-            Lang::En => format!("Incompatible classic Launchpad database schema (SQLite rc={prep_rc})"),
+            Lang::En => {
+                format!("Incompatible classic Launchpad database schema (SQLite rc={prep_rc})")
+            }
         });
     }
 

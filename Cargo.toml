@@ -1,6 +1,6 @@
 [package]
 name = "pano"
-version = "0.1.14"
+version = "0.1.15"
 edition = "2024"
 default-run = "pano"
 description = "Pano — Classic native macOS Launchpad in pure Rust"
@@ -19,12 +19,13 @@ name = "launchpad_interactions"
 harness = false
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+mistkit = { version = "=1.0.0", path = "../MistKit" }
+
 libc = "0.2"
 natord = "1.0.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
+
 objc2 = "0.6.5"
 block2 = "0.6.2"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
@@ -156,3 +157,15 @@ strip = "symbols"
 
 [profile.release.build-override]
 strip = false
+
+[profile.dev.build-override]
+strip = false
+
+[profile.dev.package.serde_derive]
+strip = false
+
+[profile.dev.package.curve25519-dalek-derive]
+strip = false
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }

@@ -2,7 +2,9 @@ use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2::{
+    DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSBackingStoreType, NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSFont, NSFontWeightSemibold, NSPopUpButton, NSScreen,
@@ -81,7 +83,11 @@ define_class!(
 );
 
 impl SettingsPanelWindow {
-    fn new<F: Fn() + 'static>(frame: CGRect, on_escape: F, mtm: MainThreadMarker) -> Retained<Self> {
+    fn new<F: Fn() + 'static>(
+        frame: CGRect,
+        on_escape: F,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(SettingsPanelWindowIvars {
             on_escape: RefCell::new(Some(Box::new(on_escape))),
         });
@@ -356,8 +362,9 @@ impl SettingsWindowController {
                 .setStringValue(&NSString::from_str(lang.pick("偏好设置", "Settings")));
             ui.grid_lbl
                 .setStringValue(&NSString::from_str(lang.pick("网格布局：", "Grid Layout:")));
-            ui.corner_lbl
-                .setStringValue(&NSString::from_str(lang.pick("屏幕触发角：", "Hot Corner:")));
+            ui.corner_lbl.setStringValue(&NSString::from_str(
+                lang.pick("屏幕触发角：", "Hot Corner:"),
+            ));
             ui.lang_lbl
                 .setStringValue(&NSString::from_str(lang.pick("界面语言：", "Language:")));
             ui.autostart_lbl
@@ -403,8 +410,9 @@ impl SettingsWindowController {
             )));
             ui.restore_btn
                 .setTitle(&NSString::from_str(lang.pick("全部恢复", "Restore All")));
-            ui.optimize_btn
-                .setTitle(&NSString::from_str(lang.pick("一键优化排版…", "Smart Organize…")));
+            ui.optimize_btn.setTitle(&NSString::from_str(
+                lang.pick("一键优化排版…", "Smart Organize…"),
+            ));
             ui.undo_optimize_btn
                 .setTitle(&NSString::from_str(lang.pick("撤销整理", "Undo")));
             ui.legacy_btn.setTitle(&NSString::from_str(lang.pick(
@@ -417,10 +425,9 @@ impl SettingsWindowController {
                 .setTitle(&NSString::from_str(lang.pick("导入备份…", "Import…")));
             ui.reset_btn
                 .setTitle(&NSString::from_str(lang.pick("恢复默认…", "Reset…")));
-            ui.auto_update_check.setTitle(&NSString::from_str(lang.pick(
-                "自动检查更新（每天）",
-                "Check automatically (daily)",
-            )));
+            ui.auto_update_check.setTitle(&NSString::from_str(
+                lang.pick("自动检查更新（每天）", "Check automatically (daily)"),
+            ));
             ui.check_btn
                 .setTitle(&NSString::from_str(lang.pick("检查更新…", "Check Now…")));
 
@@ -540,7 +547,7 @@ impl SettingsWindowController {
         let label_x = margin_x;
         let label_w = 104.0;
         let ctrl_x = label_x + label_w + 10.0; // 140.0
-        let ctrl_w = w - ctrl_x - margin_x;    // 308.0
+        let ctrl_w = w - ctrl_x - margin_x; // 308.0
 
         // Row 1: Grid density
         let cy1 = 382.0;

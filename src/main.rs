@@ -1,5 +1,5 @@
-use objc2::runtime::ProtocolObject;
 use objc2::MainThreadMarker;
+use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSApplication, NSRunningApplication};
 use objc2_foundation::{NSDistributedNotificationCenter, NSString};
 
@@ -8,6 +8,10 @@ use pano::ui::app_delegate::{PanoAppDelegate, TOGGLE_NOTIFICATION_NAME};
 const BUNDLE_ID: &str = "dev.pano.launcher";
 
 fn main() {
+    mistkit::update::run_if_requested(
+        env!("CARGO_PKG_NAME"),
+        pano::core::updater::UPDATE_PUBLIC_KEY_HEX,
+    );
     let start_in_background = std::env::args().any(|a| a == "--background");
 
     // Single-instance guard: if a resident Pano daemon is already running, simply signal it
@@ -16,9 +20,10 @@ fn main() {
     let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
         &NSString::from_str(BUNDLE_ID),
     );
-    let has_other_instance = running
-        .iter()
-        .any(|app| app.processIdentifier() != current_pid);
+    let has_other_instance = running.iter().any(|app| {
+        app.processIdentifier() != current_pid
+            && !mistkit::update::is_helper(app.processIdentifier())
+    });
 
     if has_other_instance {
         if !start_in_background {
@@ -26,10 +31,7 @@ fn main() {
             let name = NSString::from_str(TOGGLE_NOTIFICATION_NAME);
             unsafe {
                 center.postNotificationName_object_userInfo_deliverImmediately(
-                    &name,
-                    None,
-                    None,
-                    true,
+                    &name, None, None, true,
                 );
             }
         }

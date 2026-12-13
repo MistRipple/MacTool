@@ -216,7 +216,8 @@ impl MenuBarCoverView {
                 let alpha = wallpaper_scrim_alpha(luminance);
                 scrim.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, alpha)));
             } else {
-                scrim.setBackgroundColor(Some(&tile_layer::rgba_tuple_cgcolor(FALLBACK_SCRIM_RGBA)));
+                scrim
+                    .setBackgroundColor(Some(&tile_layer::rgba_tuple_cgcolor(FALLBACK_SCRIM_RGBA)));
             }
         }
         if let Some(ref dim) = *self.ivars().folder_dim_layer.borrow() {

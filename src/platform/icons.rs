@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use objc2::rc::{autoreleasepool, Retained};
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
-use objc2::{msg_send, AnyThread};
+use objc2::{AnyThread, msg_send};
 use objc2_app_kit::{
     NSBitmapImageRep, NSCalibratedRGBColorSpace, NSCompositingOperation, NSGraphicsContext,
     NSImageInterpolation, NSWorkspace, NSWorkspaceOpenConfiguration,
@@ -58,10 +58,8 @@ impl IconCache {
             let img = ws.iconForFile(&ns_path);
 
             render_icon_exact_px(&img, px).or_else(|| {
-                let mut proposed = CGRect::new(
-                    CGPoint::new(0.0, 0.0),
-                    CGSize::new(px as f64, px as f64),
-                );
+                let mut proposed =
+                    CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(px as f64, px as f64));
                 let cg_ptr: *mut CGImage = unsafe {
                     msg_send![
                         &*img,
@@ -92,7 +90,8 @@ impl IconCache {
 
     /// Evicts cached `CGImage` textures for apps that are no longer installed.
     pub fn retain_paths(&mut self, valid_paths: &HashSet<&str>) {
-        self.cg_cache.retain(|p, _| valid_paths.contains(p.as_ref()));
+        self.cg_cache
+            .retain(|p, _| valid_paths.contains(p.as_ref()));
     }
 
     pub fn clear(&mut self) {
@@ -102,10 +101,7 @@ impl IconCache {
 
 /// Renders an `NSImage` app icon into an exact `px × px` 8-bit sRGB `CGImage` using macOS's
 /// native high-quality `NSImageInterpolation::High` resampler for razor-sharp 1:1 Retina output.
-fn render_icon_exact_px(
-    img: &objc2_app_kit::NSImage,
-    px: u32,
-) -> Option<Retained<CGImage>> {
+fn render_icon_exact_px(img: &objc2_app_kit::NSImage, px: u32) -> Option<Retained<CGImage>> {
     let dim = px as isize;
     let rep = unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(

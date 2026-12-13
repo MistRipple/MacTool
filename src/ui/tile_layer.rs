@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use objc2::rc::{autoreleasepool, Retained};
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
-use objc2::{msg_send, AnyThread, MainThreadMarker};
+use objc2::{AnyThread, MainThreadMarker, msg_send};
 use objc2_app_kit::{
     NSBezierPath, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColor, NSFont,
     NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
@@ -15,10 +15,9 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGContext, CGImage};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSValue};
 use objc2_quartz_core::{
-    kCACornerCurveContinuous, kCAFilterTrilinear, kCAGravityResize, kCAGravityResizeAspect,
-    kCAGravityResizeAspectFill, CAAnimation, CABasicAnimation, CAGradientLayer,
-    CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransform3D,
-    NSValueCATransform3DAdditions,
+    CAAnimation, CABasicAnimation, CAGradientLayer, CAKeyframeAnimation, CALayer, CAMediaTiming,
+    CAMediaTimingFunction, CATransform3D, NSValueCATransform3DAdditions, kCACornerCurveContinuous,
+    kCAFilterTrilinear, kCAGravityResize, kCAGravityResizeAspect, kCAGravityResizeAspectFill,
 };
 
 use crate::ui::glass::{self, GlassStyle, PassThroughView};
@@ -230,7 +229,8 @@ fn set_layer_position_animated(layer: &CALayer, target: CGPoint, animated: bool)
 pub fn live_layer_position(layer: &CALayer) -> CGPoint {
     unsafe {
         let pres: Option<Retained<CALayer>> = msg_send![layer, presentationLayer];
-        pres.map(|pl| pl.position()).unwrap_or_else(|| layer.position())
+        pres.map(|pl| pl.position())
+            .unwrap_or_else(|| layer.position())
     }
 }
 
@@ -255,7 +255,8 @@ pub fn animate_ghost_layer(
     layer.setOpacity(to_opacity);
 
     if (from_pos.x - to_pos.x).abs() > 0.25 || (from_pos.y - to_pos.y).abs() > 0.25 {
-        let pos_anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
+        let pos_anim =
+            CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
         unsafe {
             let v_from = NSValue::valueWithPoint(from_pos);
             let v_to = NSValue::valueWithPoint(to_pos);
@@ -264,7 +265,10 @@ pub fn animate_ghost_layer(
         }
         pos_anim.setDuration(duration);
         pos_anim.setTimingFunction(Some(&timing));
-        layer.addAnimation_forKey(pos_anim.as_ref(), Some(&NSString::from_str("pano.ghost.pos")));
+        layer.addAnimation_forKey(
+            pos_anim.as_ref(),
+            Some(&NSString::from_str("pano.ghost.pos")),
+        );
     }
 
     if (from_scale - to_scale).abs() > 0.005 {
@@ -334,20 +338,26 @@ impl TileNode {
         let t = CATransform3D::new_scale(s, s, 1.0);
         self.icon_holder.setTransform(t);
         if let Some(ref gv) = self.glass_view
-            && let Some(layer) = gv.layer() {
-                layer.setTransform(centered_layer_scale(&layer, s));
-            }
+            && let Some(layer) = gv.layer()
+        {
+            layer.setTransform(centered_layer_scale(&layer, s));
+        }
     }
 
     pub fn set_merge_target(&self, active: bool) {
         self.merge_ring.setOpacity(if active { 1.0 } else { 0.0 });
-        let s = if active { motion::FOLDER_MERGE_SCALE } else { 1.0 };
+        let s = if active {
+            motion::FOLDER_MERGE_SCALE
+        } else {
+            1.0
+        };
         let t = CATransform3D::new_scale(s, s, 1.0);
         self.icon_holder.setTransform(t);
         if let Some(ref gv) = self.glass_view
-            && let Some(layer) = gv.layer() {
-                layer.setTransform(centered_layer_scale(&layer, s));
-            }
+            && let Some(layer) = gv.layer()
+        {
+            layer.setTransform(centered_layer_scale(&layer, s));
+        }
     }
 
     pub fn set_hidden_for_drag(&self, hidden: bool) {
@@ -372,22 +382,29 @@ impl TileNode {
         let root_target = CGPoint::new(self.root_base_pos.x + dx, self.root_base_pos.y + dy);
         set_layer_position_animated(&self.root, root_target, animated);
         if let (Some(gv), Some(gb)) = (&self.glass_view, self.glass_base_pos)
-            && let Some(layer) = gv.layer() {
-                let glass_target = CGPoint::new(gb.x + dx, gb.y + dy);
-                set_layer_position_animated(&layer, glass_target, animated);
-            }
+            && let Some(layer) = gv.layer()
+        {
+            let glass_target = CGPoint::new(gb.x + dx, gb.y + dy);
+            set_layer_position_animated(&layer, glass_target, animated);
+        }
     }
 
     /// FLIP reflow animation: smoothly glides this freshly built tile from its previous screen
     /// `position` into its new settled slot purely on `position` (100% compatible with jiggle!).
-    pub fn animate_flip_from(&self, old_root_pos: CGPoint, old_glass_pos: Option<CGPoint>, duration: f64) {
+    pub fn animate_flip_from(
+        &self,
+        old_root_pos: CGPoint,
+        old_glass_pos: Option<CGPoint>,
+        duration: f64,
+    ) {
         let timing = apple_fluid_timing();
         let key = NSString::from_str("pano.flip");
 
         if (old_root_pos.x - self.root_base_pos.x).abs() > 0.4
             || (old_root_pos.y - self.root_base_pos.y).abs() > 0.4
         {
-            let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
+            let anim =
+                CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
             unsafe {
                 let v_from = NSValue::valueWithPoint(old_root_pos);
                 let v_to = NSValue::valueWithPoint(self.root_base_pos);
@@ -402,19 +419,20 @@ impl TileNode {
         if let (Some(gv), Some(new_gb), Some(old_gb)) =
             (&self.glass_view, self.glass_base_pos, old_glass_pos)
             && ((old_gb.x - new_gb.x).abs() > 0.4 || (old_gb.y - new_gb.y).abs() > 0.4)
-                && let Some(layer) = gv.layer() {
-                    let anim =
-                        CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
-                    unsafe {
-                        let v_from = NSValue::valueWithPoint(old_gb);
-                        let v_to = NSValue::valueWithPoint(new_gb);
-                        anim.setFromValue(Some(v_from.as_ref()));
-                        anim.setToValue(Some(v_to.as_ref()));
-                    }
-                    anim.setDuration(duration);
-                    anim.setTimingFunction(Some(&timing));
-                    layer.addAnimation_forKey(anim.as_ref(), Some(&key));
-                }
+            && let Some(layer) = gv.layer()
+        {
+            let anim =
+                CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
+            unsafe {
+                let v_from = NSValue::valueWithPoint(old_gb);
+                let v_to = NSValue::valueWithPoint(new_gb);
+                anim.setFromValue(Some(v_from.as_ref()));
+                anim.setToValue(Some(v_to.as_ref()));
+            }
+            anim.setDuration(duration);
+            anim.setTimingFunction(Some(&timing));
+            layer.addAnimation_forKey(anim.as_ref(), Some(&key));
+        }
     }
 
     /// Smoothly settles a freshly landed tile's icon from elevated drag scale (`from_scale`, e.g. `1.12`)
@@ -432,24 +450,26 @@ impl TileNode {
         }
         anim.setDuration(duration);
         anim.setTimingFunction(Some(&timing));
-        self.icon_holder.addAnimation_forKey(anim.as_ref(), Some(&key));
+        self.icon_holder
+            .addAnimation_forKey(anim.as_ref(), Some(&key));
 
         if let Some(ref gv) = self.glass_view
-            && let Some(layer) = gv.layer() {
-                let g_anim =
-                    CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform")));
-                let t_from = centered_layer_scale(&layer, from_scale);
-                let t_to = CATransform3D::new_scale(1.0, 1.0, 1.0);
-                unsafe {
-                    let v0 = NSValue::valueWithCATransform3D(t_from);
-                    let v1 = NSValue::valueWithCATransform3D(t_to);
-                    g_anim.setFromValue(Some(v0.as_ref()));
-                    g_anim.setToValue(Some(v1.as_ref()));
-                }
-                g_anim.setDuration(duration);
-                g_anim.setTimingFunction(Some(&timing));
-                layer.addAnimation_forKey(g_anim.as_ref(), Some(&key));
+            && let Some(layer) = gv.layer()
+        {
+            let g_anim =
+                CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform")));
+            let t_from = centered_layer_scale(&layer, from_scale);
+            let t_to = CATransform3D::new_scale(1.0, 1.0, 1.0);
+            unsafe {
+                let v0 = NSValue::valueWithCATransform3D(t_from);
+                let v1 = NSValue::valueWithCATransform3D(t_to);
+                g_anim.setFromValue(Some(v0.as_ref()));
+                g_anim.setToValue(Some(v1.as_ref()));
             }
+            g_anim.setDuration(duration);
+            g_anim.setTimingFunction(Some(&timing));
+            layer.addAnimation_forKey(g_anim.as_ref(), Some(&key));
+        }
     }
 
     /// Gentle bloom-in for newly unveiled tiles (e.g. newly created folder or dissolved folder apps),
@@ -469,9 +489,10 @@ impl TileNode {
         let key = NSString::from_str("pano.pop.opacity");
         self.root.addAnimation_forKey(op_anim.as_ref(), Some(&key));
         if let Some(ref gv) = self.glass_view
-            && let Some(layer) = gv.layer() {
-                layer.addAnimation_forKey(op_anim.as_ref(), Some(&key));
-            }
+            && let Some(layer) = gv.layer()
+        {
+            layer.addAnimation_forKey(op_anim.as_ref(), Some(&key));
+        }
     }
 
     /// Calm, zero-overshoot Plan A settle played on a collapsed folder bubble right as a dropped
@@ -490,9 +511,10 @@ impl TileNode {
         if !active {
             self.root.removeAnimationForKey(&key);
             if let Some(ref gv) = self.glass_view
-                && let Some(layer) = gv.layer() {
-                    layer.removeAnimationForKey(&key);
-                }
+                && let Some(layer) = gv.layer()
+            {
+                layer.removeAnimationForKey(&key);
+            }
             return;
         }
 
@@ -523,37 +545,33 @@ impl TileNode {
 
         // Folder tiles also own a live sibling `NSGlassEffectView` rotating around its own center
         if let Some(ref gv) = self.glass_view
-            && let Some(layer) = gv.layer() {
-                let anim = CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str(
-                    "transform",
-                )));
-                let t_neg = centered_layer_rotate(&layer, -angle);
-                let t_pos = centered_layer_rotate(&layer, angle);
-                let vals = unsafe {
-                    let v0 = NSValue::valueWithCATransform3D(t_neg);
-                    let v1 = NSValue::valueWithCATransform3D(t_pos);
-                    let v2 = NSValue::valueWithCATransform3D(t_neg);
-                    NSArray::from_retained_slice(&[v0, v1, v2])
-                };
-                unsafe {
-                    let raw: &NSArray<AnyObject> =
-                        &*(&*vals as *const NSArray<NSValue> as *const NSArray<AnyObject>);
-                    anim.setValues(Some(raw));
-                }
-                anim.setDuration(duration);
-                anim.setRepeatCount(f32::INFINITY);
-                anim.setTimeOffset(phase);
-                let base: &CAAnimation = anim.as_ref();
-                layer.addAnimation_forKey(base, Some(&key));
+            && let Some(layer) = gv.layer()
+        {
+            let anim =
+                CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str("transform")));
+            let t_neg = centered_layer_rotate(&layer, -angle);
+            let t_pos = centered_layer_rotate(&layer, angle);
+            let vals = unsafe {
+                let v0 = NSValue::valueWithCATransform3D(t_neg);
+                let v1 = NSValue::valueWithCATransform3D(t_pos);
+                let v2 = NSValue::valueWithCATransform3D(t_neg);
+                NSArray::from_retained_slice(&[v0, v1, v2])
+            };
+            unsafe {
+                let raw: &NSArray<AnyObject> =
+                    &*(&*vals as *const NSArray<NSValue> as *const NSArray<AnyObject>);
+                anim.setValues(Some(raw));
             }
+            anim.setDuration(duration);
+            anim.setRepeatCount(f32::INFINITY);
+            anim.setTimeOffset(phase);
+            let base: &CAAnimation = anim.as_ref();
+            layer.addAnimation_forKey(base, Some(&key));
+        }
     }
 }
 
-pub fn set_layer_cgimage(
-    layer: &CALayer,
-    cg: &Retained<objc2_core_graphics::CGImage>,
-    fill: bool,
-) {
+pub fn set_layer_cgimage(layer: &CALayer, cg: &Retained<objc2_core_graphics::CGImage>, fill: bool) {
     unsafe {
         let raw_ptr = &**cg as *const objc2_core_graphics::CGImage as *const AnyObject;
         let _: () = msg_send![layer, setContents: raw_ptr];
@@ -568,10 +586,7 @@ pub fn set_layer_cgimage(
 
 /// Assigns an exact 1:1 pixel-matched `CGImage` to a `CALayer` with `kCAGravityResize` and
 /// hardware trilinear mipmapping so text and icons render at crisp native Retina acuity.
-pub fn set_layer_cgimage_exact(
-    layer: &CALayer,
-    cg: &Retained<objc2_core_graphics::CGImage>,
-) {
+pub fn set_layer_cgimage_exact(layer: &CALayer, cg: &Retained<objc2_core_graphics::CGImage>) {
     unsafe {
         let raw_ptr = &**cg as *const objc2_core_graphics::CGImage as *const AnyObject;
         let _: () = msg_send![layer, setContents: raw_ptr];
@@ -622,7 +637,10 @@ pub fn build_app_tile_cg(
     let icon_x = snap_px((local_w - icon_size) * 0.5, scale);
     let icon_y = snap_px(icon_y, scale);
     let label_y = snap_px(label_y, scale);
-    let icon_rect = CGRect::new(CGPoint::new(icon_x, icon_y), CGSize::new(icon_size, icon_size));
+    let icon_rect = CGRect::new(
+        CGPoint::new(icon_x, icon_y),
+        CGSize::new(icon_size, icon_size),
+    );
     let plate_size = snap_px(icon_size * 0.88, scale);
     let plate_rect = CGRect::new(
         CGPoint::new(
@@ -646,7 +664,10 @@ pub fn build_app_tile_cg(
     icon_holder.setShadowRadius(7.0);
 
     let icon_img = CALayer::layer();
-    icon_img.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(icon_size, icon_size)));
+    icon_img.setFrame(CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(icon_size, icon_size),
+    ));
     icon_img.setContentsScale(scale);
     if let Some(cg) = icon_cg {
         set_layer_cgimage_exact(&icon_img, cg);
@@ -658,7 +679,10 @@ pub fn build_app_tile_cg(
         let local_bx = (icon_size - plate_size) * 0.5 - 6.0;
         let local_by = (icon_size - plate_size) * 0.5 - 6.0;
         let badge = make_delete_badge_layer(
-            CGRect::new(CGPoint::new(local_bx, local_by), CGSize::new(badge_s, badge_s)),
+            CGRect::new(
+                CGPoint::new(local_bx, local_by),
+                CGSize::new(badge_s, badge_s),
+            ),
             scale,
         );
         badge.setHidden(true);
@@ -724,7 +748,10 @@ pub fn build_folder_tile(
     let plate_x = snap_px((local_w - plate_size) * 0.5, scale);
     let plate_y = snap_px(icon_y + (icon_size - plate_size) * 0.5, scale);
     let label_y = snap_px(label_y, scale);
-    let plate_rect = CGRect::new(CGPoint::new(plate_x, plate_y), CGSize::new(plate_size, plate_size));
+    let plate_rect = CGRect::new(
+        CGPoint::new(plate_x, plate_y),
+        CGSize::new(plate_size, plate_size),
+    );
 
     let halo_layer = make_selection_halo(plate_rect);
     root.addSublayer(&halo_layer);
@@ -741,21 +768,22 @@ pub fn build_folder_tile(
     // Try native macOS 26/27 NSGlassEffectView (genuine Apple Liquid Glass!)
     if let Some(host) = host_view {
         let view_frame = CGRect::new(
-            CGPoint::new(page_offset_x + cell.origin.x + plate_x, cell.origin.y + plate_y),
+            CGPoint::new(
+                page_offset_x + cell.origin.x + plate_x,
+                cell.origin.y + plate_y,
+            ),
             CGSize::new(plate_size, plate_size),
         );
-        if let Some(gv) = glass::create_glass_effect_view(
-            view_frame,
-            plate_size * 0.225,
-            GlassStyle::Clear,
-            mtm,
-        ) {
+        if let Some(gv) =
+            glass::create_glass_effect_view(view_frame, plate_size * 0.225, GlassStyle::Clear, mtm)
+        {
             let content = PassThroughView::new(
                 CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(plate_size, plate_size)),
                 mtm,
             );
             if let Some(content_layer) = content.layer() {
-                mini_layers = add_mini_icons_to_layer(&content_layer, plate_size, mini_icons, scale);
+                mini_layers =
+                    add_mini_icons_to_layer(&content_layer, plate_size, mini_icons, scale);
             }
             glass::set_glass_content_view(&gv, &content);
             host.addSubview(&gv);
@@ -884,12 +912,12 @@ pub fn build_liquid_glass_plate(
     let inset_x = corner_radius * 0.72;
     let shimmer_w = (bounds.size.width - inset_x * 2.0).max(8.0);
 
-    for (y, peak) in [
-        (0.5, 0.72),
-        (bounds.size.height - shimmer_h - 0.5, 0.58),
-    ] {
+    for (y, peak) in [(0.5, 0.72), (bounds.size.height - shimmer_h - 0.5, 0.58)] {
         let rim = CAGradientLayer::layer();
-        rim.setFrame(CGRect::new(CGPoint::new(inset_x, y), CGSize::new(shimmer_w, shimmer_h)));
+        rim.setFrame(CGRect::new(
+            CGPoint::new(inset_x, y),
+            CGSize::new(shimmer_w, shimmer_h),
+        ));
         let c0 = rgba_cgcolor(1.0, 1.0, 1.0, 0.0);
         let c1 = rgba_cgcolor(1.0, 1.0, 1.0, peak);
         let c2 = rgba_cgcolor(1.0, 1.0, 1.0, 0.0);
@@ -972,7 +1000,8 @@ pub fn measure_text_size(text: &str, font: &NSFont) -> CGSize {
     let attrs = NSDictionary::from_slices(&keys, &values);
     let sample = if text.is_empty() { "测" } else { text };
     let ns_text = NSString::from_str(sample);
-    let measured = unsafe { objc2_app_kit::NSStringDrawing::sizeWithAttributes(&*ns_text, Some(&attrs)) };
+    let measured =
+        unsafe { objc2_app_kit::NSStringDrawing::sizeWithAttributes(&*ns_text, Some(&attrs)) };
     let ref_ns = NSString::from_str("测Ag");
     let line_h = unsafe {
         objc2_app_kit::NSStringDrawing::sizeWithAttributes(&*ref_ns, Some(&attrs)).height
@@ -1071,7 +1100,8 @@ pub fn make_label_layer(
     let ns_text = NSString::from_str(text);
 
     // Crop texture width tightly to measured text width (+ shadow margin) on exact integer points.
-    let measured = unsafe { objc2_app_kit::NSStringDrawing::sizeWithAttributes(&*ns_text, Some(&attrs)) };
+    let measured =
+        unsafe { objc2_app_kit::NSStringDrawing::sizeWithAttributes(&*ns_text, Some(&attrs)) };
     let w = (measured.width.ceil() + 12.0).clamp(24.0, max_w).ceil();
     let tight_frame = CGRect::new(
         CGPoint::new(
@@ -1298,7 +1328,10 @@ fn make_merge_ring(icon_rect: CGRect) -> Retained<CALayer> {
     let pad = 8.0;
     let r = CGRect::new(
         CGPoint::new(icon_rect.origin.x - pad, icon_rect.origin.y - pad),
-        CGSize::new(icon_rect.size.width + pad * 2.0, icon_rect.size.height + pad * 2.0),
+        CGSize::new(
+            icon_rect.size.width + pad * 2.0,
+            icon_rect.size.height + pad * 2.0,
+        ),
     );
     let ring = CALayer::layer();
     ring.setFrame(r);

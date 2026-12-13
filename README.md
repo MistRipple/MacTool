@@ -20,9 +20,15 @@
 # 运行单元测试
 cargo test
 
-# 本地编译并由内而外签名 dist/Pano.app
+# 本地编译并由内而外签名 dist/build/v0.1.15/Pano.app
 ./scripts/bundle_app.sh
 
-# 一键打包并同步发布到私有源码仓、公开分发仓与 Homebrew Tap
-./scripts/release.sh 0.1.0
+# 构建和验证本地分发包
+./scripts/package_release.sh 0.1.15
 ```
+
+## Universal 2
+
+The native application targets macOS 13.0 on Apple Silicon and Intel. The first upgrade from an arm64-only release requires a new installer or Homebrew upgrade after publication. Subsequent updates use a single signed Universal 2 archive.
+
+For local development, place the private MistKit v1.0.0 checkout next to this repository. Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in `../MistKit/README.md`.

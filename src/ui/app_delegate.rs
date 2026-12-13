@@ -6,7 +6,9 @@ use std::rc::Rc;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2::{
+    DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn, NSAppearance,
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
@@ -333,9 +335,8 @@ impl PanoAppDelegate {
             let mtm = MainThreadMarker::from(&*delegate_ref);
             delegate_ref.prewarm_offscreen(mtm);
         });
-        let _ = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.5, false, &block)
-        };
+        let _ =
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.5, false, &block) };
     }
 
     fn prewarm_offscreen(&self, mtm: MainThreadMarker) {
@@ -392,7 +393,8 @@ impl PanoAppDelegate {
             mtm,
         );
         launchpad_view.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         window.setContentView(Some(&launchpad_view));
 
@@ -586,9 +588,8 @@ impl PanoAppDelegate {
             let mtm = MainThreadMarker::from(&*delegate_ref);
             delegate_ref.sync_installed_apps_if_changed(mtm);
         });
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.5, false, &block)
-        };
+        let timer =
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.5, false, &block) };
         let run_loop = NSRunLoop::mainRunLoop();
         unsafe {
             run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
@@ -640,7 +641,8 @@ impl PanoAppDelegate {
 
         let settings = self.ivars().settings.borrow().clone();
         let per_page = settings.per_page();
-        let mut layout = self.current_layout()
+        let mut layout = self
+            .current_layout()
             .unwrap_or_else(|| LayoutData::build_default(&installed, per_page));
 
         layout.reconcile_with_installed(&installed, per_page);
@@ -671,13 +673,17 @@ impl PanoAppDelegate {
 
     fn save_layout(&self, layout: &LayoutData) {
         let store = &self.ivars().layout_store;
-        if !store.is_protected() && let Err(err) = store.save(layout) {
+        if !store.is_protected()
+            && let Err(err) = store.save(layout)
+        {
             self.note_layout_error(err);
         }
     }
 
     fn note_layout_error(&self, err: std::io::Error) {
-        self.ivars().pending_layout_error.replace(Some(err.to_string()));
+        self.ivars()
+            .pending_layout_error
+            .replace(Some(err.to_string()));
         self.queue_layout_notice();
     }
 
@@ -1309,9 +1315,10 @@ impl PanoAppDelegate {
     fn sheet_host_window(&self) -> Option<Retained<NSWindow>> {
         if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow()
             && ctrl.is_visible()
-                && let Some(w) = ctrl.window() {
-                    return Some(w);
-                }
+            && let Some(w) = ctrl.window()
+        {
+            return Some(w);
+        }
         self.ivars()
             .window
             .borrow()
@@ -1474,9 +1481,6 @@ impl PanoAppDelegate {
     }
 
     fn confirm_uninstall_app(&self, path: String, mtm: MainThreadMarker) {
-        let Some(host) = self.sheet_host_window() else {
-            return;
-        };
         let (name, fallback_bid) = {
             let apps = self.ivars().apps.borrow();
             let custom_names = self
@@ -1495,7 +1499,30 @@ impl PanoAppDelegate {
             }
         };
 
-        let plan = uninstall::scan_app_uninstall(&path, fallback_bid.as_deref());
+        if self.ivars().modal_open.replace(true) {
+            return;
+        }
+        let owner = self.retain();
+        let candidate = path.clone();
+        mistkit::background(
+            mtm,
+            move || uninstall::scan_app_uninstall(&candidate, fallback_bid.as_deref()),
+            move |plan, mtm| {
+                owner.ivars().modal_open.set(false);
+                owner.present_uninstall_plan(path, name, plan, mtm);
+            },
+        );
+    }
+    fn present_uninstall_plan(
+        &self,
+        path: String,
+        name: String,
+        plan: uninstall::UninstallPlan,
+        mtm: MainThreadMarker,
+    ) {
+        let Some(host) = self.sheet_host_window() else {
+            return;
+        };
         let has_related = !plan.related.is_empty();
         let lang = i18n::active_lang();
 
@@ -1512,25 +1539,22 @@ impl PanoAppDelegate {
             Lang::En => format!("Uninstall \"{name}\"?"),
         };
         alert.setMessageText(&NSString::from_str(&msg));
-        alert.setInformativeText(&NSString::from_str(&uninstall::summarize_related_for_alert(
-            &plan,
-        )));
+        alert.setInformativeText(&NSString::from_str(
+            &uninstall::summarize_related_for_alert(&plan),
+        ));
 
-        let cancel_btn =
-            alert.addButtonWithTitle(&NSString::from_str(lang.pick("取消", "Cancel")));
+        let cancel_btn = alert.addButtonWithTitle(&NSString::from_str(lang.pick("取消", "Cancel")));
         cancel_btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));
         if has_related {
-            let _ = alert.addButtonWithTitle(&NSString::from_str(
-                lang.pick("仅删除应用", "App Only"),
-            ));
+            let _ =
+                alert.addButtonWithTitle(&NSString::from_str(lang.pick("仅删除应用", "App Only")));
             let deep_btn = alert.addButtonWithTitle(&NSString::from_str(
                 lang.pick("彻底卸载并清理数据", "App & Data"),
             ));
             deep_btn.setHasDestructiveAction(true);
         } else {
-            let del_btn = alert.addButtonWithTitle(&NSString::from_str(
-                lang.pick("删除应用", "Move to Trash"),
-            ));
+            let del_btn = alert
+                .addButtonWithTitle(&NSString::from_str(lang.pick("删除应用", "Move to Trash")));
             del_btn.setHasDestructiveAction(true);
         }
 
@@ -1557,28 +1581,61 @@ impl PanoAppDelegate {
             };
 
             let mtm = MainThreadMarker::from(&*delegate_ref);
-            let report = uninstall::execute_uninstall(&plan, clean_related);
-            if report.app_trashed {
-                if let Some(ref view) = *delegate_ref.ivars().launchpad_view.borrow() {
-                    let app_path_str = plan.app_path.to_string_lossy();
-                    view.spawn_vanish_ghost_for_app(&app_path_str);
-                }
-                delegate_ref.ivars().wallpaper_cache.borrow_mut().invalidate();
-                delegate_ref.load_apps_and_layout(false);
-            } else if let Some(err) = report.app_error {
-                let lang = i18n::active_lang();
-                let (title, body) = match lang {
-                    Lang::Zh => (
-                        format!("无法卸载“{app_name}”"),
-                        format!("未能将应用移入废纸篓：{err}\n关联数据均未被修改。"),
-                    ),
-                    Lang::En => (
-                        format!("Unable to Uninstall \"{app_name}\""),
-                        format!("Couldn't move the app to Trash: {err}\nNo related data was modified."),
-                    ),
-                };
-                delegate_ref.show_info_sheet(NSAlertStyle::Warning, &title, &body, mtm);
-            }
+            let plan = plan.clone();
+            let path = plan.app_path.clone();
+            let delegate_ref = delegate_ref.clone();
+            delegate_ref.ivars().modal_open.set(true);
+            let app_name = app_name.clone();
+            mistkit::background(
+                mtm,
+                move || uninstall::execute_uninstall(&plan, clean_related),
+                move |report, mtm| {
+                    delegate_ref.ivars().modal_open.set(false);
+                    if report.app_trashed {
+                        if let Some(ref view) = *delegate_ref.ivars().launchpad_view.borrow() {
+                            let app_path_str = path.to_string_lossy();
+                            view.spawn_vanish_ghost_for_app(&app_path_str);
+                        }
+                        delegate_ref
+                            .ivars()
+                            .wallpaper_cache
+                            .borrow_mut()
+                            .invalidate();
+                        delegate_ref.load_apps_and_layout(false);
+                        if report.related_skipped > 0 {
+                            let lang = i18n::active_lang();
+                            delegate_ref.show_info_sheet(
+                                NSAlertStyle::Warning,
+                                lang.pick("部分数据已保留", "Some data was kept"),
+                                &format!(
+                                    "{} {}",
+                                    lang.pick(
+                                        "已跳过变化或仍在使用的项目",
+                                        "Skipped changed or active items"
+                                    ),
+                                    report.related_skipped
+                                ),
+                                mtm,
+                            );
+                        }
+                    } else if let Some(err) = report.app_error {
+                        let lang = i18n::active_lang();
+                        let (title, body) = match lang {
+                            Lang::Zh => (
+                                format!("无法卸载“{app_name}”"),
+                                format!("未能将应用移入废纸篓：{err}\n关联数据均未被修改。"),
+                            ),
+                            Lang::En => (
+                                format!("Unable to Uninstall \"{app_name}\""),
+                                format!(
+                                    "Couldn't move the app to Trash: {err}\nNo related data was modified."
+                                ),
+                            ),
+                        };
+                        delegate_ref.show_info_sheet(NSAlertStyle::Warning, &title, &body, mtm);
+                    }
+                },
+            );
         });
         alert.beginSheetModalForWindow_completionHandler(&host, Some(&block));
     }
@@ -1801,15 +1858,46 @@ impl PanoAppDelegate {
             Lang::Zh => format!("关于 Pano (v{ver})…"),
             Lang::En => format!("About Pano (v{ver})…"),
         };
-        self.add_item(&app_menu, &about_title, sel!(menuAboutPano:), "", NSEventModifierFlags::empty(), mtm);
+        self.add_item(
+            &app_menu,
+            &about_title,
+            sel!(menuAboutPano:),
+            "",
+            NSEventModifierFlags::empty(),
+            mtm,
+        );
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        self.add_item(&app_menu, lang.pick("打开 / 收起启动台", "Toggle Launchpad"), sel!(menuToggleLaunchpad:), "l", NSEventModifierFlags::Command, mtm);
-        self.add_item(&app_menu, lang.pick("偏好设置…", "Settings…"), sel!(menuOpenSettings:), ",", NSEventModifierFlags::Command, mtm);
+        self.add_item(
+            &app_menu,
+            lang.pick("打开 / 收起启动台", "Toggle Launchpad"),
+            sel!(menuToggleLaunchpad:),
+            "l",
+            NSEventModifierFlags::Command,
+            mtm,
+        );
+        self.add_item(
+            &app_menu,
+            lang.pick("偏好设置…", "Settings…"),
+            sel!(menuOpenSettings:),
+            ",",
+            NSEventModifierFlags::Command,
+            mtm,
+        );
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        self.add_item(&app_menu, lang.pick("检查更新…", "Check for Updates…"), sel!(menuCheckForUpdates:), "", NSEventModifierFlags::empty(), mtm);
+        self.add_item(
+            &app_menu,
+            lang.pick("检查更新…", "Check for Updates…"),
+            sel!(menuCheckForUpdates:),
+            "",
+            NSEventModifierFlags::empty(),
+            mtm,
+        );
         let auto_update_item = self.add_item(
             &app_menu,
-            lang.pick("自动检查更新（每天）", "Check for Updates Automatically (Daily)"),
+            lang.pick(
+                "自动检查更新（每天）",
+                "Check for Updates Automatically (Daily)",
+            ),
             sel!(menuToggleAutoCheckUpdates:),
             "",
             NSEventModifierFlags::empty(),
@@ -1822,7 +1910,14 @@ impl PanoAppDelegate {
         });
         *self.ivars().auto_update_pref_item.borrow_mut() = Some(auto_update_item);
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        self.add_item(&app_menu, lang.pick("退出 Pano", "Quit Pano"), sel!(menuQuit:), "q", NSEventModifierFlags::Command, mtm);
+        self.add_item(
+            &app_menu,
+            lang.pick("退出 Pano", "Quit Pano"),
+            sel!(menuQuit:),
+            "q",
+            NSEventModifierFlags::Command,
+            mtm,
+        );
         app_item.setSubmenu(Some(&app_menu));
         menubar.addItem(&app_item);
 

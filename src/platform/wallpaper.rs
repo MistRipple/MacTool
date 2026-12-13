@@ -1,9 +1,9 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::Message;
 use objc2_app_kit::{NSScreen, NSWorkspace};
 use objc2_core_foundation::{CFDictionary, CFURL, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -458,10 +458,8 @@ mod tests {
 
     #[test]
     fn resolves_first_image_from_wallpaper_shuffle_folder() {
-        let root = std::env::temp_dir().join(format!(
-            "pano-wallpaper-dir-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("pano-wallpaper-dir-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".hidden.png"), b"x").unwrap();

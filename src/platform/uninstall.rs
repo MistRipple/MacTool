@@ -14,6 +14,7 @@ use crate::platform::icons;
 #[derive(Debug, Clone)]
 pub struct RelatedItem {
     pub path: PathBuf,
+    reviewed: mistkit::files::Reviewed,
     pub category: &'static str,
     pub size_bytes: u64,
 }
@@ -22,6 +23,8 @@ pub struct RelatedItem {
 #[derive(Debug, Clone)]
 pub struct UninstallPlan {
     pub app_path: PathBuf,
+    original: Option<mistkit::files::Identity>,
+    home: Option<PathBuf>,
     pub app_size_bytes: u64,
     pub bundle_ids: Vec<String>,
     pub related: Vec<RelatedItem>,
@@ -33,7 +36,8 @@ impl UninstallPlan {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.app_size_bytes.saturating_add(self.related_total_bytes())
+        self.app_size_bytes
+            .saturating_add(self.related_total_bytes())
     }
 }
 
@@ -98,9 +102,10 @@ fn collect_bundle_ids(app_path: &Path, fallback_bundle_id: Option<&str>) -> Vec<
     if let Some(bid) = read_bundle_id(app_path) {
         push_id(bid);
     } else if let Some(fb) = fallback_bundle_id
-        && is_safe_third_party_bundle_id(fb) {
-            push_id(fb.to_string());
-        }
+        && is_safe_third_party_bundle_id(fb)
+    {
+        push_id(fb.to_string());
+    }
 
     // A LoginItems or PlugIns symlink can point to a separately installed app.
     let Ok(app_root) = app_path.canonicalize() else {
@@ -134,21 +139,30 @@ fn collect_bundle_ids(app_path: &Path, fallback_bundle_id: Option<&str>) -> Vec<
 /// Display names and group containers can be shared by multiple installed apps.
 pub fn scan_app_uninstall(app_path_str: &str, fallback_bundle_id: Option<&str>) -> UninstallPlan {
     let library = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library"));
-    scan_app_in_library(PathBuf::from(app_path_str), fallback_bundle_id, library.as_deref())
+    let path = PathBuf::from(app_path_str);
+    let ids = collect_bundle_ids(&path, fallback_bundle_id);
+    let allow = library
+        .as_deref()
+        .and_then(Path::parent)
+        .is_some_and(|h| mistkit::bundle::exclusive_owner(&path, &ids, h));
+    scan_app_in_library(path, ids, library.as_deref(), allow)
 }
 
 fn scan_app_in_library(
     app_path: PathBuf,
-    fallback_bundle_id: Option<&str>,
+    bundle_ids: Vec<String>,
     library: Option<&Path>,
+    allow: bool,
 ) -> UninstallPlan {
-    let bundle_ids = collect_bundle_ids(&app_path, fallback_bundle_id);
-
     let deadline = Instant::now() + Duration::from_millis(140);
     let mut entry_budget = 14_000usize;
     let app_size_bytes = measure_path_size(&app_path, deadline, &mut entry_budget);
 
+    let home = library.and_then(Path::parent).map(Path::to_owned);
+    let original = mistkit::files::Identity::read(&app_path).ok();
     let mut related = if let Some(lib) = library
+        && read_bundle_id(&app_path).is_some()
+        && allow
         && !bundle_ids.is_empty()
         && lib.is_dir()
     {
@@ -157,9 +171,15 @@ fn scan_app_in_library(
         Vec::new()
     };
 
-    related.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.path.cmp(&b.path)));
+    related.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
 
     UninstallPlan {
+        home,
+        original,
         app_path,
         app_size_bytes,
         bundle_ids,
@@ -183,8 +203,15 @@ fn scan_library_residuals(
     let mut push_match = |path: PathBuf, category: &'static str, budget: &mut usize| {
         let key = path.to_string_lossy().to_ascii_lowercase();
         if seen.insert(key) {
-            let size_bytes = measure_path_size(&path, deadline, budget);
+            if *budget == 0 || Instant::now() > deadline {
+                return;
+            }
+            let Ok(reviewed) = mistkit::files::Reviewed::capture(&path) else {
+                return;
+            };
+            let size_bytes = reviewed.bytes;
             out.push(RelatedItem {
+                reviewed,
                 path,
                 category,
                 size_bytes,
@@ -200,23 +227,29 @@ fn scan_library_residuals(
     });
 
     // 2. ~/Library/Preferences/ByHost
-    scan_dir_entries(&library_dir.join("Preferences/ByHost"), |name_lower, path| {
-        if let Some((id, host)) = name_lower
-            .strip_suffix(".plist")
-            .and_then(|stem| stem.rsplit_once('.'))
-            && known_id(id)
-            && is_host_uuid(host)
-        {
-            push_match(path, "偏好设置", entry_budget);
-        }
-    });
+    scan_dir_entries(
+        &library_dir.join("Preferences/ByHost"),
+        |name_lower, path| {
+            if let Some((id, host)) = name_lower
+                .strip_suffix(".plist")
+                .and_then(|stem| stem.rsplit_once('.'))
+                && known_id(id)
+                && is_host_uuid(host)
+            {
+                push_match(path, "偏好设置", entry_budget);
+            }
+        },
+    );
 
     // 3. ~/Library/Application Support
-    scan_dir_entries(&library_dir.join("Application Support"), |name_lower, path| {
-        if known_id(name_lower) {
-            push_match(path, "应用数据", entry_budget);
-        }
-    });
+    scan_dir_entries(
+        &library_dir.join("Application Support"),
+        |name_lower, path| {
+            if known_id(name_lower) {
+                push_match(path, "应用数据", entry_budget);
+            }
+        },
+    );
 
     // 4. ~/Library/Caches
     scan_dir_entries(&library_dir.join("Caches"), |name_lower, path| {
@@ -249,9 +282,9 @@ fn scan_library_residuals(
 
     // 8. ~/Library/HTTPStorages
     scan_dir_entries(&library_dir.join("HTTPStorages"), |name_lower, path| {
-        let matched = bids_lower.iter().any(|bid| {
-            name_lower == *bid || name_lower == format!("{bid}.binarycookies")
-        });
+        let matched = bids_lower
+            .iter()
+            .any(|bid| name_lower == *bid || name_lower == format!("{bid}.binarycookies"));
         if matched {
             push_match(path, "网络存储", entry_budget);
         }
@@ -282,11 +315,14 @@ fn scan_library_residuals(
     });
 
     // 12. ~/Library/Application Scripts
-    scan_dir_entries(&library_dir.join("Application Scripts"), |name_lower, path| {
-        if known_id(name_lower) {
-            push_match(path, "扩展脚本", entry_budget);
-        }
-    });
+    scan_dir_entries(
+        &library_dir.join("Application Scripts"),
+        |name_lower, path| {
+            if known_id(name_lower) {
+                push_match(path, "扩展脚本", entry_budget);
+            }
+        },
+    );
 
     // 13. ~/Library/LaunchAgents (user background helpers)
     scan_dir_entries(&library_dir.join("LaunchAgents"), |name_lower, path| {
@@ -299,10 +335,11 @@ fn scan_library_residuals(
 }
 
 fn is_host_uuid(host: &str) -> bool {
-    host.len() == 36 && host.bytes().enumerate().all(|(i, b)| match i {
-        8 | 13 | 18 | 23 => b == b'-',
-        _ => b.is_ascii_hexdigit(),
-    })
+    host.len() == 36
+        && host.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 fn scan_dir_entries<F: FnMut(&str, PathBuf)>(dir: &Path, mut visit: F) {
@@ -384,8 +421,44 @@ fn bootout_user_launch_agent(plist_path: &Path) {
 /// Executes uninstall safely by moving items to the macOS Trash (never `rm -rf`).
 /// If moving the `.app` itself fails, stops immediately without touching any related files.
 pub fn execute_uninstall(plan: &UninstallPlan, clean_related: bool) -> UninstallReport {
-    if clean_related {
+    let reject = || UninstallReport {
+        app_trashed: false,
+        related_trashed: 0,
+        related_skipped: plan.related.len(),
+        app_error: Some(
+            crate::core::i18n::active_lang()
+                .pick(
+                    "应用已变化或仍在运行，请重新检查",
+                    "Application changed or is still running. Review again.",
+                )
+                .into(),
+        ),
+    };
+    let valid = || {
+        plan.original.is_some_and(|id| id.matches(&plan.app_path))
+            && collect_bundle_ids(&plan.app_path, None) == plan.bundle_ids
+    };
+    if !valid() || plan.bundle_ids.is_empty() {
+        return reject();
+    }
+    let running = || {
+        plan.bundle_ids.iter().any(|id| {
+            !NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(id))
+                .is_empty()
+        })
+    };
+    if running() {
+        if !plan
+            .home
+            .as_ref()
+            .is_some_and(|h| mistkit::bundle::exclusive_owner(&plan.app_path, &plan.bundle_ids, h))
+        {
+            return reject();
+        }
         terminate_running_bundle_ids(&plan.bundle_ids);
+        if !mistkit::bundle::wait_for_exit(running) || !valid() {
+            return reject();
+        }
     }
 
     let Some(app_str) = plan.app_path.to_str() else {
@@ -410,11 +483,21 @@ pub fn execute_uninstall(plan: &UninstallPlan, clean_related: bool) -> Uninstall
     let mut related_skipped = 0usize;
     if clean_related {
         for item in &plan.related {
+            if plan.app_path.symlink_metadata().is_ok()
+                || !item.reviewed.matches(&item.path)
+                || !plan.home.as_ref().is_some_and(|h| {
+                    mistkit::bundle::exclusive_owner(&plan.app_path, &plan.bundle_ids, h)
+                })
+                || running()
+            {
+                related_skipped += 1;
+                continue;
+            }
             if item.category == "后台启动项" {
                 bootout_user_launch_agent(&item.path);
             }
             if let Some(p_str) = item.path.to_str() {
-                if icons::move_app_to_trash(p_str).is_ok() {
+                if item.reviewed.matches(&item.path) && icons::move_app_to_trash(p_str).is_ok() {
                     related_trashed += 1;
                 } else {
                     related_skipped += 1;
@@ -549,8 +632,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir()
-            .join(format!("pano-uninstall-{}-{nonce}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("pano-uninstall-{}-{nonce}", std::process::id()));
         fs::create_dir(&base).unwrap();
         let lib = base.join("Library");
         let stable = base.join("DemoApp.app");
@@ -612,7 +695,11 @@ mod tests {
             "Group Containers/group.shared.com.example.DemoApp",
             "Application Support/DemoApp Extra",
         ];
-        for relative in stable_paths.iter().chain(&beta_paths).chain(&protected_paths) {
+        for relative in stable_paths
+            .iter()
+            .chain(&beta_paths)
+            .chain(&protected_paths)
+        {
             let path = lib.join(relative);
             if relative.ends_with(".plist") || relative.ends_with(".binarycookies") {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -622,8 +709,10 @@ mod tests {
             }
         }
 
-        let scan = |app| {
-            scan_app_in_library(app, None, Some(&lib))
+        let scan = |app: PathBuf| {
+            let ids = collect_bundle_ids(&app, None);
+            let allow = mistkit::bundle::sole_installation(&app, &ids, vec![base.clone()]);
+            scan_app_in_library(app, ids, Some(&lib), allow)
                 .related
                 .into_iter()
                 .map(|item| item.path.strip_prefix(&lib).unwrap().to_owned())
@@ -640,5 +729,29 @@ mod tests {
             beta_result,
             beta_paths.map(PathBuf::from).into_iter().collect()
         );
+    }
+
+    #[test]
+    fn two_installs_do_not_offer_shared_preferences() {
+        let d = mistkit::files::Stage::new(&std::env::temp_dir()).unwrap();
+        let a = d.path().join("Applications/A.app");
+        let b = d.path().join("Applications/B.app");
+        let lib = d.path().join("Library");
+        for p in [&a, &b] {
+            create_test_app(p, "org.example.editor", "Editor");
+        }
+        fs::create_dir_all(lib.join("Preferences")).unwrap();
+        fs::write(lib.join("Preferences/org.example.editor.plist"), "prefs").unwrap();
+        for app in [a, b] {
+            let ids = collect_bundle_ids(&app, None);
+            let allow =
+                mistkit::bundle::sole_installation(&app, &ids, vec![d.path().join("Applications")]);
+            assert!(!allow);
+            assert!(
+                scan_app_in_library(app, ids, Some(&lib), allow)
+                    .related
+                    .is_empty()
+            );
+        }
     }
 }

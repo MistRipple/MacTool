@@ -6,8 +6,8 @@ pub mod tile_layer;
 pub mod updater_ui;
 pub mod window;
 
-use objc2::rc::Retained;
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSEvent,
     NSPasteboard, NSPasteboardTypeString, NSScreen, NSWorkspace,

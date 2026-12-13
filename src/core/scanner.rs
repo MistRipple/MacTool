@@ -78,11 +78,6 @@ pub fn app_dirs_snapshot() -> AppDirsSnapshot {
     snapshot_app_roots(&app_root_dirs())
 }
 
-/// Convenience wrapper returning only the numeric fingerprint of [`app_dirs_snapshot`].
-pub fn app_dirs_fingerprint() -> u64 {
-    app_dirs_snapshot().fingerprint
-}
-
 fn fnv1a_mix(hash: &mut u64, bytes: &[u8]) {
     for &b in bytes {
         *hash ^= b as u64;
@@ -263,7 +258,10 @@ fn collect_apps_in_dir(
             continue;
         }
 
-        if path.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
             && path.is_dir()
         {
             if let Some(entry) = autoreleasepool(|_| inspect_app_bundle(&path)) {
@@ -364,7 +362,8 @@ fn read_info_plist_fields(plist_path: &Path) -> Option<(String, String, String)>
     let plist_str = plist_path.to_str()?;
     let ns_plist = NSString::from_str(plist_str);
     #[allow(deprecated)]
-    let dict = unsafe { NSDictionary::<AnyObject, AnyObject>::dictionaryWithContentsOfFile(&ns_plist) }?;
+    let dict =
+        unsafe { NSDictionary::<AnyObject, AnyObject>::dictionaryWithContentsOfFile(&ns_plist) }?;
 
     let read_str = |key: &str| -> String {
         let ns_key = NSString::from_str(key);
@@ -476,7 +475,11 @@ mod tests {
         assert!(!snap1.has_incomplete_bundles);
 
         std::thread::sleep(std::time::Duration::from_millis(15));
-        write_info_plist(&root.join("NewTestApp.app"), "com.example.new", "NewTestApp");
+        write_info_plist(
+            &root.join("NewTestApp.app"),
+            "com.example.new",
+            "NewTestApp",
+        );
         let snap2 = snapshot_app_roots(std::slice::from_ref(&root));
 
         assert_ne!(
@@ -579,7 +582,10 @@ mod tests {
             .iter()
             .flatten()
             .any(|item| matches!(item, crate::core::model::GridItem::App { path } if path == &target_path));
-        assert!(present, "reinstalled app must reappear on the Launchpad grid");
+        assert!(
+            present,
+            "reinstalled app must reappear on the Launchpad grid"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

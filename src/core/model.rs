@@ -255,7 +255,10 @@ impl LayoutData {
             )
         });
 
-        let mut items: Vec<GridItem> = regular.into_iter().map(|a| GridItem::app(&a.path)).collect();
+        let mut items: Vec<GridItem> = regular
+            .into_iter()
+            .map(|a| GridItem::app(&a.path))
+            .collect();
         let mut next_folder_seq = 1;
         if !utilities.is_empty() {
             let folder = FolderItem {
@@ -306,7 +309,8 @@ impl LayoutData {
                 match item {
                     GridItem::App { path } => {
                         let p = path.as_str();
-                        if !installed_set.contains(p) || hidden_set.contains(p) || !placed.insert(p) {
+                        if !installed_set.contains(p) || hidden_set.contains(p) || !placed.insert(p)
+                        {
                             return false;
                         }
                     }
@@ -316,7 +320,10 @@ impl LayoutData {
                         }
                         for path in &folder.apps {
                             let p = path.as_str();
-                            if !installed_set.contains(p) || hidden_set.contains(p) || !placed.insert(p) {
+                            if !installed_set.contains(p)
+                                || hidden_set.contains(p)
+                                || !placed.insert(p)
+                            {
                                 return false;
                             }
                         }
@@ -403,10 +410,11 @@ impl LayoutData {
             return;
         }
         if let Some(last) = self.pages.last_mut()
-            && last.len() < per_page {
-                last.push(item);
-                return;
-            }
+            && last.len() < per_page
+        {
+            last.push(item);
+            return;
+        }
         self.pages.push(vec![item]);
     }
 
@@ -564,7 +572,11 @@ impl LayoutData {
     /// Internal helper: removes `app_path` from `folder_id`.
     /// Unwraps the folder in-place if 1 app remains, or removes the slot if 0 apps remain.
     /// Returns `Some((folder_page, folder_pos, removed_slot))`.
-    fn take_app_from_folder(&mut self, folder_id: &str, app_path: &str) -> Option<(usize, usize, bool)> {
+    fn take_app_from_folder(
+        &mut self,
+        folder_id: &str,
+        app_path: &str,
+    ) -> Option<(usize, usize, bool)> {
         for page_idx in 0..self.pages.len() {
             if let Some(pos) = self.pages[page_idx]
                 .iter()
@@ -575,15 +587,16 @@ impl LayoutData {
                 let mut remove_slot = false;
 
                 if let GridItem::Folder(folder) = &mut self.pages[page_idx][pos]
-                    && let Some(app_pos) = folder.apps.iter().position(|p| p == app_path) {
-                        folder.apps.remove(app_pos);
-                        extracted = true;
-                        if folder.apps.is_empty() {
-                            remove_slot = true;
-                        } else if folder.apps.len() == 1 {
-                            remaining_single = Some(folder.apps[0].clone());
-                        }
+                    && let Some(app_pos) = folder.apps.iter().position(|p| p == app_path)
+                {
+                    folder.apps.remove(app_pos);
+                    extracted = true;
+                    if folder.apps.is_empty() {
+                        remove_slot = true;
+                    } else if folder.apps.len() == 1 {
+                        remaining_single = Some(folder.apps[0].clone());
                     }
+                }
 
                 if !extracted {
                     return None;
@@ -608,7 +621,8 @@ impl LayoutData {
         mut insert_idx: usize,
         per_page: usize,
     ) -> bool {
-        let Some((src_page, src_pos, removed_slot)) = self.take_app_from_folder(folder_id, app_path)
+        let Some((src_page, src_pos, removed_slot)) =
+            self.take_app_from_folder(folder_id, app_path)
         else {
             return false;
         };
@@ -638,10 +652,12 @@ impl LayoutData {
             return None;
         }
         // Dropping back onto the exact same source folder is a clean no-op.
-        if matches!(&self.pages[dst_page][target_idx], GridItem::Folder(f) if f.id == src_folder_id) {
+        if matches!(&self.pages[dst_page][target_idx], GridItem::Folder(f) if f.id == src_folder_id)
+        {
             return Some(src_folder_id.to_string());
         }
-        let (src_page, src_pos, removed_slot) = self.take_app_from_folder(src_folder_id, app_path)?;
+        let (src_page, src_pos, removed_slot) =
+            self.take_app_from_folder(src_folder_id, app_path)?;
         if removed_slot && src_page == dst_page && target_idx > src_pos {
             target_idx -= 1;
         }
@@ -680,9 +696,10 @@ impl LayoutData {
     ) -> bool {
         if src_folder_id == dst_folder_id {
             if let Some(folder) = self.find_folder(src_folder_id)
-                && let Some(cur_idx) = folder.apps.iter().position(|p| p == app_path) {
-                    return self.reorder_in_folder(src_folder_id, cur_idx, insert_idx);
-                }
+                && let Some(cur_idx) = folder.apps.iter().position(|p| p == app_path)
+            {
+                return self.reorder_in_folder(src_folder_id, cur_idx, insert_idx);
+            }
             return false;
         }
         if self.find_folder(dst_folder_id).is_none() {
@@ -718,15 +735,16 @@ impl LayoutData {
                 let mut remove_folder = false;
 
                 if let GridItem::Folder(folder) = &mut self.pages[page_idx][pos]
-                    && let Some(app_pos) = folder.apps.iter().position(|p| p == app_path) {
-                        folder.apps.remove(app_pos);
-                        extracted = true;
-                        if folder.apps.is_empty() {
-                            remove_folder = true;
-                        } else if folder.apps.len() == 1 {
-                            remaining_single = Some(folder.apps[0].clone());
-                        }
+                    && let Some(app_pos) = folder.apps.iter().position(|p| p == app_path)
+                {
+                    folder.apps.remove(app_pos);
+                    extracted = true;
+                    if folder.apps.is_empty() {
+                        remove_folder = true;
+                    } else if folder.apps.len() == 1 {
+                        remaining_single = Some(folder.apps[0].clone());
                     }
+                }
 
                 if !extracted {
                     return false;
@@ -773,13 +791,14 @@ impl LayoutData {
             if let Some(pos) = self.pages[page_idx]
                 .iter()
                 .position(|it| matches!(it, GridItem::Folder(f) if f.id == folder_id))
-                && let GridItem::Folder(folder) = self.pages[page_idx].remove(pos) {
-                    for (offset, app_path) in folder.apps.into_iter().enumerate() {
-                        self.pages[page_idx].insert(pos + offset, GridItem::app(app_path));
-                    }
-                    self.enforce_page_capacity(per_page);
-                    return true;
+                && let GridItem::Folder(folder) = self.pages[page_idx].remove(pos)
+            {
+                for (offset, app_path) in folder.apps.into_iter().enumerate() {
+                    self.pages[page_idx].insert(pos + offset, GridItem::app(app_path));
                 }
+                self.enforce_page_capacity(per_page);
+                return true;
+            }
         }
         false
     }
@@ -800,9 +819,10 @@ impl LayoutData {
         for page in &self.pages {
             for item in page {
                 if let GridItem::Folder(f) = item
-                    && f.id == folder_id {
-                        return Some(f);
-                    }
+                    && f.id == folder_id
+                {
+                    return Some(f);
+                }
             }
         }
         None
@@ -812,9 +832,10 @@ impl LayoutData {
         for page in &mut self.pages {
             for item in page {
                 if let GridItem::Folder(f) = item
-                    && f.id == folder_id {
-                        return Some(f);
-                    }
+                    && f.id == folder_id
+                {
+                    return Some(f);
+                }
             }
         }
         None
@@ -850,16 +871,18 @@ impl LayoutData {
                 match item {
                     GridItem::App { path } => {
                         if let Some(entry) = app_map.get(path)
-                            && entry.matches_query(&q, &self.custom_names) {
-                                results.push(path.clone());
-                            }
+                            && entry.matches_query(&q, &self.custom_names)
+                        {
+                            results.push(path.clone());
+                        }
                     }
                     GridItem::Folder(folder) => {
                         for path in &folder.apps {
                             if let Some(entry) = app_map.get(path)
-                                && entry.matches_query(&q, &self.custom_names) {
-                                    results.push(path.clone());
-                                }
+                                && entry.matches_query(&q, &self.custom_names)
+                            {
+                                results.push(path.clone());
+                            }
                         }
                     }
                 }
@@ -1043,7 +1066,11 @@ impl LayoutData {
 
         let folder_count = folder_items.len();
         let mut all_items = folder_items;
-        all_items.extend(single_apps.into_iter().map(|a| GridItem::app(a.path.clone())));
+        all_items.extend(
+            single_apps
+                .into_iter()
+                .map(|a| GridItem::app(a.path.clone())),
+        );
 
         let mut pages = Vec::new();
         for chunk in all_items.chunks(cap) {
@@ -1092,8 +1119,8 @@ fn classify_app_bucket(app: &AppEntry) -> usize {
     );
     let disp = app.display_name.as_str();
     let cat = app.category.to_ascii_lowercase();
-    let is_system_path = app.path.starts_with("/System/Applications/")
-        || app.path.starts_with("/System/Cryptexes/");
+    let is_system_path =
+        app.path.starts_with("/System/Applications/") || app.path.starts_with("/System/Cryptexes/");
 
     // 1. Security plugins / banking controls / certificate helpers (checked first so e.g.
     //    "微信支付商户平台证书工具" never leaks into Social)
@@ -1591,9 +1618,18 @@ mod tests {
             apps.iter().map(|a| (a.path.clone(), a.clone())).collect();
         let layout = LayoutData::build_default(&apps, 35);
 
-        assert_eq!(layout.search_apps("vsc", &map), vec!["/Applications/Visual Studio Code.app"]);
-        assert_eq!(layout.search_apps("终端", &map), vec!["/System/Applications/Utilities/Terminal.app"]);
-        assert_eq!(layout.search_apps("term", &map), vec!["/System/Applications/Utilities/Terminal.app"]);
+        assert_eq!(
+            layout.search_apps("vsc", &map),
+            vec!["/Applications/Visual Studio Code.app"]
+        );
+        assert_eq!(
+            layout.search_apps("终端", &map),
+            vec!["/System/Applications/Utilities/Terminal.app"]
+        );
+        assert_eq!(
+            layout.search_apps("term", &map),
+            vec!["/System/Applications/Utilities/Terminal.app"]
+        );
     }
 
     #[test]
@@ -1720,47 +1756,215 @@ mod tests {
         };
         let apps = vec![
             // 系统应用
-            mk("/System/Applications/Notes.app", "com.apple.Notes", "备忘录", "Notes", false),
-            mk("/System/Applications/Calendar.app", "com.apple.iCal", "日历", "Calendar", false),
+            mk(
+                "/System/Applications/Notes.app",
+                "com.apple.Notes",
+                "备忘录",
+                "Notes",
+                false,
+            ),
+            mk(
+                "/System/Applications/Calendar.app",
+                "com.apple.iCal",
+                "日历",
+                "Calendar",
+                false,
+            ),
             // 系统工具
-            mk("/System/Applications/Utilities/Disk Utility.app", "com.apple.DiskUtility", "磁盘工具", "Disk Utility", true),
-            mk("/System/Applications/Time Machine.app", "com.apple.backup.launcher", "时间机器", "Time Machine", false),
+            mk(
+                "/System/Applications/Utilities/Disk Utility.app",
+                "com.apple.DiskUtility",
+                "磁盘工具",
+                "Disk Utility",
+                true,
+            ),
+            mk(
+                "/System/Applications/Time Machine.app",
+                "com.apple.backup.launcher",
+                "时间机器",
+                "Time Machine",
+                false,
+            ),
             // 安全插件 (must NOT leak into Social!)
-            mk("/Applications/微信支付商户平台证书工具.app", "com.wxpay.cert", "微信支付商户平台证书工具", "wxpay", false),
-            mk("/Applications/CCBMacSecureKeyboard.app", "com.ccb.sec", "CCBMacSecureKeyboard", "CCBMacSecureKeyboard", false),
+            mk(
+                "/Applications/微信支付商户平台证书工具.app",
+                "com.wxpay.cert",
+                "微信支付商户平台证书工具",
+                "wxpay",
+                false,
+            ),
+            mk(
+                "/Applications/CCBMacSecureKeyboard.app",
+                "com.ccb.sec",
+                "CCBMacSecureKeyboard",
+                "CCBMacSecureKeyboard",
+                false,
+            ),
             // 文档办公
-            mk("/Applications/wpsoffice.app", "com.kingsoft.wpsoffice.mac", "WPS Office", "wpsoffice", false),
-            mk("/Applications/Notepadnext.app", "com.notepadnext", "Notepadnext", "Notepadnext", false),
+            mk(
+                "/Applications/wpsoffice.app",
+                "com.kingsoft.wpsoffice.mac",
+                "WPS Office",
+                "wpsoffice",
+                false,
+            ),
+            mk(
+                "/Applications/Notepadnext.app",
+                "com.notepadnext",
+                "Notepadnext",
+                "Notepadnext",
+                false,
+            ),
             // 硬件 EDA
-            mk("/Applications/嘉立创EDA(专业版).app", "com.jlc.eda", "嘉立创EDA(专业版)", "lceda", false),
-            mk("/Applications/jlc-assistant.app", "com.jlc.assistant", "嘉立创下单助手", "jlc-assistant", false),
+            mk(
+                "/Applications/嘉立创EDA(专业版).app",
+                "com.jlc.eda",
+                "嘉立创EDA(专业版)",
+                "lceda",
+                false,
+            ),
+            mk(
+                "/Applications/jlc-assistant.app",
+                "com.jlc.assistant",
+                "嘉立创下单助手",
+                "jlc-assistant",
+                false,
+            ),
             // 图像创作
-            mk("/Applications/Velo.app", "dev.velo.viewer", "Velo", "Velo", false),
-            mk("/Applications/Blender.app", "org.blenderfoundation.blender", "Blender", "Blender", false),
+            mk(
+                "/Applications/Velo.app",
+                "dev.velo.viewer",
+                "Velo",
+                "Velo",
+                false,
+            ),
+            mk(
+                "/Applications/Blender.app",
+                "org.blenderfoundation.blender",
+                "Blender",
+                "Blender",
+                false,
+            ),
             // 影音娱乐
-            mk("/Applications/NeteaseMusic.app", "com.netease.163music", "网易云音乐", "NeteaseMusic", false),
-            mk("/Applications/VLC.app", "org.videolan.vlc", "VLC", "VLC", false),
+            mk(
+                "/Applications/NeteaseMusic.app",
+                "com.netease.163music",
+                "网易云音乐",
+                "NeteaseMusic",
+                false,
+            ),
+            mk(
+                "/Applications/VLC.app",
+                "org.videolan.vlc",
+                "VLC",
+                "VLC",
+                false,
+            ),
             // 网络与远程
-            mk("/Applications/Clash Verge.app", "io.github.clash-verge-rev", "Clash Verge", "Clash Verge", false),
-            mk("/Applications/ToDesk.app", "com.youqu.todesk", "ToDesk", "ToDesk", false),
+            mk(
+                "/Applications/Clash Verge.app",
+                "io.github.clash-verge-rev",
+                "Clash Verge",
+                "Clash Verge",
+                false,
+            ),
+            mk(
+                "/Applications/ToDesk.app",
+                "com.youqu.todesk",
+                "ToDesk",
+                "ToDesk",
+                false,
+            ),
             // 云盘下载
-            mk("/Applications/BaiduNetdisk.app", "com.baidu.BaiduNetdisk-mac", "百度网盘", "BaiduNetdisk", false),
-            mk("/Applications/Motrix.app", "net.agalwood.Motrix", "Motrix", "Motrix", false),
+            mk(
+                "/Applications/BaiduNetdisk.app",
+                "com.baidu.BaiduNetdisk-mac",
+                "百度网盘",
+                "BaiduNetdisk",
+                false,
+            ),
+            mk(
+                "/Applications/Motrix.app",
+                "net.agalwood.Motrix",
+                "Motrix",
+                "Motrix",
+                false,
+            ),
             // 实用工具
-            mk("/System/Applications/System Settings.app", "com.apple.systempreferences", "系统设置", "System Settings", false),
-            mk("/System/Applications/App Store.app", "com.apple.AppStore", "App Store", "App Store", false),
+            mk(
+                "/System/Applications/System Settings.app",
+                "com.apple.systempreferences",
+                "系统设置",
+                "System Settings",
+                false,
+            ),
+            mk(
+                "/System/Applications/App Store.app",
+                "com.apple.AppStore",
+                "App Store",
+                "App Store",
+                false,
+            ),
             // 浏览器
-            mk("/Applications/Safari.app", "com.apple.Safari", "Safari 浏览器", "Safari", false),
-            mk("/Applications/Google Chrome.app", "com.google.Chrome", "Google Chrome", "Google Chrome", false),
+            mk(
+                "/Applications/Safari.app",
+                "com.apple.Safari",
+                "Safari 浏览器",
+                "Safari",
+                false,
+            ),
+            mk(
+                "/Applications/Google Chrome.app",
+                "com.google.Chrome",
+                "Google Chrome",
+                "Google Chrome",
+                false,
+            ),
             // 社交沟通
-            mk("/Applications/WeChat.app", "com.tencent.xinWeChat", "微信", "WeChat", false),
-            mk("/System/Applications/Mail.app", "com.apple.mail", "邮件", "Mail", false),
+            mk(
+                "/Applications/WeChat.app",
+                "com.tencent.xinWeChat",
+                "微信",
+                "WeChat",
+                false,
+            ),
+            mk(
+                "/System/Applications/Mail.app",
+                "com.apple.mail",
+                "邮件",
+                "Mail",
+                false,
+            ),
             // 开发工具
-            mk("/Applications/Visual Studio Code.app", "com.microsoft.VSCode", "Visual Studio Code", "Visual Studio Code", false),
-            mk("/System/Applications/Utilities/Terminal.app", "com.apple.Terminal", "终端", "Terminal", true),
+            mk(
+                "/Applications/Visual Studio Code.app",
+                "com.microsoft.VSCode",
+                "Visual Studio Code",
+                "Visual Studio Code",
+                false,
+            ),
+            mk(
+                "/System/Applications/Utilities/Terminal.app",
+                "com.apple.Terminal",
+                "终端",
+                "Terminal",
+                true,
+            ),
             // AI 工具
-            mk("/Applications/Claude.app", "com.anthropic.claudefordesktop", "Claude", "Claude", false),
-            mk("/Applications/Antigravity.app", "com.google.antigravity", "Antigravity", "Antigravity", false),
+            mk(
+                "/Applications/Claude.app",
+                "com.anthropic.claudefordesktop",
+                "Claude",
+                "Claude",
+                false,
+            ),
+            mk(
+                "/Applications/Antigravity.app",
+                "com.google.antigravity",
+                "Antigravity",
+                "Antigravity",
+                false,
+            ),
         ];
         let map: HashMap<String, AppEntry> =
             apps.iter().map(|a| (a.path.clone(), a.clone())).collect();
@@ -1847,10 +2051,13 @@ mod tests {
             GridItem::App { path } if path == "/Applications/Safari.app"
         ));
         let other = layout.find_folder(&f_other).unwrap();
-        assert_eq!(other.apps, vec![
-            "/Applications/Visual Studio Code.app",
-            "/System/Applications/Utilities/Terminal.app",
-        ]);
+        assert_eq!(
+            other.apps,
+            vec![
+                "/Applications/Visual Studio Code.app",
+                "/System/Applications/Utilities/Terminal.app",
+            ]
+        );
 
         // 2. Extract VSCode out of 其他 directly onto main-grid slot 0 (before Safari!)
         assert!(layout.extract_app_from_folder_to_main(

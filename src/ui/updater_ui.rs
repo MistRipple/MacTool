@@ -1,7 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,11 +35,9 @@ use objc2_quartz_core::{
 use crate::core::i18n::{self, Lang};
 use crate::core::theme::{self, ResolvedTheme};
 use crate::core::updater::{
-    EXPECTED_BUNDLE_ID, HOMEBREW_UPGRADE_CMD, ISSUES_PAGE_URL, InstallOrigin, LATEST_MANIFEST_URL,
+    CHANNEL, HOMEBREW_UPGRADE_CMD, ISSUES_PAGE_URL, InstallOrigin, LATEST_MANIFEST_URL,
     MAX_UPDATE_ARCHIVE_BYTES, RELEASES_PAGE_URL, UPDATE_PUBLIC_KEY_HEX, UpdateCheckOutcome,
-    UpdateManifest, cleanup_orphaned_staged_updates, current_release_arch, detect_install_origin,
-    evaluate_manifest_json, format_download_progress, verify_archive_bytes,
-    verify_manifest_with_pubkey,
+    UpdateManifest, current_release_arch, detect_install_origin, format_download_progress,
 };
 use crate::ui::{copy_text_to_pasteboard, glass, open_external_url, screen_for_mouse, tile_layer};
 
@@ -261,16 +257,16 @@ pub fn show_about_sheet(mtm: MainThreadMarker) {
     alert.addButtonWithTitle(&NSString::from_str(
         lang.pick("复制版本信息", "Copy Diagnostics"),
     ));
-    alert.addButtonWithTitle(&NSString::from_str(
-        lang.pick("问题反馈", "Report Issue"),
-    ));
+    alert.addButtonWithTitle(&NSString::from_str(lang.pick("问题反馈", "Report Issue")));
 
     let _ = present_sheet_alert(alert, mtm, move |resp, mtm| {
         if resp == NSAlertSecondButtonReturn {
             let _ = copy_text_to_pasteboard(&diagnostic);
             let lang = i18n::active_lang();
             let body = match lang {
-                Lang::Zh => format!("以下环境信息已复制到剪贴板，可直接粘贴至反馈页面：\n\n{diagnostic}"),
+                Lang::Zh => {
+                    format!("以下环境信息已复制到剪贴板，可直接粘贴至反馈页面：\n\n{diagnostic}")
+                }
                 Lang::En => format!("Copied to clipboard for issue reports:\n\n{diagnostic}"),
             };
             show_info_sheet(
@@ -326,9 +322,6 @@ pub fn start_update_check(interactive: bool) {
     }
 
     let (current_version, current_build, bundle_path) = current_bundle_info();
-    // Opportunistically reap any orphaned `.Pano.app.update-*` / temp dirs from prior crash or power loss.
-    cleanup_orphaned_staged_updates(&bundle_path);
-
     let check_cancelled = Arc::new(AtomicBool::new(false));
     let check_task_slot: Rc<RefCell<Option<Retained<NSURLSessionDataTask>>>> =
         Rc::new(RefCell::new(None));
@@ -400,13 +393,16 @@ pub fn start_update_check(interactive: bool) {
                     }
                 }
                 Ok(bytes) => {
-                    match evaluate_manifest_json(
-                        &bytes,
-                        &current_version,
-                        current_build,
-                        UPDATE_PUBLIC_KEY_HEX,
-                        current_release_arch(),
-                    ) {
+                    match CHANNEL
+                        .evaluate(
+                            &bytes,
+                            &current_version,
+                            current_build,
+                            UPDATE_PUBLIC_KEY_HEX,
+                            current_release_arch(),
+                        )
+                        .map_err(|e| e.localized(false))
+                    {
                         Err(err) => {
                             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                             if interactive {
@@ -423,7 +419,9 @@ pub fn start_update_check(interactive: bool) {
                                 let lang = i18n::active_lang();
                                 let body = match lang {
                                     Lang::Zh => format!("Pano v{current_version} 已经是最新版本。"),
-                                    Lang::En => format!("Pano v{current_version} is already up to date."),
+                                    Lang::En => {
+                                        format!("Pano v{current_version} is already up to date.")
+                                    }
                                 };
                                 show_info_sheet(
                                     lang.pick("当前已是最新版本", "You're Up to Date"),
@@ -488,8 +486,11 @@ fn prompt_for_update(
     let origin = detect_install_origin(&bundle_path);
     let size_mb = manifest.size as f64 / (1024.0 * 1024.0);
     let notes_section = if manifest.notes.trim().is_empty() {
-        lang.pick("包含性能改进与问题修复。", "Performance improvements and bug fixes.")
-            .to_string()
+        lang.pick(
+            "包含性能改进与问题修复。",
+            "Performance improvements and bug fixes.",
+        )
+        .to_string()
     } else {
         manifest.notes.trim().to_string()
     };
@@ -551,10 +552,9 @@ fn prompt_for_update(
                 ),
             };
             alert.setInformativeText(&NSString::from_str(&info));
-            alert.addButtonWithTitle(&NSString::from_str(lang.pick(
-                "复制 Homebrew 升级命令",
-                "Copy Homebrew Command",
-            )));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("复制 Homebrew 升级命令", "Copy Homebrew Command"),
+            ));
             alert.addButtonWithTitle(&NSString::from_str(
                 lang.pick("直接应用内更新", "Update In-App"),
             ));
@@ -571,11 +571,7 @@ fn prompt_for_update(
                         Lang::Zh => format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
                         Lang::En => format!("Paste and run in Terminal:\n\n{HOMEBREW_UPGRADE_CMD}"),
                     };
-                    show_info_sheet(
-                        lang.pick("已复制升级命令", "Command Copied"),
-                        &body,
-                        mtm,
-                    );
+                    show_info_sheet(lang.pick("已复制升级命令", "Command Copied"), &body, mtm);
                 } else if resp == NSAlertSecondButtonReturn {
                     download_and_apply_update(manifest, bundle_path, mtm);
                 } else {
@@ -612,10 +608,9 @@ fn prompt_for_update(
             alert.addButtonWithTitle(&NSString::from_str(
                 lang.pick("前往发布页", "Open Releases"),
             ));
-            alert.addButtonWithTitle(&NSString::from_str(lang.pick(
-                "复制 Homebrew 升级命令",
-                "Copy Homebrew Command",
-            )));
+            alert.addButtonWithTitle(&NSString::from_str(
+                lang.pick("复制 Homebrew 升级命令", "Copy Homebrew Command"),
+            ));
             let later_btn =
                 alert.addButtonWithTitle(&NSString::from_str(lang.pick("稍后", "Later")));
             later_btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));
@@ -631,11 +626,7 @@ fn prompt_for_update(
                         Lang::Zh => format!("请在终端粘贴并执行：\n\n{HOMEBREW_UPGRADE_CMD}"),
                         Lang::En => format!("Paste and run in Terminal:\n\n{HOMEBREW_UPGRADE_CMD}"),
                     };
-                    show_info_sheet(
-                        lang.pick("已复制升级命令", "Command Copied"),
-                        &body,
-                        mtm,
-                    );
+                    show_info_sheet(lang.pick("已复制升级命令", "Command Copied"), &body, mtm);
                 }
             });
             if !shown {
@@ -1250,11 +1241,7 @@ impl UpdateDownloadDelegate {
     }
 }
 
-fn download_and_apply_update(
-    manifest: UpdateManifest,
-    target_app: PathBuf,
-    mtm: MainThreadMarker,
-) {
+fn download_and_apply_update(manifest: UpdateManifest, target_app: PathBuf, mtm: MainThreadMarker) {
     UPDATE_APPLYING.store(true, Ordering::SeqCst);
 
     let ns_url_str = NSString::from_str(&manifest.url);
@@ -1307,96 +1294,98 @@ fn download_and_apply_update(
         }
     });
 
-    let delegate = UpdateDownloadDelegate::new(
-        manifest.size,
-        Arc::clone(&cancelled_flag),
-        move |outcome| match outcome {
-            DownloadOutcome::Cancelled => {
-                run_on_main_thread(|| {
-                    close_active_progress();
-                    UPDATE_APPLYING.store(false, Ordering::SeqCst);
-                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                });
-            }
-            DownloadOutcome::Err(err) => {
-                run_on_main_thread(move || {
-                    close_active_progress();
-                    UPDATE_APPLYING.store(false, Ordering::SeqCst);
-                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        let lang = i18n::active_lang();
-                        let body = match lang {
-                            Lang::Zh => format!("下载更新包失败：{err}"),
-                            Lang::En => format!("Download failed: {err}"),
-                        };
-                        show_error_with_releases_button(
-                            lang.pick("自动更新失败", "Update Failed"),
-                            &body,
-                            mtm,
-                        );
-                    }
-                });
-            }
-            DownloadOutcome::Ok(zip_bytes) => {
-                run_on_main_thread(|| {
-                    update_active_progress_stage(
-                        i18n::t(
-                            "正在校验 Ed25519 数字签名与 SHA-256…",
-                            "Verifying Ed25519 signature & SHA-256…",
-                        ),
-                        false,
-                    );
-                });
-                let staged = stage_verified_update(&zip_bytes, &manifest, &target_app);
-                run_on_main_thread(move || {
-                    let Some(mtm) = MainThreadMarker::new() else {
+    let delegate =
+        UpdateDownloadDelegate::new(manifest.size, Arc::clone(&cancelled_flag), move |outcome| {
+            match outcome {
+                DownloadOutcome::Cancelled => {
+                    run_on_main_thread(|| {
                         close_active_progress();
                         UPDATE_APPLYING.store(false, Ordering::SeqCst);
                         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                        return;
-                    };
-
-                    match staged {
-                        Err(err) => {
-                            close_active_progress();
-                            UPDATE_APPLYING.store(false, Ordering::SeqCst);
-                            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                    });
+                }
+                DownloadOutcome::Err(err) => {
+                    run_on_main_thread(move || {
+                        close_active_progress();
+                        UPDATE_APPLYING.store(false, Ordering::SeqCst);
+                        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            let lang = i18n::active_lang();
+                            let body = match lang {
+                                Lang::Zh => format!("下载更新包失败：{err}"),
+                                Lang::En => format!("Download failed: {err}"),
+                            };
                             show_error_with_releases_button(
-                                i18n::t("自动更新失败", "Update Failed"),
-                                &err,
+                                lang.pick("自动更新失败", "Update Failed"),
+                                &body,
                                 mtm,
                             );
                         }
-                        Ok(plan) => {
-                            update_active_progress_stage(
-                                i18n::t("正在替换并重启 Pano…", "Replacing & restarting Pano…"),
-                                false,
-                            );
-                            match spawn_atomic_swap_helper(&plan) {
-                                Ok(()) => {
-                                    close_active_progress_immediately();
-                                    // Terminate cleanly (exit code 0 -> LaunchAgent SuccessfulExit=false won't interfere)
-                                    // so the detached helper performs the atomic APFS swap & relaunch.
-                                    NSApplication::sharedApplication(mtm).terminate(None);
-                                }
-                                Err(err) => {
-                                    cleanup_staged_plan(&plan);
-                                    close_active_progress();
-                                    UPDATE_APPLYING.store(false, Ordering::SeqCst);
-                                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                                    show_error_with_releases_button(
-                                        i18n::t("启动更新器失败", "Failed to Launch Updater"),
-                                        &err,
-                                        mtm,
-                                    );
+                    });
+                }
+                DownloadOutcome::Ok(zip_bytes) => {
+                    run_on_main_thread(|| {
+                        update_active_progress_stage(
+                            i18n::t(
+                                "正在校验 Ed25519 数字签名与 SHA-256…",
+                                "Verifying Ed25519 signature & SHA-256…",
+                            ),
+                            false,
+                        );
+                    });
+                    let staged = mistkit::update::prepare(
+                        &target_app,
+                        &zip_bytes,
+                        &manifest.to_pretty_json(),
+                    );
+                    run_on_main_thread(move || {
+                        let Some(mtm) = MainThreadMarker::new() else {
+                            close_active_progress();
+                            UPDATE_APPLYING.store(false, Ordering::SeqCst);
+                            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                            return;
+                        };
+
+                        match staged {
+                            Err(err) => {
+                                close_active_progress();
+                                UPDATE_APPLYING.store(false, Ordering::SeqCst);
+                                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                                show_error_with_releases_button(
+                                    i18n::t("自动更新失败", "Update Failed"),
+                                    &err,
+                                    mtm,
+                                );
+                            }
+                            Ok(plan) => {
+                                update_active_progress_stage(
+                                    i18n::t("正在替换并重启 Pano…", "Replacing & restarting Pano…"),
+                                    false,
+                                );
+                                match plan.commit(&[]) {
+                                    Ok(()) => {
+                                        close_active_progress_immediately();
+                                        // Terminate cleanly (exit code 0 -> LaunchAgent SuccessfulExit=false won't interfere)
+                                        // so the detached helper performs the atomic APFS swap & relaunch.
+                                        NSApplication::sharedApplication(mtm).terminate(None);
+                                    }
+                                    Err(err) => {
+                                        close_active_progress();
+                                        UPDATE_APPLYING.store(false, Ordering::SeqCst);
+                                        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                                        show_error_with_releases_button(
+                                            i18n::t("启动更新器失败", "Failed to Launch Updater"),
+                                            &err,
+                                            mtm,
+                                        );
+                                    }
                                 }
                             }
                         }
-                    }
-                });
+                    });
+                }
             }
-        },
-    );
+        });
 
     let config = NSURLSessionConfiguration::ephemeralSessionConfiguration();
     let proto: &ProtocolObject<dyn NSURLSessionDelegate> = ProtocolObject::from_ref(&*delegate);
@@ -1408,200 +1397,6 @@ fn download_and_apply_update(
     task.resume();
 }
 
-struct StagedUpdatePlan {
-    target_app: PathBuf,
-    staged_sibling_app: PathBuf,
-    temp_dir: PathBuf,
-}
-
-fn cleanup_staged_plan(plan: &StagedUpdatePlan) {
-    let _ = fs::remove_dir_all(&plan.staged_sibling_app);
-    let _ = fs::remove_dir_all(&plan.temp_dir);
-}
-
-/// Runs off the main thread: verifies signature + SHA-256 in memory, extracts via `ditto`,
-/// validates `CFBundleIdentifier`, `CFBundleShortVersionString`, and `codesign`, then stages
-/// a sibling copy inside `target_app.parent()` so the final swap is an instant APFS rename.
-fn stage_verified_update(
-    zip_bytes: &[u8],
-    manifest: &UpdateManifest,
-    target_app: &Path,
-) -> Result<StagedUpdatePlan, String> {
-    // Defense-in-depth: re-verify manifest signature & downloaded zip digest before touching disk
-    verify_manifest_with_pubkey(manifest, UPDATE_PUBLIC_KEY_HEX, current_release_arch())?;
-    verify_archive_bytes(zip_bytes, manifest)?;
-
-    run_on_main_thread(|| {
-        update_active_progress_stage(
-            i18n::t("正在解压并校验应用签名…", "Extracting & verifying code signature…"),
-            false,
-        );
-    });
-
-    let parent_dir = target_app
-        .parent()
-        .ok_or_else(|| "无法确定 Pano.app 所在目录".to_string())?;
-    let pid = std::process::id();
-    let ts = unix_now_secs() as u64;
-    let temp_dir = std::env::temp_dir().join(format!("pano-update-{pid}-{ts}"));
-    let unpack_dir = temp_dir.join("unpacked");
-    fs::create_dir_all(&unpack_dir).map_err(|e| format!("创建临时更新目录失败：{e}"))?;
-
-    let zip_path = temp_dir.join("update.zip");
-    if let Err(e) = fs::write(&zip_path, zip_bytes) {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(format!("写入临时更新包失败：{e}"));
-    }
-
-    // Extract with macOS `ditto` (preserves symlinks/signatures and never adds com.apple.quarantine)
-    let ditto_out = Command::new("/usr/bin/ditto")
-        .arg("-x")
-        .arg("-k")
-        .arg(&zip_path)
-        .arg(&unpack_dir)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&temp_dir);
-            format!("调用 ditto 解压失败：{e}")
-        })?;
-    if !ditto_out.status.success() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        let stderr = String::from_utf8_lossy(&ditto_out.stderr);
-        return Err(format!("解压更新包失败：{}", stderr.trim()));
-    }
-
-    let unpacked_app = unpack_dir.join("Pano.app");
-    if !unpacked_app.join("Contents/MacOS/pano").is_file() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err("更新包内未找到有效的 Pano.app 可执行文件".to_string());
-    }
-
-    // Validate bundle identifier & version via native NSBundle
-    let ns_path = NSString::from_str(&unpacked_app.to_string_lossy());
-    let Some(new_bundle) = NSBundle::bundleWithPath(&ns_path) else {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err("无法读取新版 Pano.app 的 Bundle 元数据".to_string());
-    };
-    let bundle_id = new_bundle
-        .bundleIdentifier()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    if bundle_id != EXPECTED_BUNDLE_ID {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(format!("新版 Bundle ID 不匹配：{bundle_id}"));
-    }
-    let unpacked_ver =
-        read_bundle_string(&new_bundle, "CFBundleShortVersionString").unwrap_or_default();
-    if unpacked_ver.trim() != manifest.version.trim() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(format!(
-            "新版版本号与清单不一致（包内 {unpacked_ver}，清单 {}）",
-            manifest.version
-        ));
-    }
-
-    // Verify macOS code signature integrity of the unpacked app
-    let cs_out = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--strict"])
-        .arg(&unpacked_app)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&temp_dir);
-            format!("调用 codesign 校验失败：{e}")
-        })?;
-    if !cs_out.status.success() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        let stderr = String::from_utf8_lossy(&cs_out.stderr);
-        return Err(format!("新版应用签名完整性校验失败：{}", stderr.trim()));
-    }
-
-    run_on_main_thread(|| {
-        update_active_progress_stage(
-            i18n::t("正在准备原子替换并重启…", "Preparing atomic swap & restart…"),
-            false,
-        );
-    });
-
-    // Stage into a hidden sibling inside target_app.parent() BEFORE terminating Pano,
-    // ensuring we have real write permission & disk space and making the post-exit swap atomic.
-    let staged_sibling_app = parent_dir.join(format!(".Pano.app.update-{pid}-{ts}"));
-    let _ = fs::remove_dir_all(&staged_sibling_app);
-    let stage_out = Command::new("/usr/bin/ditto")
-        .arg(&unpacked_app)
-        .arg(&staged_sibling_app)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&temp_dir);
-            format!("准备更新目标目录失败：{e}")
-        })?;
-    if !stage_out.status.success() {
-        let _ = fs::remove_dir_all(&staged_sibling_app);
-        let _ = fs::remove_dir_all(&temp_dir);
-        let stderr = String::from_utf8_lossy(&stage_out.stderr);
-        return Err(format!(
-            "无法写入应用目录（可能缺少权限或空间不足）：{}",
-            stderr.trim()
-        ));
-    }
-
-    Ok(StagedUpdatePlan {
-        target_app: target_app.to_path_buf(),
-        staged_sibling_app,
-        temp_dir,
-    })
-}
-
-/// Spawns a detached POSIX shell script using positional parameters only (zero shell injection)
-/// to wait for the current PID to exit, perform an atomic same-volume APFS swap with rollback,
-/// clean up temporary artifacts, and relaunch Pano.
-fn spawn_atomic_swap_helper(plan: &StagedUpdatePlan) -> Result<(), String> {
-    let script = r#"
-pid="$1"
-target_app="$2"
-staged_app="$3"
-temp_dir="$4"
-
-i=0
-while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
-    sleep 0.1
-    i=$((i + 1))
-done
-
-backup="${target_app}.pano-backup.$$"
-rm -rf "$backup"
-
-if mv "$target_app" "$backup"; then
-    if mv "$staged_app" "$target_app"; then
-        rm -rf "$backup" "$temp_dir"
-        /usr/bin/open -n "$target_app"
-    else
-        mv "$backup" "$target_app" 2>/dev/null || true
-        rm -rf "$staged_app" "$temp_dir"
-    fi
-else
-    rm -rf "$staged_app" "$temp_dir"
-fi
-"#;
-
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(script)
-        .arg("pano-updater")
-        .arg(std::process::id().to_string())
-        .arg(&plan.target_app)
-        .arg(&plan.staged_sibling_app)
-        .arg(&plan.temp_dir);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("无法拉起原子替换进程：{e}"))
-}
-
-/// Performs an async HTTP GET via native macOS `NSURLSession` (respects system proxies & TLS)
-/// for lightweight JSON manifest fetches, returning the active task so callers can cancel it.
 fn fetch_url_bytes(
     url_str: &str,
     timeout_secs: f64,

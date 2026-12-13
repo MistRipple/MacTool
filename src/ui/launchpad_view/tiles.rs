@@ -1,0 +1,695 @@
+use super::*;
+
+impl PanoLaunchpadView {
+    /// Rebuilds the GPU `CALayer` + native `NSGlassEffectView` tree for all pages.
+    pub(super) fn rebuild_all_grid_layers(&self) {
+        autoreleasepool(|_| self.rebuild_all_grid_layers_inner());
+    }
+
+    pub(super) fn rebuild_all_grid_layers_inner(&self) {
+        let mtm = MainThreadMarker::from(self);
+        let bounds = self.bounds();
+        let mut st = self.ivars().state.borrow_mut();
+        let gm = self.grid_metrics(&st);
+        let scale = st.backing_scale;
+        st.grid_dirty = false;
+        st.last_grid_bounds = bounds.size;
+        st.last_grid_scale = scale;
+        let pages_snapshot = st.layout.pages.clone();
+        let page_count = pages_snapshot.len().max(1);
+
+        let mut layers_opt = self.ivars().layers.borrow_mut();
+        let Some(ref mut layers) = *layers_opt else {
+            return;
+        };
+
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+
+        // Remove old glass subviews & sublayers from pages_strip_view
+        let old_subviews: Vec<Retained<NSView>> =
+            layers.pages_strip_view.subviews().iter().collect();
+        for sv in old_subviews {
+            sv.removeFromSuperview();
+        }
+        if let Some(strip_layer) = layers.pages_strip_view.layer()
+            && let Some(old) = unsafe { strip_layer.sublayers() }
+        {
+            let to_remove: Vec<Retained<CALayer>> = old.iter().collect();
+            for sub in to_remove {
+                sub.removeFromSuperlayer();
+            }
+        }
+        layers.main_tiles.clear();
+
+        // Keep pages_strip_view fixed at origin (0, 0) spanning all pages, and drive paging purely
+        // via GPU CALayer transform — ALWAYS reset transform to Identity before `setFrame` so
+        // CoreAnimation never folds prior page translation back into `position`!
+        let id_xform = CATransform3D::new_scale(1.0, 1.0, 1.0);
+        if let Some(sl) = layers.pages_strip_view.layer() {
+            sl.setTransform(id_xform);
+        }
+        layers.pages_strip_view.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(bounds.size.width * page_count as f64, bounds.size.height),
+        ));
+        if let Some(sl) = layers.pages_strip_view.layer() {
+            let tx = tile_layer::snap_px(-st.scroll_offset * bounds.size.width, scale);
+            sl.setTransform(if tx.abs() < 0.01 {
+                id_xform
+            } else {
+                CATransform3D::new_translation(tx, 0.0, 0.0)
+            });
+        }
+
+        let strip_layer = layers.pages_strip_view.layer();
+        for (page_idx, items) in pages_snapshot.iter().enumerate() {
+            let page_offset_x = page_idx as f64 * bounds.size.width;
+            let page_layer = CALayer::layer();
+            page_layer.setFrame(CGRect::new(CGPoint::new(page_offset_x, 0.0), bounds.size));
+
+            let mut page_nodes = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let cell = Self::cell_rect(&gm, idx);
+                let node = match item {
+                    GridItem::App { path } => {
+                        let name = st
+                            .apps
+                            .get(path)
+                            .map(|a| a.effective_name(&st.layout.custom_names).to_string())
+                            .unwrap_or_default();
+                        let icon_cg = st.icon_cache.cgimage_for_app(path, gm.icon_size * scale);
+                        tile_layer::build_app_tile_cg(
+                            cell,
+                            gm.icon_size,
+                            icon_cg.as_ref(),
+                            &name,
+                            tile_layer::is_uninstallable_app(path),
+                            scale,
+                        )
+                    }
+                    GridItem::Folder(folder) => {
+                        let minis: Vec<_> = folder
+                            .apps
+                            .iter()
+                            .take(9)
+                            .filter_map(|p| st.icon_cache.cgimage_for_app(p, 64.0))
+                            .collect();
+                        tile_layer::build_folder_tile(
+                            cell,
+                            page_offset_x,
+                            gm.icon_size,
+                            &minis,
+                            &folder.name,
+                            scale,
+                            Some(&layers.pages_strip_view),
+                            mtm,
+                        )
+                    }
+                };
+                if let Some(ref d) = st.drag
+                    && d.active
+                {
+                    match &d.source {
+                        DragSource::MainGrid {
+                            origin:
+                                DragOrigin::MainGrid {
+                                    page: sp,
+                                    index: si,
+                                },
+                            ..
+                        }
+                        | DragSource::MainIntoOpenFolder {
+                            origin:
+                                DragOrigin::MainGrid {
+                                    page: sp,
+                                    index: si,
+                                },
+                            ..
+                        } if *sp == page_idx && *si == idx => {
+                            node.set_hidden_for_drag(true);
+                        }
+                        DragSource::FolderApp {
+                            folder_id,
+                            index: mi,
+                            ..
+                        }
+                        | DragSource::MainGrid {
+                            origin:
+                                DragOrigin::Folder {
+                                    folder_id,
+                                    index: mi,
+                                },
+                            ..
+                        }
+                        | DragSource::MainIntoOpenFolder {
+                            origin:
+                                DragOrigin::Folder {
+                                    folder_id,
+                                    index: mi,
+                                },
+                            ..
+                        } if matches!(item, GridItem::Folder(f) if &f.id == folder_id) => {
+                            node.set_mini_icon_hidden(*mi, true);
+                        }
+                        _ => {}
+                    }
+                }
+                if st.jiggle_mode {
+                    node.set_jiggle(true, page_idx * 40 + idx);
+                }
+                page_layer.addSublayer(&node.root);
+                page_nodes.push(node);
+            }
+            if let Some(ref sl) = strip_layer {
+                sl.addSublayer(&page_layer);
+            }
+            layers.main_tiles.push(page_nodes);
+        }
+
+        // Rebuild bottom page dots
+        if let Some(old) = unsafe { layers.page_dots_layer.sublayers() } {
+            let to_remove: Vec<Retained<CALayer>> = old.iter().collect();
+            for sub in to_remove {
+                sub.removeFromSuperlayer();
+            }
+        }
+        layers.dot_layers.clear();
+        for (i, dr) in self
+            .page_dot_rects(pages_snapshot.len())
+            .into_iter()
+            .enumerate()
+        {
+            let dot = CALayer::layer();
+            dot.setFrame(dr);
+            dot.setCornerRadius(dr.size.width * 0.5);
+            let active = i == st.current_page;
+            dot.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(
+                1.0,
+                1.0,
+                1.0,
+                if active { 0.96 } else { 0.34 },
+            )));
+            layers.page_dots_layer.addSublayer(&dot);
+            layers.dot_layers.push(dot);
+        }
+
+        CATransaction::commit();
+    }
+
+    pub(super) fn rebuild_search_results_layers(&self) {
+        let mut st = self.ivars().state.borrow_mut();
+        let gm = self.grid_metrics(&st);
+        let scale = st.backing_scale;
+        let searching = !st.search_query.trim().is_empty();
+        let results = st.search_results.clone();
+
+        let mut layers_opt = self.ivars().layers.borrow_mut();
+        let Some(ref mut layers) = *layers_opt else {
+            return;
+        };
+
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+
+        if let Some(old) = unsafe { layers.search_results_layer.sublayers() } {
+            let to_remove: Vec<Retained<CALayer>> = old.iter().collect();
+            for sub in to_remove {
+                sub.removeFromSuperlayer();
+            }
+        }
+        layers.search_tiles.clear();
+
+        layers.pages_viewport_view.setHidden(searching);
+        layers.page_dots_layer.setHidden(searching);
+        layers.search_results_layer.setHidden(!searching);
+
+        if searching {
+            if results.is_empty() {
+                let b = self.bounds();
+                let empty_rect = CGRect::new(
+                    CGPoint::new(0.0, b.size.height * 0.44),
+                    CGSize::new(b.size.width, 32.0),
+                );
+                let msg = tile_layer::make_label_layer(
+                    i18n::t("未找到匹配的应用", "No matching apps"),
+                    empty_rect,
+                    18.0,
+                    LabelWeight::Regular,
+                    scale,
+                );
+                msg.setOpacity(0.68);
+                layers.search_results_layer.addSublayer(&msg);
+            } else {
+                let max_show = gm.cols * gm.rows;
+                for (idx, path) in results.iter().take(max_show).enumerate() {
+                    let cell = Self::cell_rect(&gm, idx);
+                    let name = st
+                        .apps
+                        .get(path)
+                        .map(|a| a.effective_name(&st.layout.custom_names).to_string())
+                        .unwrap_or_default();
+                    let icon_cg = st.icon_cache.cgimage_for_app(path, gm.icon_size * scale);
+                    let node = tile_layer::build_app_tile_cg(
+                        cell,
+                        gm.icon_size,
+                        icon_cg.as_ref(),
+                        &name,
+                        false,
+                        scale,
+                    );
+                    if st.selected_index == Some(idx) {
+                        node.set_selected(true);
+                    }
+                    layers.search_results_layer.addSublayer(&node.root);
+                    layers.search_tiles.push(node);
+                }
+            }
+        }
+
+        CATransaction::commit();
+    }
+
+    pub(super) fn rebuild_folder_overlay_layers(&self) {
+        let mut st = self.ivars().state.borrow_mut();
+        let scale = st.backing_scale;
+        let open_id = st.open_folder_id.clone();
+        let folder = open_id
+            .as_ref()
+            .and_then(|fid| st.layout.find_folder(fid))
+            .cloned();
+        let editing_title = st.editing_folder_title;
+        let selected_idx = st.selected_index;
+        let jiggle = st.jiggle_mode;
+        let fm_opt = self.folder_overlay_metrics_for_state(&st);
+        if let Some(ref fm) = fm_opt {
+            st.folder_scroll_y = st.folder_scroll_y.clamp(0.0, fm.max_scroll_y);
+        } else {
+            st.folder_scroll_y = 0.0;
+        }
+        let scroll_y = st.folder_scroll_y;
+
+        let mut layers_opt = self.ivars().layers.borrow_mut();
+        let Some(ref mut layers) = *layers_opt else {
+            return;
+        };
+
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+
+        // Clear only lightweight tile & title CALayers — NEVER destroy the pooled NSGlassEffectView!
+        if let Some(old_title) = layers.folder_title_layer.take() {
+            old_title.removeFromSuperlayer();
+        }
+        for node in layers.folder_tiles.drain(..) {
+            node.root.removeFromSuperlayer();
+        }
+        layers.folder_drop_slot_layer.setHidden(true);
+
+        if let (Some(folder), Some(fm)) = (folder, fm_opt) {
+            if !editing_title {
+                let title_font = (self.bounds().size.height * 0.021).clamp(22.0, 30.0);
+                let title_l = tile_layer::make_label_layer(
+                    &folder.name,
+                    fm.title_rect,
+                    title_font,
+                    LabelWeight::Medium,
+                    scale,
+                );
+                if let Some(host_l) = layers.folder_host_view.layer() {
+                    host_l.addSublayer(&title_l);
+                }
+                layers.folder_title_layer = Some(title_l);
+            }
+
+            // Resize pooled NSGlassEffectView cleanly to the adaptive row-count card bounds
+            let cached = layers.folder_panel_rect_cached;
+            let rect_changed = (cached.origin.x - fm.panel_rect.origin.x).abs() > 0.5
+                || (cached.origin.y - fm.panel_rect.origin.y).abs() > 0.5
+                || (cached.size.width - fm.panel_rect.size.width).abs() > 0.5
+                || (cached.size.height - fm.panel_rect.size.height).abs() > 0.5;
+            if rect_changed {
+                if let Some(ref gv) = layers.folder_panel_glass {
+                    gv.setFrame(fm.panel_rect);
+                }
+                if let Some(ref cv) = layers.folder_content_view {
+                    cv.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), fm.panel_rect.size));
+                }
+                if let Some(ref fallback) = layers.folder_panel_layer {
+                    fallback.setFrame(fm.panel_rect);
+                    layers
+                        .folder_content_layer
+                        .setFrame(CGRect::new(CGPoint::new(0.0, 0.0), fm.panel_rect.size));
+                }
+                layers.folder_panel_rect_cached = fm.panel_rect;
+            }
+
+            let pad_y = (fm.grid_rect.origin.y - fm.panel_rect.origin.y).max(0.0);
+            let content_h =
+                (fm.total_rows as f64 * fm.cell_h + pad_y * 2.0).max(fm.panel_rect.size.height);
+            // Drive folder scrolling purely via `anchorPoint(0,0) + bounds + position(0, -scroll_y)`
+            // with `transform = Identity` so rebuilding while scrolled NEVER shifts `position.y` down!
+            layers
+                .folder_scroll_layer
+                .setTransform(CATransform3D::new_scale(1.0, 1.0, 1.0));
+            layers
+                .folder_scroll_layer
+                .setAnchorPoint(CGPoint::new(0.0, 0.0));
+            layers.folder_scroll_layer.setBounds(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(fm.panel_rect.size.width, content_h),
+            ));
+            layers
+                .folder_scroll_layer
+                .setPosition(CGPoint::new(0.0, tile_layer::snap_px(-scroll_y, scale)));
+
+            let active_folder_drag_idx = st.drag.as_ref().and_then(|d| {
+                if d.active {
+                    d.source.same_open_folder_index(open_id.as_deref())
+                } else {
+                    None
+                }
+            });
+
+            // Mount ALL folder apps 1-to-1 inside `folder_scroll_layer` (vertical GPU scroll if > max rows!)
+            for (idx, path) in folder.apps.iter().enumerate() {
+                let col = idx % fm.cols;
+                let row = idx / fm.cols;
+                let cell = CGRect::new(
+                    CGPoint::new(
+                        (fm.grid_rect.origin.x - fm.panel_rect.origin.x) + col as f64 * fm.cell_w,
+                        (fm.grid_rect.origin.y - fm.panel_rect.origin.y) + row as f64 * fm.cell_h,
+                    ),
+                    CGSize::new(fm.cell_w, fm.cell_h),
+                );
+                let name = st
+                    .apps
+                    .get(path)
+                    .map(|a| a.effective_name(&st.layout.custom_names).to_string())
+                    .unwrap_or_default();
+                let icon_cg = st.icon_cache.cgimage_for_app(path, fm.icon_size * scale);
+                let node = tile_layer::build_app_tile_cg(
+                    cell,
+                    fm.icon_size,
+                    icon_cg.as_ref(),
+                    &name,
+                    tile_layer::is_uninstallable_app(path),
+                    scale,
+                );
+                if selected_idx == Some(idx) {
+                    node.set_selected(true);
+                }
+                if active_folder_drag_idx == Some(idx) {
+                    node.set_hidden_for_drag(true);
+                }
+                if jiggle {
+                    node.set_jiggle(true, idx);
+                }
+                layers.folder_scroll_layer.addSublayer(&node.root);
+                layers.folder_tiles.push(node);
+            }
+
+            Self::sync_folder_edge_fade_mask(layers, &fm, scroll_y);
+        }
+
+        CATransaction::commit();
+    }
+
+    pub(super) fn sync_folder_edge_fade_mask(
+        layers: &SceneLayers,
+        fm: &FolderOverlayMetrics,
+        scroll_y: f64,
+    ) {
+        if fm.max_scroll_y <= 0.5 {
+            unsafe {
+                layers.folder_content_layer.setMask(None);
+            }
+            return;
+        }
+        let mask = &layers.folder_scroll_mask_layer;
+        mask.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), fm.panel_rect.size));
+        let top_a = if scroll_y > 2.0 { 0.0 } else { 1.0 };
+        let bot_a = if scroll_y < fm.max_scroll_y - 2.0 {
+            0.0
+        } else {
+            1.0
+        };
+        let c_top = tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, top_a);
+        let c_solid = tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, 1.0);
+        let c_bot = tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, bot_a);
+        let colors = unsafe {
+            let p0 = &*c_top as *const _ as *const AnyObject;
+            let p1 = &*c_solid as *const _ as *const AnyObject;
+            let p2 = &*c_solid as *const _ as *const AnyObject;
+            let p3 = &*c_bot as *const _ as *const AnyObject;
+            let arr: [*const AnyObject; 4] = [p0, p1, p2, p3];
+            let raw: *mut AnyObject = msg_send![
+                objc2::class!(NSArray),
+                arrayWithObjects: arr.as_ptr(),
+                count: 4usize
+            ];
+            Retained::<NSArray<AnyObject>>::retain(raw as *mut NSArray<AnyObject>)
+        };
+        if let Some(arr) = colors {
+            unsafe {
+                mask.setColors(Some(&arr));
+            }
+        }
+        let locs = NSArray::from_retained_slice(&[
+            NSNumber::new_f64(0.0),
+            NSNumber::new_f64(0.055),
+            NSNumber::new_f64(0.945),
+            NSNumber::new_f64(1.0),
+        ]);
+        mask.setLocations(Some(&locs));
+        let mask_as_layer: &CALayer = mask.as_ref();
+        unsafe {
+            layers.folder_content_layer.setMask(Some(mask_as_layer));
+        }
+    }
+
+    pub(super) fn apply_folder_scroll_transform(&self) {
+        let (scroll_y, scale, fm_opt) = {
+            let st = self.ivars().state.borrow();
+            (
+                st.folder_scroll_y,
+                st.backing_scale.max(1.0),
+                self.folder_overlay_metrics_for_state(&st),
+            )
+        };
+        if let Some(ref layers) = *self.ivars().layers.borrow() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layers
+                .folder_scroll_layer
+                .setPosition(CGPoint::new(0.0, tile_layer::snap_px(-scroll_y, scale)));
+            if let Some(fm) = fm_opt {
+                Self::sync_folder_edge_fade_mask(layers, &fm, scroll_y);
+            }
+            CATransaction::commit();
+        }
+    }
+
+    pub(super) fn set_jiggle_mode(&self, active: bool) {
+        let changed = {
+            let mut st = self.ivars().state.borrow_mut();
+            let prev = st.jiggle_mode;
+            st.jiggle_mode = active;
+            st.long_press_since = None;
+            prev != active
+        };
+        if !changed {
+            return;
+        }
+        if let Some(ref layers) = *self.ivars().layers.borrow() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            for (p_idx, page) in layers.main_tiles.iter().enumerate() {
+                for (i_idx, node) in page.iter().enumerate() {
+                    node.set_jiggle(active, p_idx * 40 + i_idx);
+                }
+            }
+            for (idx, node) in layers.folder_tiles.iter().enumerate() {
+                node.set_jiggle(active, idx);
+            }
+            CATransaction::commit();
+        }
+    }
+
+    pub(super) fn confirm_uninstall_app(&self, path: String) {
+        self.emit(LaunchpadAction::UninstallApp(path));
+    }
+
+    /// Pure GPU 120Hz strip translation — moves all App layers & live NSGlassEffectView folders
+    /// with zero AppKit NSView re-layout overhead!
+    pub(super) fn apply_page_strip_transform(&self) {
+        let width = self.bounds().size.width;
+        let (scroll, scale) = {
+            let st = self.ivars().state.borrow();
+            (st.scroll_offset, st.backing_scale.max(1.0))
+        };
+        let tx = tile_layer::snap_px(-scroll * width, scale);
+        if let Some(ref layers) = *self.ivars().layers.borrow() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            if let Some(sl) = layers.pages_strip_view.layer() {
+                sl.setTransform(if tx.abs() < 0.01 {
+                    CATransform3D::new_scale(1.0, 1.0, 1.0)
+                } else {
+                    CATransform3D::new_translation(tx, 0.0, 0.0)
+                });
+            }
+            CATransaction::commit();
+        }
+    }
+
+    pub(super) fn sync_page_dots(&self) {
+        let cur = self.ivars().state.borrow().current_page;
+        if let Some(ref layers) = *self.ivars().layers.borrow() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            for (i, dot) in layers.dot_layers.iter().enumerate() {
+                dot.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(
+                    1.0,
+                    1.0,
+                    1.0,
+                    if i == cur { 0.96 } else { 0.34 },
+                )));
+            }
+            CATransaction::commit();
+        }
+    }
+
+    pub(super) fn sync_folder_overlay_anim(&self) {
+        self.sync_folder_overlay_layers_only();
+        self.apply_present_frame();
+    }
+
+    pub(super) fn sync_folder_overlay_layers_only(&self) {
+        let (anim, p, origin_rect, settings_anim) = {
+            let st = self.ivars().state.borrow();
+            (
+                st.folder_anim.clamp(0.0, 1.0),
+                st.present_progress.clamp(0.0, 1.0),
+                st.folder_origin_rect,
+                st.settings_anim.clamp(0.0, 1.0),
+            )
+        };
+        let backdrop_op = smoothstep(0.0, 0.80, p);
+        let visible = anim > 0.002;
+        let dim_level = anim.max(settings_anim * 0.78);
+        let dim_visible = dim_level > 0.002;
+        let fm_opt = self.folder_overlay_metrics();
+        let bounds = self.bounds();
+        let (px, py, panel_w) = if let Some(ref fm) = fm_opt {
+            (
+                fm.panel_rect.origin.x + fm.panel_rect.size.width * 0.5,
+                fm.panel_rect.origin.y + fm.panel_rect.size.height * 0.5,
+                fm.panel_rect.size.width.max(200.0),
+            )
+        } else {
+            (bounds.size.width * 0.5, bounds.size.height * 0.5, 640.0)
+        };
+
+        // True Hero morph from the clicked folder bubble's exact screen center & size -> expanded panel,
+        // while keeping the entire background grid row intact (uniformly dimmed with zero missing hole).
+        let (start_s, ox, oy) = if let Some(orig) = origin_rect {
+            (
+                (orig.size.width / panel_w).clamp(0.16, 0.42),
+                orig.origin.x + orig.size.width * 0.5,
+                orig.origin.y + orig.size.height * 0.5,
+            )
+        } else {
+            (0.86, px, py)
+        };
+        let morph_transform = if anim >= 0.999 {
+            CATransform3D::new_scale(1.0, 1.0, 1.0)
+        } else {
+            let scale = start_s + (1.0 - start_s) * anim;
+            let tx = (ox - px) * (1.0 - anim);
+            let ty = (oy - py) * (1.0 - anim);
+            scale_about_point(scale, px, py).concat(CATransform3D::new_translation(tx, ty, 0.0))
+        };
+        let raw_panel_op = (smoothstep(0.0, 0.55, anim) * backdrop_op) as f32;
+        let panel_opacity = if raw_panel_op > 0.998 {
+            1.0
+        } else {
+            raw_panel_op
+        };
+        let title_op = smoothstep(0.18, 0.78, anim) as f32;
+
+        if let Some(ref layers) = *self.ivars().layers.borrow() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+
+            layers.folder_dim_layer.setHidden(!dim_visible);
+            layers.folder_host_view.setHidden(!visible);
+            layers
+                .folder_dim_layer
+                .setOpacity((dim_level * backdrop_op) as f32);
+
+            if let Some(ref title_l) = layers.folder_title_layer {
+                title_l.setOpacity(if title_op > 0.998 { 1.0 } else { title_op });
+            }
+            if let Some(fl) = layers.folder_host_view.layer() {
+                fl.setOpacity(panel_opacity);
+                fl.setTransform(morph_transform);
+            }
+            CATransaction::commit();
+        }
+    }
+
+    pub(super) fn sync_selection_visuals(&self) {
+        let st = self.ivars().state.borrow();
+        let Some(ref layers) = *self.ivars().layers.borrow() else {
+            return;
+        };
+        CATransaction::begin();
+        CATransaction::setAnimationDuration(0.08);
+        if !st.search_query.trim().is_empty() {
+            for (i, node) in layers.search_tiles.iter().enumerate() {
+                node.set_selected(st.selected_index == Some(i));
+            }
+        } else if st.open_folder_id.is_some() {
+            for (i, node) in layers.folder_tiles.iter().enumerate() {
+                node.set_selected(st.selected_index == Some(i));
+            }
+        } else {
+            for (p, page_nodes) in layers.main_tiles.iter().enumerate() {
+                for (i, node) in page_nodes.iter().enumerate() {
+                    node.set_selected(p == st.current_page && st.selected_index == Some(i));
+                }
+            }
+        }
+        CATransaction::commit();
+    }
+
+    pub(super) fn set_tile_pressed(&self, hit: &HitTarget, pressed: bool) {
+        let Some(ref layers) = *self.ivars().layers.borrow() else {
+            return;
+        };
+        CATransaction::begin();
+        CATransaction::setAnimationDuration(0.06);
+        match hit {
+            HitTarget::GridCell { page, index } => {
+                if let Some(node) = layers.main_tiles.get(*page).and_then(|p| p.get(*index)) {
+                    node.set_pressed(pressed);
+                }
+            }
+            HitTarget::SearchResult(idx) => {
+                if let Some(node) = layers.search_tiles.get(*idx) {
+                    node.set_pressed(pressed);
+                }
+            }
+            HitTarget::FolderApp(idx) => {
+                if let Some(node) = layers.folder_tiles.get(*idx) {
+                    node.set_pressed(pressed);
+                }
+            }
+            _ => {}
+        }
+        CATransaction::commit();
+    }
+
+    // ---- Drag Visuals on GPU ----
+}

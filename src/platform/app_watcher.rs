@@ -19,10 +19,7 @@ pub struct AppDirWatcher {
 impl AppDirWatcher {
     /// Starts watching `dirs` on a dedicated low-overhead kernel-blocked thread.
     /// `on_change` is invoked on the watcher thread after a 500ms quiet debounce window.
-    pub fn start(
-        dirs: Vec<PathBuf>,
-        on_change: impl Fn() + Send + 'static,
-    ) -> Option<Self> {
+    pub fn start(dirs: Vec<PathBuf>, on_change: impl Fn() + Send + 'static) -> Option<Self> {
         let mut pipe_fds = [0 as RawFd; 2];
         if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
             return None;
@@ -97,9 +94,7 @@ fn register_dir_watches(kq: RawFd, dirs: &[PathBuf]) -> Vec<(RawFd, PathBuf)> {
                 data: 0,
                 udata: std::ptr::null_mut(),
             };
-            let rc = unsafe {
-                libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null())
-            };
+            let rc = unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
             if rc == 0 {
                 watched.push((fd, dir.clone()));
             } else {
@@ -230,10 +225,8 @@ mod tests {
 
     #[test]
     fn kqueue_watcher_detects_new_app_and_stops_cleanly() {
-        let dir = std::env::temp_dir().join(format!(
-            "pano-kqueue-watch-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pano-kqueue-watch-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -260,6 +253,9 @@ mod tests {
 
         watcher.stop();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(fired, "kqueue watcher must trigger callback when a new app is added");
+        assert!(
+            fired,
+            "kqueue watcher must trigger callback when a new app is added"
+        );
     }
 }

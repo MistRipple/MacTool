@@ -300,20 +300,36 @@ fn is_shared_corner(idx: usize, corner: HotCorner, frames: &[CGRect]) -> bool {
 
         let touches = match corner {
             HotCorner::TopLeft => {
-                ((o_right - left).abs() <= EDGE_TOL && top >= o_bottom - EDGE_TOL && top <= o_top + EDGE_TOL)
-                    || ((o_bottom - top).abs() <= EDGE_TOL && left >= o_left - EDGE_TOL && left <= o_right + EDGE_TOL)
+                ((o_right - left).abs() <= EDGE_TOL
+                    && top >= o_bottom - EDGE_TOL
+                    && top <= o_top + EDGE_TOL)
+                    || ((o_bottom - top).abs() <= EDGE_TOL
+                        && left >= o_left - EDGE_TOL
+                        && left <= o_right + EDGE_TOL)
             }
             HotCorner::TopRight => {
-                ((o_left - right).abs() <= EDGE_TOL && top >= o_bottom - EDGE_TOL && top <= o_top + EDGE_TOL)
-                    || ((o_bottom - top).abs() <= EDGE_TOL && right >= o_left - EDGE_TOL && right <= o_right + EDGE_TOL)
+                ((o_left - right).abs() <= EDGE_TOL
+                    && top >= o_bottom - EDGE_TOL
+                    && top <= o_top + EDGE_TOL)
+                    || ((o_bottom - top).abs() <= EDGE_TOL
+                        && right >= o_left - EDGE_TOL
+                        && right <= o_right + EDGE_TOL)
             }
             HotCorner::BottomLeft => {
-                ((o_right - left).abs() <= EDGE_TOL && bottom >= o_bottom - EDGE_TOL && bottom <= o_top + EDGE_TOL)
-                    || ((o_top - bottom).abs() <= EDGE_TOL && left >= o_left - EDGE_TOL && left <= o_right + EDGE_TOL)
+                ((o_right - left).abs() <= EDGE_TOL
+                    && bottom >= o_bottom - EDGE_TOL
+                    && bottom <= o_top + EDGE_TOL)
+                    || ((o_top - bottom).abs() <= EDGE_TOL
+                        && left >= o_left - EDGE_TOL
+                        && left <= o_right + EDGE_TOL)
             }
             HotCorner::BottomRight => {
-                ((o_left - right).abs() <= EDGE_TOL && bottom >= o_bottom - EDGE_TOL && bottom <= o_top + EDGE_TOL)
-                    || ((o_top - bottom).abs() <= EDGE_TOL && right >= o_left - EDGE_TOL && right <= o_right + EDGE_TOL)
+                ((o_left - right).abs() <= EDGE_TOL
+                    && bottom >= o_bottom - EDGE_TOL
+                    && bottom <= o_top + EDGE_TOL)
+                    || ((o_top - bottom).abs() <= EDGE_TOL
+                        && right >= o_left - EDGE_TOL
+                        && right <= o_right + EDGE_TOL)
             }
             HotCorner::None => false,
         };
@@ -341,30 +357,66 @@ mod tests {
 
         // Enter bottom-left -> instant trigger
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(1.0, 1.0), &screens, HotCorner::BottomLeft, false, t0),
+            mon.evaluate_at(
+                CGPoint::new(1.0, 1.0),
+                &screens,
+                HotCorner::BottomLeft,
+                false,
+                t0
+            ),
             CornerAction::TriggerNow
         );
         // Stay in corner -> does not double-fire
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(2.0, 1.0), &screens, HotCorner::BottomLeft, false, t0 + Duration::from_secs(1)),
+            mon.evaluate_at(
+                CGPoint::new(2.0, 1.0),
+                &screens,
+                HotCorner::BottomLeft,
+                false,
+                t0 + Duration::from_secs(1)
+            ),
             CornerAction::None
         );
         // Move only 20pt away (still inside rearm margin) -> stays disarmed
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(20.0, 20.0), &screens, HotCorner::BottomLeft, false, t0 + Duration::from_secs(1)),
+            mon.evaluate_at(
+                CGPoint::new(20.0, 20.0),
+                &screens,
+                HotCorner::BottomLeft,
+                false,
+                t0 + Duration::from_secs(1)
+            ),
             CornerAction::None
         );
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(1.0, 1.0), &screens, HotCorner::BottomLeft, false, t0 + Duration::from_secs(1)),
+            mon.evaluate_at(
+                CGPoint::new(1.0, 1.0),
+                &screens,
+                HotCorner::BottomLeft,
+                false,
+                t0 + Duration::from_secs(1)
+            ),
             CornerAction::None
         );
         // Move outside rearm margin -> re-arms and fires again after cooldown
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(100.0, 100.0), &screens, HotCorner::BottomLeft, false, t0 + Duration::from_secs(1)),
+            mon.evaluate_at(
+                CGPoint::new(100.0, 100.0),
+                &screens,
+                HotCorner::BottomLeft,
+                false,
+                t0 + Duration::from_secs(1)
+            ),
             CornerAction::None
         );
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(0.0, 0.0), &screens, HotCorner::BottomLeft, false, t0 + Duration::from_secs(1)),
+            mon.evaluate_at(
+                CGPoint::new(0.0, 0.0),
+                &screens,
+                HotCorner::BottomLeft,
+                false,
+                t0 + Duration::from_secs(1)
+            ),
             CornerAction::TriggerNow
         );
     }
@@ -380,14 +432,29 @@ mod tests {
         let t0 = Instant::now();
 
         // Right monitor's bottom-left (1920, 0) touches left monitor -> ArmDwell (no accidental pass-through!)
-        assert_eq!(screen_index_for_point(CGPoint::new(1920.0, 1.0), &screens), Some(1));
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(1921.0, 1.0), &screens, HotCorner::BottomLeft, false, t0),
+            screen_index_for_point(CGPoint::new(1920.0, 1.0), &screens),
+            Some(1)
+        );
+        assert_eq!(
+            mon.evaluate_at(
+                CGPoint::new(1921.0, 1.0),
+                &screens,
+                HotCorner::BottomLeft,
+                false,
+                t0
+            ),
             CornerAction::ArmDwell
         );
         // Still inside shared corner -> KeepDwell
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(1922.0, 2.0), &screens, HotCorner::BottomLeft, false, t0 + Duration::from_millis(40)),
+            mon.evaluate_at(
+                CGPoint::new(1922.0, 2.0),
+                &screens,
+                HotCorner::BottomLeft,
+                false,
+                t0 + Duration::from_millis(40)
+            ),
             CornerAction::KeepDwell
         );
         // Dwelling succeeds after timer fires
@@ -401,9 +468,21 @@ mod tests {
 
         // Move away and test Right monitor's bottom-right (outer corner) -> instant TriggerNow
         let t1 = t0 + Duration::from_secs(2);
-        mon.evaluate_at(CGPoint::new(2400.0, 400.0), &screens, HotCorner::BottomRight, false, t1);
+        mon.evaluate_at(
+            CGPoint::new(2400.0, 400.0),
+            &screens,
+            HotCorner::BottomRight,
+            false,
+            t1,
+        );
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(4479.0, 1.0), &screens, HotCorner::BottomRight, false, t1),
+            mon.evaluate_at(
+                CGPoint::new(4479.0, 1.0),
+                &screens,
+                HotCorner::BottomRight,
+                false,
+                t1
+            ),
             CornerAction::TriggerNow
         );
     }
@@ -419,7 +498,13 @@ mod tests {
         let mut mon = HotCornerMonitor::new();
         let t0 = Instant::now();
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(1921.0, 1.0), &screens, HotCorner::BottomLeft, false, t0),
+            mon.evaluate_at(
+                CGPoint::new(1921.0, 1.0),
+                &screens,
+                HotCorner::BottomLeft,
+                false,
+                t0
+            ),
             CornerAction::TriggerNow
         );
     }
@@ -430,7 +515,13 @@ mod tests {
         let mut mon = HotCornerMonitor::new();
         let t0 = Instant::now();
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(0.0, 0.0), &screens, HotCorner::BottomLeft, true, t0),
+            mon.evaluate_at(
+                CGPoint::new(0.0, 0.0),
+                &screens,
+                HotCorner::BottomLeft,
+                true,
+                t0
+            ),
             CornerAction::None
         );
     }
@@ -441,7 +532,13 @@ mod tests {
         let mut mon = HotCornerMonitor::new();
         let t0 = Instant::now();
         assert_eq!(
-            mon.evaluate_at(CGPoint::new(-0.5, -0.25), &screens, HotCorner::BottomLeft, false, t0),
+            mon.evaluate_at(
+                CGPoint::new(-0.5, -0.25),
+                &screens,
+                HotCorner::BottomLeft,
+                false,
+                t0
+            ),
             CornerAction::TriggerNow
         );
     }
