@@ -262,11 +262,7 @@ fn http_request_with_scopes_blocking(
                 };
                 Ok((status, bytes, scopes))
             };
-            if let Some(sender) = tx_mutex
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
+            if let Some(sender) = tx_mutex.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = sender.send(result);
             }
         },
@@ -322,7 +318,9 @@ pub fn poll_device_token(device_code: &str) -> DevicePollOutcome {
         15.0,
     ) {
         Ok((200, bytes)) => parse_token_poll_json(&bytes),
-        Ok((status, _)) => DevicePollOutcome::Error(format!("GitHub 授权轮询异常（HTTP {status}）")),
+        Ok((status, _)) => {
+            DevicePollOutcome::Error(format!("GitHub 授权轮询异常（HTTP {status}）"))
+        }
         Err(e) => DevicePollOutcome::Error(e),
     }
 }
@@ -670,7 +668,11 @@ pub fn submit_registry_pr_direct(
             .ok()
             .filter(|(s, _, _)| *s == 200)
             .and_then(|(_, b, _)| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v.get("sha").and_then(Value::as_str).map(ToString::to_string))
+            .and_then(|v| {
+                v.get("sha")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
     };
     let manifest_text = format!("{}\n", draft.to_manifest_json());
     let mut put_obj = json!({
@@ -683,7 +685,8 @@ pub fn submit_registry_pr_direct(
     {
         map.insert("sha".to_string(), Value::String(sha));
     }
-    let put_body = serde_json::to_vec(&put_obj).map_err(|e| DirectSubmitError::Api(e.to_string()))?;
+    let put_body =
+        serde_json::to_vec(&put_obj).map_err(|e| DirectSubmitError::Api(e.to_string()))?;
     let (p_status, p_bytes, p_scopes) = http_request_with_scopes_blocking(
         "PUT",
         &content_url,
@@ -709,14 +712,9 @@ pub fn submit_registry_pr_direct(
         "body": draft.build_github_pr_body(),
     }))
     .map_err(|e| DirectSubmitError::Api(e.to_string()))?;
-    let (pr_status, pr_bytes, pr_scopes) = http_request_with_scopes_blocking(
-        "POST",
-        &pulls_url,
-        &json_headers,
-        Some(&pr_body),
-        20.0,
-    )
-    .map_err(DirectSubmitError::Api)?;
+    let (pr_status, pr_bytes, pr_scopes) =
+        http_request_with_scopes_blocking("POST", &pulls_url, &json_headers, Some(&pr_body), 20.0)
+            .map_err(DirectSubmitError::Api)?;
     if pr_status != 201 {
         return Err(map_write_error(pr_status, &pr_bytes, &pr_scopes));
     }
@@ -887,7 +885,11 @@ pub fn fetch_latest_release_probe(
             }
             let lower = name.to_ascii_lowercase();
             let mut score = 0;
-            if lower.contains("arm64") || lower.contains("aarch64") || lower.contains("universal") {
+            if lower.contains("universal") {
+                score += 20;
+            } else if lower.contains(mistkit::macho::HOST)
+                || (mistkit::macho::HOST == "arm64" && lower.contains("aarch64"))
+            {
                 score += 10;
             }
             if lower.ends_with(".dmg") {
@@ -1115,7 +1117,11 @@ pub fn parse_device_code_json(bytes: &[u8]) -> Result<GitHubDeviceCode, String> 
         .unwrap_or("https://github.com/login/device")
         .to_string();
     let expires_in = v.get("expires_in").and_then(Value::as_u64).unwrap_or(900);
-    let interval = v.get("interval").and_then(Value::as_u64).unwrap_or(5).max(5);
+    let interval = v
+        .get("interval")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .max(5);
     Ok(GitHubDeviceCode {
         device_code,
         user_code,
@@ -1182,7 +1188,10 @@ pub fn parse_repos_json(bytes: &[u8]) -> Result<Vec<GitHubRepoItem>, String> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let archived = obj.get("archived").and_then(Value::as_bool).unwrap_or(false);
+        let archived = obj
+            .get("archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let fork = obj.get("fork").and_then(Value::as_bool).unwrap_or(false);
         if archived {
             continue;

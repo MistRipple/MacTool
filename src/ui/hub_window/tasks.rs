@@ -567,7 +567,10 @@ impl HubWindowController {
     }
 
     pub(super) fn start_github_device_login(&self) {
-        if !matches!(*self.ivars().github_auth_flow.borrow(), GitHubAuthFlow::Idle) {
+        if !matches!(
+            *self.ivars().github_auth_flow.borrow(),
+            GitHubAuthFlow::Idle
+        ) {
             return;
         }
         *self.ivars().github_auth_flow.borrow_mut() = GitHubAuthFlow::RequestingCode;
@@ -790,12 +793,10 @@ impl HubWindowController {
                                 let cnt = repos.len();
                                 invalidate_github_avatar_cache(&session.login);
                                 {
-                                    let prev_disp = ctrl
-                                        .ivars()
-                                        .github_session
-                                        .borrow()
-                                        .as_ref()
-                                        .map(|s| (s.display_name().to_string(), s.login.clone()));
+                                    let prev_disp =
+                                        ctrl.ivars().github_session.borrow().as_ref().map(|s| {
+                                            (s.display_name().to_string(), s.login.clone())
+                                        });
                                     let mut draft = ctrl.ivars().submit_draft.borrow_mut();
                                     let should_update_author = draft.author.trim().is_empty()
                                         || prev_disp.as_ref().is_some_and(|(d, l)| {
@@ -1125,8 +1126,63 @@ impl HubWindowController {
         let Some(local) = self.ivars().local_apps.borrow().get(&spec.id).cloned() else {
             return;
         };
+        if !self.mark_quick_action_busy(&spec.id) {
+            return;
+        }
+        mistkit::background(
+            mtm,
+            move || {
+                let original = mistkit::bundle::destination(&local.path, &spec.bundle_id)
+                    .ok()
+                    .flatten();
+                let mut scan = scan_app_residuals(&spec);
+                if !scan.items.is_empty()
+                    && !std::env::var_os("HOME").is_some_and(|h| {
+                        mistkit::bundle::exclusive_owner(
+                            &local.path,
+                            std::slice::from_ref(&spec.bundle_id),
+                            std::path::Path::new(&h),
+                        )
+                    })
+                {
+                    scan.items.clear();
+                    scan.total_bytes = 0;
+                }
+                (spec, local, original, scan)
+            },
+            move |(spec, local, original, scan), mtm| {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    let ctrl = cell.borrow().clone();
+                    if let Some(ctrl) = ctrl {
+                        ctrl.release_quick_action_busy(&spec.id);
+                        if ctrl.ivars().window.isVisible() {
+                            if let Some(original) = original {
+                                ctrl.review_uninstall(spec, local, original, scan, mtm);
+                            } else {
+                                ctrl.show_toast(
+                                    ctrl.ivars()
+                                        .lang
+                                        .get()
+                                        .pick("应用已变化", "Application changed"),
+                                    ToastTone::Warning,
+                                );
+                            }
+                        }
+                        ctrl.finalize_quick_action();
+                    }
+                });
+            },
+        );
+    }
+    fn review_uninstall(
+        &self,
+        spec: ManagedAppSpec,
+        local: misthub::core::catalog::LocalAppInfo,
+        original: mistkit::files::Identity,
+        scan: crate::platform::ResidualScan,
+        mtm: MainThreadMarker,
+    ) {
         let lang = self.ivars().lang.get();
-        let scan = scan_app_residuals(&spec);
 
         let title = match lang {
             Lang::Zh => format!("卸载 {}？", spec.name),
@@ -1136,12 +1192,12 @@ impl HubWindowController {
         let mode = if scan.items.is_empty() {
             let body = match lang {
                 Lang::Zh => format!(
-                    "将停止 {} 并把 {} 安全移入废纸篓（未检测到额外残留配置）。",
+                    "将停止 {} 并把 {} 安全移入废纸篓（保留关联数据）。",
                     spec.name,
                     local.path.display()
                 ),
                 Lang::En => format!(
-                    "Stops {} and moves {} safely to Trash (no extra residual data found).",
+                    "Stops {} and moves {} safely to Trash (related data will be kept).",
                     spec.name,
                     local.path.display()
                 ),
@@ -1193,8 +1249,6 @@ impl HubWindowController {
             }
         };
 
-        let residual_paths: Vec<std::path::PathBuf> =
-            scan.items.into_iter().map(|i| i.path).collect();
         let app_id = spec.id.clone();
         let app_name = spec.name.clone();
         if !self.mark_quick_action_busy(&app_id) {
@@ -1202,7 +1256,7 @@ impl HubWindowController {
         }
 
         std::thread::spawn(move || {
-            let res = uninstall_app_to_trash(&spec, &local.path, mode, &residual_paths);
+            let res = uninstall_app_to_trash(&spec, &local.path, mode, original, &scan.items);
             DispatchQueue::main().exec_async(move || {
                 ACTIVE_CONTROLLER.with(|cell| {
                     if let Some(ref ctrl) = *cell.borrow() {
@@ -1217,18 +1271,32 @@ impl HubWindowController {
                                         "已彻底卸载 {app_name} 及 {} 项配置缓存（已移入废纸篓）",
                                         report.trashed_residuals
                                     ),
-                                    (Lang::Zh, UninstallMode::AppOnly) => format!(
-                                        "已将 {app_name} 安全移入废纸篓（用户配置已保留）"
-                                    ),
+                                    (Lang::Zh, UninstallMode::AppOnly) => {
+                                        format!("已将 {app_name} 安全移入废纸篓（用户配置已保留）")
+                                    }
                                     (Lang::En, UninstallMode::AppAndData) => format!(
                                         "Uninstalled {app_name} + {} item(s) safely to Trash",
                                         report.trashed_residuals
                                     ),
-                                    (Lang::En, UninstallMode::AppOnly) => format!(
-                                        "Moved {app_name} safely to Trash (kept user data)"
-                                    ),
+                                    (Lang::En, UninstallMode::AppOnly) => {
+                                        format!("Moved {app_name} safely to Trash (kept user data)")
+                                    }
                                 };
-                                ctrl.show_toast(&msg, ToastTone::Success);
+                                if report.skipped > 0 {
+                                    ctrl.show_toast(
+                                        &format!(
+                                            "{} {}",
+                                            lang.pick(
+                                                "应用已移除，保留的数据项",
+                                                "App removed. Data items kept"
+                                            ),
+                                            report.skipped
+                                        ),
+                                        ToastTone::Info,
+                                    );
+                                } else {
+                                    ctrl.show_toast(&msg, ToastTone::Success);
+                                }
                             }
                             Err(e) => {
                                 if ctrl.ivars().window.isVisible()
@@ -1356,14 +1424,15 @@ impl HubWindowController {
                         *ctrl.ivars().remote_apps.borrow_mut() = snap.remote_apps;
                         *ctrl.ivars().local_apps.borrow_mut() = scanned_local;
                         ctrl.ivars().synced_registry.set(snap.synced_registry);
-                        ctrl.ivars()
-                            .verified_manifests
-                            .set(snap.verified_manifests);
+                        ctrl.ivars().verified_manifests.set(snap.verified_manifests);
                         let offer = match snap.self_update {
                             SelfUpdateCheckResult::UpdateAvailable(m) => Some(m),
                             _ => None,
                         };
-                        ctrl.ivars().install_queue.borrow_mut().offer_self_update(offer);
+                        ctrl.ivars()
+                            .install_queue
+                            .borrow_mut()
+                            .offer_self_update(offer);
                         ctrl.ivars().is_refreshing.set(false);
                         clear_app_icon_cache();
 
@@ -1456,13 +1525,9 @@ impl HubWindowController {
         let mut installed = 0usize;
         let mut updatable = 0usize;
         for spec in specs.iter() {
-            match evaluate_app_status(
-                local.get(&spec.id),
-                remote.get(&spec.id),
-                &spec.fallback_version,
-            ) {
+            match evaluate_app_status(local.get(&spec.id), remote.get(&spec.id)) {
                 AppStatus::NotInstalled => {}
-                AppStatus::UpToDate => installed += 1,
+                AppStatus::Unknown | AppStatus::UpToDate => installed += 1,
                 AppStatus::UpdateAvailable { .. } => {
                     installed += 1;
                     updatable += 1;
@@ -1482,11 +1547,7 @@ impl HubWindowController {
                 .filter(|spec| {
                     spec.supports_verified_direct_install()
                         && matches!(
-                            evaluate_app_status(
-                                local.get(&spec.id),
-                                remote.get(&spec.id),
-                                &spec.fallback_version
-                            ),
+                            evaluate_app_status(local.get(&spec.id), remote.get(&spec.id)),
                             AppStatus::UpdateAvailable { .. }
                         )
                 })
@@ -1516,7 +1577,10 @@ impl HubWindowController {
         let apps_running = !self.ivars().active_tasks.borrow().is_empty();
         let actions_running = !self.ivars().busy_quick_actions.borrow().is_empty();
         loop {
-            let job = self.ivars().install_queue.borrow_mut()
+            let job = self
+                .ivars()
+                .install_queue
+                .borrow_mut()
                 .next_job(apps_running, actions_running);
             match job {
                 Some(InstallJob::App(id)) => {
@@ -1874,7 +1938,12 @@ impl HubWindowController {
     }
 
     pub(super) fn request_misthub_self_update(&self, manifest: UpdateManifest) {
-        if !self.ivars().install_queue.borrow_mut().request_self_update(manifest) {
+        if !self
+            .ivars()
+            .install_queue
+            .borrow_mut()
+            .request_self_update(manifest)
+        {
             return;
         }
         // Keep the process alive from acceptance through staging, including between apps.
@@ -1948,7 +2017,6 @@ impl HubWindowController {
     // -----------------------------------------------------------------------
     // Authentic Apple Mac App Store Rendering
     // -----------------------------------------------------------------------
-
 
     pub(super) fn trigger_audited_script(&self, encoded: isize) {
         let app_tag = encoded >> 16;
@@ -2185,10 +2253,7 @@ impl HubWindowController {
                                         if copied {
                                             let _ = copy_text_to_pasteboard(&msg);
                                             c.show_toast(
-                                                l.pick(
-                                                    "已复制脚本输出",
-                                                    "Copied script output",
-                                                ),
+                                                l.pick("已复制脚本输出", "Copied script output"),
                                                 ToastTone::Info,
                                             );
                                         }
@@ -2224,5 +2289,4 @@ impl HubWindowController {
             });
         });
     }
-
 }

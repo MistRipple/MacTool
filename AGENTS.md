@@ -28,12 +28,18 @@
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# Build & inside-out sign dist/MistHub.app
+# Build & inside-out sign dist/build/v<version>/MistHub.app
 ./scripts/bundle_app.sh
 
-# Package ZIP + DMG + SHA256SUMS.txt
+# Package ZIP, DMG, SHA256SUMS.txt, signed latest.json and a Cask preview
 ./scripts/package_release.sh <version>
 
-# Full Scheme A release (signs latest.json, publishes Releases, updates homebrew-tap)
+# Publish the verified package only when explicitly requested
 ./scripts/release.sh <version>
 ```
+
+## Universal 2 build and release
+
+Use the sibling `../MistKit` v1.0.0 checkout and the locked toolchain described in its README. Build for macOS 13.0 with both Apple Silicon and Intel slices. `scripts/bundle_app.sh` writes a development bundle under `dist/build/v<version>/`. `scripts/package_release.sh <version>` builds a separate versioned package, signs it and verifies the ZIP, DMG, manifest and Cask. Use `scripts/verify_local.sh` to repeat verification.
+
+`scripts/release.sh <version>` publishes existing verified files only on explicit request. The manual CI workflow validates native tests and Universal 2 bundles with read-only access. It has no publication step.

@@ -1,6 +1,6 @@
 [package]
 name = "misthub"
-version = "0.2.11"
+version = "0.2.12"
 edition = "2024"
 default-run = "misthub"
 description = "MistHub — Pure-Rust native macOS App Store & manager for pure-Rust utilities"
@@ -18,9 +18,10 @@ name = "misthub-sign"
 path = "src/bin/misthub-sign.rs"
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+mistkit = { version = "=1.0.0", path = "../MistKit", features = ["widgets"] }
+
 serde_json = "1"
-sha2 = "0.10"
+
 objc2 = "0.6.5"
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
@@ -117,3 +118,12 @@ strip = "symbols"
 
 [profile.release.build-override]
 strip = false
+
+[profile.dev.build-override]
+strip = false
+
+[profile.dev.package.curve25519-dalek-derive]
+strip = false
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }

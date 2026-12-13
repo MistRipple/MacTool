@@ -170,7 +170,10 @@ impl HubWindowController {
                 auth_card.addSubview(&spin);
 
                 let wait_lbl = make_label(
-                    lang.pick("正在等待浏览器授权确认…", "Waiting for browser authorization…"),
+                    lang.pick(
+                        "正在等待浏览器授权确认…",
+                        "Waiting for browser authorization…",
+                    ),
                     12.5,
                     true,
                     true,
@@ -260,10 +263,7 @@ impl HubWindowController {
                         "Sign in with GitHub to Submit a Rust App",
                     )
                 } else {
-                    lang.pick(
-                        "使用 GitHub 登录开发者中心",
-                        "Sign in to the Developer Hub",
-                    )
+                    lang.pick("使用 GitHub 登录开发者中心", "Sign in to the Developer Hub")
                 };
                 let auth_title = make_bold_title(headline, 18.0, mtm);
                 auth_title.setFrame(CGRect::new(
@@ -441,10 +441,7 @@ impl HubWindowController {
             &profile_card,
             "github_sync",
             lang.pick("同步仓库", "Sync Repos"),
-            CGRect::new(
-                CGPoint::new(refresh_x, 26.0),
-                CGSize::new(refresh_w, 28.0),
-            ),
+            CGRect::new(CGPoint::new(refresh_x, 26.0), CGSize::new(refresh_w, 28.0)),
             CapsuleTone::SoftAccent,
             11.5,
             0,
@@ -456,10 +453,7 @@ impl HubWindowController {
 
         let signout_btn = HubCapsuleButton::new(
             lang.pick("退出登录", "Sign Out"),
-            CGRect::new(
-                CGPoint::new(signout_x, 26.0),
-                CGSize::new(signout_w, 28.0),
-            ),
+            CGRect::new(CGPoint::new(signout_x, 26.0), CGSize::new(signout_w, 28.0)),
             CapsuleTone::SoftNeutral,
             11.5,
             0,
@@ -611,12 +605,14 @@ impl HubWindowController {
                 card.addSubview(&t_lbl);
 
                 let mode_txt = match spec.install_source {
-                    InstallSource::Ed25519Manifest { .. } => {
-                        lang.pick("Ed25519 签名清单（发布即刻生效）", "Ed25519 Signed Manifest")
-                    }
-                    InstallSource::VerifiedArchive { .. } => {
-                        lang.pick("SHA-256 校验包 / 自动同步", "SHA-256 Verified / Auto-Synced")
-                    }
+                    InstallSource::Ed25519Manifest { .. } => lang.pick(
+                        "Ed25519 签名清单（发布即刻生效）",
+                        "Ed25519 Signed Manifest",
+                    ),
+                    InstallSource::VerifiedArchive { .. } => lang.pick(
+                        "SHA-256 校验包 / 自动同步",
+                        "SHA-256 Verified / Auto-Synced",
+                    ),
                     InstallSource::ExternalOnly => {
                         lang.pick("等待首次同步", "Pending Initial Sync")
                     }
@@ -689,7 +685,10 @@ impl HubWindowController {
 
         // If user is upgrading an older read-only session to public_repo, keep their filled form
         // intact below while showing the Device Flow code card at the top.
-        if !matches!(*self.ivars().github_auth_flow.borrow(), GitHubAuthFlow::Idle) {
+        if !matches!(
+            *self.ivars().github_auth_flow.borrow(),
+            GitHubAuthFlow::Idle
+        ) {
             let (card, h) = self.build_dev_auth_card(pad_x, y, card_w, true, mtm);
             doc.addSubview(&card);
             y += h + 18.0;
@@ -758,24 +757,30 @@ impl HubWindowController {
             lang.pick("从 GitHub 仓库导入", "From GitHub Repo"),
         );
 
-        let (repo_label, repo_is_placeholder) = if let Some(sel_idx) = self.ivars().selected_repo_idx.get()
+        let (repo_label, repo_is_placeholder) = if let Some(sel_idx) =
+            self.ivars().selected_repo_idx.get()
             && let Some(r) = repos.get(sel_idx)
         {
             (r.full_name.clone(), false)
         } else if is_loading_repos {
             (
-                lang.pick("正在同步公开仓库…", "Loading repositories…").to_string(),
+                lang.pick("正在同步公开仓库…", "Loading repositories…")
+                    .to_string(),
                 true,
             )
         } else if repos.is_empty() {
             (
-                lang.pick("暂无公开仓库（可手动填写）", "No public repos (fill manually)")
-                    .to_string(),
+                lang.pick(
+                    "暂无公开仓库（可手动填写）",
+                    "No public repos (fill manually)",
+                )
+                .to_string(),
                 true,
             )
         } else {
             (
-                lang.pick("选择公开仓库自动填充…", "Select a repository…").to_string(),
+                lang.pick("选择公开仓库自动填充…", "Select a repository…")
+                    .to_string(),
                 true,
             )
         };
@@ -800,7 +805,10 @@ impl HubWindowController {
         let (app_btn_title, app_btn_sym, app_btn_accent) = match inspected_opt {
             Some(ref label) => (label.as_str(), "checkmark.circle.fill", false),
             None => (
-                lang.pick("选择 .app 自动识别 Bundle ID…", "Choose .app to Read Bundle ID…"),
+                lang.pick(
+                    "选择 .app 自动识别 Bundle ID…",
+                    "Choose .app to Read Bundle ID…",
+                ),
                 "folder",
                 true,
             ),
@@ -809,7 +817,10 @@ impl HubWindowController {
             app_btn_title,
             app_btn_sym,
             app_btn_accent,
-            CGRect::new(CGPoint::new(field_x, row_h + 8.0), CGSize::new(field_w, 26.0)),
+            CGRect::new(
+                CGPoint::new(field_x, row_h + 8.0),
+                CGSize::new(field_w, 26.0),
+            ),
             target,
             objc2::sel!(hubPickLocalAppBundle:),
             mtm,
@@ -954,7 +965,10 @@ impl HubWindowController {
         add_row_label(&info_card, r6, lang.pick("一句话简介", "Tagline"));
         let f_tag = make_inline_form_field(
             &draft.tagline,
-            lang.pick("简明说明它解决什么 macOS 痛点", "What macOS problem does it solve?"),
+            lang.pick(
+                "简明说明它解决什么 macOS 痛点",
+                "What macOS problem does it solve?",
+            ),
             CGRect::new(CGPoint::new(field_x, r6 + 11.0), CGSize::new(field_w, 20.0)),
             mtm,
         );
@@ -963,7 +977,11 @@ impl HubWindowController {
         // Row 7: Optional Icon URL
         let r7 = row_h * 7.0;
         add_row_divider(&info_card, r7);
-        add_row_label(&info_card, r7, lang.pick("图标链接（可选）", "Icon URL (Optional)"));
+        add_row_label(
+            &info_card,
+            r7,
+            lang.pick("图标链接（可选）", "Icon URL (Optional)"),
+        );
         let f_icon = make_inline_form_field(
             &draft.icon_url,
             lang.pick(
@@ -1005,11 +1023,7 @@ impl HubWindowController {
             mtm,
         );
 
-        add_row_label(
-            &rel_card,
-            0.0,
-            lang.pick("更新获取方式", "Tracking Mode"),
-        );
+        add_row_label(&rel_card, 0.0, lang.pick("更新获取方式", "Tracking Mode"));
         let mode_title = match draft.mode {
             SubmissionMode::GithubReleases => {
                 lang.pick("GitHub 自动追踪（推荐）", "GitHub Auto-Sync (Recommended)")
@@ -1017,9 +1031,10 @@ impl HubWindowController {
             SubmissionMode::Ed25519Manifest => {
                 lang.pick("Ed25519 签名清单 (latest.json)", "Ed25519 Signed Manifest")
             }
-            SubmissionMode::VerifiedArchive => {
-                lang.pick("单版本固定安装包 (.dmg / .zip)", "Fixed Archive (.dmg / .zip)")
-            }
+            SubmissionMode::VerifiedArchive => lang.pick(
+                "单版本固定安装包 (.dmg / .zip)",
+                "Fixed Archive (.dmg / .zip)",
+            ),
         };
         let f_mode = make_inline_picker_button(
             mode_title,
@@ -1145,25 +1160,32 @@ impl HubWindowController {
             );
             let done_msg = match (lang, res.is_pr) {
                 (Lang::Zh, true) => {
-                    format!("✓ 已在客户端直接创建 PR #{}（无需网页操作，等待 CI 自动校验）", res.number)
+                    format!(
+                        "✓ 已在客户端直接创建 PR #{}（无需网页操作，等待 CI 自动校验）",
+                        res.number
+                    )
                 }
                 (Lang::Zh, false) => {
-                    format!("✓ 已在客户端直接提交上架申请 #{}（无需网页操作）", res.number)
+                    format!(
+                        "✓ 已在客户端直接提交上架申请 #{}（无需网页操作）",
+                        res.number
+                    )
                 }
                 (Lang::En, true) => {
-                    format!("✓ Pull Request #{} created directly from MistHub (CI validating)", res.number)
+                    format!(
+                        "✓ Pull Request #{} created directly from MistHub (CI validating)",
+                        res.number
+                    )
                 }
                 (Lang::En, false) => {
-                    format!("✓ Submission Issue #{} created directly from MistHub", res.number)
+                    format!(
+                        "✓ Submission Issue #{} created directly from MistHub",
+                        res.number
+                    )
                 }
             };
-            let done_lbl = make_colored_label(
-                &done_msg,
-                12.5,
-                true,
-                &NSColor::systemGreenColor(),
-                mtm,
-            );
+            let done_lbl =
+                make_colored_label(&done_msg, 12.5, true, &NSColor::systemGreenColor(), mtm);
             done_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
             done_lbl.setFrame(CGRect::new(
                 CGPoint::new(14.0, 13.0),
@@ -1373,7 +1395,10 @@ impl HubWindowController {
         );
 
         let st = make_bold_title(
-            lang.pick("辅助脚本编写规范（可选 · 需特别安全审核）", "Audited Helper Script Specification"),
+            lang.pick(
+                "辅助脚本编写规范（可选 · 需特别安全审核）",
+                "Audited Helper Script Specification",
+            ),
             14.5,
             mtm,
         );
@@ -1413,10 +1438,7 @@ impl HubWindowController {
         spec_card.addSubview(&rules_body);
 
         let code_box = HubCardView::new(
-            CGRect::new(
-                CGPoint::new(22.0, 120.0),
-                CGSize::new(card_w - 44.0, 128.0),
-            ),
+            CGRect::new(CGPoint::new(22.0, 120.0), CGSize::new(card_w - 44.0, 128.0)),
             SurfaceStyle::CodeWell,
             false,
             mtm,
@@ -1444,7 +1466,10 @@ impl HubWindowController {
         );
 
         let rt = make_bold_title(
-            lang.pick("公开注册表：MistRipple/misthub-registry", "Public Registry: MistRipple/misthub-registry"),
+            lang.pick(
+                "公开注册表：MistRipple/misthub-registry",
+                "Public Registry: MistRipple/misthub-registry",
+            ),
             13.5,
             mtm,
         );
@@ -1488,5 +1513,4 @@ impl HubWindowController {
         doc.addSubview(&repo_card);
         y + repo_card_h + 16.0
     }
-
 }

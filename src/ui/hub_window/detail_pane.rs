@@ -25,13 +25,12 @@ impl HubWindowController {
             DispatchQueue::main().exec_async(move || {
                 ACTIVE_CONTROLLER.with(|cell| {
                     if let Some(ref ctrl) = *cell.borrow() {
-                        ctrl.ivars().loading_screenshots.borrow_mut().remove(&app_id);
+                        ctrl.ivars()
+                            .loading_screenshots
+                            .borrow_mut()
+                            .remove(&app_id);
                         if any_new
-                            && ctrl
-                                .ivars()
-                                .selected_detail_app_id
-                                .borrow()
-                                .as_deref()
+                            && ctrl.ivars().selected_detail_app_id.borrow().as_deref()
                                 == Some(app_id.as_str())
                         {
                             ctrl.rebuild_ui();
@@ -119,7 +118,8 @@ impl HubWindowController {
             let ctx = NSAnimationContext::currentContext();
             ctx.setDuration(0.30);
             ctx.setAllowsImplicitAnimation(true);
-            clip.animator().setBoundsOrigin(CGPoint::new(target_x, cur.y));
+            clip.animator()
+                .setBoundsOrigin(CGPoint::new(target_x, cur.y));
             NSAnimationContext::endGrouping();
         }
     }
@@ -139,7 +139,7 @@ impl HubWindowController {
         let local = self.ivars().local_apps.borrow().get(&spec.id).cloned();
         let remote = self.ivars().remote_apps.borrow().get(&spec.id).cloned();
         let is_busy = self.ivars().busy_quick_actions.borrow().contains(&spec.id);
-        let status = evaluate_app_status(local.as_ref(), remote.as_ref(), &spec.fallback_version);
+        let status = evaluate_app_status(local.as_ref(), remote.as_ref());
 
         let shots: Vec<&String> = spec.screenshots.iter().take(5).collect();
         if shots.is_empty() {
@@ -207,7 +207,7 @@ impl HubWindowController {
             }
             AppStatus::NotInstalled => (lang.pick("获取", "Get"), 72.0),
             AppStatus::UpdateAvailable { .. } => (lang.pick("更新", "Update"), 72.0),
-            AppStatus::UpToDate => (lang.pick("打开", "Open"), 72.0),
+            AppStatus::Unknown | AppStatus::UpToDate => (lang.pick("打开", "Open"), 72.0),
         };
         let primary_btn = HubCapsuleButton::new(
             primary_title,
@@ -320,7 +320,9 @@ impl HubWindowController {
         // Immediately center the clicked screenshot (leaving prev/next peeking naturally on both sides!)
         let max_x = (doc_w - pane_w).max(0.0);
         let init_x = ((active_idx as f64) * step).clamp(0.0, max_x);
-        g_scroll.contentView().scrollToPoint(CGPoint::new(init_x, 0.0));
+        g_scroll
+            .contentView()
+            .scrollToPoint(CGPoint::new(init_x, 0.0));
         g_scroll.reflectScrolledClipView(&g_scroll.contentView());
 
         *self.ivars().detail_carousel_scroll.borrow_mut() = Some(g_scroll.clone());
@@ -375,7 +377,12 @@ impl HubWindowController {
         }
     }
 
-    pub(super) fn build_app_detail_pane(&self, host: &HubFlippedView, app_id: &str, mtm: MainThreadMarker) {
+    pub(super) fn build_app_detail_pane(
+        &self,
+        host: &HubFlippedView,
+        app_id: &str,
+        mtm: MainThreadMarker,
+    ) {
         let Some((cat_idx, spec)) = self
             .ivars()
             .catalog
@@ -405,7 +412,7 @@ impl HubWindowController {
         let remote = self.ivars().remote_apps.borrow().get(&spec.id).cloned();
         let active_task = self.ivars().active_tasks.borrow().get(&spec.id).cloned();
         let is_busy = self.ivars().busy_quick_actions.borrow().contains(&spec.id);
-        let status = evaluate_app_status(local.as_ref(), remote.as_ref(), &spec.fallback_version);
+        let status = evaluate_app_status(local.as_ref(), remote.as_ref());
 
         // Clean borderless Mac App Store back button at top-left
         let back_btn = NSButton::initWithFrame(
@@ -526,10 +533,10 @@ impl HubWindowController {
                 CGSize::new(bar_w, 15.0),
             ));
             doc.addSubview(&p_lbl);
-            self.ivars().live_progress_views.borrow_mut().insert(
-                spec.id.clone(),
-                LiveProgressRefs { bar, label: p_lbl },
-            );
+            self.ivars()
+                .live_progress_views
+                .borrow_mut()
+                .insert(spec.id.clone(), LiveProgressRefs { bar, label: p_lbl });
         } else {
             let is_quarantined = local.as_ref().is_some_and(|l| l.has_quarantine);
             let (primary_title, tone, primary_w) = match status {
@@ -541,17 +548,22 @@ impl HubWindowController {
                 AppStatus::NotInstalled => {
                     (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 76.0)
                 }
-                AppStatus::UpdateAvailable { .. } => {
-                    (lang.pick("更新", "Update"), CapsuleTone::PrimaryAccent, 76.0)
-                }
-                AppStatus::UpToDate if is_quarantined => (
+                AppStatus::UpdateAvailable { .. } => (
+                    lang.pick("更新", "Update"),
+                    CapsuleTone::PrimaryAccent,
+                    76.0,
+                ),
+                AppStatus::Unknown | AppStatus::UpToDate if is_quarantined => (
                     lang.pick("授权并打开", "Authorize & Open"),
                     CapsuleTone::PrimaryAccent,
                     if lang == Lang::Zh { 102.0 } else { 134.0 },
                 ),
-                AppStatus::UpToDate => (lang.pick("打开", "Open"), CapsuleTone::PrimaryAccent, 76.0),
+                AppStatus::Unknown | AppStatus::UpToDate => {
+                    (lang.pick("打开", "Open"), CapsuleTone::PrimaryAccent, 76.0)
+                }
             };
-            let primary_frame = CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(primary_w, 28.0));
+            let primary_frame =
+                CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(primary_w, 28.0));
             let install_key = format!("install_done:{}", spec.id);
             self.mount_three_state_capsule(
                 &doc,
@@ -647,15 +659,15 @@ impl HubWindowController {
             .or(spec.github_downloads)
             .filter(|&d| d > 0)
         {
-                (
-                    format_downloads_compact(d, lang),
-                    lang.pick("累计下载", "Installs"),
-                )
-            } else if let Some(s) = spec.github_stars.filter(|&s| s > 0) {
-                (format!("★ {s}"), "GitHub Stars")
-            } else {
-                ("—".to_string(), lang.pick("累计下载", "Installs"))
-            };
+            (
+                format_downloads_compact(d, lang),
+                lang.pick("累计下载", "Installs"),
+            )
+        } else if let Some(s) = spec.github_stars.filter(|&s| s > 0) {
+            (format!("★ {s}"), "GitHub Stars")
+        } else {
+            ("—".to_string(), lang.pick("累计下载", "Installs"))
+        };
         let cols = [
             (
                 lang.pick("版本", "VERSION"),
@@ -685,7 +697,10 @@ impl HubWindowController {
             let cx = pad_x + col_w * (i as f64);
             if i > 0 {
                 let div = HubCardView::new(
-                    CGRect::new(CGPoint::new(cx, y + 6.0), CGSize::new(1.0, spec_bar_h - 12.0)),
+                    CGRect::new(
+                        CGPoint::new(cx, y + 6.0),
+                        CGSize::new(1.0, spec_bar_h - 12.0),
+                    ),
                     SurfaceStyle::Hairline,
                     false,
                     mtm,
@@ -737,8 +752,8 @@ impl HubWindowController {
             let gap = 14.0;
             self.ivars().detail_carousel_step.set(tile_w + gap);
 
-            let content_w = (shots.len() as f64) * tile_w
-                + (shots.len().saturating_sub(1) as f64) * gap;
+            let content_w =
+                (shots.len() as f64) * tile_w + (shots.len().saturating_sub(1) as f64) * gap;
             let needs_h_scroll = content_w > card_w + 1.0;
 
             let carousel_wrap = HubFlippedView::new(
@@ -757,10 +772,7 @@ impl HubWindowController {
             h_scroll.setScrollerStyle(NSScrollerStyle::Overlay);
 
             let h_doc = HubFlippedView::new(
-                CGRect::new(
-                    CGPoint::ZERO,
-                    CGSize::new(content_w.max(card_w), tile_h),
-                ),
+                CGRect::new(CGPoint::ZERO, CGSize::new(content_w.max(card_w), tile_h)),
                 mtm,
             );
 
@@ -1000,10 +1012,7 @@ impl HubWindowController {
 
             let mut lx = pad_x + card_w - links_total_w;
             for (btn, bw) in link_btns {
-                btn.setFrame(CGRect::new(
-                    CGPoint::new(lx, hi_y),
-                    CGSize::new(bw, 20.0),
-                ));
+                btn.setFrame(CGRect::new(CGPoint::new(lx, hi_y), CGSize::new(bw, 20.0)));
                 doc.addSubview(&btn);
                 lx += bw + link_gap;
             }
@@ -1273,7 +1282,10 @@ impl HubWindowController {
                 sc_foot_text,
                 11.5,
                 true,
-                CGRect::new(CGPoint::new(pad_x + 2.0, y), CGSize::new(card_w - 4.0, 44.0)),
+                CGRect::new(
+                    CGPoint::new(pad_x + 2.0, y),
+                    CGSize::new(card_w - 4.0, 44.0),
+                ),
                 mtm,
             );
             let sc_foot_h = sc_foot
@@ -1292,5 +1304,4 @@ impl HubWindowController {
         self.finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, y + 24.0);
         host.addSubview(&scroll);
     }
-
 }

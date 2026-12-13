@@ -1,27 +1,18 @@
+pub use mistkit::widgets::*;
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSButton, NSButtonType,
-    NSCellImagePosition, NSColor, NSControlSize, NSEvent, NSFont, NSImage, NSImageScaling,
-    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSMenu, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSView, NSWindow,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSButton,
+    NSButtonType, NSCellImagePosition, NSColor, NSControlSize, NSEvent, NSFont, NSImageScaling,
+    NSImageView, NSLineBreakMode, NSMenu, NSProgressIndicator, NSTextAlignment, NSTextField,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CAGradientLayer, CALayer, kCAGradientLayerRadial};
-
-/// Detects whether a view is currently rendering in macOS Dark Mode.
-pub fn is_dark_appearance(view: &NSView) -> bool {
-    let appearance: Retained<NSAppearance> = view.effectiveAppearance();
-    let name = appearance.name();
-    let is_dark_aqua = unsafe { name.isEqualToString(NSAppearanceNameDarkAqua) };
-    is_dark_aqua || name.to_string().to_ascii_lowercase().contains("dark")
-}
 
 // ---------------------------------------------------------------------------
 // Flipped NSView for clean top-down coordinates
@@ -394,11 +385,8 @@ impl HubCardView {
             SurfaceStyle::CarouselChevron => {
                 layer.setCornerRadius(8.0);
                 layer.setBorderWidth(0.5);
-                let fill = NSColor::blackColor().colorWithAlphaComponent(if dark {
-                    0.56
-                } else {
-                    0.46
-                });
+                let fill =
+                    NSColor::blackColor().colorWithAlphaComponent(if dark { 0.56 } else { 0.46 });
                 let border = NSColor::whiteColor().colorWithAlphaComponent(0.18);
                 layer.setBackgroundColor(Some(&fill.CGColor()));
                 layer.setBorderColor(Some(&border.CGColor()));
@@ -461,12 +449,7 @@ define_class!(
     }
 );
 
-fn set_grad_colors_3(
-    grad: &CAGradientLayer,
-    c1: &NSColor,
-    c2: &NSColor,
-    c3: &NSColor,
-) {
+fn set_grad_colors_3(grad: &CAGradientLayer, c1: &NSColor, c2: &NSColor, c3: &NSColor) {
     let g1 = c1.CGColor();
     let g2 = c2.CGColor();
     let g3 = c3.CGColor();
@@ -487,10 +470,7 @@ fn set_grad_colors_2(grad: &CAGradientLayer, c1: &NSColor, c2: &NSColor) {
     let g1 = c1.CGColor();
     let g2 = c2.CGColor();
     let colors: Retained<NSArray<AnyObject>> = unsafe {
-        let ptrs: [&AnyObject; 2] = [
-            &*(g1.as_ref() as *const _),
-            &*(g2.as_ref() as *const _),
-        ];
+        let ptrs: [&AnyObject; 2] = [&*(g1.as_ref() as *const _), &*(g2.as_ref() as *const _)];
         NSArray::from_slice(&ptrs)
     };
     unsafe {
@@ -653,10 +633,7 @@ impl HubHeroView {
 pub enum InlineFeedbackState {
     Idle,
     Loading,
-    Confirmed {
-        seq: u64,
-        label: Option<String>,
-    },
+    Confirmed { seq: u64, label: Option<String> },
 }
 
 pub struct InlineFeedbackSlotIvars {
@@ -836,56 +813,6 @@ impl InlineFeedbackSlot {
     }
 }
 
-/// Native macOS `NSProgressIndicator` (Spinning) centered inside `slot_frame`.
-/// - `NSControlSize::Small`: 16×16 for toolbar & button slots.
-/// - `NSControlSize::Mini`: 12×12 for compact status-dot slots.
-pub fn make_native_spinner(
-    slot_frame: CGRect,
-    control_size: NSControlSize,
-    start_now: bool,
-    mtm: MainThreadMarker,
-) -> Retained<NSProgressIndicator> {
-    let dim = if control_size == NSControlSize::Mini {
-        12.0
-    } else {
-        16.0
-    };
-    let x = slot_frame.origin.x + (slot_frame.size.width - dim) * 0.5;
-    let y = slot_frame.origin.y + (slot_frame.size.height - dim) * 0.5;
-    let spin = NSProgressIndicator::initWithFrame(
-        NSProgressIndicator::alloc(mtm),
-        CGRect::new(CGPoint::new(x, y), CGSize::new(dim, dim)),
-    );
-    spin.setStyle(NSProgressIndicatorStyle::Spinning);
-    spin.setControlSize(control_size);
-    spin.setIndeterminate(true);
-    spin.setDisplayedWhenStopped(false);
-    if start_now {
-        unsafe { spin.startAnimation(None) };
-    }
-    spin
-}
-
-/// Native green `checkmark.circle.fill` (`systemGreenColor`) centered inside `slot_frame`.
-pub fn make_confirmed_check_icon(
-    slot_frame: CGRect,
-    dim: f64,
-    mtm: MainThreadMarker,
-) -> Retained<NSImageView> {
-    let x = slot_frame.origin.x + (slot_frame.size.width - dim) * 0.5;
-    let y = slot_frame.origin.y + (slot_frame.size.height - dim) * 0.5;
-    let iv = NSImageView::initWithFrame(
-        NSImageView::alloc(mtm),
-        CGRect::new(CGPoint::new(x, y), CGSize::new(dim, dim)),
-    );
-    iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-    if let Some(img) = sf_symbol("checkmark.circle.fill", dim - 1.0, false) {
-        iv.setImage(Some(&img));
-        iv.setContentTintColor(Some(&NSColor::systemGreenColor()));
-    }
-    iv
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapsuleTone {
     /// Vivid Apple Blue fill + crisp white semibold text (Get / Update / Primary CTA).
@@ -1002,11 +929,8 @@ impl HubCapsuleButton {
             CGSize::new((frame.size.width - 16.0).max(12.0), text_h),
         ));
 
-        let hit_button = make_transparent_hit_button(
-            CGRect::new(CGPoint::ZERO, frame.size),
-            tag,
-            mtm,
-        );
+        let hit_button =
+            make_transparent_hit_button(CGRect::new(CGPoint::ZERO, frame.size), tag, mtm);
         unsafe {
             hit_button.setTarget(Some(target));
             hit_button.setAction(Some(action));
@@ -1029,7 +953,9 @@ impl HubCapsuleButton {
     }
 
     pub fn set_title(&self, title: &str) {
-        self.ivars().label.setStringValue(&NSString::from_str(title));
+        self.ivars()
+            .label
+            .setStringValue(&NSString::from_str(title));
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -1165,68 +1091,6 @@ impl HubCapsuleButton {
 // ---------------------------------------------------------------------------
 // Native AppKit Typography & Widget Helpers
 // ---------------------------------------------------------------------------
-
-pub fn sf_symbol(name: &str, point_size: f64, semibold: bool) -> Option<Retained<NSImage>> {
-    let sym = NSString::from_str(name);
-    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)?;
-    let weight = unsafe {
-        if semibold {
-            objc2_app_kit::NSFontWeightSemibold
-        } else {
-            objc2_app_kit::NSFontWeightMedium
-        }
-    };
-    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, weight);
-    img.imageWithSymbolConfiguration(&cfg).or(Some(img))
-}
-
-pub fn make_label(
-    text: &str,
-    size: f64,
-    semibold: bool,
-    secondary: bool,
-    mtm: MainThreadMarker,
-) -> Retained<NSTextField> {
-    let lbl = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    let weight = unsafe {
-        if semibold {
-            objc2_app_kit::NSFontWeightSemibold
-        } else {
-            objc2_app_kit::NSFontWeightRegular
-        }
-    };
-    let font = NSFont::systemFontOfSize_weight(size, weight);
-    lbl.setFont(Some(&font));
-    lbl.setAlignment(NSTextAlignment::Left);
-    let color = if secondary {
-        NSColor::secondaryLabelColor()
-    } else {
-        NSColor::labelColor()
-    };
-    lbl.setTextColor(Some(&color));
-    lbl
-}
-
-pub fn make_bold_title(text: &str, size: f64, mtm: MainThreadMarker) -> Retained<NSTextField> {
-    let lbl = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    let font = NSFont::systemFontOfSize_weight(size, unsafe { objc2_app_kit::NSFontWeightBold });
-    lbl.setFont(Some(&font));
-    lbl.setAlignment(NSTextAlignment::Left);
-    lbl.setTextColor(Some(&NSColor::labelColor()));
-    lbl
-}
-
-pub fn make_colored_label(
-    text: &str,
-    size: f64,
-    semibold: bool,
-    color: &NSColor,
-    mtm: MainThreadMarker,
-) -> Retained<NSTextField> {
-    let lbl = make_label(text, size, semibold, false, mtm);
-    lbl.setTextColor(Some(color));
-    lbl
-}
 
 pub fn make_wrapped_label(
     text: &str,
@@ -1447,7 +1311,10 @@ pub fn make_floating_toast(
     let (sym, tint) = match tone {
         ToastTone::Success => ("checkmark.circle.fill", NSColor::systemGreenColor()),
         ToastTone::Info => ("info.circle.fill", NSColor::controlAccentColor()),
-        ToastTone::Warning => ("exclamationmark.triangle.fill", NSColor::systemOrangeColor()),
+        ToastTone::Warning => (
+            "exclamationmark.triangle.fill",
+            NSColor::systemOrangeColor(),
+        ),
     };
     let iv = NSImageView::initWithFrame(
         NSImageView::alloc(mtm),
@@ -1466,21 +1333,6 @@ pub fn make_floating_toast(
     ));
     toast.addSubview(&lbl);
     toast
-}
-
-pub fn show_alert(
-    title: &str,
-    body: &str,
-    style: NSAlertStyle,
-    ok_label: &str,
-    mtm: MainThreadMarker,
-) {
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(style);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str(ok_label));
-    let _ = alert.runModal();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1514,23 +1366,6 @@ pub fn three_way_alert(
     } else {
         ThreeWayChoice::Cancel
     }
-}
-
-pub fn confirm_alert(
-    title: &str,
-    body: &str,
-    confirm_label: &str,
-    cancel_label: &str,
-    style: NSAlertStyle,
-    mtm: MainThreadMarker,
-) -> bool {
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(style);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str(confirm_label));
-    alert.addButtonWithTitle(&NSString::from_str(cancel_label));
-    alert.runModal() == NSAlertFirstButtonReturn
 }
 
 /// Native macOS System Settings style borderless inline picker button (right-aligned text

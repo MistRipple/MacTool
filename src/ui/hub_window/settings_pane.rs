@@ -61,17 +61,26 @@ impl HubWindowController {
         );
         // Row 1: Language
         let lang_lbl = make_label(lang.pick("界面语言", "Language"), 13.5, true, false, mtm);
-        lang_lbl.setFrame(CGRect::new(CGPoint::new(20.0, 14.0), CGSize::new(220.0, 18.0)));
+        lang_lbl.setFrame(CGRect::new(
+            CGPoint::new(20.0, 14.0),
+            CGSize::new(220.0, 18.0),
+        ));
         card1.addSubview(&lang_lbl);
 
         let lang_desc = make_label(
-            lang.pick("即时切换中英文界面，无需重启", "Switches immediately without restart"),
+            lang.pick(
+                "即时切换中英文界面，无需重启",
+                "Switches immediately without restart",
+            ),
             11.5,
             false,
             true,
             mtm,
         );
-        lang_desc.setFrame(CGRect::new(CGPoint::new(20.0, 34.0), CGSize::new(340.0, 15.0)));
+        lang_desc.setFrame(CGRect::new(
+            CGPoint::new(20.0, 34.0),
+            CGSize::new(340.0, 15.0),
+        ));
         card1.addSubview(&lang_desc);
 
         let seg = make_apple_segmented_tabs(
@@ -100,14 +109,21 @@ impl HubWindowController {
             false,
             mtm,
         );
-        reg_lbl.setFrame(CGRect::new(CGPoint::new(20.0, 74.0), CGSize::new(260.0, 18.0)));
+        reg_lbl.setFrame(CGRect::new(
+            CGPoint::new(20.0, 74.0),
+            CGSize::new(260.0, 18.0),
+        ));
         card1.addSubview(&reg_lbl);
 
         let reg_cnt = self.ivars().catalog.borrow().len();
         let reg_idle = if self.ivars().synced_registry.get() {
             match lang {
-                Lang::Zh => format!("MistRipple/misthub-registry · 已同步 {reg_cnt} 款纯 Rust 应用"),
-                Lang::En => format!("MistRipple/misthub-registry · {reg_cnt} pure-Rust apps synced"),
+                Lang::Zh => {
+                    format!("MistRipple/misthub-registry · 已同步 {reg_cnt} 款纯 Rust 应用")
+                }
+                Lang::En => {
+                    format!("MistRipple/misthub-registry · {reg_cnt} pure-Rust apps synced")
+                }
             }
         } else {
             lang.pick(
@@ -202,11 +218,12 @@ impl HubWindowController {
         } else {
             self.feedback_state("health_scan")
         };
-        let dot_initial = if matches!(health_fb, InlineFeedbackState::Confirmed { .. }) && !issues.is_empty() {
-            InlineFeedbackState::Idle
-        } else {
-            health_fb.clone()
-        };
+        let dot_initial =
+            if matches!(health_fb, InlineFeedbackState::Confirmed { .. }) && !issues.is_empty() {
+                InlineFeedbackState::Idle
+            } else {
+                health_fb.clone()
+            };
         let dot_slot = InlineFeedbackSlot::new_status_dot(
             CGRect::new(CGPoint::new(17.0, 26.0), CGSize::new(14.0, 14.0)),
             if reports.is_empty() || !issues.is_empty() {
@@ -225,8 +242,14 @@ impl HubWindowController {
                 .to_string()
         } else if issues.is_empty() {
             match lang {
-                Lang::Zh => format!("已检测 {} 款应用（含 MistHub），全部可正常打开", reports.len()),
-                Lang::En => format!("{} app(s) checked (including MistHub) — all healthy", reports.len()),
+                Lang::Zh => format!(
+                    "已检测 {} 款应用（含 MistHub），全部可正常打开",
+                    reports.len()
+                ),
+                Lang::En => format!(
+                    "{} app(s) checked (including MistHub) — all healthy",
+                    reports.len()
+                ),
             }
         } else {
             match lang {
@@ -241,10 +264,17 @@ impl HubWindowController {
             }
         };
         let diag_loading = lang
-            .pick("正在检测已安装应用的签名与隔离状态…", "Scanning installed apps…")
+            .pick(
+                "正在检测已安装应用的签名与隔离状态…",
+                "Scanning installed apps…",
+            )
             .to_string();
         let d_title_lbl = make_label(
-            if is_scanning { &diag_loading } else { &diag_idle },
+            if is_scanning {
+                &diag_loading
+            } else {
+                &diag_idle
+            },
             13.5,
             true,
             false,
@@ -466,7 +496,10 @@ impl HubWindowController {
             false,
             mtm,
         );
-        c_title.setFrame(CGRect::new(CGPoint::new(20.0, 14.0), CGSize::new(260.0, 18.0)));
+        c_title.setFrame(CGRect::new(
+            CGPoint::new(20.0, 14.0),
+            CGSize::new(260.0, 18.0),
+        ));
         card3_cache.addSubview(&c_title);
 
         let cache_idle = match lang {
@@ -487,7 +520,11 @@ impl HubWindowController {
             InlineFeedbackState::Loading
         );
         let c_sub = make_label(
-            if cache_is_loading { &cache_loading } else { &cache_idle },
+            if cache_is_loading {
+                &cache_loading
+            } else {
+                &cache_idle
+            },
             11.5,
             false,
             true,
@@ -575,7 +612,10 @@ impl HubWindowController {
         card4.addSubview(&icon);
 
         let ab_title = make_bold_title(&format!("MistHub v{ver}"), 15.0, mtm);
-        ab_title.setFrame(CGRect::new(CGPoint::new(76.0, 16.0), CGSize::new(260.0, 20.0)));
+        ab_title.setFrame(CGRect::new(
+            CGPoint::new(76.0, 16.0),
+            CGSize::new(260.0, 20.0),
+        ));
         card4.addSubview(&ab_title);
 
         let checking_self = self.ivars().is_checking_self_update.get();
@@ -588,7 +628,10 @@ impl HubWindowController {
                 )
                 .to_string(),
             SelfUpdatePhase::Applying => lang
-                .pick("正在下载并安装 MistHub 更新…", "Downloading & applying MistHub update…")
+                .pick(
+                    "正在下载并安装 MistHub 更新…",
+                    "Downloading & applying MistHub update…",
+                )
                 .to_string(),
             SelfUpdatePhase::Idle => format!(
                 "Build {build} · {}",
@@ -608,7 +651,10 @@ impl HubWindowController {
             true,
             mtm,
         );
-        ab_sub.setFrame(CGRect::new(CGPoint::new(76.0, 39.0), CGSize::new(440.0, 16.0)));
+        ab_sub.setFrame(CGRect::new(
+            CGPoint::new(76.0, 39.0),
+            CGSize::new(440.0, 16.0),
+        ));
         card4.addSubview(&ab_sub);
         self.register_feedback_subtitle("self_update", &ab_sub, ab_idle, ab_loading);
 
@@ -648,7 +694,10 @@ impl HubWindowController {
             card4.addSubview(&iv);
 
             let lt = make_label(l_title, 13.0, false, false, mtm);
-            lt.setFrame(CGRect::new(CGPoint::new(46.0, ry + 14.0), CGSize::new(220.0, 17.0)));
+            lt.setFrame(CGRect::new(
+                CGPoint::new(46.0, ry + 14.0),
+                CGSize::new(220.0, 17.0),
+            ));
             card4.addSubview(&lt);
 
             let lv = make_colored_label(l_val, 12.0, false, &NSColor::tertiaryLabelColor(), mtm);
@@ -661,7 +710,10 @@ impl HubWindowController {
 
             let chev = NSImageView::initWithFrame(
                 NSImageView::alloc(mtm),
-                CGRect::new(CGPoint::new(card_w - 30.0, ry + 16.0), CGSize::new(12.0, 12.0)),
+                CGRect::new(
+                    CGPoint::new(card_w - 30.0, ry + 16.0),
+                    CGSize::new(12.0, 12.0),
+                ),
             );
             if let Some(img) = sf_symbol("chevron.right", 11.0, true) {
                 chev.setImage(Some(&img));
@@ -738,14 +790,23 @@ impl HubWindowController {
         );
         let banner_text = match (lang, phase) {
             (Lang::Zh, SelfUpdatePhase::Waiting) => {
-                format!("MistHub v{} 已就绪，当前任务完成后自动更新并重启", m.version)
+                format!(
+                    "MistHub v{} 已就绪，当前任务完成后自动更新并重启",
+                    m.version
+                )
             }
             (Lang::En, SelfUpdatePhase::Waiting) => {
-                format!("MistHub v{} ready — will update and relaunch after tasks", m.version)
+                format!(
+                    "MistHub v{} ready — will update and relaunch after tasks",
+                    m.version
+                )
             }
             (Lang::Zh, _) => format!("MistHub v{} 新版本已发布，支持一键校验热更新", m.version),
             (Lang::En, _) => {
-                format!("MistHub v{} is available for one-click verified update", m.version)
+                format!(
+                    "MistHub v{} is available for one-click verified update",
+                    m.version
+                )
             }
         };
         let txt = make_label(&banner_text, 12.5, true, false, mtm);

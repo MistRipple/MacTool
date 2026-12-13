@@ -103,8 +103,8 @@ pub fn read_app_plist_info(app_path: &Path) -> Option<(String, String, u32)> {
     }
     let dict = read_plist_dict(&plist_path).ok()?;
     let bundle_id = plist_string(&dict, "CFBundleIdentifier")?;
-    let short_ver = plist_string(&dict, "CFBundleShortVersionString")
-        .unwrap_or_else(|| "0.0.0".to_string());
+    let short_ver =
+        plist_string(&dict, "CFBundleShortVersionString").unwrap_or_else(|| "0.0.0".to_string());
     let build = plist_string(&dict, "CFBundleVersion")
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(1);
@@ -206,12 +206,6 @@ pub fn inspect_app_bundle_for_submission(app_path: &Path) -> Result<InspectedApp
     })
 }
 
-pub fn is_installed_via_homebrew(cask_name: &str) -> bool {
-    let arm_path = Path::new("/opt/homebrew/Caskroom").join(cask_name);
-    let intel_path = Path::new("/usr/local/Caskroom").join(cask_name);
-    arm_path.is_dir() || intel_path.is_dir()
-}
-
 pub fn is_app_running(bundle_id: &str) -> bool {
     let ns_id = NSString::from_str(bundle_id);
     let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&ns_id);
@@ -245,10 +239,10 @@ pub fn inspect_local_app(spec: &ManagedAppSpec) -> Option<LocalAppInfo> {
         {
             let has_quarantine = has_quarantine_flag(&path);
             return Some(LocalAppInfo {
+                via_homebrew: mistkit::origin::managed_by_homebrew(&path, &spec.cask_name),
                 path,
                 version,
                 build,
-                via_homebrew: is_installed_via_homebrew(&spec.cask_name),
                 has_quarantine,
             });
         }
@@ -511,9 +505,7 @@ pub fn save_cached_registry(raw: &[u8]) {
 }
 
 pub fn store_cache_size_bytes() -> u64 {
-    store_cache_dir()
-        .map(|p| dir_or_file_size(&p))
-        .unwrap_or(0)
+    store_cache_dir().map(|p| dir_or_file_size(&p)).unwrap_or(0)
 }
 
 pub fn clear_store_cache() -> Result<u64, String> {
@@ -538,6 +530,7 @@ pub fn clear_store_cache() -> Result<u64, String> {
 
 #[derive(Debug, Clone)]
 pub struct ResidualItem {
+    reviewed: mistkit::files::Reviewed,
     pub path: PathBuf,
     pub display_path: String,
     pub size_bytes: u64,
@@ -557,6 +550,7 @@ pub enum UninstallMode {
 
 #[derive(Debug, Clone, Copy)]
 pub struct UninstallReport {
+    pub skipped: usize,
     pub trashed_residuals: usize,
 }
 
@@ -598,7 +592,11 @@ pub fn remote_icon_cache_path(app_id: &str) -> Option<PathBuf> {
 }
 
 pub fn screenshot_ext_from_url(url: &str) -> &'static str {
-    let clean = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    let clean = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if clean.ends_with(".png") {
         "png"
     } else if clean.ends_with(".webp") {
@@ -681,13 +679,17 @@ pub fn scan_app_residuals(spec: &ManagedAppSpec) -> ResidualScan {
         if fs::symlink_metadata(&candidate).is_err() {
             continue;
         }
-        let size_bytes = dir_or_file_size(&candidate);
+        let Ok(reviewed) = mistkit::files::Reviewed::capture(&candidate) else {
+            continue;
+        };
+        let size_bytes = reviewed.bytes;
         total_bytes = total_bytes.saturating_add(size_bytes);
         let display_path = candidate
             .strip_prefix(&home)
             .map(|rel| format!("~/{}", rel.display()))
             .unwrap_or_else(|_| candidate.display().to_string());
         items.push(ResidualItem {
+            reviewed,
             path: candidate,
             display_path,
             size_bytes,
@@ -702,7 +704,13 @@ fn trash_path(path: &Path) -> Result<(), String> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path_str));
     let fm = NSFileManager::defaultManager();
     fm.trashItemAtURL_resultingItemURL_error(&url, None)
-        .map_err(|e| format!("移入废纸篓失败（{}）：{}", path.display(), e.localizedDescription()))
+        .map_err(|e| {
+            format!(
+                "移入废纸篓失败（{}）：{}",
+                path.display(),
+                e.localizedDescription()
+            )
+        })
 }
 
 /// Gracefully terminates the running app and safely moves the `.app` (and optionally
@@ -711,23 +719,53 @@ pub fn uninstall_app_to_trash(
     spec: &ManagedAppSpec,
     app_path: &Path,
     mode: UninstallMode,
-    residuals: &[PathBuf],
+    original: mistkit::files::Identity,
+    residuals: &[ResidualItem],
 ) -> Result<UninstallReport, String> {
-    terminate_running_app(&spec.bundle_id);
-    std::thread::sleep(std::time::Duration::from_millis(250));
-
+    let validate = || {
+        mistkit::bundle::destination(app_path, &spec.bundle_id).is_ok_and(|v| v == Some(original))
+    };
+    if !validate() {
+        return Err("应用路径已变化，请重新检查 / Application changed".into());
+    }
+    let unique = || {
+        std::env::var_os("HOME").is_some_and(|h| {
+            mistkit::bundle::exclusive_owner(
+                app_path,
+                std::slice::from_ref(&spec.bundle_id),
+                Path::new(&h),
+            )
+        })
+    };
+    if is_app_running(&spec.bundle_id) {
+        if !unique() {
+            return Err("请先退出应用的所有副本 / Quit all copies first".into());
+        }
+        terminate_running_app(&spec.bundle_id);
+    }
+    if !mistkit::bundle::wait_for_exit(|| is_app_running(&spec.bundle_id)) || !validate() {
+        return Err("应用已更改或仍在运行 / App changed or still running".into());
+    }
     trash_path(app_path)?;
-
-    let mut trashed_residuals = 0usize;
+    let mut report = UninstallReport {
+        trashed_residuals: 0,
+        skipped: 0,
+    };
     if mode == UninstallMode::AppAndData {
-        for res_path in residuals {
-            if fs::symlink_metadata(res_path).is_ok() && trash_path(res_path).is_ok() {
-                trashed_residuals += 1;
+        for item in residuals {
+            if unique()
+                && matches!(app_path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+                && !is_app_running(&spec.bundle_id)
+                && item.reviewed.matches(&item.path)
+                && trash_path(&item.path).is_ok()
+            {
+                report.trashed_residuals += 1
+            } else {
+                report.skipped += 1
             }
         }
     }
-
-    Ok(UninstallReport { trashed_residuals })
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -748,10 +786,7 @@ mod tests {
 
     #[test]
     fn test_inspect_app_bundle_for_submission() {
-        let tmp = std::env::temp_dir().join(format!(
-            "misthub_inspect_test_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("misthub_inspect_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let app_dir = tmp.join("DemoRust.app");
         let contents = app_dir.join("Contents");

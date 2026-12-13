@@ -1,10 +1,11 @@
+use mistkit::{bundle, files::Stage};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime};
 
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
@@ -21,15 +22,15 @@ use misthub::core::catalog::{
     InstallSource, ManagedAppSpec, REGISTRY_RAW_JSON_URL, RemoteReleaseInfo, parse_registry_json,
 };
 use misthub::core::updater::{
-    ArchiveFormat, MAX_ARCHIVE_BYTES, MISTHUB_ALLOWED_PREFIXES, MISTHUB_BUNDLE_ID,
-    MISTHUB_LATEST_MANIFEST_URL, MISTHUB_PUBLIC_KEY_HEX, MISTHUB_SIGNING_PREFIX, UpdateManifest,
-    current_release_arch, detect_archive_format, is_newer_version, sha256_hex,
-    verify_archive_bytes, verify_manifest_with_pubkey,
+    ArchiveFormat, MAX_ARCHIVE_BYTES, MISTHUB_ALLOWED_PREFIXES, MISTHUB_LATEST_MANIFEST_URL,
+    MISTHUB_PUBLIC_KEY_HEX, MISTHUB_SIGNING_PREFIX, UpdateManifest, current_release_arch,
+    detect_archive_format, is_newer_version, sha256_hex, verify_archive_bytes,
+    verify_manifest_with_pubkey,
 };
 
 use crate::platform::{
-    actions, load_cached_registry, read_app_plist_info, remote_icon_cache_path,
-    remote_screenshot_cache_path, save_cached_registry, terminate_running_app,
+    actions, load_cached_registry, remote_icon_cache_path, remote_screenshot_cache_path,
+    save_cached_registry, terminate_running_app,
 };
 
 const NSURL_ERROR_CANCELLED: isize = -999;
@@ -76,8 +77,7 @@ pub struct SyncSnapshot {
 
 pub fn fetch_url_bytes_blocking(url_str: &str, timeout_secs: f64) -> Result<Vec<u8>, String> {
     let ns_url_str = NSString::from_str(url_str);
-    let url = NSURL::URLWithString(&ns_url_str)
-        .ok_or_else(|| format!("无效的 URL：{url_str}"))?;
+    let url = NSURL::URLWithString(&ns_url_str).ok_or_else(|| format!("无效的 URL：{url_str}"))?;
 
     let req = NSURLRequest::requestWithURL_cachePolicy_timeoutInterval(
         &url,
@@ -116,11 +116,7 @@ pub fn fetch_url_bytes_blocking(url_str: &str, timeout_secs: f64) -> Result<Vec<
                     Ok(d.to_vec())
                 }
             };
-            if let Some(sender) = tx_mutex
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
+            if let Some(sender) = tx_mutex.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = sender.send(result);
             }
         },
@@ -129,8 +125,7 @@ pub fn fetch_url_bytes_blocking(url_str: &str, timeout_secs: f64) -> Result<Vec<
     let task = unsafe { session.dataTaskWithRequest_completionHandler(&req, &block) };
     task.resume();
 
-    rx.recv()
-        .map_err(|_| "网络请求通道中断".to_string())?
+    rx.recv().map_err(|_| "网络请求通道中断".to_string())?
 }
 
 /// Checks MistHub's own signed `latest.json` against the currently running version & build.
@@ -429,11 +424,7 @@ define_class!(
             error: Option<&NSError>,
         ) {
             session.finishTasksAndInvalidate();
-            let mut st = self
-                .ivars()
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut st = self.ivars().state.lock().unwrap_or_else(|e| e.into_inner());
             let cancelled = st.cancelled.load(Ordering::SeqCst);
             let result = if cancelled || error.is_some_and(|e| e.code() == NSURL_ERROR_CANCELLED) {
                 Err("__CANCELLED__".to_string())
@@ -461,11 +452,7 @@ define_class!(
         ) {
             let mut allow = true;
             {
-                let mut st = self
-                    .ivars()
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut st = self.ivars().state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.cancelled.load(Ordering::SeqCst) {
                     allow = false;
                 } else if let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() {
@@ -503,11 +490,7 @@ define_class!(
             data: &NSData,
         ) {
             let report = {
-                let mut st = self
-                    .ivars()
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut st = self.ivars().state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.cancelled.load(Ordering::SeqCst) {
                     data_task.cancel();
                     return;
@@ -554,8 +537,8 @@ fn download_archive_streaming(
     on_progress: ProgressFn,
 ) -> Result<Vec<u8>, String> {
     let ns_url_str = NSString::from_str(url_str);
-    let url = NSURL::URLWithString(&ns_url_str)
-        .ok_or_else(|| format!("无效的下载地址：{url_str}"))?;
+    let url =
+        NSURL::URLWithString(&ns_url_str).ok_or_else(|| format!("无效的下载地址：{url_str}"))?;
 
     let (tx, rx) = std::sync::mpsc::channel();
     let now = Instant::now();
@@ -607,7 +590,9 @@ struct ResolvedDownloadPlan {
     download_url: String,
     expected_sha256: String,
     expected_size: Option<u64>,
-    enforce_exact_version: bool,
+    arch: String,
+    min_macos: String,
+    build: Option<u32>,
 }
 
 pub fn install_or_upgrade_app<F>(
@@ -618,6 +603,10 @@ pub fn install_or_upgrade_app<F>(
 ) where
     F: FnMut(InstallStage) + Send + 'static,
 {
+    if let Err(e) = mistkit::bundle::platform(&spec.arch, &spec.min_macos) {
+        on_stage(InstallStage::Failed(e));
+        return;
+    }
     let arch = current_release_arch();
 
     let plan = match &spec.install_source {
@@ -678,12 +667,18 @@ pub fn install_or_upgrade_app<F>(
                     parsed
                 }
             };
+            if let Err(e) = mistkit::bundle::platform(&manifest.arch, &manifest.min_macos) {
+                on_stage(InstallStage::Failed(e));
+                return;
+            }
             ResolvedDownloadPlan {
                 version: manifest.version,
                 download_url: manifest.url,
                 expected_sha256: manifest.sha256,
                 expected_size: Some(manifest.size),
-                enforce_exact_version: true,
+                arch: manifest.arch,
+                min_macos: manifest.min_macos,
+                build: Some(manifest.build),
             }
         }
         InstallSource::VerifiedArchive {
@@ -697,7 +692,9 @@ pub fn install_or_upgrade_app<F>(
             download_url: download_url.clone(),
             expected_sha256: sha256.clone(),
             expected_size: *size_bytes,
-            enforce_exact_version: false,
+            arch: spec.arch.clone(),
+            min_macos: spec.min_macos.clone(),
+            build: None,
         },
         InstallSource::ExternalOnly => {
             on_stage(InstallStage::Failed(
@@ -803,8 +800,7 @@ struct DmgMountGuard {
 
 impl DmgMountGuard {
     fn attach(dmg_path: &Path, mount_point: &Path) -> Result<Self, String> {
-        fs::create_dir_all(mount_point)
-            .map_err(|e| format!("无法创建 DMG 临时挂载点：{e}"))?;
+        fs::create_dir_all(mount_point).map_err(|e| format!("无法创建 DMG 临时挂载点：{e}"))?;
         let out = Command::new("/usr/bin/hdiutil")
             .args([
                 "attach",
@@ -851,187 +847,77 @@ impl Drop for DmgMountGuard {
     }
 }
 
-fn find_single_app_bundle(dir: &Path) -> Result<PathBuf, String> {
-    let mut found_apps: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if !meta.file_type().is_symlink()
-                && meta.is_dir()
-                && p.extension().and_then(|e| e.to_str()) == Some("app")
-            {
-                found_apps.push(p);
-            }
-        }
-    }
-    if found_apps.len() != 1 {
-        return Err(format!(
-            "安装包结构异常：期望 1 个 .app，实际发现 {} 个",
-            found_apps.len()
-        ));
-    }
-    Ok(found_apps.remove(0))
-}
-
-fn unpack_archive_to_app(
-    archive_bytes: &[u8],
-    format: ArchiveFormat,
-    staging_root: &Path,
-) -> Result<PathBuf, String> {
-    let extract_dir = staging_root.join("extracted");
-    fs::create_dir_all(&extract_dir)
-        .map_err(|e| format!("无法创建临时解压目录：{e}"))?;
-
-    match format {
-        ArchiveFormat::Zip => {
-            let zip_file = staging_root.join("archive.zip");
-            fs::write(&zip_file, archive_bytes)
-                .map_err(|e| format!("写入临时 ZIP 归档失败：{e}"))?;
-            let ditto_out = Command::new("/usr/bin/ditto")
-                .args(["-x", "-k"])
-                .arg(&zip_file)
-                .arg(&extract_dir)
-                .output()
-                .map_err(|e| format!("调用 ditto 解压失败：{e}"))?;
-            if !ditto_out.status.success() {
-                let stderr = String::from_utf8_lossy(&ditto_out.stderr);
-                return Err(format!("解压 ZIP 安装包失败：{}", stderr.trim()));
-            }
-            find_single_app_bundle(&extract_dir)
-        }
-        ArchiveFormat::Dmg => {
-            let dmg_file = staging_root.join("package.dmg");
-            let mount_dir = staging_root.join("dmg-mount");
-            fs::write(&dmg_file, archive_bytes)
-                .map_err(|e| format!("写入临时 DMG 镜像失败：{e}"))?;
-            let guard = DmgMountGuard::attach(&dmg_file, &mount_dir)?;
-            let mounted_app = find_single_app_bundle(guard.mount_point())?;
-            let app_name = mounted_app
-                .file_name()
-                .ok_or_else(|| "DMG 中 .app 名称无效".to_string())?;
-            let staged_app = extract_dir.join(app_name);
-            let cp_out = Command::new("/usr/bin/ditto")
-                .arg(&mounted_app)
-                .arg(&staged_app)
-                .output()
-                .map_err(|e| format!("从 DMG 复制应用失败：{e}"))?;
-            drop(guard);
-            if !cp_out.status.success() {
-                let stderr = String::from_utf8_lossy(&cp_out.stderr);
-                return Err(format!("从 DMG 提取应用失败：{}", stderr.trim()));
-            }
-            Ok(staged_app)
-        }
-    }
-}
-
-fn extract_and_verify_bundle(
-    archive_bytes: &[u8],
-    format: ArchiveFormat,
-    expected_bundle_id: &str,
-    expected_version: Option<&str>,
-    tag_prefix: &str,
-) -> Result<(PathBuf, PathBuf, String), String> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let staging_root = std::env::temp_dir().join(format!("misthub-stage-{tag_prefix}-{stamp}"));
-
-    let cleanup = |p: &Path| {
-        let _ = fs::remove_dir_all(p);
-    };
-
-    let staged_app = match unpack_archive_to_app(archive_bytes, format, &staging_root) {
-        Ok(app) => app,
-        Err(e) => {
-            cleanup(&staging_root);
-            return Err(e);
-        }
-    };
-
-    let Some((bid, ver, _build)) = read_app_plist_info(&staged_app) else {
-        cleanup(&staging_root);
-        return Err("无法读取新应用 Info.plist".to_string());
-    };
-    if bid != expected_bundle_id {
-        cleanup(&staging_root);
-        return Err(format!(
-            "应用 Bundle ID 不匹配（预期 {expected_bundle_id}，实际 {bid}）"
-        ));
-    }
-    if let Some(exp_ver) = expected_version
-        && ver.trim() != exp_ver.trim()
-    {
-        cleanup(&staging_root);
-        return Err(format!(
-            "应用版本号与签名清单不一致（预期 {exp_ver}，实际 {ver}）"
-        ));
-    }
-
-    let cs = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(&staged_app)
+fn unpack_dmg(stage: &Stage, bytes: &[u8]) -> Result<PathBuf, String> {
+    let dmg = stage.path().join("package.dmg");
+    fs::write(&dmg, bytes).map_err(|e| e.to_string())?;
+    let guard = DmgMountGuard::attach(&dmg, &stage.path().join("dmg-mount"))?;
+    let mounted = bundle::single_app(guard.mount_point())?;
+    let incoming = stage
+        .path()
+        .join(mounted.file_name().ok_or("Invalid application name")?);
+    let copy = Command::new("/usr/bin/ditto")
+        .arg(&mounted)
+        .arg(&incoming)
         .output()
-        .map_err(|e| {
-            cleanup(&staging_root);
-            format!("调用 codesign 校验失败：{e}")
-        })?;
-    if !cs.status.success() {
-        let stderr = String::from_utf8_lossy(&cs.stderr);
-        cleanup(&staging_root);
-        return Err(format!("应用代码签名校验未通过：{}", stderr.trim()));
+        .map_err(|e| e.to_string())?;
+    if !copy.status.success() {
+        return Err(String::from_utf8_lossy(&copy.stderr).into_owned());
     }
-
-    let _ = Command::new("/usr/bin/xattr")
-        .args(["-dr", "com.apple.quarantine"])
-        .arg(&staged_app)
-        .output();
-
-    Ok((staging_root, staged_app, ver))
+    Ok(incoming)
 }
 
-fn is_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".misthub-write-probe-{}", std::process::id()));
-    if fs::write(&probe, b"").is_ok() {
-        let _ = fs::remove_file(&probe);
-        true
-    } else {
-        false
+/// Pin an existing installation to its directory. The exclusive stage itself
+/// establishes writability, without a probe file or duplicate installation.
+fn target_stage(
+    system: &Path,
+    user: Option<&Path>,
+    name: &str,
+) -> Result<(PathBuf, Stage), String> {
+    if Path::new(name).file_name() != Some(name.as_ref()) || !name.ends_with(".app") {
+        return Err("Invalid application name".into());
     }
+    let occupied = |dir: &Path| match dir.join(name).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    };
+    let stage_at = |dir: &Path| {
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(std::io::Error::other("Invalid application directory"));
+        }
+        Stage::new(dir).map(|stage| (dir.join(name), stage))
+    };
+    let has_system = occupied(system)?;
+    let has_user = user.map(occupied).transpose()?.unwrap_or(false);
+    if has_system && has_user {
+        return Err("检测到多个安装位置 / Multiple installed copies".into());
+    }
+    if !has_user {
+        match stage_at(system) {
+            Ok(t) => return Ok(t),
+            Err(e) if !has_system && e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let user = user.ok_or("Cannot locate the user Applications directory")?;
+    fs::create_dir_all(user).map_err(|e| e.to_string())?;
+    stage_at(user).map_err(|e| e.to_string())
 }
 
-/// Resolves the target Applications directory:
-/// - Keeps existing `~/Applications/<App>.app` upgrades in place when not in `/Applications`.
-/// - Prefers `/Applications` whenever writable by the current user.
-/// - Gracefully falls back to `~/Applications` for non-admin standard macOS accounts.
-fn resolve_install_target_dir(app_bundle_name: &str) -> Result<PathBuf, String> {
-    let system_apps = PathBuf::from("/Applications");
-    let user_apps = std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join("Applications"));
-
-    if !system_apps.join(app_bundle_name).exists()
-        && let Some(ref ua) = user_apps
-        && ua.join(app_bundle_name).exists()
+fn check_upgrade(old: &bundle::Info, new: &bundle::Info) -> Result<(), String> {
+    use mistkit::manifest::parse_release_version;
+    let parse = |v: &str| parse_release_version(v).ok_or("Cannot compare application versions");
+    let order = parse(&new.version)?.cmp_precedence(&parse(&old.version)?);
+    if order.is_lt()
+        || (order.is_eq()
+            && match (old.build, new.build) {
+                (Some(a), Some(b)) => b < a,
+                _ => return Err("Cannot compare application builds".into()),
+            })
     {
-        return Ok(ua.clone());
+        return Err("拒绝安装更低版本 / Refusing downgrade".into());
     }
-
-    if is_dir_writable(&system_apps) {
-        return Ok(system_apps);
-    }
-
-    if let Some(ua) = user_apps {
-        fs::create_dir_all(&ua)
-            .map_err(|e| format!("无法创建用户应用程序目录 {}：{e}", ua.display()))?;
-        return Ok(ua);
-    }
-
-    Err("无法写入 /Applications 目录且无法定位用户主目录".to_string())
+    Ok(())
 }
 
 fn extract_and_atomic_install(
@@ -1042,72 +928,56 @@ fn extract_and_atomic_install(
 ) -> Result<String, String> {
     let format = detect_archive_format(&plan.download_url)
         .ok_or_else(|| "不支持的安装包格式（仅支持 .zip 与 .dmg）".to_string())?;
-    let target_dir = resolve_install_target_dir(&spec.app_bundle_name)?;
-    let target_app = target_dir.join(&spec.app_bundle_name);
-    let expected_ver = plan.enforce_exact_version.then_some(plan.version.as_str());
-    let (staging_root, staged_app, actual_ver) =
-        extract_and_verify_bundle(archive_bytes, format, &spec.bundle_id, expected_ver, &spec.id)?;
-
-    let cleanup = |p: &Path| {
-        let _ = fs::remove_dir_all(p);
+    let user = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications"));
+    let (target_app, mut stage) = target_stage(
+        Path::new("/Applications"),
+        user.as_deref(),
+        &spec.app_bundle_name,
+    )?;
+    let original = bundle::destination(&target_app, &spec.bundle_id)?;
+    let old = original
+        .map(|_| bundle::inspect(&target_app).ok_or("Cannot inspect installed application"))
+        .transpose()?;
+    let incoming = match format {
+        ArchiveFormat::Zip => bundle::unpack_zip(&stage, archive_bytes)?,
+        ArchiveFormat::Dmg => unpack_dmg(&stage, archive_bytes)?,
     };
-
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-
+    let verified = bundle::verify(
+        &incoming,
+        &spec.bundle_id,
+        &plan.arch,
+        &plan.version,
+        plan.build,
+        &plan.min_macos,
+    )?;
+    if let Some(installed) = &old {
+        check_upgrade(installed, &verified)?;
+    }
     emit(InstallStage::Installing);
     let was_running = crate::platform::is_app_running(&spec.bundle_id);
-    terminate_running_app(&spec.bundle_id);
-    std::thread::sleep(std::time::Duration::from_millis(260));
-
-    let sibling_new = target_dir.join(format!(".{}.misthub-new-{stamp}", spec.app_bundle_name));
-    let sibling_old = target_dir.join(format!(".{}.misthub-old-{stamp}", spec.app_bundle_name));
-
-    let cp_out = Command::new("/usr/bin/ditto")
-        .arg(&staged_app)
-        .arg(&sibling_new)
-        .output()
-        .map_err(|e| {
-            cleanup(&staging_root);
-            format!("无法复制到 /Applications 目录（请确认写入权限）：{e}")
-        })?;
-    if !cp_out.status.success() {
-        let stderr = String::from_utf8_lossy(&cp_out.stderr);
-        let _ = fs::remove_dir_all(&sibling_new);
-        cleanup(&staging_root);
-        return Err(format!("写入 /Applications 失败：{}", stderr.trim()));
-    }
-
-    let had_existing = target_app.exists();
-    if had_existing && let Err(e) = fs::rename(&target_app, &sibling_old) {
-        let _ = fs::remove_dir_all(&sibling_new);
-        cleanup(&staging_root);
-        return Err(format!("无法备份旧版应用：{e}"));
-    }
-
-    if let Err(e) = fs::rename(&sibling_new, &target_app) {
-        if had_existing {
-            let _ = fs::rename(&sibling_old, &target_app);
+    if was_running {
+        terminate_running_app(&spec.bundle_id);
+        if !mistkit::bundle::wait_for_exit(|| crate::platform::is_app_running(&spec.bundle_id)) {
+            return Err("应用仍在运行 / Application is still running".into());
         }
-        let _ = fs::remove_dir_all(&sibling_new);
-        cleanup(&staging_root);
-        return Err(format!("替换应用失败（已自动回滚）：{e}"));
     }
-
-    if had_existing {
-        let _ = fs::remove_dir_all(&sibling_old);
+    if bundle::destination(&target_app, &spec.bundle_id)? != original
+        || bundle::inspect(&target_app) != old
+    {
+        return Err("目标已变化 / Destination changed".into());
     }
-    cleanup(&staging_root);
-
+    mistkit::files::install(&mut stage, &incoming, &target_app, original, || {
+        if was_running {
+            crate::platform::launch_app(&target_app)?;
+            mistkit::update::await_launch(&target_app, &spec.bundle_id)
+        } else {
+            Ok(())
+        }
+    })?;
     emit(InstallStage::PostSetup);
     actions::register_with_launch_services(&target_app);
-    if was_running {
-        let _ = crate::platform::launch_app(&target_app);
-    }
 
-    Ok(actual_ver)
+    Ok(verified.version)
 }
 
 // ---------------------------------------------------------------------------
@@ -1118,16 +988,15 @@ pub fn stage_and_spawn_misthub_self_update(
     manifest: &UpdateManifest,
     running_bundle: &Path,
 ) -> Result<(), String> {
-    if running_bundle.extension().and_then(|e| e.to_str()) != Some("app") {
-        return Err(
-            "当前在开发目录直接运行二进制，不支持原地自更新；请从 MistHub.app 启动或重新打包。"
-                .to_string(),
-        );
+    use mistkit::origin::InstallOrigin;
+    match mistkit::origin::detect(running_bundle, env!("CARGO_PKG_NAME")) {
+        InstallOrigin::ReadOnly | InstallOrigin::Development => {
+            return Err(
+                "请从可写的安装位置启动 MistHub / Please use an installed copy of MistHub.".into(),
+            );
+        }
+        InstallOrigin::Homebrew | InstallOrigin::StandaloneWritable => {}
     }
-    let Some(parent_dir) = running_bundle.parent() else {
-        return Err("无法解析当前 MistHub.app 所在目录".to_string());
-    };
-
     verify_manifest_with_pubkey(
         manifest,
         MISTHUB_SIGNING_PREFIX,
@@ -1145,82 +1014,7 @@ pub fn stage_and_spawn_misthub_self_update(
     )?;
     verify_archive_bytes(&zip_bytes, manifest)?;
 
-    let format = detect_archive_format(&manifest.url)
-        .ok_or_else(|| "不支持的 MistHub 更新包格式（仅支持 .zip 与 .dmg）".to_string())?;
-    let (staging_root, staged_app, _) = extract_and_verify_bundle(
-        &zip_bytes,
-        format,
-        MISTHUB_BUNDLE_ID,
-        Some(&manifest.version),
-        "self",
-    )?;
-
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let sibling_new = parent_dir.join(format!(".MistHub.app.new-{stamp}"));
-    let sibling_old = parent_dir.join(format!(".MistHub.app.old-{stamp}"));
-
-    let cp = Command::new("/usr/bin/ditto")
-        .arg(&staged_app)
-        .arg(&sibling_new)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&staging_root);
-            format!("无法将新版 MistHub 写入目标目录：{e}")
-        })?;
-    let _ = fs::remove_dir_all(&staging_root);
-    if !cp.status.success() {
-        let _ = fs::remove_dir_all(&sibling_new);
-        return Err("目标目录不可写，无法原地更新 MistHub".to_string());
-    }
-
-    let pid = std::process::id();
-    let script = r#"
-PID="$1"
-TARGET="$2"
-NEW_APP="$3"
-OLD_APP="$4"
-
-for _ in $(seq 1 80); do
-  if ! kill -0 "$PID" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
-
-if mv "$TARGET" "$OLD_APP"; then
-  if mv "$NEW_APP" "$TARGET"; then
-    rm -rf "$OLD_APP"
-    /usr/bin/open "$TARGET"
-    exit 0
-  else
-    mv "$OLD_APP" "$TARGET" || true
-  fi
-fi
-rm -rf "$NEW_APP"
-exit 1
-"#;
-
-    Command::new("/bin/sh")
-        .arg("-c")
-        .arg(script)
-        .arg("misthub-self-updater")
-        .arg(pid.to_string())
-        .arg(running_bundle)
-        .arg(&sibling_new)
-        .arg(&sibling_old)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&sibling_new);
-            format!("启动自更新脚本失败：{e}")
-        })?;
-
-    Ok(())
+    mistkit::update::prepare(running_bundle, &zip_bytes, &manifest.to_pretty_json())?.commit(&[])
 }
 
 #[cfg(test)]
@@ -1229,11 +1023,8 @@ mod tests {
 
     #[test]
     fn test_real_dmg_silent_mount_extract_and_detach() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!("misthub-dmg-test-{stamp}"));
+        let fixture = Stage::new(&std::env::temp_dir()).unwrap();
+        let root = fixture.path();
         let src_dir = root.join("src");
         let dummy_app = src_dir.join("SampleRust.app/Contents");
         fs::create_dir_all(&dummy_app).unwrap();
@@ -1254,33 +1045,59 @@ mod tests {
         );
 
         let dmg_bytes = fs::read(&dmg_path).unwrap();
-        let stage_dir = root.join("stage");
-        let extracted_app =
-            unpack_archive_to_app(&dmg_bytes, ArchiveFormat::Dmg, &stage_dir).expect("unpack dmg");
+        let stage = Stage::new(root).unwrap();
+        let extracted_app = unpack_dmg(&stage, &dmg_bytes).expect("unpack dmg");
         assert!(extracted_app.join("Contents/Info.plist").is_file());
-        let mount_dir = stage_dir.join("dmg-mount");
+        let mount_dir = stage.path().join("dmg-mount");
         assert!(
             !mount_dir.join("SampleRust.app").exists(),
             "DMG should be detached after extraction"
         );
+    }
 
-        let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn target_is_unique_and_pinned_to_the_original_folder() {
+        let fixture = Stage::new(&std::env::temp_dir()).unwrap();
+        let s = fixture.path().join("system");
+        let u = fixture.path().join("user");
+        fs::create_dir(&s).unwrap();
+        let target = || target_stage(&s, Some(&u), "A.app");
+        assert_eq!(target().unwrap().0, s.join("A.app"));
+        fs::create_dir_all(u.join("A.app")).unwrap();
+        assert_eq!(target().unwrap().0, u.join("A.app"));
+        fs::create_dir(s.join("A.app")).unwrap();
+        assert!(target().is_err());
+        assert!(target_stage(&s, None, "../A.app").is_err());
+    }
+
+    #[test]
+    fn archive_downgrade_checked_against_actual_build() {
+        let info = |version: &str, build| bundle::Info {
+            id: "dev.example".into(),
+            version: version.to_owned(),
+            build,
+            minimum: "13.0".into(),
+            executable: "sample".into(),
+        };
+        let old = info("1.2.0", Some(6));
+        assert!(check_upgrade(&old, &info("1.2", Some(5))).is_err());
+        assert!(check_upgrade(&old, &info("1.2", None)).is_err());
+        assert!(check_upgrade(&old, &info("invalid", Some(7))).is_err());
+        assert!(check_upgrade(&old, &info("1.3", Some(1))).is_ok());
     }
 
     #[test]
     fn test_find_single_app_bundle_rejects_symlink_app() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!("misthub-symlink-app-test-{stamp}"));
+        let fixture = Stage::new(&std::env::temp_dir()).unwrap();
+        let root = fixture.path();
         let real_dir = root.join("real");
         let scan_dir = root.join("scan");
         fs::create_dir_all(&real_dir).unwrap();
         fs::create_dir_all(&scan_dir).unwrap();
         std::os::unix::fs::symlink(&real_dir, scan_dir.join("Evil.app")).unwrap();
 
-        assert!(find_single_app_bundle(&scan_dir).is_err());
-        let _ = fs::remove_dir_all(&root);
+        assert!(bundle::single_app(&scan_dir).is_err());
+        fs::create_dir(scan_dir.join("Valid.app")).unwrap();
+        assert!(bundle::single_app(&scan_dir).is_err());
     }
 }

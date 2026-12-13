@@ -20,13 +20,13 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAlertStyle, NSAnimatablePropertyContainer, NSAnimationContext, NSApplication,
-    NSBackingStoreType, NSButton, NSColor, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSFocusRingType, NSFont, NSFontWeightBold, NSImageScaling,
-    NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
-    NSOpenPanel, NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle,
-    NSSearchField, NSSearchFieldDelegate, NSTextAlignment, NSTextField, NSTextFieldDelegate,
-    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSBackingStoreType, NSButton, NSColor, NSControlStateValueOn, NSControlTextEditingDelegate,
+    NSFocusRingType, NSFont, NSFontWeightBold, NSImageScaling, NSImageView, NSLineBreakMode,
+    NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle, NSSearchField, NSSearchFieldDelegate,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
@@ -43,11 +43,11 @@ use misthub::core::{
 
 use crate::platform::actions::{execute_audited_script, fetch_and_verify_audited_script};
 use crate::platform::github_auth::{
-    DevicePollOutcome, DirectSubmissionResult, DirectSubmitError, GitHubDeviceCode,
-    GitHubRepoItem, GitHubSession, clear_github_session, fetch_authenticated_session,
-    fetch_avatar_to_cache, fetch_latest_release_probe, fetch_user_public_repos,
-    load_github_session, poll_device_token, probe_repo_icon_url, request_device_code,
-    save_github_session, submit_registry_issue_direct, submit_registry_pr_direct,
+    DevicePollOutcome, DirectSubmissionResult, DirectSubmitError, GitHubDeviceCode, GitHubRepoItem,
+    GitHubSession, clear_github_session, fetch_authenticated_session, fetch_avatar_to_cache,
+    fetch_latest_release_probe, fetch_user_public_repos, load_github_session, poll_device_token,
+    probe_repo_icon_url, request_device_code, save_github_session, submit_registry_issue_direct,
+    submit_registry_pr_direct,
 };
 use crate::platform::installer::{
     InstallStage, SelfUpdateCheckResult, check_misthub_self_update_blocking,
@@ -62,18 +62,18 @@ use crate::platform::{
     save_language_pref, scan_app_residuals, scan_local_apps, store_cache_size_bytes,
     uninstall_app_to_trash, verify_codesign_integrity,
 };
-use crate::ui::{
-    cached_github_avatar_image, cached_screenshot_image, clear_app_icon_cache,
-    evict_screenshots_except, invalidate_github_avatar_cache, resolve_app_icon,
-};
 use crate::ui::widgets::{
     CapsuleTone, DotTone, HubCapsuleButton, HubCardView, HubFlippedView, HubHeroView,
     InlineFeedbackSlot, InlineFeedbackState, SurfaceStyle, ThreeWayChoice, ToastTone,
     confirm_alert, make_apple_segmented_tabs, make_bold_title, make_colored_label,
-    make_floating_toast, make_inline_form_field, make_inline_picker_button,
-    make_inline_row_button, make_label, make_mono_wrapped_label, make_pill, make_symbol_button,
+    make_floating_toast, make_inline_form_field, make_inline_picker_button, make_inline_row_button,
+    make_label, make_mono_wrapped_label, make_pill, make_symbol_button,
     make_transparent_hit_button, make_wrapped_label, popup_menu_inside_window, sf_symbol,
     show_alert, three_way_alert,
+};
+use crate::ui::{
+    cached_github_avatar_image, cached_screenshot_image, clear_app_icon_cache,
+    evict_screenshots_except, invalidate_github_avatar_cache, resolve_app_icon,
 };
 
 const DEFAULT_WIN_W: f64 = 960.0;
@@ -307,7 +307,7 @@ define_class!(
             let local = self.ivars().local_apps.borrow().get(&spec.id).cloned();
             let remote = self.ivars().remote_apps.borrow().get(&spec.id).cloned();
             let status =
-                evaluate_app_status(local.as_ref(), remote.as_ref(), &spec.fallback_version);
+                evaluate_app_status(local.as_ref(), remote.as_ref());
 
             match status {
                 AppStatus::NotInstalled | AppStatus::UpdateAvailable { .. } => {
@@ -329,7 +329,7 @@ define_class!(
                         );
                     }
                 }
-                AppStatus::UpToDate => {
+                AppStatus::Unknown | AppStatus::UpToDate => {
                     if let Some(loc) = local {
                         self.launch_local_app(&spec.name, &loc.path);
                     }
@@ -350,7 +350,7 @@ define_class!(
             let local = self.ivars().local_apps.borrow().get(&spec.id).cloned();
             let remote = self.ivars().remote_apps.borrow().get(&spec.id).cloned();
             let status =
-                evaluate_app_status(local.as_ref(), remote.as_ref(), &spec.fallback_version);
+                evaluate_app_status(local.as_ref(), remote.as_ref());
 
             let menu = NSMenu::new(mtm);
             let target: &AnyObject = self;
@@ -1722,6 +1722,9 @@ echo "检测完成：$MISTHUB_APP_ID ($APP_PATH)"
     }
 );
 
+mod layout;
+mod sidebar;
+
 impl HubWindowController {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let style = NSWindowStyleMask::Titled
@@ -1947,55 +1950,6 @@ impl HubWindowController {
         ctrl
     }
 
-    fn current_win_size(&self) -> (f64, f64) {
-        let sz = self
-            .ivars()
-            .window
-            .contentView()
-            .map(|v| v.bounds().size)
-            .unwrap_or_else(|| CGSize::new(DEFAULT_WIN_W, DEFAULT_WIN_H));
-        (sz.width.max(MIN_WIN_W), sz.height.max(MIN_WIN_H))
-    }
-
-    /// Returns `(pane_w, win_h, pad_x, card_w)` — scales smoothly down to 840×580
-    /// and centers gracefully up to `MAX_CARD_W` on wide desktop monitors.
-    fn content_metrics(&self) -> (f64, f64, f64, f64) {
-        let (win_w, win_h) = self.current_win_size();
-        let pane_w = (win_w - SIDEBAR_W - 0.5).max(MIN_WIN_W - SIDEBAR_W - 0.5);
-        let min_pad = 28.0;
-        let card_w = (pane_w - min_pad * 2.0).min(MAX_CARD_W);
-        let pad_x = ((pane_w - card_w) * 0.5).floor().max(min_pad);
-        (pane_w, win_h, pad_x, card_w)
-    }
-
-    fn sync_layout_frames(&self) {
-        let (win_w, win_h) = self.current_win_size();
-        let pane_w = (win_w - SIDEBAR_W - 0.5).max(1.0);
-        let iv = self.ivars();
-        iv.sidebar_effect
-            .setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W, win_h)));
-        iv.sidebar_root
-            .setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W, win_h)));
-        iv.sidebar_nav_host.setFrame(CGRect::new(
-            CGPoint::new(0.0, 92.0),
-            CGSize::new(SIDEBAR_W, (win_h - 92.0).max(100.0)),
-        ));
-        iv.sidebar_divider.setFrame(CGRect::new(
-            CGPoint::new(SIDEBAR_W, 0.0),
-            CGSize::new(0.5, win_h),
-        ));
-        iv.content_canvas.setFrame(CGRect::new(
-            CGPoint::new(SIDEBAR_W + 0.5, 0.0),
-            CGSize::new(pane_w, win_h),
-        ));
-        iv.content_host
-            .setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, win_h)));
-        iv.toast_host.setFrame(CGRect::new(
-            CGPoint::new(SIDEBAR_W + 0.5, win_h - 56.0),
-            CGSize::new(pane_w, 48.0),
-        ));
-    }
-
     pub fn show(&self) {
         self.ivars().window.makeKeyAndOrderFront(None);
         // Prevent the sidebar search field from stealing a glaring blue focus ring on startup
@@ -2033,408 +1987,6 @@ impl HubWindowController {
         }
         format!("tab:{tab:?}")
     }
-
-    fn rebuild_ui(&self) {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let next_key = self.current_page_key();
-        let saved_y = if *self.ivars().active_scroll_key.borrow() == next_key {
-            self.ivars()
-                .active_scroll_view
-                .borrow()
-                .as_ref()
-                .map(|s| s.contentView().bounds().origin.y)
-                .filter(|&y| y > 0.5)
-        } else {
-            None
-        };
-        *self.ivars().active_scroll_key.borrow_mut() = next_key;
-        *self.ivars().active_scroll_view.borrow_mut() = None;
-        self.ivars().pending_scroll_y.set(saved_y);
-
-        self.ivars().live_progress_views.borrow_mut().clear();
-        self.ivars().feedback_slots.borrow_mut().clear();
-        self.ivars().feedback_subtitles.borrow_mut().clear();
-        *self.ivars().detail_carousel_scroll.borrow_mut() = None;
-        *self.ivars().submit_form_refs.borrow_mut() = None;
-        self.build_sidebar_nav(mtm);
-        self.build_content(mtm);
-        self.render_toast(mtm);
-    }
-
-    fn build_sidebar_nav(&self, mtm: MainThreadMarker) {
-        let host = &self.ivars().sidebar_nav_host;
-        clear_subviews(host);
-
-        let lang = self.ivars().lang.get();
-        let active_tab = self.ivars().active_tab.get();
-        let target: &AnyObject = self;
-        let (installed_count, updatable_count) = self.count_summary();
-        let has_self_update = self.ivars().install_queue.borrow().manifest().is_some();
-        let total_updates = updatable_count + usize::from(has_self_update);
-
-        let catalog = self.ivars().catalog.borrow();
-        let sys_count = catalog
-            .iter()
-            .filter(|a| a.category == AppCategory::System)
-            .count();
-        let media_count = catalog
-            .iter()
-            .filter(|a| a.category == AppCategory::Media)
-            .count();
-        let dev_count = catalog
-            .iter()
-            .filter(|a| a.category == AppCategory::Developer)
-            .count();
-
-        let apple_blue = NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.478, 1.0, 1.0);
-
-        struct NavItem<'a> {
-            tag: isize,
-            tab: NavTab,
-            sym: &'a str,
-            label: &'a str,
-            badge: Option<(String, bool)>,
-        }
-
-        let sections: [(&str, Vec<NavItem<'_>>); 4] = [
-            (
-                lang.pick("探索", "DISCOVER"),
-                vec![NavItem {
-                    tag: 0,
-                    tab: NavTab::Featured,
-                    sym: "star",
-                    label: lang.pick("精选探索", "Discover"),
-                    badge: None,
-                }],
-            ),
-            (
-                lang.pick("分类", "CATEGORIES"),
-                vec![
-                    NavItem {
-                        tag: 1,
-                        tab: NavTab::System,
-                        sym: "gearshape.2",
-                        label: lang.pick("系统工具", "System"),
-                        badge: (sys_count > 0).then(|| (sys_count.to_string(), false)),
-                    },
-                    NavItem {
-                        tag: 2,
-                        tab: NavTab::Media,
-                        sym: "photo.on.rectangle.angled",
-                        label: lang.pick("媒体影像", "Media"),
-                        badge: (media_count > 0).then(|| (media_count.to_string(), false)),
-                    },
-                    NavItem {
-                        tag: 3,
-                        tab: NavTab::Developer,
-                        sym: "chevron.left.forwardslash.chevron.right",
-                        label: lang.pick("编程开发", "Developer"),
-                        badge: (dev_count > 0).then(|| (dev_count.to_string(), false)),
-                    },
-                ],
-            ),
-            (
-                lang.pick("管理", "LIBRARY"),
-                vec![
-                    NavItem {
-                        tag: 4,
-                        tab: NavTab::Installed,
-                        sym: "square.grid.2x2",
-                        label: lang.pick("已安装", "Installed"),
-                        badge: (installed_count > 0).then(|| (installed_count.to_string(), false)),
-                    },
-                    NavItem {
-                        tag: 5,
-                        tab: NavTab::Updates,
-                        sym: "arrow.triangle.2.circlepath",
-                        label: lang.pick("软件更新", "Updates"),
-                        badge: (total_updates > 0).then(|| (total_updates.to_string(), true)),
-                    },
-                ],
-            ),
-            (
-                lang.pick("更多", "MORE"),
-                vec![
-                    NavItem {
-                        tag: 6,
-                        tab: NavTab::Submit,
-                        sym: "hammer",
-                        label: lang.pick("开发者中心", "Developer Hub"),
-                        badge: None,
-                    },
-                    NavItem {
-                        tag: 7,
-                        tab: NavTab::Settings,
-                        sym: "gearshape",
-                        label: lang.pick("设置与关于", "Settings"),
-                        badge: None,
-                    },
-                ],
-            ),
-        ];
-
-        let mut y = 6.0;
-        for (sec_title, items) in sections {
-            let sec_lbl = make_colored_label(
-                sec_title,
-                10.5,
-                true,
-                &NSColor::tertiaryLabelColor(),
-                mtm,
-            );
-            sec_lbl.setFrame(CGRect::new(
-                CGPoint::new(22.0, y),
-                CGSize::new(SIDEBAR_W - 36.0, 14.0),
-            ));
-            host.addSubview(&sec_lbl);
-            y += 19.0;
-
-            for item in items {
-                let selected = active_tab == item.tab;
-                let row = HubCardView::new(
-                    CGRect::new(CGPoint::new(12.0, y), CGSize::new(SIDEBAR_W - 24.0, 32.0)),
-                    SurfaceStyle::NavRow { selected },
-                    false,
-                    mtm,
-                );
-
-                // Clean Mac App Store monochrome / Apple-Blue SF Symbol (no loud colored boxes)
-                let iv = NSImageView::initWithFrame(
-                    NSImageView::alloc(mtm),
-                    CGRect::new(CGPoint::new(10.0, 7.0), CGSize::new(18.0, 18.0)),
-                );
-                iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-                if let Some(img) = sf_symbol(item.sym, 14.0, selected) {
-                    iv.setImage(Some(&img));
-                    let secondary = NSColor::secondaryLabelColor();
-                    iv.setContentTintColor(Some(if selected { &apple_blue } else { &secondary }));
-                }
-                row.addSubview(&iv);
-
-                let lbl = make_label(item.label, 13.0, selected, false, mtm);
-                lbl.setFrame(CGRect::new(CGPoint::new(36.0, 7.0), CGSize::new(128.0, 18.0)));
-                row.addSubview(&lbl);
-
-                if let Some((txt, is_alert)) = item.badge {
-                    if is_alert {
-                        let (pill, pw) = make_pill(
-                            &txt,
-                            SurfaceStyle::Pill {
-                                r: 0.0,
-                                g: 0.478,
-                                b: 1.0,
-                                alpha: 0.16,
-                            },
-                            &apple_blue,
-                            CGPoint::ZERO,
-                            mtm,
-                        );
-                        pill.setFrame(CGRect::new(
-                            CGPoint::new(SIDEBAR_W - 24.0 - pw - 8.0, 6.5),
-                            CGSize::new(pw, 19.0),
-                        ));
-                        row.addSubview(&pill);
-                    } else {
-                        let cnt = make_colored_label(
-                            &txt,
-                            11.5,
-                            false,
-                            &NSColor::tertiaryLabelColor(),
-                            mtm,
-                        );
-                        cnt.setAlignment(NSTextAlignment::Right);
-                        cnt.setFrame(CGRect::new(
-                            CGPoint::new(SIDEBAR_W - 24.0 - 34.0, 8.0),
-                            CGSize::new(24.0, 16.0),
-                        ));
-                        row.addSubview(&cnt);
-                    }
-                }
-
-                let hit = make_transparent_hit_button(
-                    CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W - 24.0, 32.0)),
-                    item.tag,
-                    mtm,
-                );
-                unsafe {
-                    hit.setTarget(Some(target));
-                    hit.setAction(Some(objc2::sel!(hubSelectNav:)));
-                }
-                row.addSubview(&hit);
-
-                host.addSubview(&row);
-                y += 33.0;
-            }
-            y += 14.0;
-        }
-
-        // Mac App Store bottom-left Smart Footer:
-        // - Signed out: MistHub app info (never surprise-jumps to a webpage!)
-        // - Signed in: Real GitHub circular avatar + user's GitHub name + native account NSMenu
-        let (_, win_h) = self.current_win_size();
-        let nav_h = (win_h - 92.0).max(460.0);
-        let footer_y = nav_h - 60.0;
-        let sep = HubCardView::new(
-            CGRect::new(
-                CGPoint::new(16.0, footer_y),
-                CGSize::new(SIDEBAR_W - 32.0, 0.5),
-            ),
-            SurfaceStyle::Hairline,
-            false,
-            mtm,
-        );
-        host.addSubview(&sep);
-
-        let session_opt = self.ivars().github_session.borrow().clone();
-        if let Some(session) = session_opt {
-            let avatar_v = NSImageView::initWithFrame(
-                NSImageView::alloc(mtm),
-                CGRect::new(CGPoint::new(16.0, footer_y + 13.0), CGSize::new(32.0, 32.0)),
-            );
-            avatar_v.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            avatar_v.setWantsLayer(true);
-            if let Some(layer) = avatar_v.layer() {
-                layer.setCornerRadius(16.0);
-                layer.setMasksToBounds(true);
-            }
-            if let Some(img) = cached_github_avatar_image(&session.login) {
-                avatar_v.setImage(Some(&img));
-            } else if let Some(sym) = sf_symbol("person.crop.circle.fill", 26.0, false) {
-                avatar_v.setImage(Some(&sym));
-            }
-            host.addSubview(&avatar_v);
-
-            let gh_name = make_label(session.display_name(), 12.5, true, false, mtm);
-            gh_name.setFrame(CGRect::new(
-                CGPoint::new(56.0, footer_y + 12.0),
-                CGSize::new(154.0, 16.0),
-            ));
-            host.addSubview(&gh_name);
-
-            let gh_sub = make_label(
-                &format!("@{} · {}", session.login, lang.pick("开发者", "Developer")),
-                10.5,
-                false,
-                true,
-                mtm,
-            );
-            gh_sub.setFrame(CGRect::new(
-                CGPoint::new(56.0, footer_y + 29.0),
-                CGSize::new(154.0, 14.0),
-            ));
-            host.addSubview(&gh_sub);
-        } else {
-            let (cur_ver, _, _) = current_bundle_info();
-            let app_icon = NSImageView::initWithFrame(
-                NSImageView::alloc(mtm),
-                CGRect::new(CGPoint::new(16.0, footer_y + 13.0), CGSize::new(32.0, 32.0)),
-            );
-            app_icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            let app = NSApplication::sharedApplication(mtm);
-            if let Some(icon_img) = app.applicationIconImage() {
-                app_icon.setImage(Some(&icon_img));
-            }
-            host.addSubview(&app_icon);
-
-            let brand_name = make_label("MistHub", 12.5, true, false, mtm);
-            brand_name.setFrame(CGRect::new(
-                CGPoint::new(56.0, footer_y + 12.0),
-                CGSize::new(154.0, 16.0),
-            ));
-            host.addSubview(&brand_name);
-
-            let brand_sub = make_label(
-                &match lang {
-                    Lang::Zh => format!("纯 Rust 应用商店 · v{cur_ver}"),
-                    Lang::En => format!("Pure-Rust Store · v{cur_ver}"),
-                },
-                10.5,
-                false,
-                true,
-                mtm,
-            );
-            brand_sub.setFrame(CGRect::new(
-                CGPoint::new(56.0, footer_y + 29.0),
-                CGSize::new(154.0, 14.0),
-            ));
-            host.addSubview(&brand_sub);
-        }
-
-        let footer_hit = make_transparent_hit_button(
-            CGRect::new(
-                CGPoint::new(12.0, footer_y + 6.0),
-                CGSize::new(SIDEBAR_W - 24.0, 46.0),
-            ),
-            0,
-            mtm,
-        );
-        unsafe {
-            footer_hit.setTarget(Some(target));
-            footer_hit.setAction(Some(objc2::sel!(hubClickSidebarFooter:)));
-        }
-        host.addSubview(&footer_hit);
-    }
-
-    fn build_content(&self, mtm: MainThreadMarker) {
-        let host = &self.ivars().content_host;
-        clear_subviews(host);
-
-        if let Some(detail_id) = self.ivars().selected_detail_app_id.borrow().clone() {
-            if self.ivars().catalog.borrow().iter().any(|s| s.id == detail_id) {
-                self.build_app_detail_pane(host, &detail_id, mtm);
-                return;
-            }
-            *self.ivars().selected_detail_app_id.borrow_mut() = None;
-        }
-
-        match self.ivars().active_tab.get() {
-            NavTab::Featured => self.build_store_pane(host, StoreFilter::All, mtm),
-            NavTab::System => {
-                self.build_store_pane(host, StoreFilter::Category(AppCategory::System), mtm)
-            }
-            NavTab::Media => {
-                self.build_store_pane(host, StoreFilter::Category(AppCategory::Media), mtm)
-            }
-            NavTab::Developer => {
-                self.build_store_pane(host, StoreFilter::Category(AppCategory::Developer), mtm)
-            }
-            NavTab::Installed => self.build_store_pane(host, StoreFilter::Installed, mtm),
-            NavTab::Updates => self.build_updates_pane(host, mtm),
-            NavTab::Submit => self.build_submit_pane(host, mtm),
-            NavTab::Settings => self.build_settings_pane(host, mtm),
-        }
-    }
-
-    fn finalize_scroll_pane(
-        &self,
-        scroll: &Retained<NSScrollView>,
-        doc: &HubFlippedView,
-        pane_w: f64,
-        scroll_h: f64,
-        content_h: f64,
-    ) {
-        let needs_scroll = content_h > scroll_h + 1.0;
-        let total_h = if needs_scroll { content_h } else { scroll_h };
-        doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, total_h)));
-        scroll.setHasVerticalScroller(needs_scroll);
-        scroll.setAutohidesScrollers(true);
-        scroll.setScrollerStyle(NSScrollerStyle::Overlay);
-        scroll.setDocumentView(Some(doc));
-        if let Some(saved_y) = self.ivars().pending_scroll_y.take()
-            && needs_scroll
-        {
-            let max_y = (total_h - scroll_h).max(0.0);
-            let target_y = saved_y.clamp(0.0, max_y);
-            if target_y > 0.5 {
-                scroll.contentView().scrollToPoint(CGPoint::new(0.0, target_y));
-                scroll.reflectScrolledClipView(&scroll.contentView());
-            }
-        }
-        *self.ivars().active_scroll_view.borrow_mut() = Some(scroll.clone());
-    }
-
 }
 
 #[derive(Debug, Clone, Copy)]

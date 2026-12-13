@@ -1,7 +1,12 @@
 use super::*;
 
 impl HubWindowController {
-    pub(super) fn build_store_pane(&self, host: &HubFlippedView, filter: StoreFilter, mtm: MainThreadMarker) {
+    pub(super) fn build_store_pane(
+        &self,
+        host: &HubFlippedView,
+        filter: StoreFilter,
+        mtm: MainThreadMarker,
+    ) {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
         let (pane_w, win_h, pad_x, card_w) = self.content_metrics();
@@ -245,7 +250,10 @@ impl HubWindowController {
 
             let iv = NSImageView::initWithFrame(
                 NSImageView::alloc(mtm),
-                CGRect::new(CGPoint::new((card_w - 30.0) * 0.5, 22.0), CGSize::new(30.0, 30.0)),
+                CGRect::new(
+                    CGPoint::new((card_w - 30.0) * 0.5, 22.0),
+                    CGSize::new(30.0, 30.0),
+                ),
             );
             iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
             if let Some(img) = sf_symbol(sym, 24.0, false) {
@@ -318,7 +326,11 @@ impl HubWindowController {
         host.addSubview(&scroll);
     }
 
-    pub(super) fn build_featured_hero(&self, card_w: f64, mtm: MainThreadMarker) -> Retained<HubHeroView> {
+    pub(super) fn build_featured_hero(
+        &self,
+        card_w: f64,
+        mtm: MainThreadMarker,
+    ) -> Retained<HubHeroView> {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
         let hero = HubHeroView::new(CGRect::new(CGPoint::ZERO, CGSize::new(card_w, 174.0)), mtm);
@@ -338,7 +350,10 @@ impl HubWindowController {
             mtm,
         );
         eyebrow.setAlignment(NSTextAlignment::Center);
-        eyebrow.setFrame(CGRect::new(CGPoint::new(6.0, 3.0), CGSize::new(200.0, 14.0)));
+        eyebrow.setFrame(CGRect::new(
+            CGPoint::new(6.0, 3.0),
+            CGSize::new(200.0, 14.0),
+        ));
         badge.addSubview(&eyebrow);
         hero.addSubview(&badge);
 
@@ -347,7 +362,10 @@ impl HubWindowController {
             23.0,
             mtm,
         );
-        headline.setFrame(CGRect::new(CGPoint::new(24.0, 46.0), CGSize::new(420.0, 30.0)));
+        headline.setFrame(CGRect::new(
+            CGPoint::new(24.0, 46.0),
+            CGSize::new(420.0, 30.0),
+        ));
         hero.addSubview(&headline);
 
         let desc = make_wrapped_label(
@@ -412,7 +430,10 @@ impl HubWindowController {
             let pad = 6.0;
             let iv = NSImageView::initWithFrame(
                 NSImageView::alloc(mtm),
-                CGRect::new(CGPoint::new(pad, pad), CGSize::new(sz - pad * 2.0, sz - pad * 2.0)),
+                CGRect::new(
+                    CGPoint::new(pad, pad),
+                    CGSize::new(sz - pad * 2.0, sz - pad * 2.0),
+                ),
             );
             iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
             let local_path = local_map.get(app_id).map(|l| l.path.as_path());
@@ -441,7 +462,7 @@ impl HubWindowController {
     ) -> Retained<HubCardView> {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
-        let status = evaluate_app_status(local, remote, &spec.fallback_version);
+        let status = evaluate_app_status(local, remote);
         let has_progress = active_task.is_some();
 
         let card_h = if has_progress { 154.0 } else { 104.0 };
@@ -498,7 +519,7 @@ impl HubWindowController {
                 );
                 card.addSubview(&pill);
             }
-            AppStatus::UpToDate => {
+            AppStatus::Unknown | AppStatus::UpToDate => {
                 let installed_ver = local.map(|l| l.version.as_str()).unwrap_or(latest_ver);
                 if local.is_some_and(|l| l.has_quarantine) {
                     let (pill, _) = make_pill(
@@ -518,7 +539,12 @@ impl HubWindowController {
                     );
                     card.addSubview(&pill);
                 } else {
-                    let ver_text = if local.is_some_and(|l| l.via_homebrew) {
+                    let ver_text = if matches!(status, AppStatus::Unknown) {
+                        format!(
+                            "v{installed_ver} · {}",
+                            lang.pick("未能检查更新", "Update status unknown")
+                        )
+                    } else if local.is_some_and(|l| l.via_homebrew) {
                         format!("v{installed_ver} · Homebrew")
                     } else {
                         format!("v{installed_ver}")
@@ -604,15 +630,23 @@ impl HubWindowController {
                 AppStatus::NotInstalled => {
                     (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 74.0)
                 }
-                AppStatus::UpdateAvailable { .. } => {
-                    (lang.pick("更新", "Update"), CapsuleTone::PrimaryAccent, 74.0)
-                }
-                AppStatus::UpToDate if local.is_some_and(|l| l.has_quarantine) => (
-                    lang.pick("授权并打开", "Authorize"),
+                AppStatus::UpdateAvailable { .. } => (
+                    lang.pick("更新", "Update"),
                     CapsuleTone::PrimaryAccent,
-                    96.0,
+                    74.0,
                 ),
-                AppStatus::UpToDate => (lang.pick("打开", "Open"), CapsuleTone::SoftAccent, 74.0),
+                AppStatus::Unknown | AppStatus::UpToDate
+                    if local.is_some_and(|l| l.has_quarantine) =>
+                {
+                    (
+                        lang.pick("授权并打开", "Authorize"),
+                        CapsuleTone::PrimaryAccent,
+                        96.0,
+                    )
+                }
+                AppStatus::Unknown | AppStatus::UpToDate => {
+                    (lang.pick("打开", "Open"), CapsuleTone::SoftAccent, 74.0)
+                }
             };
             rx -= primary_w;
             let primary_frame = CGRect::new(CGPoint::new(rx, 34.0), CGSize::new(primary_w, 28.0));
@@ -740,7 +774,10 @@ impl HubWindowController {
         let (self_ver, self_build, _) = current_bundle_info();
 
         let title = make_bold_title(lang.pick("软件更新", "Updates"), 24.0, mtm);
-        title.setFrame(CGRect::new(CGPoint::new(pad_x, 24.0), CGSize::new(300.0, 30.0)));
+        title.setFrame(CGRect::new(
+            CGPoint::new(pad_x, 24.0),
+            CGSize::new(300.0, 30.0),
+        ));
         host.addSubview(&title);
 
         let mut rx = pane_w - pad_x;
@@ -821,7 +858,10 @@ impl HubWindowController {
             hub_card.addSubview(&icon);
 
             let t = make_bold_title(&format!("MistHub v{self_ver}"), 14.5, mtm);
-            t.setFrame(CGRect::new(CGPoint::new(68.0, 16.0), CGSize::new(260.0, 19.0)));
+            t.setFrame(CGRect::new(
+                CGPoint::new(68.0, 16.0),
+                CGSize::new(260.0, 19.0),
+            ));
             hub_card.addSubview(&t);
 
             let self_fb = self.feedback_state("self_update");
@@ -843,7 +883,10 @@ impl HubWindowController {
                 true,
                 mtm,
             );
-            s.setFrame(CGRect::new(CGPoint::new(68.0, 38.0), CGSize::new(420.0, 16.0)));
+            s.setFrame(CGRect::new(
+                CGPoint::new(68.0, 38.0),
+                CGSize::new(420.0, 16.0),
+            ));
             self.register_feedback_subtitle("self_update", &s, self_idle, self_loading);
             hub_card.addSubview(&s);
 
@@ -874,11 +917,7 @@ impl HubWindowController {
             .enumerate()
             .filter(|(_, spec)| {
                 matches!(
-                    evaluate_app_status(
-                        local_map.get(&spec.id),
-                        remote_map.get(&spec.id),
-                        &spec.fallback_version
-                    ),
+                    evaluate_app_status(local_map.get(&spec.id), remote_map.get(&spec.id)),
                     AppStatus::UpdateAvailable { .. }
                 ) || active_tasks.contains_key(&spec.id)
             })
@@ -903,11 +942,17 @@ impl HubWindowController {
             ok_card.addSubview(&iv);
 
             let ok_title = make_bold_title(
-                lang.pick("全部已安装软件均为最新版本", "All Installed Apps Are Up to Date"),
+                lang.pick(
+                    "全部已安装软件均为最新版本",
+                    "All Installed Apps Are Up to Date",
+                ),
                 14.0,
                 mtm,
             );
-            ok_title.setFrame(CGRect::new(CGPoint::new(56.0, 17.0), CGSize::new(400.0, 19.0)));
+            ok_title.setFrame(CGRect::new(
+                CGPoint::new(56.0, 17.0),
+                CGSize::new(400.0, 19.0),
+            ));
             ok_card.addSubview(&ok_title);
 
             let ok_sub = make_label(
@@ -920,7 +965,10 @@ impl HubWindowController {
                 true,
                 mtm,
             );
-            ok_sub.setFrame(CGRect::new(CGPoint::new(56.0, 39.0), CGSize::new(480.0, 16.0)));
+            ok_sub.setFrame(CGRect::new(
+                CGPoint::new(56.0, 39.0),
+                CGSize::new(480.0, 16.0),
+            ));
             ok_card.addSubview(&ok_sub);
             doc.addSubview(&ok_card);
             cur_y += 92.0;
@@ -950,11 +998,7 @@ impl HubWindowController {
             .enumerate()
             .filter(|(_, spec)| {
                 matches!(
-                    evaluate_app_status(
-                        local_map.get(&spec.id),
-                        remote_map.get(&spec.id),
-                        &spec.fallback_version
-                    ),
+                    evaluate_app_status(local_map.get(&spec.id), remote_map.get(&spec.id)),
                     AppStatus::UpToDate
                 ) && !active_tasks.contains_key(&spec.id)
             })
@@ -998,5 +1042,4 @@ impl HubWindowController {
         self.finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, cur_y + 12.0);
         host.addSubview(&scroll);
     }
-
 }

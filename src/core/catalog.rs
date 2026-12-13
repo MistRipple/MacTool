@@ -3,9 +3,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::core::Lang;
-use crate::core::updater::{
-    UpdateManifest, detect_archive_format, hex_to_bytes, is_newer_version,
-};
+use crate::core::updater::{UpdateManifest, detect_archive_format, hex_to_bytes, is_newer_version};
 
 pub const WEBSITE_HOME_URL: &str = "https://qulangya.com";
 pub const GITHUB_ORG_URL: &str = "https://github.com/MistRipple";
@@ -255,6 +253,7 @@ pub struct LocalAppInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppStatus {
     NotInstalled,
+    Unknown,
     UpToDate,
     UpdateAvailable { latest_version: String },
 }
@@ -262,7 +261,6 @@ pub enum AppStatus {
 pub fn evaluate_app_status(
     local: Option<&LocalAppInfo>,
     remote: Option<&RemoteReleaseInfo>,
-    fallback_version: &str,
 ) -> AppStatus {
     let Some(local) = local else {
         return AppStatus::NotInstalled;
@@ -270,7 +268,7 @@ pub fn evaluate_app_status(
 
     let (latest_ver, latest_build) = match remote {
         Some(r) => (r.version.as_str(), r.build),
-        None => (fallback_version, None),
+        None => return AppStatus::Unknown,
     };
 
     if is_newer_version(&local.version, local.build, latest_ver, latest_build) {
@@ -365,7 +363,9 @@ pub fn is_safe_residual_path(raw: &str) -> bool {
     if !ALLOWED_RESIDUAL_LIBRARY_SUBDIRS.contains(&parts[1]) {
         return false;
     }
-    !parts.iter().any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    !parts
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
 }
 
 /// Parses `MistRipple/misthub-registry` `registry.json` into validated `ManagedAppSpec` items.
@@ -424,10 +424,11 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
             })
             .unwrap_or_default();
 
-        let fallback_version = get_str("fallbackVersion").unwrap_or_else(|| match &install_source {
-            InstallSource::VerifiedArchive { version, .. } => version.clone(),
-            _ => "0.1.0".to_string(),
-        });
+        let fallback_version =
+            get_str("fallbackVersion").unwrap_or_else(|| match &install_source {
+                InstallSource::VerifiedArchive { version, .. } => version.clone(),
+                _ => "0.1.0".to_string(),
+            });
 
         let author = get_str("author").unwrap_or_else(|| "Community".to_string());
         let mut maintainers: Vec<String> = obj
@@ -672,7 +673,7 @@ fn parse_install_source(val: Option<&Value>) -> InstallSource {
 // Interactive Developer Submission Helpers (5-Way Dedupe + Zero-Maintenance Sync)
 // ---------------------------------------------------------------------------
 
-pub const DEFAULT_GITHUB_ASSET_REGEX: &str = r"(?i)(arm64|aarch64|universal).*\.(dmg|zip)$";
+pub const DEFAULT_GITHUB_ASSET_REGEX: &str = r"(?i)(arm64|aarch64|x86_64|universal).*\.(dmg|zip)$";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionMode {
@@ -884,12 +885,18 @@ impl SubmissionDraft {
         let id = self.normalized_id();
         if self.name.trim().is_empty() || id.len() < 2 {
             return Err(lang
-                .pick("请填写应用名称（至少 2 个字符）", "Please enter an app name")
+                .pick(
+                    "请填写应用名称（至少 2 个字符）",
+                    "Please enter an app name",
+                )
                 .to_string());
         }
         if self.author.trim().is_empty() {
             return Err(lang
-                .pick("请填写开发者或组织名称", "Please enter the author or org name")
+                .pick(
+                    "请填写开发者或组织名称",
+                    "Please enter the author or org name",
+                )
                 .to_string());
         }
         if !self.repo_url.trim().starts_with("https://") {
@@ -1005,8 +1012,8 @@ impl SubmissionDraft {
 
         let install_obj = match self.mode {
             SubmissionMode::GithubReleases => {
-                let gh_repo = extract_github_owner_repo(&repo)
-                    .unwrap_or_else(|| format!("{author}/{id}"));
+                let gh_repo =
+                    extract_github_owner_repo(&repo).unwrap_or_else(|| format!("{author}/{id}"));
                 let regex = if self.asset_regex.trim().is_empty() {
                     DEFAULT_GITHUB_ASSET_REGEX
                 } else {
@@ -1039,7 +1046,7 @@ impl SubmissionDraft {
             }
             SubmissionMode::VerifiedArchive => {
                 let dl = if self.download_url.trim().is_empty() {
-                    format!("{repo}/releases/download/v0.1.0/{name}-v0.1.0-arm64.dmg")
+                    format!("{repo}/releases/download/v0.1.0/{name}-v0.1.0-universal.dmg")
                 } else {
                     self.download_url.trim().to_string()
                 };
@@ -1085,7 +1092,7 @@ impl SubmissionDraft {
             "bundleId": bundle_id,
             "appBundleName": bundle_name,
             "minMacOS": "13.0",
-            "arch": "arm64",
+            "arch": ({ let name=self.download_url.to_ascii_lowercase(); if name.contains("x86_64") {"x86_64"}else if name.contains("arm64")||name.contains("aarch64"){"arm64"}else{"universal"} }),
             "categoryZh": self.category.title(Lang::Zh),
             "categoryEn": self.category.title(Lang::En),
             "taglineZh": tagline,
@@ -1623,17 +1630,23 @@ mod tests {
     #[test]
     fn test_residual_path_strict_allowlist() {
         assert!(is_safe_residual_path("Library/Application Support/DemoApp"));
-        assert!(is_safe_residual_path("Library/Preferences/dev.demo.app.plist"));
+        assert!(is_safe_residual_path(
+            "Library/Preferences/dev.demo.app.plist"
+        ));
         assert!(is_safe_residual_path("Library/Caches/dev.demo.app"));
         assert!(is_safe_residual_path("Library/Containers/dev.demo.ext"));
         assert!(is_safe_residual_path("Library/LaunchAgents/dev.demo.plist"));
-        assert!(is_safe_residual_path("Library/Saved Application State/dev.demo.savedState"));
+        assert!(is_safe_residual_path(
+            "Library/Saved Application State/dev.demo.savedState"
+        ));
 
         // Must reject top-level directories, sensitive folders, and traversal
         assert!(!is_safe_residual_path("Library/"));
         assert!(!is_safe_residual_path("Library/Application Support"));
         assert!(!is_safe_residual_path("Library/Application Support/"));
-        assert!(!is_safe_residual_path("Library/Keychains/login.keychain-db"));
+        assert!(!is_safe_residual_path(
+            "Library/Keychains/login.keychain-db"
+        ));
         assert!(!is_safe_residual_path("Library/Mail/V10"));
         assert!(!is_safe_residual_path("Library/Safari/Bookmarks.plist"));
         assert!(!is_safe_residual_path("Library/Caches/../Keychains"));

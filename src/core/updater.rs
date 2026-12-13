@@ -1,9 +1,3 @@
-use std::cmp::Ordering;
-
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-
 /// MistHub self-update constants (Scheme A: MistRipple/misthub-releases).
 pub const MISTHUB_SIGNING_PREFIX: &str = "misthub-update-v1";
 pub const MISTHUB_LATEST_MANIFEST_URL: &str =
@@ -18,8 +12,7 @@ pub const MISTHUB_BUNDLE_ID: &str = "dev.misthub.app";
 
 /// Embedded Ed25519 public key (32 bytes, lowercase hex) corresponding to
 /// the offline release signing key (`~/.config/misthub/update_signing.key`).
-pub const MISTHUB_PUBLIC_KEY_HEX: &str =
-    "d2ab233a70e240f6b090ec7d1ead00458f45da27361aa19de74f3aa2f21b78dd";
+pub const MISTHUB_PUBLIC_KEY_HEX: &str = include_str!("../../assets/update-public-key.hex");
 
 /// Hard upper bound for downloaded `.zip` or `.dmg` archive bytes (120 MiB).
 pub const MAX_ARCHIVE_BYTES: usize = 120 * 1024 * 1024;
@@ -42,187 +35,26 @@ pub fn detect_archive_format(url: &str) -> Option<ArchiveFormat> {
     }
 }
 
-/// Signed JSON manifest published alongside each GitHub Release as `latest.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateManifest {
-    pub version: String,
-    pub build: u32,
-    pub min_macos: String,
-    pub arch: String,
-    pub url: String,
-    pub sha256: String,
-    pub size: u64,
-    pub notes: String,
-    pub ed25519_sig: String,
-}
-
-impl UpdateManifest {
-    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, String> {
-        let v: Value =
-            serde_json::from_slice(raw).map_err(|e| format!("解析更新清单失败: {e}"))?;
-        let obj = v
-            .as_object()
-            .ok_or_else(|| "更新清单格式无效：根节点必须为 JSON 对象".to_string())?;
-
-        let req_str = |k: &str| -> Result<String, String> {
-            obj.get(k)
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .ok_or_else(|| format!("更新清单缺少必需字段: {k}"))
-        };
-        let req_u64 = |k: &str| -> Result<u64, String> {
-            obj.get(k)
-                .and_then(Value::as_u64)
-                .ok_or_else(|| format!("更新清单缺少或无效的数值字段: {k}"))
-        };
-
-        let build_u64 = req_u64("build")?;
-        let build =
-            u32::try_from(build_u64).map_err(|_| "更新清单 build 字段超出范围".to_string())?;
-
-        Ok(Self {
-            version: req_str("version")?,
-            build,
-            min_macos: req_str("min_macos")?,
-            arch: req_str("arch")?,
-            url: req_str("url")?,
-            sha256: req_str("sha256")?,
-            size: req_u64("size")?,
-            notes: obj
-                .get("notes")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            ed25519_sig: req_str("ed25519_sig").or_else(|_| req_str("signature"))?,
-        })
-    }
-
-    pub fn to_pretty_json(&self) -> String {
-        let val = json!({
-            "version": self.version,
-            "build": self.build,
-            "min_macos": self.min_macos,
-            "arch": self.arch,
-            "url": self.url,
-            "sha256": self.sha256,
-            "size": self.size,
-            "notes": self.notes,
-            "ed25519_sig": self.ed25519_sig,
-        });
-        serde_json::to_string_pretty(&val).expect("serialize update manifest json")
-    }
-}
-
-/// Canonical payload signed by Ed25519 for MistHub and compatible pure-Rust apps.
-pub fn canonical_signing_payload(prefix: &str, manifest: &UpdateManifest) -> String {
-    format!(
-        "{prefix}\nversion={}\nbuild={}\narch={}\nurl={}\nsha256={}\nsize={}\n",
-        manifest.version.trim(),
-        manifest.build,
-        manifest.arch.trim(),
-        manifest.url.trim(),
-        manifest.sha256.trim().to_ascii_lowercase(),
-        manifest.size
-    )
-}
-
-/// Alternate canonical payload that also binds `min_macos` (used by apps such as Zipo).
-pub fn canonical_signing_payload_with_min_macos(prefix: &str, manifest: &UpdateManifest) -> String {
-    format!(
-        "{prefix}\nversion={}\nbuild={}\narch={}\nmin_macos={}\nurl={}\nsha256={}\nsize={}\n",
-        manifest.version.trim(),
-        manifest.build,
-        manifest.arch.trim(),
-        manifest.min_macos.trim(),
-        manifest.url.trim(),
-        manifest.sha256.trim().to_ascii_lowercase(),
-        manifest.size
-    )
-}
-
-pub fn current_release_arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        other => other,
-    }
-}
-
-pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
-    let clean = raw.trim().trim_start_matches(['v', 'V']);
-    let core = clean.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next().unwrap_or("0").parse().ok()?;
-    let patch: u32 = parts.next().unwrap_or("0").parse().ok()?;
-    Some((major, minor, patch))
-}
-
+use mistkit::manifest::parse_release_version;
+pub use mistkit::manifest::{UpdateManifest, current_release_arch, hex_to_bytes, sha256_hex};
 pub fn compare_versions(
-    current_ver: &str,
-    current_build: u32,
-    remote_ver: &str,
-    remote_build: Option<u32>,
-) -> Ordering {
-    let cur_sem = parse_semver(current_ver).unwrap_or((0, 0, 0));
-    let rem_sem = parse_semver(remote_ver).unwrap_or((0, 0, 0));
-    match rem_sem.cmp(&cur_sem) {
-        Ordering::Equal => match remote_build {
-            Some(rb) => rb.cmp(&current_build),
-            None => Ordering::Equal,
-        },
-        other => other,
-    }
+    current: &str,
+    build: u32,
+    remote: &str,
+    new_build: Option<u32>,
+) -> std::cmp::Ordering {
+    let (Some(left), Some(right)) = (
+        parse_release_version(remote),
+        parse_release_version(current),
+    ) else {
+        return std::cmp::Ordering::Equal;
+    };
+    left.cmp_precedence(&right)
+        .then_with(|| new_build.unwrap_or(build).cmp(&build))
 }
-
-pub fn is_newer_version(
-    current_ver: &str,
-    current_build: u32,
-    remote_ver: &str,
-    remote_build: Option<u32>,
-) -> bool {
-    compare_versions(current_ver, current_build, remote_ver, remote_build) == Ordering::Greater
+pub fn is_newer_version(current: &str, build: u32, remote: &str, new_build: Option<u32>) -> bool {
+    compare_versions(current, build, remote, new_build).is_gt()
 }
-
-pub fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
-    let s = hex.trim();
-    if !s.len().is_multiple_of(2) {
-        return Err("十六进制字符串长度必须为偶数".to_string());
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let bytes = s.as_bytes();
-    for pair in bytes.chunks_exact(2) {
-        let hi = decode_hex_nibble(pair[0])?;
-        let lo = decode_hex_nibble(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn decode_hex_nibble(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(format!("无效的十六进制字符: 0x{b:02x}")),
-    }
-}
-
-pub fn bytes_to_hex(bytes: &[u8]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(LUT[(b >> 4) as usize] as char);
-        out.push(LUT[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    bytes_to_hex(&digest)
-}
-
-/// Strictly verifies a manifest's Ed25519 signature, architecture, URL allowlist, and size bounds.
 pub fn verify_manifest_with_pubkey(
     manifest: &UpdateManifest,
     signing_prefix: &str,
@@ -230,86 +62,30 @@ pub fn verify_manifest_with_pubkey(
     allowed_download_prefixes: &[&str],
     expected_arch: &str,
 ) -> Result<(), String> {
-    if parse_semver(&manifest.version).is_none() {
-        return Err(format!("无效的版本号: {}", manifest.version));
+    if detect_archive_format(&manifest.url).is_none() {
+        return Err("仅支持经过校验的 ZIP 或 DMG 安装包".into());
     }
-    let m_arch = manifest.arch.trim();
-    if m_arch != expected_arch && !m_arch.eq_ignore_ascii_case("universal") {
-        return Err(format!(
-            "安装包架构不匹配（本机 {expected_arch}，清单为 {}）",
-            manifest.arch
-        ));
-    }
-    if manifest.size == 0 || manifest.size as usize > MAX_ARCHIVE_BYTES {
-        return Err(format!("安装包体积异常: {} bytes", manifest.size));
-    }
-    let url = manifest.url.trim();
-    if !allowed_download_prefixes
-        .iter()
-        .any(|prefix| url.starts_with(prefix))
-    {
-        return Err(format!("下载地址不在安全白名单中: {url}"));
-    }
-    if detect_archive_format(url).is_none() {
-        return Err("仅支持经过校验的 .zip 或 .dmg 安装包".to_string());
-    }
-
-    let pk_bytes = hex_to_bytes(pubkey_hex).map_err(|e| format!("公钥格式无效: {e}"))?;
-    let pk_arr: [u8; 32] = pk_bytes
-        .try_into()
-        .map_err(|_| "Ed25519 公钥长度必须为 32 字节".to_string())?;
-    if pk_arr.iter().all(|&b| b == 0) {
-        return Err("尚未配置正式 Ed25519 发布公钥".to_string());
-    }
-    let verifying_key =
-        VerifyingKey::from_bytes(&pk_arr).map_err(|e| format!("无法解析 Ed25519 公钥: {e}"))?;
-
-    let sig_bytes = hex_to_bytes(&manifest.ed25519_sig)
-        .map_err(|e| format!("签名十六进制无效: {e}"))?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| "Ed25519 签名长度必须为 64 字节".to_string())?;
-    let signature = Signature::from_bytes(&sig_arr);
-
-    let payload = canonical_signing_payload(signing_prefix, manifest);
-    let payload_with_min_macos = canonical_signing_payload_with_min_macos(signing_prefix, manifest);
-    verifying_key
-        .verify(payload.as_bytes(), &signature)
-        .or_else(|_| verifying_key.verify(payload_with_min_macos.as_bytes(), &signature))
-        .map_err(|_| "Ed25519 签名校验失败：清单可能被篡改或密钥不匹配".to_string())?;
-
-    let sha_bytes = hex_to_bytes(&manifest.sha256)
-        .map_err(|e| format!("清单 SHA-256 格式无效: {e}"))?;
-    if sha_bytes.len() != 32 {
-        return Err("清单 SHA-256 必须为 32 字节".to_string());
-    }
-
-    Ok(())
+    manifest
+        .verify(
+            signing_prefix,
+            pubkey_hex,
+            expected_arch,
+            allowed_download_prefixes,
+            MAX_ARCHIVE_BYTES,
+        )
+        .map_err(|e| e.localized(false))
 }
-
-/// Verifies downloaded `.zip` bytes against the signed manifest's exact byte size and SHA-256.
 pub fn verify_archive_bytes(bytes: &[u8], manifest: &UpdateManifest) -> Result<(), String> {
-    if bytes.len() as u64 != manifest.size {
-        return Err(format!(
-            "安装包体积不匹配（预期 {} 字节，实际 {} 字节）",
-            manifest.size,
-            bytes.len()
-        ));
-    }
-    let actual_sha = sha256_hex(bytes);
-    let expected_sha = manifest.sha256.trim().to_ascii_lowercase();
-    if actual_sha != expected_sha {
-        return Err(format!(
-            "安装包 SHA-256 校验失败（预期 {expected_sha}，实际 {actual_sha}）"
-        ));
-    }
-    Ok(())
+    manifest
+        .verify_archive(bytes, MAX_ARCHIVE_BYTES)
+        .map_err(|e| e.localized(false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use mistkit::manifest::bytes_to_hex;
 
     fn make_signed_manifest(prefix: &str, sk: &SigningKey, archive: &[u8]) -> UpdateManifest {
         let mut m = UpdateManifest {
@@ -324,7 +100,7 @@ mod tests {
             notes: "Bug fixes".to_string(),
             ed25519_sig: String::new(),
         };
-        let payload = canonical_signing_payload(prefix, &m);
+        let payload = m.record().payload(prefix);
         let sig = sk.sign(payload.as_bytes());
         m.ed25519_sig = bytes_to_hex(&sig.to_bytes());
         m
@@ -406,7 +182,7 @@ mod tests {
             notes: "DMG release".to_string(),
             ed25519_sig: String::new(),
         };
-        let payload = canonical_signing_payload("demo-update-v1", &m);
+        let payload = m.record().payload("demo-update-v1");
         m.ed25519_sig = bytes_to_hex(&sk.sign(payload.as_bytes()).to_bytes());
 
         verify_manifest_with_pubkey(
@@ -430,14 +206,14 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_signature_alias_and_min_macos_payload() {
+    fn test_signed_minimum_macos_cannot_be_changed() {
         let zipo_manifest_json = br#"{
           "arch": "arm64",
           "build": 1,
           "min_macos": "13.0",
           "notes": "Zipo v0.1.0",
           "sha256": "dc64a6b7d6938941a34381ef9de8d04f815d36bc68e68ac0831a5e3d8f937488",
-          "signature": "153e1ea0fab1be100a7e919e8c4a33f79ac068b3ad596d7cdbad0b9ec188cd1ba206b0075fcc5a0c9996c2d510122eec4650b534b39351aa2becf606d7b04703",
+          "ed25519_sig": "153e1ea0fab1be100a7e919e8c4a33f79ac068b3ad596d7cdbad0b9ec188cd1ba206b0075fcc5a0c9996c2d510122eec4650b534b39351aa2becf606d7b04703",
           "size": 3198147,
           "url": "https://github.com/MistRipple/zipo-releases/releases/download/v0.1.0/Zipo-v0.1.0-arm64.zip",
           "version": "0.1.0"
