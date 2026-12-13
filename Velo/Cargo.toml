@@ -1,0 +1,161 @@
+[package]
+name = "velo"
+version = "0.1.8"
+edition = "2024"
+default-run = "velo"
+description = "Velo — Ultra-fast native macOS photo viewer in pure Rust"
+
+[[bin]]
+name = "velo"
+path = "src/main.rs"
+
+[[bin]]
+name = "velo-sign"
+path = "src/bin/velo-sign.rs"
+
+[dependencies]
+mistkit = { version = "=1.0.0", path = "../MistKit" }
+
+natord = "1.0.9"
+serde_json = "1"
+
+objc2 = "0.6.5"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSFileManager",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSString",
+    "NSTimer",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSUserDefaults",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSAlert",
+    "NSAnimation",
+    "NSAnimationContext",
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSDragging",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSScreen",
+    "NSSlider",
+    "NSText",
+    "NSTextField",
+    "NSTrackingArea",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "CALayer",
+    "CATransaction",
+    "CATransform3D",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CFCGTypes",
+    "CFBase",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+    "CFURL",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CGColor",
+    "CGGeometry",
+    "CGImage",
+] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-graphics",
+    "CGImageProperties",
+    "CGImageSource",
+] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CMTime",
+] }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "objc2-core-foundation",
+    "objc2-core-media",
+    "objc2-quartz-core",
+    "AVAnimation",
+    "AVAsset",
+    "AVAssetTrack",
+    "AVMediaFormat",
+    "AVPlayer",
+    "AVPlayerItem",
+    "AVPlayerLayer",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.build-override]
+strip = false
+
+[profile.dev.build-override]
+strip = false
+
+[profile.dev.package.curve25519-dalek-derive]
+strip = false
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }

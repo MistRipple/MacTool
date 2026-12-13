@@ -1,0 +1,16 @@
+name: 体验建议 / 新功能 (Feature Request)
+description: 提出快捷键、界面细节、格式支持或手感优化建议
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: 想要的体验或功能
+      description: 描述你期望的交互行为和使用场景
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 参考或补充说明
+      placeholder: 例如：参考 Windows 照片查看器或其他工具中的某项手感细节

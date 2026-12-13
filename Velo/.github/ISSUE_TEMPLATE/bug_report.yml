@@ -1,0 +1,24 @@
+name: 问题反馈 (Bug Report)
+description: 反馈闪退、黑屏、图片/视频解码异常或交互 Bug
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰描述你遇到的异常现象
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开某格式文件（如 .heic / .mov / .mp4）
+        2. 执行某操作（如滚动缩放 / 左右切图 / 拖动窗口）
+        3. 出现的问题是...
+  - type: input
+    id: env
+    attributes:
+      label: 文件格式与系统版本
+      placeholder: 例如：iPhone 拍摄的 .mov (HEVC)，macOS 27.2.1 (Apple Silicon)

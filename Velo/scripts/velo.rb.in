@@ -1,0 +1,26 @@
+cask "velo" do
+  version "${VERSION}"
+  sha256 "${ZIP_SHA}"
+
+  url "https://github.com/${DIST_REPO}/releases/download/v#{version}/Velo-v#{version}-universal.zip"
+  name "Velo"
+  desc "Ultra-fast native macOS photo & video viewer in Rust"
+  homepage "https://github.com/${DIST_REPO}"
+
+  depends_on macos: :ventura
+
+  app "Velo.app"
+
+  zap trash: [
+    "~/Library/Preferences/dev.velo.viewer.plist",
+  ]
+
+  caveats <<~EOS
+    Velo is currently not Apple-notarized (signed with MistRipple self-signed certificate).
+    After installing or upgrading, clear macOS quarantine before first launch:
+      xattr -dr com.apple.quarantine /Applications/Velo.app
+
+    If you set Velo as your default image/video viewer, restore macOS defaults
+    before uninstalling so Finder file associations do not point to a removed app.
+  EOS
+end
