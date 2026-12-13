@@ -119,8 +119,10 @@ impl RekoHud {
             CGRect::new(CGPoint::new(x, y), CGSize::new(width, height)),
             true,
         );
-        self.content
-            .setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height)));
+        self.content.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width, height),
+        ));
         self.label.setFrame(CGRect::new(
             CGPoint::new(14.0, 10.0),
             CGSize::new(width - 28.0, 20.0),
@@ -198,9 +200,11 @@ pub struct PasteStackBar {
 
 impl PasteStackBar {
     pub fn new<F: Fn(StackBarEvent) + 'static>(on_event: F, mtm: MainThreadMarker) -> Self {
-        let target_alloc = mtm.alloc::<StackBarTarget>().set_ivars(StackBarTargetIvars {
-            on_event: RefCell::new(Some(Box::new(on_event))),
-        });
+        let target_alloc = mtm
+            .alloc::<StackBarTarget>()
+            .set_ivars(StackBarTargetIvars {
+                on_event: RefCell::new(Some(Box::new(on_event))),
+            });
         let target: Retained<StackBarTarget> = unsafe { msg_send![super(target_alloc), init] };
 
         let width = 416.0;
@@ -336,7 +340,8 @@ impl PasteStackBar {
         apply_window_appearance(&self.panel, theme);
         let pal = ThemePalette::resolve(theme, mtm);
         let text = if count == 0 {
-            lang.t("粘贴队列 · 等待复制", "Paste Stack · Waiting").to_string()
+            lang.t("粘贴队列 · 等待复制", "Paste Stack · Waiting")
+                .to_string()
         } else {
             match lang {
                 Lang::Zh => format!("粘贴队列 · 待出队 {count} 项"),

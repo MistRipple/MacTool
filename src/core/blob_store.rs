@@ -63,6 +63,12 @@ impl Attachment {
         Ok(path)
     }
 
+    pub(crate) fn pin(&self, source: &BlobStore, snapshot: &BlobStore) -> io::Result<()> {
+        let dest = self.path(snapshot);
+        check_store_dirs(&dest, true)?;
+        fs::hard_link(self.existing_path(source)?, dest)
+    }
+
     pub(crate) fn read(&self, store: &BlobStore) -> io::Result<Vec<u8>> {
         let path = self.path(store);
         check_store_dirs(&path, false)?;
@@ -157,6 +163,13 @@ pub(crate) struct StagedFile {
 
 impl StagedFile {
     pub(crate) fn write(dest: &Path, bytes: &[u8]) -> io::Result<Self> {
+        let (tmp, mut file) = Self::create(dest)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(tmp)
+    }
+
+    pub(crate) fn create(dest: &Path) -> io::Result<(Self, fs::File)> {
         let dir = dest.parent().unwrap_or(Path::new("."));
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
@@ -165,7 +178,7 @@ impl StagedFile {
             if path.file_name() == dest.file_name() {
                 continue;
             }
-            let mut file = match fs::OpenOptions::new()
+            let file = match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
@@ -179,12 +192,15 @@ impl StagedFile {
                 path,
                 cleanup: true,
             };
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            return Ok(tmp);
+            return Ok((tmp, file));
         }
     }
 
+    pub(crate) fn publish_new(mut self, dest: &Path) -> io::Result<()> {
+        mistkit::files::publish(&self.path, dest)?;
+        self.cleanup = false;
+        Ok(())
+    }
     pub(crate) fn replace(mut self, dest: &Path) -> io::Result<()> {
         fs::rename(&self.path, dest)?;
         self.cleanup = false;
@@ -217,8 +233,7 @@ impl PendingAttachment {
         digest: String,
     ) -> io::Result<Self> {
         let dest = key.path(store);
-        check_store_dirs(&dest, true)?;
-        let tmp = match read_regular(&dest) {
+        let tmp = match check_store_dirs(&dest, false).and_then(|()| read_regular(&dest)) {
             Ok(existing) if existing == bytes => None,
             Ok(_) => {
                 return Err(io::Error::new(
@@ -226,7 +241,9 @@ impl PendingAttachment {
                     format!("目标附件内容冲突：{}", dest.display()),
                 ));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(StagedFile::write(&dest, bytes)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Some(StagedFile::write(&store.root().join("restore"), bytes)?)
+            }
             Err(e) => return Err(e),
         };
         Ok(Self {
@@ -238,7 +255,7 @@ impl PendingAttachment {
     }
 
     pub(crate) fn publish(&mut self) -> io::Result<()> {
-        check_store_dirs(&self.dest, false)?;
+        check_store_dirs(&self.dest, true)?;
         if let Some(tmp) = &self.tmp {
             match fs::hard_link(&tmp.path, &self.dest) {
                 Ok(()) => {

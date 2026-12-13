@@ -60,15 +60,27 @@ mod native {
             ..Default::default()
         };
         assert!(
-            capture_pasteboard(&f.board, &f.store.lock_writes().unwrap(), &unrestricted, first, &boundary)
-                .unwrap()
-                .is_none()
+            capture_pasteboard(
+                &f.board,
+                &f.store.lock_writes().unwrap(),
+                &unrestricted,
+                first,
+                &boundary
+            )
+            .unwrap()
+            .is_none()
         );
         assert_eq!(
-            capture_pasteboard(&f.board, &f.store.lock_writes().unwrap(), &unrestricted, last, &boundary)
-                .unwrap()
-                .unwrap()
-                .plain_text,
+            capture_pasteboard(
+                &f.board,
+                &f.store.lock_writes().unwrap(),
+                &unrestricted,
+                last,
+                &boundary
+            )
+            .unwrap()
+            .unwrap()
+            .plain_text,
             "two"
         );
         let item = NSPasteboardItem::new();
@@ -83,9 +95,15 @@ mod native {
         let cc = replace_contents(&f.board, &NSArray::from_retained_slice(&[obj])).unwrap();
         assert!(!source::types_permitted(&f.board, &AppSettings::default()));
         assert!(
-            capture_pasteboard(&f.board, &f.store.lock_writes().unwrap(), &AppSettings::default(), cc, &boundary)
-                .unwrap()
-                .is_none()
+            capture_pasteboard(
+                &f.board,
+                &f.store.lock_writes().unwrap(),
+                &AppSettings::default(),
+                cc,
+                &boundary
+            )
+            .unwrap()
+            .is_none()
         );
         let item = NSPasteboardItem::new();
         assert!(item.setString_forType(&NSString::from_str("com.apple.TextEdit"), &source));
@@ -101,9 +119,15 @@ mod native {
         let obj = ProtocolObject::from_retained(item);
         let cc = replace_contents(&f.board, &NSArray::from_retained_slice(&[obj])).unwrap();
         assert!(
-            capture_pasteboard(&f.board, &f.store.lock_writes().unwrap(), &unrestricted, cc, &boundary)
-                .unwrap()
-                .is_none()
+            capture_pasteboard(
+                &f.board,
+                &f.store.lock_writes().unwrap(),
+                &unrestricted,
+                cc,
+                &boundary
+            )
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -112,16 +136,46 @@ mod native {
         let item = NSPasteboardItem::new();
         let bytes = br"{\rtf1\ansi hello \b reader\b0}";
         assert!(item.setData_forType(&NSData::with_bytes(bytes), unsafe { NSPasteboardTypeRTF }));
-        let cc = replace_contents(&f.board, &NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)])).unwrap();
-        let settings = AppSettings { ignore_password_managers: false, ..AppSettings::default() };
-        let input = capture_pasteboard(&f.board, &f.store.lock_writes().unwrap(), &settings, cc, &CaptureBoundary::new(cc)).unwrap().unwrap();
+        let cc = replace_contents(
+            &f.board,
+            &NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)]),
+        )
+        .unwrap();
+        let settings = AppSettings {
+            ignore_password_managers: false,
+            ..AppSettings::default()
+        };
+        let input = capture_pasteboard(
+            &f.board,
+            &f.store.lock_writes().unwrap(),
+            &settings,
+            cc,
+            &CaptureBoundary::new(cc),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(input.plain_text.trim(), "hello reader");
         assert_eq!(input.kind, ClipKind::Rtf);
-        assert_eq!(f.store.read_blob(&input.rtf_blob_hash.unwrap(), "rtf").unwrap(), bytes);
+        assert_eq!(
+            f.store
+                .read_blob(&input.rtf_blob_hash.unwrap(), "rtf")
+                .unwrap(),
+            bytes
+        );
         let image = NSPasteboardItem::new();
-        assert!(image.setData_forType(&NSData::with_bytes(&[1, 2, 3, 4]), &NSString::from_str("public.png")));
-        assert!(image.setData_forType(&NSData::with_bytes(&[9, 8]), &NSString::from_str("public.jpeg")));
-        replace_contents(&f.board, &NSArray::from_retained_slice(&[ProtocolObject::from_retained(image)])).unwrap();
+        assert!(image.setData_forType(
+            &NSData::with_bytes(&[1, 2, 3, 4]),
+            &NSString::from_str("public.png")
+        ));
+        assert!(image.setData_forType(
+            &NSData::with_bytes(&[9, 8]),
+            &NSString::from_str("public.jpeg")
+        ));
+        replace_contents(
+            &f.board,
+            &NSArray::from_retained_slice(&[ProtocolObject::from_retained(image)]),
+        )
+        .unwrap();
         assert_eq!(read_image_bytes(&f.board, 2), Some((vec![9, 8], "jpg")));
         assert!(read_image_bytes(&f.board, 1).is_none());
     }
@@ -174,7 +228,6 @@ mod native {
         failed_image_and_rich_text_preflight_preserve_previous_contents();
         rtf_only_and_oversize_image_flavors_on_named_board();
     }
-
 }
 
 fn main() {

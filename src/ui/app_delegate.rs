@@ -2,7 +2,10 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -14,11 +17,11 @@ use objc2_app_kit::{
     NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSEventMask, NSFont,
     NSFontWeightRegular, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSRunningApplication,
     NSSavePanel, NSScrollView, NSStatusBar, NSStatusItem, NSTextField, NSTextView,
-    NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidWakeNotification,
-    NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
-    NSWorkspaceWillSleepNotification, NSWorkspaceDidActivateApplicationNotification,
+    NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
     NSWorkspaceDidDeactivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
-    NSWorkspaceDidTerminateApplicationNotification,
+    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
+    NSWorkspaceWillSleepNotification,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -33,18 +36,17 @@ use crate::core::db::HistoryDb;
 use crate::core::history_store::{collect_unreferenced, enforce_retention, open_history_store};
 use crate::core::i18n::Lang;
 use crate::core::model::{
-    AppSettings, ClipItem, ClipKind, FilterTab, LayoutMode, PasteStack, ThemeMode, app_support_dir,
-    classify_text_kind, compute_content_hash, AppLanguage,
+    AppLanguage, AppSettings, ClipItem, ClipKind, FilterTab, LayoutMode, PasteStack, ThemeMode,
+    app_support_dir, classify_text_kind, compute_content_hash,
 };
-use crate::platform::accessibility::{
-    is_accessibility_trusted, open_accessibility_settings, synthesize_cmd_v,
-};
+use crate::platform::accessibility::{is_accessibility_trusted, synthesize_cmd_v};
 use crate::platform::autostart;
 use crate::platform::hotkey::{HOTKEY_ID_PASTE_STACK, HOTKEY_ID_SUMMON, HotKeyManager};
 use crate::platform::ocr::OcrWorker;
 use crate::platform::pasteboard::{
-    capture_current_pasteboard, clear_system_pasteboard, current_change_count, frontmost_paste_target, is_self_write, CaptureBoundary,
-    open_external_url, reveal_in_finder, write_item_to_pasteboard, write_plain_text_to_pasteboard,
+    CaptureBoundary, capture_current_pasteboard, clear_system_pasteboard, current_change_count,
+    frontmost_paste_target, is_self_write, open_external_url, reveal_in_finder,
+    write_item_to_pasteboard, write_plain_text_to_pasteboard,
 };
 use crate::platform::pinyin::build_combined_pinyin;
 use crate::ui::glass::{activate_reko_app, sf_symbol};
@@ -68,6 +70,7 @@ pub struct AppState {
     pub settings: RefCell<AppSettings>,
     pub db: Arc<HistoryDb>,
     pub blobs: BlobStore,
+    backup: RefCell<Option<Arc<AtomicBool>>>,
     pub ocr_worker: OcrWorker,
     pub last_ocr_seq: Cell<u64>,
 
@@ -164,6 +167,7 @@ define_class!(
                 settings: RefCell::new(settings.clone()),
                 db,
                 blobs: blobs.clone(),
+                backup:RefCell::new(None),
                 ocr_worker,
                 last_ocr_seq: Cell::new(0),
                 last_change_count: Cell::new(initial_cc),
@@ -487,9 +491,18 @@ impl RekoAppDelegate {
 
         let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
         unsafe {
-            for name in [NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidDeactivateApplicationNotification,
-                NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification] {
-                ws_nc.addObserver_selector_name_object(self, sel!(onWorkspaceApplicationChanged:), Some(name), None);
+            for name in [
+                NSWorkspaceDidActivateApplicationNotification,
+                NSWorkspaceDidDeactivateApplicationNotification,
+                NSWorkspaceDidLaunchApplicationNotification,
+                NSWorkspaceDidTerminateApplicationNotification,
+            ] {
+                ws_nc.addObserver_selector_name_object(
+                    self,
+                    sel!(onWorkspaceApplicationChanged:),
+                    Some(name),
+                    None,
+                );
             }
             ws_nc.addObserver_selector_name_object(
                 self,
@@ -519,7 +532,12 @@ impl RekoAppDelegate {
     }
 
     fn sync_status_item(&self, st: &Rc<AppState>, mtm: MainThreadMarker) {
-        let show = st.settings.borrow().show_menu_bar_icon || !st.hotkeys.borrow().as_ref().is_some_and(HotKeyManager::summon_available);
+        let show = st.settings.borrow().show_menu_bar_icon
+            || !st
+                .hotkeys
+                .borrow()
+                .as_ref()
+                .is_some_and(HotKeyManager::summon_available);
         let bar = NSStatusBar::systemStatusBar();
         if !show {
             if let Some(item) = st.status_item.borrow_mut().take() {
@@ -549,7 +567,11 @@ impl RekoAppDelegate {
                 btn.setImage(Some(&img));
                 btn.setTitle(&NSString::from_str(""));
             } else {
-                btn.setTitle(&NSString::from_str(if paused { "Reko ⏸" } else { "Reko" }));
+                btn.setTitle(&NSString::from_str(if paused {
+                    "Reko ⏸"
+                } else {
+                    "Reko"
+                }));
             }
         }
 
@@ -574,7 +596,10 @@ impl RekoAppDelegate {
         };
 
         add(
-            &format!("{} ({summon_str})", lang.t("打开剪贴板历史", "Open Clipboard History")),
+            &format!(
+                "{} ({summon_str})",
+                lang.t("打开剪贴板历史", "Open Clipboard History")
+            ),
             sel!(menuOpenPanel:),
         );
         add(
@@ -582,20 +607,41 @@ impl RekoAppDelegate {
             sel!(menuOpenSettings:),
         );
         add(
-            &format!("{} ({stack_str})", lang.t("切换连续粘贴队列", "Toggle Paste Stack")),
+            &format!(
+                "{} ({stack_str})",
+                lang.t("切换连续粘贴队列", "Toggle Paste Stack")
+            ),
             sel!(menuToggleStack:),
         );
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         if paused {
-            add(lang.t("恢复剪贴板监听", "Resume Recording"), sel!(menuToggleManualPause:));
+            add(
+                lang.t("恢复剪贴板监听", "Resume Recording"),
+                sel!(menuToggleManualPause:),
+            );
         } else {
-            add(lang.t("暂停监听 5 分钟", "Pause for 5 Minutes"), sel!(menuPause5Min:));
-            add(lang.t("暂停监听 15 分钟", "Pause for 15 Minutes"), sel!(menuPause15Min:));
-            add(lang.t("暂停监听（直到手动恢复）", "Pause Until Resumed"), sel!(menuToggleManualPause:));
+            add(
+                lang.t("暂停监听 5 分钟", "Pause for 5 Minutes"),
+                sel!(menuPause5Min:),
+            );
+            add(
+                lang.t("暂停监听 15 分钟", "Pause for 15 Minutes"),
+                sel!(menuPause15Min:),
+            );
+            add(
+                lang.t("暂停监听（直到手动恢复）", "Pause Until Resumed"),
+                sel!(menuToggleManualPause:),
+            );
         }
-        add(lang.t("清空未置顶历史…", "Clear Unpinned History…"), sel!(menuClearHistory:));
+        add(
+            lang.t("清空未置顶历史…", "Clear Unpinned History…"),
+            sel!(menuClearHistory:),
+        );
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add(lang.t("检查更新…", "Check for Updates…"), sel!(menuCheckUpdates:));
+        add(
+            lang.t("检查更新…", "Check for Updates…"),
+            sel!(menuCheckUpdates:),
+        );
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add(lang.t("退出 Reko", "Quit Reko"), sel!(menuQuit:));
 
@@ -675,7 +721,9 @@ fn poll_pasteboard_now(st: &Rc<AppState>, force: bool, mtm: MainThreadMarker) ->
         // A change since the last tick may still have happened during the pause.
         st.last_change_count.set(cc);
         st.capture_boundary.workspace_changed(cc);
-        if let Some(cb) = st.sync_menu_cb.borrow().as_ref() { cb(mtm); }
+        if let Some(cb) = st.sync_menu_cb.borrow().as_ref() {
+            cb(mtm);
+        }
         return false;
     }
     if !force && cc == st.last_change_count.get() && !st.capture_boundary.awaiting_recheck(cc) {
@@ -689,7 +737,8 @@ fn poll_pasteboard_now(st: &Rc<AppState>, force: bool, mtm: MainThreadMarker) ->
     let settings = st.settings.borrow().clone();
     let capture = || -> Result<_, String> {
         let guard = st.blobs.lock_writes().map_err(|e| e.to_string())?;
-        let Some(input) = capture_current_pasteboard(&guard, &settings, cc, &st.capture_boundary)? else {
+        let Some(input) = capture_current_pasteboard(&guard, &settings, cc, &st.capture_boundary)?
+        else {
             return Ok(None);
         };
         let (id, _) = st.db.upsert_item(&input)?;
@@ -699,7 +748,14 @@ fn poll_pasteboard_now(st: &Rc<AppState>, force: bool, mtm: MainThreadMarker) ->
         Ok(Some(item)) => item,
         Ok(None) => return false,
         Err(error) => {
-            show_hud(st, &format!("{} · {error}", current_lang(st).t("未保存剪贴板记录", "Clipboard capture failed")), mtm);
+            show_hud(
+                st,
+                &format!(
+                    "{} · {error}",
+                    current_lang(st).t("未保存剪贴板记录", "Clipboard capture failed")
+                ),
+                mtm,
+            );
             return false;
         }
     };
@@ -727,7 +783,14 @@ fn poll_pasteboard_now(st: &Rc<AppState>, force: bool, mtm: MainThreadMarker) ->
             if let Some(ref bar) = *st.stack_bar.borrow() {
                 bar.update(true, len, order, current_lang(st), current_theme(st), mtm);
             }
-            show_hud(st, &match current_lang(st) { Lang::Zh => format!("已加入粘贴队列（共 {len} 项）"), Lang::En => format!("Added to Paste Stack ({len})") }, mtm);
+            show_hud(
+                st,
+                &match current_lang(st) {
+                    Lang::Zh => format!("已加入粘贴队列（共 {len} 项）"),
+                    Lang::En => format!("Added to Paste Stack ({len})"),
+                },
+                mtm,
+            );
         }
     }
 
@@ -797,11 +860,13 @@ fn hide_panel(st: &Rc<AppState>) {
     let block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
         if let Some(s) = weak.upgrade()
             && !s.panel_visible.get()
-                && let Some(ref hv) = *s.history_view.borrow() {
-                    hv.trim_caches();
-                }
+            && let Some(ref hv) = *s.history_view.borrow()
+        {
+            hv.trim_caches();
+        }
     });
-    let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(60.0, false, &block) };
+    let timer =
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(60.0, false, &block) };
     *st.idle_trim_timer.borrow_mut() = Some(timer);
 }
 
@@ -848,14 +913,23 @@ fn remove_outside_click_monitor(st: &AppState) {
 fn reload_panel_data(st: &Rc<AppState>, mtm: MainThreadMarker) {
     let filter = st.active_filter.get();
     let query = st.search_query.borrow().clone();
-    let data = st.db.query_items(filter, &query, 150).and_then(|items| Ok((items, st.db.list_pinboards()?)));
+    let data = st
+        .db
+        .query_items(filter, &query, 150)
+        .and_then(|items| Ok((items, st.db.list_pinboards()?)));
     let (items, pinboards) = match data {
         Ok(data) => data,
-        Err(error) => { show_hud(st, &error, mtm); return; }
+        Err(error) => {
+            show_hud(st, &error, mtm);
+            return;
+        }
     };
     let settings = st.settings.borrow().clone();
     let lang = Lang::resolve(settings.language);
-    let (stack_active, stack_len) = { let stack = st.paste_stack.borrow(); (stack.active, stack.len()) };
+    let (stack_active, stack_len) = {
+        let stack = st.paste_stack.borrow();
+        (stack.active, stack.len())
+    };
     let trusted = is_accessibility_trusted();
 
     if let Some(ref hv) = *st.history_view.borrow() {
@@ -877,7 +951,11 @@ fn reload_panel_data(st: &Rc<AppState>, mtm: MainThreadMarker) {
 fn load_item(st: &AppState, id: i64, mtm: MainThreadMarker) -> Option<ClipItem> {
     match st.db.get_item(id) {
         Ok(Some(item)) => return Some(item),
-        Ok(None) => show_hud(st, current_lang(st).t("此条历史已删除", "This history item was deleted"), mtm),
+        Ok(None) => show_hud(
+            st,
+            current_lang(st).t("此条历史已删除", "This history item was deleted"),
+            mtm,
+        ),
         Err(error) => show_hud(st, &error, mtm),
     }
     None
@@ -886,12 +964,16 @@ fn load_item(st: &AppState, id: i64, mtm: MainThreadMarker) -> Option<ClipItem> 
 fn handle_history_action(st: &Rc<AppState>, action: HistoryAction, mtm: MainThreadMarker) {
     match action {
         HistoryAction::SearchChanged(q) => {
-            if let Some(view) = st.history_view.borrow().as_ref() { view.end_editing(); }
+            if let Some(view) = st.history_view.borrow().as_ref() {
+                view.end_editing();
+            }
             *st.search_query.borrow_mut() = q;
             reload_panel_data(st, mtm);
         }
         HistoryAction::FilterChanged(tab) => {
-            if let Some(view) = st.history_view.borrow().as_ref() { view.end_editing(); }
+            if let Some(view) = st.history_view.borrow().as_ref() {
+                view.end_editing();
+            }
             st.active_filter.set(tab);
             reload_panel_data(st, mtm);
         }
@@ -905,12 +987,18 @@ fn handle_history_action(st: &Rc<AppState>, action: HistoryAction, mtm: MainThre
         }
         HistoryAction::TogglePinItem(id) => {
             if let Some(item) = load_item(st, id, mtm) {
-                if let Err(error) = st.db.set_pinned(id, !item.is_pinned) { show_hud(st, &error, mtm); return; }
+                if let Err(error) = st.db.set_pinned(id, !item.is_pinned) {
+                    show_hud(st, &error, mtm);
+                    return;
+                }
                 reload_panel_data(st, mtm);
                 show_hud(
                     st,
                     if !item.is_pinned {
-                        current_lang(st).t("已置顶（免疫自动清理）", "Pinned · Excluded from automatic cleanup")
+                        current_lang(st).t(
+                            "已置顶（免疫自动清理）",
+                            "Pinned · Excluded from automatic cleanup",
+                        )
                     } else {
                         current_lang(st).t("已取消置顶", "Unpinned")
                     },
@@ -919,8 +1007,15 @@ fn handle_history_action(st: &Rc<AppState>, action: HistoryAction, mtm: MainThre
             }
         }
         HistoryAction::DeleteItem(id) => {
-            if let Err(error) = st.db.delete_item(id) { show_hud(st, &error, mtm); return; }
-            if let Some(view) = st.history_view.borrow().as_ref() && view.selected_item().is_some_and(|item| item.id == id) { view.end_editing(); }
+            if let Err(error) = st.db.delete_item(id) {
+                show_hud(st, &error, mtm);
+                return;
+            }
+            if let Some(view) = st.history_view.borrow().as_ref()
+                && view.selected_item().is_some_and(|item| item.id == id)
+            {
+                view.end_editing();
+            }
             if let Err(error) = collect_unreferenced(&st.db, &st.blobs) {
                 show_hud(st, &error, mtm);
             }
@@ -955,12 +1050,16 @@ fn handle_history_action(st: &Rc<AppState>, action: HistoryAction, mtm: MainThre
                 hide_panel(st);
                 let mut draft = item.plain_text;
                 loop {
-                    let Some((edited, and_paste)) = prompt_multiline_editor(&draft, current_lang(st), mtm) else {
+                    let Some((edited, and_paste)) =
+                        prompt_multiline_editor(&draft, current_lang(st), mtm)
+                    else {
                         present_history_panel(st, mtm);
                         break;
                     };
                     if save_edited_item_text(st, id, &edited, and_paste, mtm) {
-                        if !and_paste { present_history_panel(st, mtm); }
+                        if !and_paste {
+                            present_history_panel(st, mtm);
+                        }
                         break;
                     }
                     draft = edited;
@@ -983,24 +1082,43 @@ fn handle_history_action(st: &Rc<AppState>, action: HistoryAction, mtm: MainThre
             if let Some(item) = load_item(st, id, mtm) {
                 if !item.ocr_text.trim().is_empty() {
                     if deliver_plain_text(st, item.ocr_text.trim(), true, mtm) {
-                        show_hud(st, current_lang(st).t("已提取并复制图中文字", "Image text copied"), mtm);
+                        show_hud(
+                            st,
+                            current_lang(st).t("已提取并复制图中文字", "Image text copied"),
+                            mtm,
+                        );
                     }
                 } else {
-                    show_hud(st, current_lang(st).t("该图片暂无可提取的文字", "No text has been recognized in this image"), mtm);
+                    show_hud(
+                        st,
+                        current_lang(st).t(
+                            "该图片暂无可提取的文字",
+                            "No text has been recognized in this image",
+                        ),
+                        mtm,
+                    );
                 }
             }
         }
         HistoryAction::SaveImageAs(id) => {
-            let Some(item) = load_item(st, id, mtm) else { return };
+            let Some(item) = load_item(st, id, mtm) else {
+                return;
+            };
             let Some(hash) = item.blob_hash.as_deref() else {
-                show_hud(st, current_lang(st).t("图片附件丢失", "Image attachment missing"), mtm);
+                show_hud(
+                    st,
+                    current_lang(st).t("图片附件丢失", "Image attachment missing"),
+                    mtm,
+                );
                 return;
             };
             let ext = item.blob_ext.as_deref().unwrap_or("png");
             match st.blobs.read_blob(hash, ext) {
                 Ok(bytes) => {
                     hide_panel(st);
-                    if let Err(error) = save_image_dialog(&bytes, ext, current_lang(st), mtm) { show_hud(st, &error, mtm); }
+                    if let Err(error) = save_image_dialog(&bytes, ext, current_lang(st), mtm) {
+                        show_hud(st, &error, mtm);
+                    }
                 }
                 Err(error) => show_hud(st, &error.to_string(), mtm),
             }
@@ -1009,7 +1127,13 @@ fn handle_history_action(st: &Rc<AppState>, action: HistoryAction, mtm: MainThre
             if !st.pin_window.get() {
                 hide_panel(st);
             }
-            if !open_external_url(&url) { show_hud(st, current_lang(st).t("无法打开链接", "Couldn’t open this link"), mtm); }
+            if !open_external_url(&url) {
+                show_hud(
+                    st,
+                    current_lang(st).t("无法打开链接", "Couldn’t open this link"),
+                    mtm,
+                );
+            }
         }
         HistoryAction::RevealInFinder(path) => {
             if !st.pin_window.get() {
@@ -1027,7 +1151,14 @@ fn handle_history_action(st: &Rc<AppState>, action: HistoryAction, mtm: MainThre
                 bar.update(true, len, order, current_lang(st), current_theme(st), mtm);
             }
             reload_panel_data(st, mtm);
-            show_hud(st, &match current_lang(st) { Lang::Zh => format!("已加入粘贴队列（共 {len} 项）"), Lang::En => format!("Added to Paste Stack ({len})") }, mtm);
+            show_hud(
+                st,
+                &match current_lang(st) {
+                    Lang::Zh => format!("已加入粘贴队列（共 {len} 项）"),
+                    Lang::En => format!("Added to Paste Stack ({len})"),
+                },
+                mtm,
+            );
         }
         HistoryAction::IgnoreSourceApp {
             bundle_id,
@@ -1040,9 +1171,18 @@ fn handle_history_action(st: &Rc<AppState>, action: HistoryAction, mtm: MainThre
                 .any(|b| b.eq_ignore_ascii_case(&bundle_id))
             {
                 settings.ignored_bundle_ids.push(bundle_id);
-                if !apply_updated_settings(st, settings, mtm) { return; }
+                if !apply_updated_settings(st, settings, mtm) {
+                    return;
+                }
             }
-            show_hud(st, &match current_lang(st) { Lang::Zh => format!("已将「{app_name}」加入隐私黑名单"), Lang::En => format!("Ignoring copies from {app_name}") }, mtm);
+            show_hud(
+                st,
+                &match current_lang(st) {
+                    Lang::Zh => format!("已将「{app_name}」加入隐私黑名单"),
+                    Lang::En => format!("Ignoring copies from {app_name}"),
+                },
+                mtm,
+            );
         }
         HistoryAction::ToggleItemPinboard {
             item_id,
@@ -1054,7 +1194,9 @@ fn handle_history_action(st: &Rc<AppState>, action: HistoryAction, mtm: MainThre
             } else {
                 st.db.add_item_to_pinboard(pinboard_id, item_id)
             };
-            if let Err(error) = result { show_hud(st, &error, mtm); }
+            if let Err(error) = result {
+                show_hud(st, &error, mtm);
+            }
             reload_panel_data(st, mtm);
         }
         HistoryAction::PromptCreatePinboard => {
@@ -1163,7 +1305,14 @@ fn activate_clip_item(
         hide_panel(st);
     }
 
-    perform_optional_auto_paste(st, copy_only, target, new_cc, stack_index.map(|index| (index, id)), mtm)
+    perform_optional_auto_paste(
+        st,
+        copy_only,
+        target,
+        new_cc,
+        stack_index.map(|index| (index, id)),
+        mtm,
+    )
 }
 
 fn deliver_plain_text(
@@ -1235,11 +1384,15 @@ fn perform_optional_auto_paste(
     }
     let weak = Rc::downgrade(st);
     let pending = stack_item.map(|(index, id)| (generation, index, id));
-    if pending.is_some() { st.pending_stack_write.set(pending); }
+    if pending.is_some() {
+        st.pending_stack_write.set(pending);
+    }
     let block = RcBlock::new(move |_t: NonNull<NSTimer>| {
         let Some(st) = weak.upgrade() else { return };
         if pending.is_some() {
-            if pending != st.pending_stack_write.get() { return; }
+            if pending != st.pending_stack_write.get() {
+                return;
+            }
             st.pending_stack_write.set(None);
         }
         let unchanged = current_change_count() == generation;
@@ -1257,7 +1410,9 @@ fn perform_optional_auto_paste(
         } else if !synthesize_cmd_v(&target) {
             show_hud(&st, manual, mtm);
         }
-        if unchanged && let Some((_, index, id)) = pending { consume_stack_item(&st, index, id, mtm); }
+        if unchanged && let Some((_, index, id)) = pending {
+            consume_stack_item(&st, index, id, mtm);
+        }
     });
     let _ = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.045, false, &block) };
     ClipWriteOutcome::AwaitingPaste
@@ -1273,7 +1428,11 @@ fn save_edited_item_text(
     let item = match st.db.get_item(id) {
         Ok(Some(item)) => item,
         Ok(None) => {
-            show_hud(st, current_lang(st).t("此条历史已删除", "This history item was deleted"), mtm);
+            show_hud(
+                st,
+                current_lang(st).t("此条历史已删除", "This history item was deleted"),
+                mtm,
+            );
             return false;
         }
         Err(error) => {
@@ -1284,13 +1443,17 @@ fn save_edited_item_text(
     let new_kind = classify_text_kind(new_text, false);
     let new_hash = compute_content_hash(ClipKind::Text, new_text.as_bytes());
     let (py_full, py_init) = build_combined_pinyin(&item.note, new_text, "");
-    let saved = st.db.update_text_content(id, new_text, &new_hash, new_kind, &py_full, &py_init);
+    let saved = st
+        .db
+        .update_text_content(id, new_text, &new_hash, new_kind, &py_full, &py_init);
     if let Err(error) = saved {
         let message = current_lang(st).t("保存失败", "Save failed");
         show_hud(st, &format!("{message} · {error}"), mtm);
         return false;
     }
-    if let Some(view) = st.history_view.borrow().as_ref() { view.end_editing(); }
+    if let Some(view) = st.history_view.borrow().as_ref() {
+        view.end_editing();
+    }
     reload_panel_data(st, mtm);
     if and_paste {
         deliver_plain_text(st, new_text, false, mtm);
@@ -1304,7 +1467,9 @@ fn toggle_paste_stack_mode(st: &Rc<AppState>, mtm: MainThreadMarker) {
     let (active, len, order) = {
         let mut stack = st.paste_stack.borrow_mut();
         let now_active = stack.toggle_recording();
-        if !now_active { st.pending_stack_write.set(None); }
+        if !now_active {
+            st.pending_stack_write.set(None);
+        }
         (now_active, stack.len(), stack.order)
     };
     if let Some(ref bar) = *st.stack_bar.borrow() {
@@ -1314,7 +1479,10 @@ fn toggle_paste_stack_mode(st: &Rc<AppState>, mtm: MainThreadMarker) {
     show_hud(
         st,
         if active {
-            current_lang(st).t("粘贴队列已开启：连续复制自动入队", "Paste Stack started · New copies will be added")
+            current_lang(st).t(
+                "粘贴队列已开启：连续复制自动入队",
+                "Paste Stack started · New copies will be added",
+            )
         } else {
             current_lang(st).t("已退出粘贴队列", "Paste Stack stopped")
         },
@@ -1340,9 +1508,9 @@ fn handle_stack_bar_event(st: &Rc<AppState>, ev: StackBarEvent, mtm: MainThreadM
         StackBarEvent::ToggleOrder => {
             let mut settings = st.settings.borrow().clone();
             settings.stack_order = match settings.stack_order {
-                    crate::core::model::StackOrder::Fifo => crate::core::model::StackOrder::Lifo,
-                    crate::core::model::StackOrder::Lifo => crate::core::model::StackOrder::Fifo,
-                };
+                crate::core::model::StackOrder::Fifo => crate::core::model::StackOrder::Lifo,
+                crate::core::model::StackOrder::Lifo => crate::core::model::StackOrder::Fifo,
+            };
             apply_updated_settings(st, settings, mtm);
         }
         StackBarEvent::ClearAndClose => {
@@ -1364,18 +1532,37 @@ fn handle_stack_bar_event(st: &Rc<AppState>, ev: StackBarEvent, mtm: MainThreadM
 }
 
 fn pop_paste_stack_next(st: &Rc<AppState>, mtm: MainThreadMarker) {
-    if st.pending_stack_write.get().is_some() { return; }
+    if st.pending_stack_write.get().is_some() {
+        return;
+    }
     let (index, id) = {
         let stack = st.paste_stack.borrow();
-        let Some(id) = stack.peek_next() else { show_hud(st, current_lang(st).t("粘贴队列为空", "Paste Stack is empty"), mtm); return };
+        let Some(id) = stack.peek_next() else {
+            show_hud(
+                st,
+                current_lang(st).t("粘贴队列为空", "Paste Stack is empty"),
+                mtm,
+            );
+            return;
+        };
         let index = match stack.order {
             crate::core::model::StackOrder::Fifo => 0,
             crate::core::model::StackOrder::Lifo => stack.len() - 1,
         };
         (index, id)
     };
-    match activate_clip_item(st, id, false, false, frontmost_paste_target(), Some(index), mtm) {
-        ClipWriteOutcome::Copied | ClipWriteOutcome::Deleted => consume_stack_item(st, index, id, mtm),
+    match activate_clip_item(
+        st,
+        id,
+        false,
+        false,
+        frontmost_paste_target(),
+        Some(index),
+        mtm,
+    ) {
+        ClipWriteOutcome::Copied | ClipWriteOutcome::Deleted => {
+            consume_stack_item(st, index, id, mtm)
+        }
         ClipWriteOutcome::AwaitingPaste | ClipWriteOutcome::Failed => (),
     }
 }
@@ -1401,7 +1588,14 @@ fn consume_stack_item(st: &Rc<AppState>, index: usize, id: i64, mtm: MainThreadM
 
 fn report_hotkey_result(st: &AppState, result: Result<(), String>, mtm: MainThreadMarker) {
     if let Err(error) = result {
-        show_hud(st, &format!("{} · {error}", current_lang(st).t("快捷键不可用", "Shortcut unavailable")), mtm);
+        show_hud(
+            st,
+            &format!(
+                "{} · {error}",
+                current_lang(st).t("快捷键不可用", "Shortcut unavailable")
+            ),
+            mtm,
+        );
     }
 }
 
@@ -1439,9 +1633,10 @@ fn apply_theme_and_lang_live(st: &Rc<AppState>, mtm: MainThreadMarker) {
     refresh_settings_if_open(st, mtm);
     let stack = st.paste_stack.borrow();
     if stack.active
-        && let Some(ref bar) = *st.stack_bar.borrow() {
-            bar.update(true, stack.len(), stack.order, lang, settings.theme, mtm);
-        }
+        && let Some(ref bar) = *st.stack_bar.borrow()
+    {
+        bar.update(true, stack.len(), stack.order, lang, settings.theme, mtm);
+    }
     if let Some(ref cb) = *st.sync_menu_cb.borrow() {
         cb(mtm);
     }
@@ -1456,6 +1651,7 @@ fn build_settings_snapshot(st: &AppState) -> Result<SettingsSnapshot, String> {
         settings: st.settings.borrow().clone(),
         pinboards: st.db.list_pinboards()?,
         db_stats: st.db.db_stats()?,
+        backing_up: st.backup.borrow().is_some(),
         ocr_stats: st.db.ocr_stats()?,
         disk_bytes: st.blobs.total_disk_bytes(),
     })
@@ -1463,7 +1659,9 @@ fn build_settings_snapshot(st: &AppState) -> Result<SettingsSnapshot, String> {
 
 fn refresh_settings_if_open(st: &AppState, mtm: MainThreadMarker) {
     let controller = st.settings_ctrl.borrow().clone();
-    if let Some(ctrl) = controller && ctrl.is_visible() {
+    if let Some(ctrl) = controller
+        && ctrl.is_visible()
+    {
         match build_settings_snapshot(st) {
             Ok(snap) => ctrl.refresh(snap, mtm),
             Err(error) => show_hud(st, &error, mtm),
@@ -1474,16 +1672,25 @@ fn refresh_settings_if_open(st: &AppState, mtm: MainThreadMarker) {
 fn open_settings_window(st: &Rc<AppState>, tab: Option<SettingsTab>, mtm: MainThreadMarker) {
     let snap = match build_settings_snapshot(st) {
         Ok(snap) => snap,
-        Err(error) => { show_hud(st, &error, mtm); return; }
+        Err(error) => {
+            show_hud(st, &error, mtm);
+            return;
+        }
     };
     let existing = st.settings_ctrl.borrow().clone();
     let ctrl = existing.unwrap_or_else(|| {
         let weak = Rc::downgrade(st);
-        let ctrl = SettingsWindowController::new(snap.clone(), Rc::new(move |ev| {
-            let Some(state) = weak.upgrade() else { return };
-            let Some(m) = MainThreadMarker::new() else { return };
-            handle_settings_event(&state, ev, m);
-        }), mtm);
+        let ctrl = SettingsWindowController::new(
+            snap.clone(),
+            Rc::new(move |ev| {
+                let Some(state) = weak.upgrade() else { return };
+                let Some(m) = MainThreadMarker::new() else {
+                    return;
+                };
+                handle_settings_event(&state, ev, m);
+            }),
+            mtm,
+        );
         *st.settings_ctrl.borrow_mut() = Some(ctrl.clone());
         ctrl
     });
@@ -1497,10 +1704,19 @@ fn handle_settings_event(st: &Rc<AppState>, ev: SettingsEvent, mtm: MainThreadMa
         }
         SettingsEvent::SetHotkeysSuspended(suspended) => {
             let result = st.hotkeys.borrow_mut().as_mut().map(|hk| {
-                if suspended { hk.suspend(); Ok(()) } else { hk.resume() }
+                if suspended {
+                    hk.suspend();
+                    Ok(())
+                } else {
+                    hk.resume()
+                }
             });
-            if let Some(result) = result { report_hotkey_result(st, result, mtm); }
-            if let Some(cb) = st.sync_menu_cb.borrow().as_ref() { cb(mtm); }
+            if let Some(result) = result {
+                report_hotkey_result(st, result, mtm);
+            }
+            if let Some(cb) = st.sync_menu_cb.borrow().as_ref() {
+                cb(mtm);
+            }
         }
         SettingsEvent::ClearUnpinnedHistory => {
             confirm_and_clear_history(st, mtm);
@@ -1511,7 +1727,10 @@ fn handle_settings_event(st: &Rc<AppState>, ev: SettingsEvent, mtm: MainThreadMa
             refresh_settings_if_open(st, mtm);
         }
         SettingsEvent::DeletePinboard(id) => {
-            if let Err(error) = st.db.delete_pinboard(id) { show_hud(st, &error, mtm); return; }
+            if let Err(error) = st.db.delete_pinboard(id) {
+                show_hud(st, &error, mtm);
+                return;
+            }
             if st.active_filter.get() == FilterTab::Pinboard(id) {
                 st.active_filter.set(FilterTab::All);
             }
@@ -1545,11 +1764,23 @@ fn handle_settings_event(st: &Rc<AppState>, ev: SettingsEvent, mtm: MainThreadMa
                 return;
             }
             st.ocr_worker.rescan_once();
-            show_hud(st, current_lang(st).t("已开始后台补扫未索引图片", "Queued unindexed images for OCR"), mtm);
+            show_hud(
+                st,
+                current_lang(st).t(
+                    "已开始后台补扫未索引图片",
+                    "Queued unindexed images for OCR",
+                ),
+                mtm,
+            );
             refresh_settings_if_open(st, mtm);
         }
         SettingsEvent::ExportBackup { encrypted } => {
             run_export_backup_flow(st, encrypted, mtm);
+        }
+        SettingsEvent::CancelBackup => {
+            if let Some(task) = st.backup.borrow().as_ref() {
+                task.store(true, Ordering::Relaxed);
+            }
         }
         SettingsEvent::ImportBackup => {
             run_import_backup_flow(st, mtm);
@@ -1563,39 +1794,63 @@ fn handle_settings_event(st: &Rc<AppState>, ev: SettingsEvent, mtm: MainThreadMa
     }
 }
 
-fn apply_updated_settings(st: &Rc<AppState>, new_settings: AppSettings, mtm: MainThreadMarker) -> bool {
+fn apply_updated_settings(
+    st: &Rc<AppState>,
+    new_settings: AppSettings,
+    mtm: MainThreadMarker,
+) -> bool {
     let old = st.settings.borrow().clone();
-    let hotkeys_changed = (old.summon_hotkey, old.stack_hotkey) != (new_settings.summon_hotkey, new_settings.stack_hotkey);
+    let hotkeys_changed = (old.summon_hotkey, old.stack_hotkey)
+        != (new_settings.summon_hotkey, new_settings.stack_hotkey);
     let login_changed = old.launch_at_login != new_settings.launch_at_login;
     let bind = |settings: &AppSettings| {
-        st.hotkeys.borrow_mut().as_mut().ok_or_else(|| "Carbon hotkeys unavailable".to_owned())?
+        st.hotkeys
+            .borrow_mut()
+            .as_mut()
+            .ok_or_else(|| "Carbon hotkeys unavailable".to_owned())?
             .rebind(settings.summon_hotkey, settings.stack_hotkey)
     };
     let commit = || -> Result<(), String> {
         if hotkeys_changed {
             bind(&new_settings)?;
         }
-        if login_changed && let Err(e) = autostart::set_autostart_enabled(new_settings.launch_at_login) {
+        if login_changed
+            && let Err(e) = autostart::set_autostart_enabled(new_settings.launch_at_login)
+        {
             let mut detail = e.to_string();
-            if hotkeys_changed && let Err(rollback) = bind(&old) { detail.push_str(&format!(" · {rollback}")); }
+            if hotkeys_changed && let Err(rollback) = bind(&old) {
+                detail.push_str(&format!(" · {rollback}"));
+            }
             return Err(detail);
         }
         if let Err(e) = new_settings.save_to_path(&st.settings_path) {
             let mut errors = vec![e.to_string()];
-            if login_changed && let Err(e) = autostart::set_autostart_enabled(old.launch_at_login) { errors.push(e.to_string()); }
-            if hotkeys_changed && let Err(e) = bind(&old) { errors.push(e); }
+            if login_changed && let Err(e) = autostart::set_autostart_enabled(old.launch_at_login) {
+                errors.push(e.to_string());
+            }
+            if hotkeys_changed && let Err(e) = bind(&old) {
+                errors.push(e);
+            }
             return Err(errors.join(" · "));
         }
         Ok(())
     };
     if let Err(error) = commit() {
-        if let Some(cb) = st.sync_menu_cb.borrow().as_ref() { cb(mtm); }
+        if let Some(cb) = st.sync_menu_cb.borrow().as_ref() {
+            cb(mtm);
+        }
         refresh_settings_if_open(st, mtm);
         let lang = current_lang(st);
-        updater_ui::show_info_alert(lang.t("设置修改失败", "Couldn’t apply settings"), &error, mtm);
+        updater_ui::show_info_alert(
+            lang.t("设置修改失败", "Couldn’t apply settings"),
+            &error,
+            mtm,
+        );
         return false;
     }
-    if old.ignored_bundle_ids != new_settings.ignored_bundle_ids || old.ignore_password_managers != new_settings.ignore_password_managers {
+    if old.ignored_bundle_ids != new_settings.ignored_bundle_ids
+        || old.ignore_password_managers != new_settings.ignore_password_managers
+    {
         let cc = current_change_count();
         st.capture_boundary.workspace_changed(cc);
         st.last_change_count.set(cc);
@@ -1607,13 +1862,24 @@ fn apply_updated_settings(st: &Rc<AppState>, new_settings: AppSettings, mtm: Mai
     if old.stack_order != new_settings.stack_order {
         st.paste_stack.borrow_mut().order = new_settings.stack_order;
     }
-    if (old.max_items, old.max_image_disk_mb, old.expire_days) != (new_settings.max_items, new_settings.max_image_disk_mb, new_settings.expire_days)
-        && let Err(error) = enforce_retention(&st.db, &st.blobs, &new_settings) {
+    if (old.max_items, old.max_image_disk_mb, old.expire_days)
+        != (
+            new_settings.max_items,
+            new_settings.max_image_disk_mb,
+            new_settings.expire_days,
+        )
+        && let Err(error) = enforce_retention(&st.db, &st.blobs, &new_settings)
+    {
         show_hud(st, &error, mtm);
     }
-    if (old.layout_mode, old.popup_position) != (new_settings.layout_mode, new_settings.popup_position)
-        && let Some(panel) = st.panel.borrow().as_ref() {
-        panel.setFrame_display(compute_panel_frame(new_settings.layout_mode, new_settings.popup_position, mtm), true);
+    if (old.layout_mode, old.popup_position)
+        != (new_settings.layout_mode, new_settings.popup_position)
+        && let Some(panel) = st.panel.borrow().as_ref()
+    {
+        panel.setFrame_display(
+            compute_panel_frame(new_settings.layout_mode, new_settings.popup_position, mtm),
+            true,
+        );
     }
     apply_theme_and_lang_live(st, mtm);
     true
@@ -1625,15 +1891,26 @@ fn confirm_and_clear_history(st: &Rc<AppState>, mtm: MainThreadMarker) {
     activate_reko_app(mtm);
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&NSString::from_str(lang.t("清空未置顶剪贴板历史？", "Clear Unpinned History?")));
+    alert.setMessageText(&NSString::from_str(
+        lang.t("清空未置顶剪贴板历史？", "Clear Unpinned History?"),
+    ));
     let clear_board = st.settings.borrow().clear_system_pasteboard_on_clear;
     let mut details = lang.t("已置顶或收藏到分组的条目将保留。其余条目与未使用附件将被永久删除。", "Pinned items and items in pinboards will be kept. All other items and unused attachments will be deleted permanently.").to_owned();
-    if clear_board { details.push_str(lang.t(" 系统剪贴板也将被清空。", " The system clipboard will also be cleared.")); }
+    if clear_board {
+        details.push_str(lang.t(
+            " 系统剪贴板也将被清空。",
+            " The system clipboard will also be cleared.",
+        ));
+    }
     alert.setInformativeText(&NSString::from_str(&details));
     alert.addButtonWithTitle(&NSString::from_str(lang.t("确认清空", "Clear History")));
     alert.addButtonWithTitle(&NSString::from_str(lang.t("取消", "Cancel")));
     if alert.runModal() == NSAlertFirstButtonReturn {
-        if let Err(error) = st.db.clear_unpinned().and_then(|_| collect_unreferenced(&st.db, &st.blobs)) {
+        if let Err(error) = st
+            .db
+            .clear_unpinned()
+            .and_then(|_| collect_unreferenced(&st.db, &st.blobs))
+        {
             show_hud(st, &error, mtm);
             return;
         }
@@ -1641,23 +1918,45 @@ fn confirm_and_clear_history(st: &Rc<AppState>, mtm: MainThreadMarker) {
             let cc = clear_system_pasteboard();
             st.last_change_count.set(cc);
         }
-        show_hud(st, current_lang(st).t("已清空未置顶历史", "Unpinned history cleared"), mtm);
+        show_hud(
+            st,
+            current_lang(st).t("已清空未置顶历史", "Unpinned history cleared"),
+            mtm,
+        );
     }
 }
 
 fn prompt_and_create_pinboard(st: &Rc<AppState>, mtm: MainThreadMarker) {
     if let Some(name) = prompt_single_line_input(
         current_lang(st).t("新建分组收藏夹（Pinboard）", "Create Pinboard"),
-        current_lang(st).t("输入分组名称（例如：常用命令、发票财务、工作模板）：", "Enter a name for this pinboard."),
-        "", false, current_lang(st),
+        current_lang(st).t(
+            "输入分组名称（例如：常用命令、发票财务、工作模板）：",
+            "Enter a name for this pinboard.",
+        ),
+        "",
+        false,
+        current_lang(st),
         mtm,
     ) {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
-            let count = match st.db.list_pinboards() { Ok(items) => items.len(), Err(error) => { show_hud(st, &error, mtm); return; } };
+            let count = match st.db.list_pinboards() {
+                Ok(items) => items.len(),
+                Err(error) => {
+                    show_hud(st, &error, mtm);
+                    return;
+                }
+            };
             let color = PINBOARD_PALETTE[count % PINBOARD_PALETTE.len()];
             match st.db.create_pinboard(trimmed, color) {
-                Ok(_) => show_hud(st, &match current_lang(st) { Lang::Zh => format!("已创建分组「{trimmed}」"), Lang::En => format!("Created pinboard “{trimmed}”") }, mtm),
+                Ok(_) => show_hud(
+                    st,
+                    &match current_lang(st) {
+                        Lang::Zh => format!("已创建分组「{trimmed}」"),
+                        Lang::En => format!("Created pinboard “{trimmed}”"),
+                    },
+                    mtm,
+                ),
                 Err(e) => show_hud(st, &e, mtm),
             }
         }
@@ -1682,7 +1981,9 @@ fn prompt_single_line_input(
     let frame = CGRect::new(CGPoint::ZERO, CGSize::new(300.0, 24.0));
     let input = if secure {
         objc2_app_kit::NSSecureTextField::initWithFrame(mtm.alloc(), frame).into_super()
-    } else { NSTextField::initWithFrame(mtm.alloc(), frame) };
+    } else {
+        NSTextField::initWithFrame(mtm.alloc(), frame)
+    };
     input.setStringValue(&NSString::from_str(initial));
     alert.setAccessoryView(Some(&input));
     let _ = alert.window().makeFirstResponder(Some(&input));
@@ -1694,12 +1995,21 @@ fn prompt_single_line_input(
     }
 }
 
-fn prompt_multiline_editor(initial: &str, lang: Lang, mtm: MainThreadMarker) -> Option<(String, bool)> {
+fn prompt_multiline_editor(
+    initial: &str,
+    lang: Lang,
+    mtm: MainThreadMarker,
+) -> Option<(String, bool)> {
     activate_reko_app(mtm);
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Informational);
-    alert.setMessageText(&NSString::from_str(lang.t("在线编辑历史文本", "Edit Clipboard Text")));
-    alert.setInformativeText(&NSString::from_str(lang.t("修改后可保存回历史，或直接保存并粘贴：", "Save the edited text to history, or save and paste it.")));
+    alert.setMessageText(&NSString::from_str(
+        lang.t("在线编辑历史文本", "Edit Clipboard Text"),
+    ));
+    alert.setInformativeText(&NSString::from_str(lang.t(
+        "修改后可保存回历史，或直接保存并粘贴：",
+        "Save the edited text to history, or save and paste it.",
+    )));
     alert.addButtonWithTitle(&NSString::from_str(lang.t("保存并粘贴", "Save and Paste")));
     alert.addButtonWithTitle(&NSString::from_str(lang.t("仅保存", "Save Only")));
     alert.addButtonWithTitle(&NSString::from_str(lang.t("取消", "Cancel")));
@@ -1734,15 +2044,23 @@ fn prompt_multiline_editor(initial: &str, lang: Lang, mtm: MainThreadMarker) -> 
     }
 }
 
-fn save_image_dialog(bytes: &[u8], ext: &str, lang: Lang, mtm: MainThreadMarker) -> Result<(), String> {
+fn save_image_dialog(
+    bytes: &[u8],
+    ext: &str,
+    lang: Lang,
+    mtm: MainThreadMarker,
+) -> Result<(), String> {
     activate_reko_app(mtm);
     let panel = NSSavePanel::savePanel(mtm);
-    panel.setTitle(Some(&NSString::from_str(lang.t("图片另存为", "Save Image As"))));
+    panel.setTitle(Some(&NSString::from_str(
+        lang.t("图片另存为", "Save Image As"),
+    )));
     panel.setNameFieldStringValue(&NSString::from_str(&format!("reko-image.{ext}")));
     if panel.runModal() == NSModalResponseOK {
         let url = panel.URL().ok_or("No destination URL")?;
         let data = objc2_foundation::NSData::with_bytes(bytes);
-        data.writeToURL_options_error(&url, objc2_foundation::NSDataWritingOptions::Atomic).map_err(|e| e.to_string())?;
+        data.writeToURL_options_error(&url, objc2_foundation::NSDataWritingOptions::Atomic)
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1750,7 +2068,9 @@ fn save_image_dialog(bytes: &[u8], ext: &str, lang: Lang, mtm: MainThreadMarker)
 fn pick_app_bundle_id(lang: Lang, mtm: MainThreadMarker) -> Option<String> {
     activate_reko_app(mtm);
     let panel = NSOpenPanel::openPanel(mtm);
-    panel.setTitle(Some(&NSString::from_str(lang.t("选择要忽略的应用程序", "Choose an App to Ignore"))));
+    panel.setTitle(Some(&NSString::from_str(
+        lang.t("选择要忽略的应用程序", "Choose an App to Ignore"),
+    )));
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
     panel.setAllowsMultipleSelection(false);
@@ -1766,17 +2086,29 @@ fn pick_app_bundle_id(lang: Lang, mtm: MainThreadMarker) -> Option<String> {
     bundle.bundleIdentifier().map(|s| s.to_string())
 }
 
-fn run_export_backup_flow(st: &AppState, encrypted: bool, mtm: MainThreadMarker) {
+fn run_export_backup_flow(st: &Rc<AppState>, encrypted: bool, mtm: MainThreadMarker) {
     let password = if encrypted {
         let pwd = prompt_single_line_input(
             current_lang(st).t("设置加密备份密码", "Set Backup Password"),
-            current_lang(st).t("请记住此密码，恢复备份时需要输入完全一致的密码：", "Enter a password. You will need it to restore this backup."),
-            "", true, current_lang(st),
+            current_lang(st).t(
+                "请记住此密码，恢复备份时需要输入完全一致的密码：",
+                "Enter a password. You will need it to restore this backup.",
+            ),
+            "",
+            true,
+            current_lang(st),
             mtm,
         );
         let Some(p) = pwd else { return };
         if p.trim().is_empty() {
-            updater_ui::show_info_alert(current_lang(st).t("需要备份密码", "Backup password required"), current_lang(st).t("请输入非空密码，然后重新导出。", "Enter a non-empty password to export an encrypted backup."), mtm);
+            updater_ui::show_info_alert(
+                current_lang(st).t("需要备份密码", "Backup password required"),
+                current_lang(st).t(
+                    "请输入非空密码，然后重新导出。",
+                    "Enter a non-empty password to export an encrypted backup.",
+                ),
+                mtm,
+            );
             return;
         }
         Some(p)
@@ -1786,7 +2118,9 @@ fn run_export_backup_flow(st: &AppState, encrypted: bool, mtm: MainThreadMarker)
 
     activate_reko_app(mtm);
     let panel = NSSavePanel::savePanel(mtm);
-    panel.setTitle(Some(&NSString::from_str(current_lang(st).t("导出 Reko 剪贴板备份", "Export Reko Backup"))));
+    panel.setTitle(Some(&NSString::from_str(
+        current_lang(st).t("导出 Reko 剪贴板备份", "Export Reko Backup"),
+    )));
     let default_name = if encrypted {
         "reko-backup.rekobak"
     } else {
@@ -1800,31 +2134,20 @@ fn run_export_backup_flow(st: &AppState, encrypted: bool, mtm: MainThreadMarker)
     let Some(path_ns) = url.path() else { return };
     let dest = PathBuf::from(path_ns.to_string());
 
-    match export_backup(&st.db, &st.blobs, &dest, password.as_deref()) {
-        Ok(sum) => {
-            show_hud(
-                st,
-                &match current_lang(st) {
-                    Lang::Zh => format!("已导出 {} 条记录、{} 个分组、{} 个附件", sum.items_count, sum.pinboards_count, sum.blobs_count),
-                    Lang::En => format!("Exported {} items, {} pinboards and {} attachments", sum.items_count, sum.pinboards_count, sum.blobs_count),
-                },
-                mtm,
-            );
-        }
-        Err(e) => {
-            let alert = NSAlert::new(mtm);
-            alert.setAlertStyle(NSAlertStyle::Warning);
-            alert.setMessageText(&NSString::from_str(current_lang(st).t("导出备份失败", "Backup export failed")));
-            alert.setInformativeText(&NSString::from_str(&e));
-            let _ = alert.runModal();
-        }
-    }
+    start_backup(
+        st,
+        mtm,
+        move |db, store, cancel| export_backup(db, store, &dest, password.as_deref(), cancel),
+        false,
+    );
 }
 
-fn run_import_backup_flow(st: &AppState, mtm: MainThreadMarker) {
+fn run_import_backup_flow(st: &Rc<AppState>, mtm: MainThreadMarker) {
     activate_reko_app(mtm);
     let panel = NSOpenPanel::openPanel(mtm);
-    panel.setTitle(Some(&NSString::from_str(current_lang(st).t("导入 Reko 备份文件", "Import Reko Backup"))));
+    panel.setTitle(Some(&NSString::from_str(
+        current_lang(st).t("导入 Reko 备份文件", "Import Reko Backup"),
+    )));
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
     panel.setAllowsMultipleSelection(false);
@@ -1835,55 +2158,138 @@ fn run_import_backup_flow(st: &AppState, mtm: MainThreadMarker) {
     let Some(path_ns) = url.path() else { return };
     let src = PathBuf::from(path_ns.to_string());
 
-    let needs_pwd = match is_encrypted_history_backup(&st.db, &st.blobs, &src) {
-        Ok(encrypted) => encrypted,
-        Err(error) => {
-            show_backup_import_error(st, &error, mtm);
-            return;
-        }
-    };
-    let password = if needs_pwd {
-        let Some(p) = prompt_single_line_input(
-            current_lang(st).t("输入备份密码", "Enter Backup Password"),
-            current_lang(st).t("检测到此备份文件已加密，请输入导出时设置的密码：", "Enter the password used to encrypt the backup."),
-            "", true, current_lang(st),
-            mtm,
-        ) else {
-            return;
-        };
-        Some(p)
-    } else {
-        None
-    };
-
-    match import_backup(&st.db, &st.blobs, &src, password.as_deref()) {
-        Ok(sum) => {
-            if st.settings.borrow().ocr_enabled { st.ocr_worker.nudge(); }
-            show_hud(
-                st,
-                &match current_lang(st) {
-                    Lang::Zh => format!("已导入 {} 条记录、{} 个分组、{} 个附件", sum.items_count, sum.pinboards_count, sum.blobs_count),
-                    Lang::En => format!("Imported {} items, {} pinboards and {} attachments", sum.items_count, sum.pinboards_count, sum.blobs_count),
-                },
-                mtm,
-            );
-        }
-        Err(error) => show_backup_import_error(st, &error, mtm),
+    if st.backup.borrow().is_some() {
+        return;
     }
+    let db = Arc::clone(&st.db);
+    let store = st.blobs.clone();
+    let state = Rc::clone(st);
+    mistkit::background(
+        mtm,
+        move || {
+            let result = is_encrypted_history_backup(&db, &store, &src);
+            (src, result)
+        },
+        move |(src, needs_pwd), mtm| {
+            let st = &state;
+            let needs_pwd = match needs_pwd {
+                Ok(v) => v,
+                Err(e) => {
+                    show_backup_import_error(st, &e, mtm);
+                    return;
+                }
+            };
+            let password = if needs_pwd {
+                let Some(p) = prompt_single_line_input(
+                    current_lang(st).t("输入备份密码", "Enter Backup Password"),
+                    current_lang(st).t(
+                        "检测到此备份文件已加密，请输入导出时设置的密码：",
+                        "Enter the password used to encrypt the backup.",
+                    ),
+                    "",
+                    true,
+                    current_lang(st),
+                    mtm,
+                ) else {
+                    return;
+                };
+                Some(p)
+            } else {
+                None
+            };
+
+            start_backup(
+                st,
+                mtm,
+                move |db, store, cancel| {
+                    import_backup(db, store, &src, password.as_deref(), cancel)
+                },
+                true,
+            );
+        },
+    );
+}
+
+fn start_backup(
+    st: &Rc<AppState>,
+    mtm: MainThreadMarker,
+    work: impl FnOnce(
+        &HistoryDb,
+        &BlobStore,
+        &AtomicBool,
+    ) -> Result<crate::core::backup::BackupSummary, String>
+    + Send
+    + 'static,
+    importing: bool,
+) {
+    if st.backup.borrow().is_some() {
+        return;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.backup.replace(Some(Arc::clone(&cancel)));
+    if let Some(ctrl) = st.settings_ctrl.borrow().as_ref() {
+        ctrl.set_backup_active(true, mtm);
+    }
+    let db = Arc::clone(&st.db);
+    let store = st.blobs.clone();
+    let state = Rc::clone(st);
+    mistkit::background(
+        mtm,
+        move || work(&db, &store, &cancel),
+        move |res, mtm| {
+            let st = &state;
+            let cancelled = st.backup.take().is_some_and(|c| c.load(Ordering::Relaxed));
+            if let Some(ctrl) = st.settings_ctrl.borrow().as_ref() {
+                ctrl.set_backup_active(false, mtm);
+            }
+            let lang = current_lang(st);
+            match res {
+                Ok(summary) => {
+                    if importing {
+                        if st.settings.borrow().ocr_enabled {
+                            st.ocr_worker.nudge();
+                        }
+                        if st.panel_visible.get() {
+                            reload_panel_data(st, mtm);
+                        }
+                        refresh_settings_if_open(st, mtm);
+                    }
+                    let verb = if importing {
+                        lang.t("已导入", "Imported")
+                    } else {
+                        lang.t("已导出", "Exported")
+                    };
+                    let (n, b, a) = (
+                        summary.items_count,
+                        summary.pinboards_count,
+                        summary.blobs_count,
+                    );
+                    let text = match lang {
+                        Lang::Zh => format!("{verb} {n} 条记录、{b} 个分组、{a} 个附件"),
+                        Lang::En => format!("{verb} {n} items, {b} pinboards and {a} attachments"),
+                    };
+                    show_hud(st, &text, mtm)
+                }
+                Err(_) if cancelled => show_hud(st, lang.t("操作已取消", "Cancelled"), mtm),
+                Err(error) if importing => show_backup_import_error(st, &error, mtm),
+                Err(error) => updater_ui::show_info_alert(
+                    lang.t("导出备份失败", "Backup export failed"),
+                    &error,
+                    mtm,
+                ),
+            }
+        },
+    );
 }
 
 fn show_backup_import_error(st: &AppState, error: &str, mtm: MainThreadMarker) {
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&NSString::from_str(current_lang(st).t("导入备份失败", "Backup import failed")));
+    alert.setMessageText(&NSString::from_str(
+        current_lang(st).t("导入备份失败", "Backup import failed"),
+    ));
     alert.setInformativeText(&NSString::from_str(error));
     let _ = alert.runModal();
-}
-
-/// Helper kept for settings/troubleshooting links if needed externally.
-#[allow(dead_code)]
-pub fn open_system_accessibility() {
-    open_accessibility_settings();
 }
 
 #[cfg(test)]

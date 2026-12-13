@@ -1,6 +1,6 @@
 [package]
 name = "reko"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 default-run = "reko"
 description = "Reko — Native macOS clipboard history & instant recall in pure Rust"
@@ -23,9 +23,11 @@ path = "tests/named_pasteboard.rs"
 harness = false
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+mistkit = { version = "=1.0.0", path = "../MistKit" }
+
 libc = "0.2"
-semver = "1"
+
+serde = "1"
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }
 sha2 = "0.10"
 objc2 = "0.6.5"
@@ -178,3 +180,12 @@ strip = "symbols"
 
 [profile.release.build-override]
 strip = false
+
+[profile.dev.build-override]
+strip = false
+
+[profile.dev.package.curve25519-dalek-derive]
+strip = false
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }

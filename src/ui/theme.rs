@@ -40,11 +40,7 @@ pub struct ThemePalette {
 impl ThemePalette {
     pub fn resolve(mode: ThemeMode, mtm: MainThreadMarker) -> Self {
         let is_dark = is_effective_dark(mode, mtm);
-        if is_dark {
-            Self::dark()
-        } else {
-            Self::light()
-        }
+        if is_dark { Self::dark() } else { Self::light() }
     }
 
     pub const fn dark() -> Self {

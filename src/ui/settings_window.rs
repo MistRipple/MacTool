@@ -8,9 +8,9 @@ use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSButton, NSColor,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImageScaling, NSImageView,
-    NSPopUpButton, NSScrollView, NSScrollerStyle, NSSwitch, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSPopUpButton, NSScrollView, NSScrollerStyle, NSSwitch, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
@@ -29,8 +29,8 @@ use crate::platform::accessibility::{
 };
 use crate::platform::pasteboard::{open_external_url, write_plain_text_to_pasteboard};
 use crate::ui::glass::{
-    FlippedView, activate_reko_app, make_label, make_multiline_label, make_pill_button, sf_symbol,
-    set_button_title_color, set_view_bg, set_view_border,
+    FlippedView, activate_reko_app, make_label, make_multiline_label, make_pill_button,
+    set_button_title_color, set_view_bg, set_view_border, sf_symbol,
 };
 use crate::ui::paste_stack_hud::active_screen_visible_frame;
 use crate::ui::theme::{ThemePalette, apply_window_appearance};
@@ -68,6 +68,7 @@ pub enum SettingsEvent {
     TriggerOcrRescan,
     ExportBackup { encrypted: bool },
     ImportBackup,
+    CancelBackup,
     RefreshAll,
 }
 
@@ -107,6 +108,7 @@ enum ControlAction {
     ExportPlain,
     ExportEncrypted,
     ImportBackup,
+    CancelBackup,
     ToggleAutoCheckUpdates,
     CheckUpdatesNow,
     CopyDiagnostics,
@@ -150,6 +152,7 @@ pub struct SettingsSnapshot {
     pub settings: AppSettings,
     pub pinboards: Vec<Pinboard>,
     pub db_stats: DbStats,
+    pub backing_up: bool,
     pub ocr_stats: OcrStats,
     pub disk_bytes: u64,
 }
@@ -253,10 +256,12 @@ impl SettingsWindowController {
         detail_scroll.setDocumentView(Some(&detail_doc));
         root.addSubview(&detail_scroll);
 
-        let t_alloc = mtm.alloc::<SettingsTarget>().set_ivars(SettingsTargetIvars {
-            on_resign: RefCell::new(None),
-            on_fire: RefCell::new(None),
-        });
+        let t_alloc = mtm
+            .alloc::<SettingsTarget>()
+            .set_ivars(SettingsTargetIvars {
+                on_resign: RefCell::new(None),
+                on_fire: RefCell::new(None),
+            });
         let target: Retained<SettingsTarget> = unsafe { msg_send![super(t_alloc), init] };
 
         let ctrl = Rc::new(Self {
@@ -289,12 +294,15 @@ impl SettingsWindowController {
 
         let weak = Rc::downgrade(&ctrl);
         *ctrl.target.ivars().on_resign.borrow_mut() = Some(Box::new(move || {
-            if let Some(c) = weak.upgrade() && c.recording_slot.get().is_some() {
+            if let Some(c) = weak.upgrade()
+                && c.recording_slot.get().is_some()
+            {
                 c.stop_hotkey_recording();
                 c.rebuild_all(mtm);
             }
         }));
-        ctrl.window.setDelegate(Some(ProtocolObject::from_ref(&*ctrl.target)));
+        ctrl.window
+            .setDelegate(Some(ProtocolObject::from_ref(&*ctrl.target)));
         ctrl.rebuild_all(mtm);
         ctrl
     }
@@ -330,8 +338,14 @@ impl SettingsWindowController {
         self.window.makeKeyAndOrderFront(None);
     }
 
-    pub fn is_visible(&self) -> bool { self.window.isVisible() }
+    pub fn is_visible(&self) -> bool {
+        self.window.isVisible()
+    }
 
+    pub(super) fn set_backup_active(self: &Rc<Self>, active: bool, mtm: MainThreadMarker) {
+        self.snapshot.borrow_mut().backing_up = active;
+        self.rebuild_all(mtm);
+    }
     pub fn refresh(self: &Rc<Self>, snapshot: SettingsSnapshot, mtm: MainThreadMarker) {
         *self.snapshot.borrow_mut() = snapshot;
         if self.window.isVisible() {
@@ -633,12 +647,11 @@ impl SettingsWindowController {
         self.add_popup_row(
             &card0,
             lang.t("界面语言", "Interface Language"),
-            lang.t("即时生效，无需重启应用", "Applies immediately without restarting"),
-            &[
-                lang.t("跟随系统", "Follow System"),
-                "简体中文",
-                "English",
-            ],
+            lang.t(
+                "即时生效，无需重启应用",
+                "Applies immediately without restarting",
+            ),
+            &[lang.t("跟随系统", "Follow System"), "简体中文", "English"],
             lang_idx,
             0.0,
             pal,
@@ -654,7 +667,10 @@ impl SettingsWindowController {
         self.add_popup_row(
             &card0,
             lang.t("外观主题", "Appearance"),
-            lang.t("控制浮窗、设置面板与提示条的深浅色外观", "Controls Light/Dark look across all windows"),
+            lang.t(
+                "控制浮窗、设置面板与提示条的深浅色外观",
+                "Controls Light/Dark look across all windows",
+            ),
             &[
                 lang.t("跟随系统", "Follow System"),
                 lang.t("浅色模式", "Light"),
@@ -711,7 +727,10 @@ impl SettingsWindowController {
         self.add_popup_row(
             &card2,
             lang.t("浮窗默认布局形态", "Default panel layout"),
-            lang.t("也可在浮窗右上角一键切换", "Can also be toggled directly from the panel"),
+            lang.t(
+                "也可在浮窗右上角一键切换",
+                "Can also be toggled directly from the panel",
+            ),
             &[
                 lang.t("垂直双栏（列表 + 预览）", "Vertical Split (List + Preview)"),
                 lang.t("垂直紧凑单栏", "Vertical Compact"),
@@ -731,9 +750,15 @@ impl SettingsWindowController {
         self.add_popup_row(
             &card2,
             lang.t("垂直浮窗弹出位置", "Vertical panel placement"),
-            lang.t("底部横向栏固定在活跃屏幕底部", "Horizontal bar always anchors at screen bottom"),
+            lang.t(
+                "底部横向栏固定在活跃屏幕底部",
+                "Horizontal bar always anchors at screen bottom",
+            ),
             &[
-                lang.t("活跃屏幕居中偏上（推荐）", "Active Screen Center (Recommended)"),
+                lang.t(
+                    "活跃屏幕居中偏上（推荐）",
+                    "Active Screen Center (Recommended)",
+                ),
                 lang.t("跟随鼠标光标附近弹出", "Follow Mouse Cursor"),
             ],
             pos_idx,
@@ -751,7 +776,12 @@ impl SettingsWindowController {
         let s = self.snapshot.borrow().settings.clone();
         let trusted = is_accessibility_trusted();
         let mut y = 24.0;
-        self.add_heading(lang.t("快捷键与自动粘贴", "Shortcuts & Auto-Paste"), y, pal, mtm);
+        self.add_heading(
+            lang.t("快捷键与自动粘贴", "Shortcuts & Auto-Paste"),
+            y,
+            pal,
+            mtm,
+        );
         y += 38.0;
 
         if s.auto_paste && !trusted {
@@ -885,7 +915,10 @@ impl SettingsWindowController {
         self.add_hairline(&hk_card, ROW_H * 2.0, pal, mtm);
         let reset_btn = make_pill_button(
             lang.t("恢复默认快捷键 (⌥V / ⌃⌥V)", "Reset Defaults (⌥V / ⌃⌥V)"),
-            CGRect::new(CGPoint::new(16.0, ROW_H * 2.0 + 11.0), CGSize::new(200.0, 26.0)),
+            CGRect::new(
+                CGPoint::new(16.0, ROW_H * 2.0 + 11.0),
+                CGSize::new(200.0, 26.0),
+            ),
             pal.surface_pill,
             &ThemePalette::color(pal.text_primary),
             11.5,
@@ -902,7 +935,10 @@ impl SettingsWindowController {
         let p_card = self.make_card(y, ROW_H * 3.0, pal, mtm);
         self.add_switch_row(
             &p_card,
-            lang.t("选中后自动向原窗口发送 ⌘V 粘贴", "Auto-paste (⌘V) into previous app"),
+            lang.t(
+                "选中后自动向原窗口发送 ⌘V 粘贴",
+                "Auto-paste (⌘V) into previous app",
+            ),
             if trusted {
                 lang.t(
                     "已获辅助功能授权 · 双击或回车后自动粘贴到原窗口",
@@ -923,7 +959,10 @@ impl SettingsWindowController {
         self.add_hairline(&p_card, ROW_H, pal, mtm);
         self.add_switch_row(
             &p_card,
-            lang.t("回车默认粘贴纯文本（⇧⏎ 保留富文本）", "Plain text by default (⇧⏎ for rich text)"),
+            lang.t(
+                "回车默认粘贴纯文本（⇧⏎ 保留富文本）",
+                "Plain text by default (⇧⏎ for rich text)",
+            ),
             lang.t(
                 "关闭后互换行为：回车保留原始格式，⇧⏎ 强制纯文本",
                 "Turn off to swap: Enter keeps rich formatting, ⇧⏎ pastes plain text",
@@ -1080,7 +1119,10 @@ impl SettingsWindowController {
         self.add_hairline(&card, ROW_H * 3.0, pal, mtm);
         self.add_switch_row(
             &card,
-            lang.t("清空历史时同步清空系统剪贴板", "Also clear system clipboard on Clear"),
+            lang.t(
+                "清空历史时同步清空系统剪贴板",
+                "Also clear system clipboard on Clear",
+            ),
             lang.t(
                 "避免清空历史后顺手按 ⌘V 仍贴出最后一条敏感内容",
                 "Prevents accidentally pasting the last sensitive item after clearing",
@@ -1160,7 +1202,10 @@ impl SettingsWindowController {
             for pb in &pinboards {
                 let row_lbl = make_label(
                     &format!("● {}", pb.name),
-                    CGRect::new(CGPoint::new(16.0, ry + 4.0), CGSize::new(CARD_W - 96.0, 18.0)),
+                    CGRect::new(
+                        CGPoint::new(16.0, ry + 4.0),
+                        CGSize::new(CARD_W - 96.0, 18.0),
+                    ),
                     12.5,
                     unsafe { NSFontWeightMedium },
                     &ThemePalette::color(pal.text_primary),
@@ -1169,7 +1214,10 @@ impl SettingsWindowController {
                 pb_card.addSubview(&row_lbl);
                 let del_btn = make_pill_button(
                     lang.t("删除", "Delete"),
-                    CGRect::new(CGPoint::new(CARD_W - 72.0, ry + 1.0), CGSize::new(56.0, 24.0)),
+                    CGRect::new(
+                        CGPoint::new(CARD_W - 72.0, ry + 1.0),
+                        CGSize::new(56.0, 24.0),
+                    ),
                     pal.surface_pill,
                     &ThemePalette::color(pal.danger_text),
                     11.0,
@@ -1190,7 +1238,12 @@ impl SettingsWindowController {
     fn build_privacy_tab(&self, lang: Lang, pal: ThemePalette, mtm: MainThreadMarker) -> f64 {
         let s = self.snapshot.borrow().settings.clone();
         let mut y = 24.0;
-        self.add_heading(lang.t("隐私防护与应用黑名单", "Privacy & Ignored Apps"), y, pal, mtm);
+        self.add_heading(
+            lang.t("隐私防护与应用黑名单", "Privacy & Ignored Apps"),
+            y,
+            pal,
+            mtm,
+        );
         y += 38.0;
 
         let card1 = self.make_card(y, ROW_H * 2.0, pal, mtm);
@@ -1299,7 +1352,10 @@ impl SettingsWindowController {
             for bid in &s.ignored_bundle_ids {
                 let row_lbl = make_label(
                     bid,
-                    CGRect::new(CGPoint::new(16.0, ry + 4.0), CGSize::new(CARD_W - 96.0, 18.0)),
+                    CGRect::new(
+                        CGPoint::new(16.0, ry + 4.0),
+                        CGSize::new(CARD_W - 96.0, 18.0),
+                    ),
                     12.0,
                     unsafe { NSFontWeightRegular },
                     &ThemePalette::color(pal.text_primary),
@@ -1308,7 +1364,10 @@ impl SettingsWindowController {
                 card2.addSubview(&row_lbl);
                 let rm = make_pill_button(
                     lang.t("移除", "Remove"),
-                    CGRect::new(CGPoint::new(CARD_W - 76.0, ry + 1.0), CGSize::new(60.0, 24.0)),
+                    CGRect::new(
+                        CGPoint::new(CARD_W - 76.0, ry + 1.0),
+                        CGSize::new(60.0, 24.0),
+                    ),
                     pal.surface_pill,
                     &ThemePalette::color(pal.danger_text),
                     11.0,
@@ -1333,13 +1392,21 @@ impl SettingsWindowController {
         drop(snap);
 
         let mut y = 24.0;
-        self.add_heading(lang.t("离线图片 OCR 与本地备份", "Offline OCR & Local Backup"), y, pal, mtm);
+        self.add_heading(
+            lang.t("离线图片 OCR 与本地备份", "Offline OCR & Local Backup"),
+            y,
+            pal,
+            mtm,
+        );
         y += 38.0;
 
         let card1 = self.make_card(y, ROW_H * 2.0, pal, mtm);
         self.add_switch_row(
             &card1,
-            lang.t("后台离线 Vision 图片 OCR 搜字", "Offline Vision OCR for images"),
+            lang.t(
+                "后台离线 Vision 图片 OCR 搜字",
+                "Offline Vision OCR for images",
+            ),
             lang.t(
                 "按需调用 macOS 原生 Vision 框架，纯本地识别中英文，零联网",
                 "On-demand Apple Vision framework, 100% local Chinese & English recognition",
@@ -1375,6 +1442,25 @@ impl SettingsWindowController {
         self.detail_doc.addSubview(&card1);
         y += ROW_H * 2.0 + 16.0;
 
+        if self.snapshot.borrow().backing_up {
+            let card = self.make_card(y, ROW_H, pal, mtm);
+            self.add_button_row(
+                &card,
+                lang.t("正在处理备份…", "Processing backup…"),
+                lang.t(
+                    "取消后保留原文件与历史记录",
+                    "Cancel to keep existing files and history",
+                ),
+                lang.t("取消", "Cancel").to_string(),
+                false,
+                0.,
+                pal,
+                ControlAction::CancelBackup,
+                mtm,
+            );
+            self.detail_doc.addSubview(&card);
+            return y + ROW_H + 28.;
+        }
         let card2 = self.make_card(y, ROW_H * 3.0, pal, mtm);
         self.add_button_row(
             &card2,
@@ -1437,13 +1523,20 @@ impl SettingsWindowController {
         let auto_upd = load_auto_check_pref();
 
         let mut y = 24.0;
-        self.add_heading(lang.t("关于 Reko 与软件更新", "About Reko & Updates"), y, pal, mtm);
+        self.add_heading(
+            lang.t("关于 Reko 与软件更新", "About Reko & Updates"),
+            y,
+            pal,
+            mtm,
+        );
         y += 38.0;
 
         let card1 = self.make_card(y, ROW_H * 3.0, pal, mtm);
         let sub_info = match lang {
             Lang::Zh => format!("架构：{arch} · 来源：{origin} · 纯 Rust 原生 macOS 剪贴板工具"),
-            Lang::En => format!("Arch: {arch} · Origin: {origin} · Pure Rust native macOS clipboard"),
+            Lang::En => {
+                format!("Arch: {arch} · Origin: {origin} · Pure Rust native macOS clipboard")
+            }
         };
         self.add_button_row(
             &card1,
@@ -1679,6 +1772,7 @@ impl SettingsWindowController {
                 (self.on_event)(SettingsEvent::ExportBackup { encrypted: true });
                 return;
             }
+            ControlAction::CancelBackup => return (self.on_event)(SettingsEvent::CancelBackup),
             ControlAction::ImportBackup => {
                 (self.on_event)(SettingsEvent::ImportBackup);
                 return;
@@ -1702,7 +1796,8 @@ impl SettingsWindowController {
                     let lang = Lang::resolve(settings.language);
                     crate::ui::updater_ui::show_info_alert(
                         lang.t("复制诊断信息失败", "Couldn’t copy diagnostics"),
-                        lang.t("请稍后再试。", "Please try again."), mtm,
+                        lang.t("请稍后再试。", "Please try again."),
+                        mtm,
                     );
                 }
                 return;
@@ -1727,55 +1822,60 @@ impl SettingsWindowController {
         self.window.makeKeyAndOrderFront(None);
 
         let weak = Rc::downgrade(self);
-        let block = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
-            let ev = unsafe { event.as_ref() };
-            let Some(controller) = weak.upgrade() else { return event.as_ptr() };
-            if !controller.window.isKeyWindow() || ev.window(mtm).as_deref() != Some(&*controller.window) {
-                return event.as_ptr();
-            }
-            let key_code = ev.keyCode() as u32;
-            let flags = ev.modifierFlags();
-            if key_code == 53 {
+        let block =
+            block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
+                let ev = unsafe { event.as_ref() };
+                let Some(controller) = weak.upgrade() else {
+                    return event.as_ptr();
+                };
+                if !controller.window.isKeyWindow()
+                    || ev.window(mtm).as_deref() != Some(&*controller.window)
+                {
+                    return event.as_ptr();
+                }
+                let key_code = ev.keyCode() as u32;
+                let flags = ev.modifierFlags();
+                if key_code == 53 {
+                    if let Some(c) = weak.upgrade() {
+                        c.stop_hotkey_recording();
+                        if let Some(m) = MainThreadMarker::new() {
+                            c.rebuild_all(m);
+                        }
+                    }
+                    return std::ptr::null_mut();
+                }
+                let mut mods = 0u32;
+                if flags.contains(NSEventModifierFlags::Command) {
+                    mods |= MOD_CMD;
+                }
+                if flags.contains(NSEventModifierFlags::Option) {
+                    mods |= MOD_OPT;
+                }
+                if flags.contains(NSEventModifierFlags::Shift) {
+                    mods |= MOD_SHIFT;
+                }
+                if flags.contains(NSEventModifierFlags::Control) {
+                    mods |= MOD_CTRL;
+                }
+                if mods == 0 {
+                    return std::ptr::null_mut();
+                }
+                let spec = HotKeySpec {
+                    key_code,
+                    modifiers: mods,
+                };
                 if let Some(c) = weak.upgrade() {
                     c.stop_hotkey_recording();
-                    if let Some(m) = MainThreadMarker::new() {
-                        c.rebuild_all(m);
+                    let mut s = c.snapshot.borrow().settings.clone();
+                    if slot == 1 {
+                        s.summon_hotkey = spec;
+                    } else {
+                        s.stack_hotkey = spec;
                     }
+                    (c.on_event)(SettingsEvent::SettingsUpdated(s));
                 }
-                return std::ptr::null_mut();
-            }
-            let mut mods = 0u32;
-            if flags.contains(NSEventModifierFlags::Command) {
-                mods |= MOD_CMD;
-            }
-            if flags.contains(NSEventModifierFlags::Option) {
-                mods |= MOD_OPT;
-            }
-            if flags.contains(NSEventModifierFlags::Shift) {
-                mods |= MOD_SHIFT;
-            }
-            if flags.contains(NSEventModifierFlags::Control) {
-                mods |= MOD_CTRL;
-            }
-            if mods == 0 {
-                return std::ptr::null_mut();
-            }
-            let spec = HotKeySpec {
-                key_code,
-                modifiers: mods,
-            };
-            if let Some(c) = weak.upgrade() {
-                c.stop_hotkey_recording();
-                let mut s = c.snapshot.borrow().settings.clone();
-                if slot == 1 {
-                    s.summon_hotkey = spec;
-                } else {
-                    s.stack_hotkey = spec;
-                }
-                (c.on_event)(SettingsEvent::SettingsUpdated(s));
-            }
-            std::ptr::null_mut()
-        });
+                std::ptr::null_mut()
+            });
 
         let mon = unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
@@ -1819,7 +1919,10 @@ impl SettingsWindowController {
         pal: ThemePalette,
         mtm: MainThreadMarker,
     ) -> Retained<FlippedView> {
-        let card = FlippedView::new(CGRect::new(CGPoint::new(PAD, y), CGSize::new(CARD_W, h)), mtm);
+        let card = FlippedView::new(
+            CGRect::new(CGPoint::new(PAD, y), CGSize::new(CARD_W, h)),
+            mtm,
+        );
         set_view_bg(
             &card,
             pal.surface_card.0,
@@ -1869,7 +1972,10 @@ impl SettingsWindowController {
     ) {
         let tl = make_label(
             title,
-            CGRect::new(CGPoint::new(16.0, y + 10.0), CGSize::new(CARD_W - 86.0, 18.0)),
+            CGRect::new(
+                CGPoint::new(16.0, y + 10.0),
+                CGSize::new(CARD_W - 86.0, 18.0),
+            ),
             13.0,
             unsafe { NSFontWeightMedium },
             &ThemePalette::color(pal.text_primary),
@@ -1877,7 +1983,10 @@ impl SettingsWindowController {
         );
         let sl = make_label(
             sub,
-            CGRect::new(CGPoint::new(16.0, y + 31.0), CGSize::new(CARD_W - 86.0, 15.0)),
+            CGRect::new(
+                CGPoint::new(16.0, y + 31.0),
+                CGSize::new(CARD_W - 86.0, 15.0),
+            ),
             11.0,
             unsafe { NSFontWeightRegular },
             &ThemePalette::color(pal.text_secondary),
@@ -1885,7 +1994,10 @@ impl SettingsWindowController {
         );
         let sw = NSSwitch::initWithFrame(
             mtm.alloc::<NSSwitch>(),
-            CGRect::new(CGPoint::new(CARD_W - 56.0, y + 17.0), CGSize::new(40.0, 24.0)),
+            CGRect::new(
+                CGPoint::new(CARD_W - 56.0, y + 17.0),
+                CGSize::new(40.0, 24.0),
+            ),
         );
         sw.setState(if on {
             NSControlStateValueOn

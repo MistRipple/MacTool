@@ -121,12 +121,11 @@ pub fn update_backdrop_mask(backdrop: &NSView, size: CGSize, corner_radius: f64)
     }
     let mask_sel = objc2::sel!(setMaskImage:);
     let has_mask: bool = unsafe { msg_send![backdrop, respondsToSelector: mask_sel] };
-    if has_mask
-        && let Some(mask) = rounded_mask_image(size.width, size.height, corner_radius) {
-            unsafe {
-                let _: () = msg_send![backdrop, setMaskImage: &*mask];
-            }
+    if has_mask && let Some(mask) = rounded_mask_image(size.width, size.height, corner_radius) {
+        unsafe {
+            let _: () = msg_send![backdrop, setMaskImage: &*mask];
         }
+    }
 }
 
 /// Generates a crisp 2× Retina rounded-rect mask `NSImage` for `NSVisualEffectView::setMaskImage:`.
@@ -247,9 +246,8 @@ pub fn make_pill_button(
     btn.setAlignment(NSTextAlignment::Center);
     btn.setWantsLayer(true);
     if let Some(layer) = btn.layer() {
-        let bg = NSColor::colorWithSRGBRed_green_blue_alpha(
-            bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3,
-        );
+        let bg =
+            NSColor::colorWithSRGBRed_green_blue_alpha(bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3);
         layer.setBackgroundColor(Some(&bg.CGColor()));
         layer.setCornerRadius(radius);
         layer.setMasksToBounds(true);

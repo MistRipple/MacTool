@@ -9,9 +9,9 @@ use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSAttributedStringAppKitDocumentFormats, NSImage, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL,
-    NSPasteboardTypeRTF, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
-    NSRunningApplication, NSWorkspace,
+    NSAttributedStringAppKitDocumentFormats, NSImage, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypeFileURL, NSPasteboardTypeRTF, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSPasteboardWriting, NSRunningApplication, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSAttributedString, NSData, NSString, NSURL};
 
@@ -135,12 +135,21 @@ fn capture_pasteboard(
         .or_else(|| {
             let data = rtf.as_deref()?;
             // Explicit RTF reader, including boards that provide no plain-text representation.
-            unsafe { NSAttributedString::initWithRTF_documentAttributes(NSAttributedString::alloc(), data, None) }
-                .map(|text| text.string())
-        }).map(|s| s.to_string());
+            unsafe {
+                NSAttributedString::initWithRTF_documentAttributes(
+                    NSAttributedString::alloc(),
+                    data,
+                    None,
+                )
+            }
+            .map(|text| text.string())
+        })
+        .map(|s| s.to_string());
     let has_non_empty_text = plain_text.as_deref().is_some_and(|t| !t.is_empty());
 
-    if !has_non_empty_text && let Some((raw_img, pref_ext)) = read_image_bytes(pb, settings.max_image_bytes) {
+    if !has_non_empty_text
+        && let Some((raw_img, pref_ext)) = read_image_bytes(pb, settings.max_image_bytes)
+    {
         if !stable() {
             return Ok(None);
         }
@@ -195,8 +204,10 @@ fn capture_pasteboard(
         if !stable() {
             return Ok(None);
         }
-        let rtf_blob_hash = rtf.map(|data| blobs.put_blob(&data.to_vec(), "rtf").map(|(hash, _)| hash))
-            .transpose().map_err(|e| e.to_string())?;
+        let rtf_blob_hash = rtf
+            .map(|data| blobs.put_blob(&data.to_vec(), "rtf").map(|(hash, _)| hash))
+            .transpose()
+            .map_err(|e| e.to_string())?;
 
         let kind = classify_text_kind(&text, rtf_blob_hash.is_some());
         // Deduplicate text/link/color/rtf by normalized UTF-8 text so copying the same
@@ -363,7 +374,9 @@ pub fn reveal_in_finder(path: &str) {
 
 /// Opens an external HTTP(S) URL in the default browser.
 pub fn open_external_url(url_str: &str) -> bool {
-    if !crate::core::model::is_single_url(url_str) { return false; }
+    if !crate::core::model::is_single_url(url_str) {
+        return false;
+    }
     let ns = NSString::from_str(url_str.trim());
     NSURL::URLWithString(&ns).is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
 }
@@ -405,14 +418,18 @@ fn read_image_bytes(pb: &NSPasteboard, limit: usize) -> Option<(Vec<u8>, &'stati
     // Inspect the native buffer length before making a Rust copy. Another representation
     // of the same image can still be within the configured size limit.
     for (uti, ext) in [
-        ("public.png", "png"), ("public.jpeg", "jpg"), ("com.compuserve.gif", "gif"),
-        ("org.webmproject.webp", "webp"), ("public.heic", "heic"), ("public.tiff", "tiff"),
+        ("public.png", "png"),
+        ("public.jpeg", "jpg"),
+        ("com.compuserve.gif", "gif"),
+        ("org.webmproject.webp", "webp"),
+        ("public.heic", "heic"),
+        ("public.tiff", "tiff"),
     ] {
         if let Some(data) = pb.dataForType(&NSString::from_str(uti))
-            && (1..=limit).contains(&data.len()) {
+            && (1..=limit).contains(&data.len())
+        {
             return Some((data.to_vec(), ext));
         }
     }
     None
 }
-

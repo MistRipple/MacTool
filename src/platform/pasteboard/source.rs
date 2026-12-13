@@ -123,7 +123,9 @@ fn decide_source(
     ignored_running: impl FnOnce() -> bool,
 ) -> SourceDecision {
     let filters = source_filters_enabled(settings);
-    if settings.should_ignore_bundle_id(front) || writer.is_some_and(|id| settings.should_ignore_bundle_id(id)) {
+    if settings.should_ignore_bundle_id(front)
+        || writer.is_some_and(|id| settings.should_ignore_bundle_id(id))
+    {
         return SourceDecision::Skip;
     }
     if writer.is_some_and(|id| !front.is_empty() && id.eq_ignore_ascii_case(front)) {

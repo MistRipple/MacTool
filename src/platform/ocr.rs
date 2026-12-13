@@ -1,5 +1,4 @@
 use std::ffi::{c_int, c_uint};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -118,11 +117,6 @@ pub fn recognize_text_from_cg_image(cg_image: &CGImage) -> Result<String, String
     })
 }
 
-pub fn recognize_text_from_file(path: &Path) -> Result<String, String> {
-    let img = decode_file_cg_image(path, Some(OCR_MAX_PX))?;
-    recognize_text_from_cg_image(&img)
-}
-
 struct WorkerState {
     enabled: AtomicBool,
     manual_scan: AtomicBool,
@@ -237,13 +231,37 @@ fn process_pending(
                 let Some((id, hash, ext)) = db.pending_ocr_items(1)?.pop() else {
                     break;
                 };
-                let recognized = blobs
-                    .blob_path(&hash, &ext)
-                    .map_err(|error| error.to_string())
-                    .and_then(|path| recognize_text_from_file(&path));
+                let mut recognized = None;
+                if let Ok(path) = blobs.blob_path(&hash, &ext) {
+                    if let Ok(image) = decode_file_cg_image(&path, Some(OCR_MAX_PX)) {
+                        for attempt in 1..=3 {
+                            if !state.should_scan(manual) {
+                                return Ok(());
+                            }
+                            match recognize_text_from_cg_image(&image) {
+                                Ok(text) => {
+                                    recognized = Some(text);
+                                    break;
+                                }
+                                Err(_) => {
+                                    eprintln!(
+                                        "Reko OCR: Vision request failed (attempt {attempt}/3)"
+                                    );
+                                    if attempt < 3 {
+                                        thread::sleep(Duration::from_millis(200 * attempt))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        eprintln!("Reko OCR: image decode failed");
+                    }
+                } else {
+                    eprintln!("Reko OCR: invalid attachment");
+                }
                 let (status, text) = match recognized {
-                    Ok(text) => (OcrStatus::Done, text),
-                    Err(_) => (OcrStatus::Failed, String::new()),
+                    Some(text) => (OcrStatus::Done, text),
+                    None => (OcrStatus::Failed, String::new()),
                 };
                 pending_write.insert(OcrResult { id, status, text })
             }
@@ -262,7 +280,7 @@ mod tests {
     use crate::core::db::NewClipInput;
     use crate::core::model::{ClipKind, FilterTab, compute_content_hash, sha256_hex};
     use crate::platform::image_io::normalize_clipboard_image;
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::Instant;
 
     fn await_commit(worker: &OcrWorker, seq: u64) {
         let start = Instant::now();
@@ -284,15 +302,8 @@ mod tests {
             <g font-family="Helvetica, sans-serif" font-size="80">
               <text x="45" y="126">公司发票抬头</text><text x="45" y="252">ORCHARD INVOICE</text>
             </g></svg>"#;
-        let root = std::env::temp_dir().join(format!(
-            "reko-vision-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let fixture = mistkit::files::Stage::new(&std::env::temp_dir()).unwrap();
+        let root = fixture.path().to_path_buf();
         let svg_path = root.join("receipt.svg");
         let tiff_path = root.join("receipt.tiff");
         std::fs::write(&svg_path, svg).unwrap();
@@ -369,6 +380,5 @@ mod tests {
         }
         drop(worker);
         drop(db);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

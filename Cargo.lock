@@ -155,6 +155,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "mistkit"
+version = "1.0.0"
+dependencies = [
+ "dispatch2",
+ "ed25519-dalek",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "semver",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "objc2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -276,12 +291,13 @@ dependencies = [
 
 [[package]]
 name = "reko"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "block2",
  "dispatch2",
  "ed25519-dalek",
  "libc",
+ "mistkit",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -289,7 +305,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-image-io",
  "objc2-quartz-core",
- "semver",
+ "serde",
  "serde_json",
  "sha2",
 ]

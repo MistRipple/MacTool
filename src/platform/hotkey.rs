@@ -42,8 +42,7 @@ type EventHandlerRef = *mut c_void;
 type EventHotKeyRef = *mut c_void;
 type OSStatus = i32;
 
-type EventHandlerUPP =
-    unsafe extern "C" fn(EventHandlerCallRef, EventRef, *mut c_void) -> OSStatus;
+type EventHandlerUPP = unsafe extern "C" fn(EventHandlerCallRef, EventRef, *mut c_void) -> OSStatus;
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
@@ -142,16 +141,36 @@ pub struct HotKeyManager {
 }
 
 impl HotKeyManager {
-    pub fn new<F: Fn(u32) + 'static>(summon: HotKeySpec, stack: HotKeySpec, callback: F) -> Result<Self, String> {
+    pub fn new<F: Fn(u32) + 'static>(
+        summon: HotKeySpec,
+        stack: HotKeySpec,
+        callback: F,
+    ) -> Result<Self, String> {
         let mut handler_ref = std::ptr::null_mut();
-        let spec = EventTypeSpec { event_class: K_EVENT_CLASS_KEYBOARD, event_kind: K_EVENT_HOT_KEY_PRESSED };
-        let status = unsafe { InstallEventHandler(GetApplicationEventTarget(), carbon_hotkey_handler,
-            1, &spec, std::ptr::null_mut(), &mut handler_ref) };
+        let spec = EventTypeSpec {
+            event_class: K_EVENT_CLASS_KEYBOARD,
+            event_kind: K_EVENT_HOT_KEY_PRESSED,
+        };
+        let status = unsafe {
+            InstallEventHandler(
+                GetApplicationEventTarget(),
+                carbon_hotkey_handler,
+                1,
+                &spec,
+                std::ptr::null_mut(),
+                &mut handler_ref,
+            )
+        };
         if status != 0 {
             return Err(format!("Carbon hotkey handler ({status})"));
         }
         HOTKEY_CALLBACK.with(|c| *c.borrow_mut() = Some(Rc::new(callback)));
-        Ok(Self { handler_ref, specs: [summon, stack], refs: [std::ptr::null_mut(); 2], suspended: false })
+        Ok(Self {
+            handler_ref,
+            specs: [summon, stack],
+            refs: [std::ptr::null_mut(); 2],
+            suspended: false,
+        })
     }
 
     /// Preserve unchanged registrations. Restore the previous pair if a replacement conflicts.
@@ -161,7 +180,9 @@ impl HotKeyManager {
         }
         let old = self.specs;
         self.switch_specs([summon, stack]);
-        if self.suspended { return Ok(()); }
+        if self.suspended {
+            return Ok(());
+        }
         if let Err(mut error) = self.register_missing() {
             self.switch_specs(old);
             if let Err(restore) = self.register_missing() {
@@ -172,7 +193,9 @@ impl HotKeyManager {
         Ok(())
     }
 
-    pub fn summon_available(&self) -> bool { self.suspended || !self.refs[0].is_null() }
+    pub fn summon_available(&self) -> bool {
+        self.suspended || !self.refs[0].is_null()
+    }
 
     fn switch_specs(&mut self, specs: [HotKeySpec; 2]) {
         for (index, spec) in specs.into_iter().enumerate() {
@@ -185,7 +208,10 @@ impl HotKeyManager {
 
     fn register_missing(&mut self) -> Result<(), String> {
         let mut errors = Vec::new();
-        for (index, id) in [HOTKEY_ID_SUMMON, HOTKEY_ID_PASTE_STACK].into_iter().enumerate() {
+        for (index, id) in [HOTKEY_ID_SUMMON, HOTKEY_ID_PASTE_STACK]
+            .into_iter()
+            .enumerate()
+        {
             if index == 1 && self.specs[0] == self.specs[1] {
                 errors.push(format!("{} × 2", self.specs[1].display_string()));
                 continue;
@@ -197,7 +223,11 @@ impl HotKeyManager {
                 }
             }
         }
-        if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join(", "))
+        }
     }
 
     pub fn suspend(&mut self) {
@@ -211,14 +241,20 @@ impl HotKeyManager {
     }
 
     pub fn reregister_after_wake(&mut self) -> Result<(), String> {
-        if self.suspended { return Ok(()); }
+        if self.suspended {
+            return Ok(());
+        }
         self.unregister_all();
         self.register_missing()
     }
 
     fn unregister(&mut self, index: usize) {
         let handle = std::mem::replace(&mut self.refs[index], std::ptr::null_mut());
-        if !handle.is_null() { unsafe { UnregisterEventHotKey(handle); } }
+        if !handle.is_null() {
+            unsafe {
+                UnregisterEventHotKey(handle);
+            }
+        }
     }
 
     fn unregister_all(&mut self) {

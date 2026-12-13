@@ -1,33 +1,53 @@
-name: Release Reko
+name: Verify macOS application
 
-# Manual cloud fallback only: primary releases run locally via ./scripts/release.sh
-# to avoid consuming 10x private-repo macOS runner minutes on every pushed tag.
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version number without leading v (defaults to Cargo.toml version)"
-        required: false
 
 permissions:
   contents: read
 
 jobs:
-  build-macos-arm64:
-    runs-on: macos-14
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            cpu: arm64
+          - os: macos-15-intel
+            cpu: x86_64
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CODESIGN_IDENTITY: '-'
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Package release
-        env:
-          PACKAGE_VERSION: ${{ inputs.version }}
-        run: ./scripts/package_release.sh "$PACKAGE_VERSION"
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
         with:
-          name: reko-macos-arm64
-          path: |
-            dist/Reko-v*.zip
-            dist/Reko-v*.dmg
-            dist/SHA256SUMS.txt
+          path: Reko
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: MistRipple/MistKit
+          ref: v1.0.0
+          path: MistKit
+          token: ${{ secrets.MISTKIT_READ_TOKEN }}
+          persist-credentials: false
+      - name: Verify native CPU and Rust toolchain
+        run: |
+          test "$(uname -m)" = "${{ matrix.cpu }}"
+          rustup toolchain install 1.91.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.91.0
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Verify the shared library
+        working-directory: MistKit
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo test --locked --all-features
+      - name: Test natively and validate both slices
+        working-directory: Reko
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          ./scripts/bundle_app.sh

@@ -16,7 +16,7 @@
 - **Public Release & Feedback Repo (Public)**: `MistRipple/reko-releases`
 - **Homebrew Tap Repo (Public, Pure Index)**: `MistRipple/homebrew-tap` (`Casks/reko.rb`)
 - **Bundle Identifier**: `dev.reko.app` (keep stable permanently)
-- **Signing**: Inside-out signing (no deprecated `--deep`). Automatically prefers the dedicated 10-year self-signed `"MistRipple Code Signing"` certificate with `--identifier dev.reko.app --timestamp=none` (backed up at `/Users/xie/Documents/AppleID授权文件/MistRipple-CodeSigning/`) so the Designated Requirement binds to `identifier + certificate root` instead of `cdhash` and macOS TCC permissions (such as Accessibility auto-paste) persist across rebuilds/updates; falls back to ad-hoc `"-"` in CI/environments without the cert. Never wildcard-match third-party `Developer ID Application` certs. Set `CODESIGN_IDENTITY="Developer ID Application: ..."` when moving to official Apple signing + Hardened Runtime (`--options runtime --timestamp`) + Notarization (notarized apps like MistHub keep their independent Apple Developer ID flow). Keep `xattr -dr com.apple.quarantine /Applications/Reko.app` in Homebrew Cask caveats & README until notarized.
+- **Code signing** uses the stable MistRipple Code Signing identity for local packages. Sign inside out and verify both slices with the original bundle identifiers. Only an explicit development bundle may use `CODESIGN_IDENTITY=-`. For notarization, select the Developer ID identity and `MIST_NOTARY_PROFILE` before packaging. Keep private keys out of all repositories.
 
 ## Daily Dev & Local Install Commands
 
@@ -25,13 +25,9 @@
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# Build release binary + generate icon + inside-out sign dist/Reko.app
+# Build and verify a Universal 2 bundle under dist/build/v<version>
 ./scripts/bundle_app.sh
 
-# Install freshly built app to /Applications & launch
-pkill -f "Reko.app/Contents/MacOS/reko" 2>/dev/null || true
-rm -rf /Applications/Reko.app && cp -R dist/Reko.app /Applications/
-open /Applications/Reko.app
 ```
 
 ## Critical Engineering Invariants (Do Not Regress)
@@ -39,4 +35,10 @@ open /Applications/Reko.app
 - **Zero `serde_derive` Proc-Macro Pitfall**: Keep `serde_json` (`Value` + `json!`) without `serde_derive` and preserve `[profile.release.build-override] strip = false` to avoid macOS 27 linker proc-macro `.dylib` crashes.
 - **Minimal Linked Frameworks & Deployment Target**: Always export `MACOSX_DEPLOYMENT_TARGET=13.0` (`minos 13.0` in `otool -l`), keep `default-features = false` on all `objc2-*` crates, and load `Vision.framework` strictly via `dlopen` so `otool -L` never hard-links `Vision`, `CoreML`, `CoreImage`, `Metal`, `CloudKit`, or `CoreData`.
 - **Zero-Permission Core + Ad-hoc TCC Graceful Degradation**: Never call `AXIsProcessTrustedWithOptions(Prompt=true)` at startup. Before synthesizing `⌘V`, always check `AXIsProcessTrusted()`; if `false` (including after ad-hoc rebuilds), degrade immediately to copy-only + HUD toast without blocking, and surface the amber repair banner in the panel footer & Settings window.
-- **Homebrew 7 Rules**: Always use `depends_on macos: :ventura` and `depends_on arch: :arm64`; never document `--no-quarantine` or strip `xattr` in `postflight`; keep transparent quarantine `caveats` until Apple notarization is enabled.
+- **Homebrew 7 Rules**: Always use `depends_on macos: :ventura` for Universal 2 builds; never document `--no-quarantine` or strip `xattr` in `postflight`; keep transparent quarantine `caveats` until Apple notarization is enabled.
+
+## Universal 2 build and release
+
+Use the sibling `../MistKit` v1.0.0 checkout and the locked toolchain described in its README. Build for macOS 13.0 with both Apple Silicon and Intel slices. `scripts/bundle_app.sh` writes a development bundle under `dist/build/v<version>/`. `scripts/package_release.sh <version>` builds a separate versioned package, signs it and verifies the ZIP, DMG, manifest and Cask. Use `scripts/verify_local.sh` to repeat verification.
+
+`scripts/release.sh <version>` publishes existing verified files only on explicit request. The manual CI workflow validates native tests and Universal 2 bundles with read-only access. It has no publication step.

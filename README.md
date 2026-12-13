@@ -30,3 +30,11 @@ cargo test
 ```
 
 See [AGENTS.md](./AGENTS.md) for architecture invariants, inside-out code signing, and Scheme A 3-repo release procedures.
+
+备份在后台执行，可在设置里取消。导出按块写入，导入先校验密文，再逐项暂存并事务提交。当前单个备份上限为 1 GiB，解码后的附件总量上限为 768 MiB。超过限制时会中止，原记录保留。
+
+## Universal 2
+
+The native application targets macOS 13.0 on Apple Silicon and Intel. The first upgrade from an arm64-only release requires a new installer or Homebrew upgrade after publication. Subsequent updates use a single signed Universal 2 archive.
+
+For local development, place the private MistKit v1.0.0 checkout next to this repository. Install the macOS command line tools and Rust 1.91.0, then run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The shared Rust library links statically. Build instructions and signing details are in `../MistKit/README.md`.

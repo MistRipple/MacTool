@@ -1,6 +1,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+mod envelope;
+mod restore;
+
+const MAX_ARCHIVE: u64 = 1024 * 1024 * 1024;
+const MAX_DECODED: usize = 768 * 1024 * 1024;
+fn checkpoint(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        Err("操作已取消".into())
+    } else {
+        Ok(())
+    }
+}
+fn ioerr(err: io::Error) -> String {
+    err.to_string()
+}
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -32,7 +48,9 @@ pub fn export_backup(
     blobs: &BlobStore,
     dest_path: &Path,
     password: Option<&str>,
+    cancel: &AtomicBool,
 ) -> Result<BackupSummary, String> {
+    checkpoint(cancel)?;
     let pwd = password.map(str::trim);
     if pwd == Some("") {
         return Err("加密备份密码不能为空".into());
@@ -50,9 +68,89 @@ pub fn export_backup(
     let pb_json: Vec<_> = pinboards.iter().map(|pb| json!({
         "name": pb.name, "color_hex": pb.color_hex, "sort_order": pb.sort_order, "created_at": pb.created_at,
     })).collect();
-    let mut assets = BTreeMap::new();
-    let mut items_json = Vec::with_capacity(items.len());
+    let mut assets = Assets::new();
     for item in &items {
+        for key in item_attachments(
+            item.kind,
+            item.blob_hash.as_deref(),
+            item.blob_ext.as_deref(),
+            item.thumb_hash.as_deref(),
+            item.rtf_blob_hash.as_deref(),
+        )? {
+            assets.entry(key).or_default();
+        }
+    }
+    // Pin immutable blobs only while holding the shared capture/GC lock.
+    // Encoding and encryption run after releasing it.
+    let temp = mistkit::files::Stage::new(blobs.root()).map_err(ioerr)?;
+    let snapshot = BlobStore::new(temp.path()).map_err(ioerr)?;
+    for key in assets.keys() {
+        checkpoint(cancel)?;
+        key.pin(blobs, &snapshot).map_err(ioerr)?;
+    }
+    drop(guard);
+    fs::create_dir_all(destination_dir(dest_path)).map_err(ioerr)?;
+    let prior = if dest_path.try_exists().map_err(ioerr)? {
+        Some(mistkit::files::Identity::read(dest_path).map_err(ioerr)?)
+    } else {
+        None
+    };
+    let (stage, file) = StagedFile::create(dest_path).map_err(ioerr)?;
+    let mut writer = envelope::output(file, pwd, cancel)?;
+    let mut decoded = 0;
+    for thumbnail in [false, true] {
+        writer
+            .write_all(if thumbnail {
+                b"],\"thumbnails\":["
+            } else {
+                b"{\"format\":\"reko-backup-v1\",\"blobs\":["
+            })
+            .map_err(ioerr)?;
+        let mut first = true;
+        for (key, content) in &mut assets {
+            if matches!(key, Attachment::Thumbnail(_)) != thumbnail {
+                continue;
+            }
+            checkpoint(cancel)?;
+            let bytes = key.read(&snapshot).map_err(ioerr)?;
+            decoded += bytes.len();
+            if decoded > MAX_DECODED {
+                return Err("附件合计超过 768 MiB".into());
+            }
+            validate_attachment_payload(key, &bytes)?;
+            if !first {
+                writer.write_all(b",").map_err(ioerr)?
+            }
+            first = false;
+            // All hash and extension fields were validated by Attachment.
+            let mut metadata = match key {
+                Attachment::Blob(hash, ext) => {
+                    *content = compute_content_hash(ClipKind::Image, &bytes);
+                    json!({"hash":hash,"ext":ext})
+                }
+                Attachment::Thumbnail(hash) => json!({"image_hash":hash,"hash":sha256_hex(&bytes)}),
+            }
+            .to_string();
+            metadata.pop();
+            write!(writer, "{metadata},\"b64\":\"").map_err(ioerr)?;
+            for chunk in bytes.chunks(3 * 32768) {
+                checkpoint(cancel)?;
+                writer
+                    .write_all(base64_encode(chunk).as_bytes())
+                    .map_err(ioerr)?;
+            }
+            writer.write_all(b"\"}").map_err(ioerr)?;
+        }
+    }
+    drop(temp);
+    writer.write_all(b"],\"pinboards\":").map_err(ioerr)?;
+    serde_json::to_writer(&mut writer, &pb_json).map_err(|e| e.to_string())?;
+    writer.write_all(b",\"items\":[").map_err(ioerr)?;
+    for (idx, item) in items.iter().enumerate() {
+        checkpoint(cancel)?;
+        if idx > 0 {
+            writer.write_all(b",").map_err(ioerr)?
+        }
         let names = item
             .pinboard_ids
             .iter()
@@ -73,52 +171,22 @@ pub fn export_backup(
             "created_at": item.created_at, "last_used_at": item.last_used_at, "copy_count": item.copy_count,
             "pinboards": names,
         });
-        let parsed = parse_item(&row)?;
-        for key in item_attachments(
-            parsed.input.kind,
-            parsed.input.blob_hash.as_deref(),
-            parsed.input.blob_ext.as_deref(),
-            parsed.input.thumb_hash.as_deref(),
-            parsed.input.rtf_blob_hash.as_deref(),
-        )? {
-            if let std::collections::btree_map::Entry::Vacant(entry) = assets.entry(key) {
-                let bytes = entry
-                    .key()
-                    .read(blobs)
-                    .map_err(|e| format!("无法导出附件 {:?}：{e}", entry.key()))?;
-                validate_attachment_payload(entry.key(), &bytes)?;
-                entry.insert(bytes);
-            }
-        }
-        check_content_hash(&parsed.input, &assets)?;
-        items_json.push(row);
+        check_content_hash(&parse_item(&row)?.input, &assets)?;
+        serde_json::to_writer(&mut writer, &row).map_err(|e| e.to_string())?;
     }
-    drop(guard);
+    writer.write_all(b"]}").map_err(ioerr)?;
+    envelope::finish(writer).map_err(ioerr)?;
+    checkpoint(cancel)?;
+    check_backup_destination(db, blobs, dest_path).map_err(ioerr)?;
+    if let Some(identity) = prior {
+        if !identity.matches(dest_path) {
+            return Err("备份目标已更改".into());
+        }
+        stage.replace(dest_path).map_err(ioerr)?;
+    } else {
+        stage.publish_new(dest_path).map_err(ioerr)?;
+    }
     let blobs_count = assets.len();
-    let mut blob_rows = Vec::new();
-    let mut thumb_rows = Vec::new();
-    for (key, bytes) in assets {
-        let b64 = base64_encode(&bytes);
-        match key {
-            Attachment::Blob(hash, ext) => {
-                blob_rows.push(json!({"hash": hash, "ext": ext, "b64": b64}))
-            }
-            Attachment::Thumbnail(image_hash) => thumb_rows
-                .push(json!({"image_hash": image_hash, "hash": sha256_hex(&bytes), "b64": b64})),
-        }
-    }
-    let mut root = json!({"format": "reko-backup-v1"});
-    root["pinboards"] = Value::Array(pb_json);
-    root["items"] = Value::Array(items_json);
-    root["blobs"] = Value::Array(blob_rows);
-    root["thumbnails"] = Value::Array(thumb_rows);
-    let plain = serde_json::to_vec(&root).map_err(|e| format!("序列化备份 JSON 失败：{e}"))?;
-    drop(root);
-    let bytes = match pwd {
-        Some(pass) => encrypt_payload(&plain, pass)?,
-        None => plain,
-    };
-    write_backup(db, blobs, dest_path, &bytes).map_err(|e| format!("写入备份文件失败：{e}"))?;
     Ok(BackupSummary {
         items_count: items.len(),
         pinboards_count: pinboards.len(),
@@ -131,12 +199,6 @@ fn destination_dir(dest: &Path) -> &Path {
     dest.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
-}
-
-fn write_backup(db: &HistoryDb, store: &BlobStore, dest: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(destination_dir(dest))?;
-    check_backup_destination(db, store, dest)?;
-    StagedFile::write(dest, bytes)?.replace(dest)
 }
 
 fn check_backup_destination(db: &HistoryDb, store: &BlobStore, dest: &Path) -> io::Result<()> {
@@ -265,47 +327,23 @@ pub fn import_backup(
     blobs: &BlobStore,
     src_path: &Path,
     password: Option<&str>,
+    cancel: &AtomicBool,
 ) -> Result<BackupSummary, String> {
     check_archive_path(db, blobs, src_path).map_err(|e| format!("备份文件无效：{e}"))?;
-    let raw = fs::read(src_path).map_err(|e| format!("读取备份文件失败：{e}"))?;
-    let encrypted = raw.starts_with(BACKUP_MAGIC_ENC);
-    let plain = if encrypted {
-        let pass = password
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "此备份已加密，请输入备份密码".to_string())?;
-        decrypt_payload(&raw, pass)?
-    } else {
-        raw
-    };
-    let root: Value =
-        serde_json::from_slice(&plain).map_err(|e| format!("备份文件格式无效：{e}"))?;
-    drop(plain);
-    if root.get("format").and_then(Value::as_str) != Some("reko-backup-v1") {
-        return Err("不支持的备份文件版本".into());
-    }
+    checkpoint(cancel)?;
+    let (reader, encrypted) = envelope::input(src_path, password, cancel)?;
+    let restore::Archive {
+        root,
+        assets,
+        mut files,
+    } = restore::read(reader, blobs, cancel)?;
     let boards = parse_boards(required(&root, "pinboards", Value::as_array)?)?;
     let board_names: HashSet<_> = boards.iter().map(|p| p.name.as_str()).collect();
-    let mut assets = BTreeMap::new();
-    for row in required(&root, "blobs", Value::as_array)? {
-        let key = Attachment::blob(
-            required(row, "hash", Value::as_str)?,
-            required(row, "ext", Value::as_str)?,
-        )
-        .map_err(|e| e.to_string())?;
-        decode_attachment(&mut assets, key, row)?;
-    }
-    if let Some(thumbs) = optional(&root, "thumbnails", Value::as_array)? {
-        for row in thumbs {
-            let key = Attachment::thumbnail(required(row, "image_hash", Value::as_str)?)
-                .map_err(|e| e.to_string())?;
-            decode_attachment(&mut assets, key, row)?;
-        }
-    }
     let mut items = Vec::new();
     let mut hashes = HashSet::new();
     let mut referenced = HashSet::new();
     for row in required(&root, "items", Value::as_array)? {
+        checkpoint(cancel)?;
         let item = parse_item(row)?;
         if !hashes.insert(item.input.content_hash.clone()) {
             return Err("备份中有重复条目".into());
@@ -340,29 +378,7 @@ pub fn import_backup(
     let _guard = blobs
         .lock_writes()
         .map_err(|e| format!("锁定附件目录失败：{e}"))?;
-    let mut files = Vec::with_capacity(assets.len());
-    for (key, mut bytes) in assets {
-        // Thumbnail names identify the original image, so a different JPEG encoding
-        // generated on this Mac is a valid local rendition of the same cache key.
-        if matches!(key, Attachment::Thumbnail(_)) {
-            match key.read(blobs) {
-                Ok(local) if local != bytes => {
-                    validate_attachment_payload(&key, &local)?;
-                    bytes = local;
-                }
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
-                _ => (),
-            }
-        }
-        let digest = match &key {
-            Attachment::Blob(hash, _) => hash.clone(),
-            Attachment::Thumbnail(_) => sha256_hex(&bytes),
-        };
-        files.push(
-            PendingAttachment::stage(blobs, &key, &bytes, digest)
-                .map_err(|e| format!("准备恢复附件 {key:?} 失败：{e}"))?,
-        );
-    }
+    checkpoint(cancel)?;
     let (items_count, pinboards_count) = db.restore_backup_rows(&boards, &items, |merged| {
         // A newer local duplicate can keep its own RTF or thumbnail instead of
         // the archive's. Verify any such attachment before reporting success.
@@ -383,6 +399,7 @@ pub fn import_backup(
             }
         }
         for file in &mut files {
+            checkpoint(cancel)?;
             file.publish()
                 .map_err(|e| format!("写入备份附件失败：{e}"))?;
         }
@@ -399,21 +416,7 @@ pub fn import_backup(
     })
 }
 
-type Assets = BTreeMap<Attachment, Vec<u8>>;
-
-fn decode_attachment(assets: &mut Assets, key: Attachment, row: &Value) -> Result<(), String> {
-    let hash = required(row, "hash", Value::as_str)?;
-    let b64 = required(row, "b64", Value::as_str)?;
-    let bytes = decode_canonical_base64(b64.as_bytes())?;
-    if sha256_hex(&bytes) != hash {
-        return Err(format!("备份附件校验失败：{key:?}"));
-    }
-    validate_attachment_payload(&key, &bytes)?;
-    if assets.insert(key, bytes).is_some() {
-        return Err("备份中有重复附件".into());
-    }
-    Ok(())
-}
+type Assets = BTreeMap<Attachment, String>;
 
 fn validate_attachment_payload(key: &Attachment, bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() {
@@ -573,7 +576,7 @@ fn check_content_hash(item: &NewClipInput, assets: &Assets) -> Result<(), String
                 // Older library clients keyed images directly by payload bytes.
                 let key = Attachment::blob(hash, item.blob_ext.as_deref().unwrap_or_default())
                     .map_err(|e| e.to_string())?;
-                compute_content_hash(ClipKind::Image, assets.get(&key).ok_or("图像缺少原图")?)
+                assets.get(&key).ok_or("图像缺少原图")?.clone()
             } else {
                 expected
             }
@@ -622,92 +625,6 @@ fn derive_keys(password: &str, salt: &[u8; 16]) -> ([u8; 32], [u8; 32]) {
     mac_key.copy_from_slice(&hm.finalize());
 
     (enc_key, mac_key)
-}
-
-fn xor_keystream(data: &mut [u8], enc_key: &[u8; 32], nonce: &[u8; 16]) {
-    for (idx, chunk) in data.chunks_mut(32).enumerate() {
-        let mut h = Sha256::new();
-        h.update(enc_key);
-        h.update(nonce);
-        h.update((idx as u64).to_le_bytes());
-        let ks = h.finalize();
-        for (b, k) in chunk.iter_mut().zip(ks.iter()) {
-            *b ^= *k;
-        }
-    }
-}
-
-fn hmac_sha256(key: &[u8; 32], header: &[u8], body: &[u8]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..32 {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(header);
-    inner.update(body);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer.finalize());
-    out
-}
-
-fn encrypt_payload(plain: &[u8], password: &str) -> Result<Vec<u8>, String> {
-    let mut salt = [0u8; 16];
-    let mut nonce = [0u8; 16];
-    fill_random(&mut salt)?;
-    fill_random(&mut nonce)?;
-
-    let (enc_key, mac_key) = derive_keys(password, &salt);
-    let mut cipher = plain.to_vec();
-    xor_keystream(&mut cipher, &enc_key, &nonce);
-
-    let mut header = Vec::with_capacity(8 + 16 + 16);
-    header.extend_from_slice(BACKUP_MAGIC_ENC);
-    header.extend_from_slice(&salt);
-    header.extend_from_slice(&nonce);
-
-    let tag = hmac_sha256(&mac_key, &header, &cipher);
-    let mut out = Vec::with_capacity(header.len() + 32 + cipher.len());
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&tag);
-    out.extend_from_slice(&cipher);
-    Ok(out)
-}
-
-fn decrypt_payload(raw: &[u8], password: &str) -> Result<Vec<u8>, String> {
-    if raw.len() < 8 + 16 + 16 + 32 || &raw[0..8] != BACKUP_MAGIC_ENC {
-        return Err("加密备份头无效".to_string());
-    }
-    let header = &raw[0..40];
-    let mut salt = [0u8; 16];
-    let mut nonce = [0u8; 16];
-    salt.copy_from_slice(&raw[8..24]);
-    nonce.copy_from_slice(&raw[24..40]);
-    let expected_tag = &raw[40..72];
-    let cipher = &raw[72..];
-
-    let (enc_key, mac_key) = derive_keys(password, &salt);
-    let actual_tag = hmac_sha256(&mac_key, header, cipher);
-
-    // Constant-time comparison.
-    let mut diff = 0u8;
-    for (a, b) in actual_tag.iter().zip(expected_tag.iter()) {
-        diff |= a ^ b;
-    }
-    if diff != 0 {
-        return Err("备份密码错误或文件已被篡改".to_string());
-    }
-
-    let mut plain = cipher.to_vec();
-    xor_keystream(&mut plain, &enc_key, &nonce);
-    Ok(plain)
 }
 
 #[cfg(test)]
@@ -772,7 +689,9 @@ mod tests {
         let db = HistoryDb::open_in_memory().unwrap();
         let path = save_fixture(&tmp.0, &v1_archive());
         assert_eq!(
-            import_backup(&db, &store, &path, None).unwrap().blobs_count,
+            import_backup(&db, &store, &path, None, &AtomicBool::new(false))
+                .unwrap()
+                .blobs_count,
             2
         );
         let (mut items, boards) = db.backup_snapshot().unwrap();
@@ -790,11 +709,11 @@ mod tests {
         db.upsert_item(&input).unwrap();
         items[1].copy_count = 2;
         // The updated duplicate keeps the same last_used_at, hence the tie.
-        export_backup(&db, &store, &path, None).unwrap();
+        export_backup(&db, &store, &path, None, &AtomicBool::new(false)).unwrap();
         let db2 = HistoryDb::open_in_memory().unwrap();
         let store2 = BlobStore::new(&tmp.0.join("restore")).unwrap();
         for _ in 0..2 {
-            import_backup(&db2, &store2, &path, None).unwrap();
+            import_backup(&db2, &store2, &path, None, &AtomicBool::new(false)).unwrap();
             let (got, got_boards) = db2.backup_snapshot().unwrap();
             assert_eq!(got, items);
             assert_eq!(got_boards, boards);
@@ -825,7 +744,7 @@ mod tests {
             *root.pointer_mut(field).unwrap() = bad;
             let src = save_fixture(&tmp.0, &root);
             assert!(
-                import_backup(&db, &store, &src, None).is_err(),
+                import_backup(&db, &store, &src, None, &AtomicBool::new(false)).is_err(),
                 "accepted {field}"
             );
             assert_eq!(db.backup_snapshot().unwrap(), before);
@@ -840,11 +759,11 @@ mod tests {
         let store = BlobStore::new(&tmp.0.join("source")).unwrap();
         let archive = v1_archive();
         let src = save_fixture(&tmp.0, &archive);
-        import_backup(&db, &store, &src, None).unwrap();
+        import_backup(&db, &store, &src, None, &AtomicBool::new(false)).unwrap();
         let dest = tmp.0.join("previous.backup");
         fs::write(&dest, b"previous backup").unwrap();
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o400)).unwrap();
-        assert!(export_backup(&db, &store, &dest, None).is_err());
+        assert!(export_backup(&db, &store, &dest, None, &AtomicBool::new(false)).is_err());
         assert_eq!(fs::read(&dest).unwrap(), b"previous backup");
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
         for row in archive["blobs"].as_array().unwrap() {
@@ -853,10 +772,10 @@ mod tests {
                 .unwrap();
             let good = fs::read(&path).unwrap();
             fs::write(&path, b"damage").unwrap();
-            assert!(export_backup(&db, &store, &dest, None).is_err());
+            assert!(export_backup(&db, &store, &dest, None, &AtomicBool::new(false)).is_err());
             assert_eq!(fs::read(&dest).unwrap(), b"previous backup");
             fs::remove_file(&path).unwrap();
-            assert!(export_backup(&db, &store, &dest, None).is_err());
+            assert!(export_backup(&db, &store, &dest, None, &AtomicBool::new(false)).is_err());
             assert_eq!(fs::read(&dest).unwrap(), b"previous backup");
             fs::write(path, good).unwrap();
         }
@@ -896,7 +815,7 @@ mod tests {
             };
             let before = identity();
             assert!(
-                export_backup(&db, &store, path, None).is_err(),
+                export_backup(&db, &store, path, None, &AtomicBool::new(false)).is_err(),
                 "{}",
                 path.display()
             );
@@ -906,11 +825,11 @@ mod tests {
         // Check the alias before querying SQLite, then verify the original
         // database reopens after the test releases the extra link.
         fs::hard_link(&db_path, &db_link).unwrap();
-        let err = export_backup(&db, &store, &db_link, None).unwrap_err();
+        let err = export_backup(&db, &store, &db_link, None, &AtomicBool::new(false)).unwrap_err();
         assert!(err.contains("备份目标无效"), "{err}");
         assert!(is_encrypted_history_backup(&db, &store, &db_link).is_err());
         assert!(
-            import_backup(&db, &store, &db_link, None)
+            import_backup(&db, &store, &db_link, None, &AtomicBool::new(false))
                 .unwrap_err()
                 .contains("备份文件无效")
         );
@@ -922,7 +841,7 @@ mod tests {
         let unrelated = tmp.0.join("previous-copy");
         fs::write(&ordinary, b"old").unwrap();
         fs::hard_link(&ordinary, &unrelated).unwrap();
-        export_backup(&db, &store, &ordinary, None).unwrap();
+        export_backup(&db, &store, &ordinary, None, &AtomicBool::new(false)).unwrap();
         assert_eq!(fs::read(unrelated).unwrap(), b"old");
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(ordinary).unwrap()).unwrap()["format"],
@@ -941,14 +860,14 @@ mod tests {
         fs::set_permissions(store.blobs_dir(), fs::Permissions::from_mode(0o500)).unwrap();
         // A privileged test runner bypasses directory permissions.
         if unsafe { libc::geteuid() } != 0 {
-            assert!(import_backup(&db, &store, &src, None).is_err());
+            assert!(import_backup(&db, &store, &src, None, &AtomicBool::new(false)).is_err());
             assert_eq!(db.backup_snapshot().unwrap(), before);
             assert_eq!(store.total_disk_bytes(), 0);
         }
         fs::set_permissions(store.blobs_dir(), fs::Permissions::from_mode(0o700)).unwrap();
         let (hash, path) = store.put_blob(b"original-image", "png").unwrap();
         fs::write(&path, b"corrupt existing").unwrap();
-        assert!(import_backup(&db, &store, &src, None).is_err());
+        assert!(import_backup(&db, &store, &src, None, &AtomicBool::new(false)).is_err());
         assert_eq!(db.backup_snapshot().unwrap(), before);
         assert_eq!(fs::read(&path).unwrap(), b"corrupt existing");
         fs::write(&path, b"original-image").unwrap();
@@ -957,7 +876,7 @@ mod tests {
         local.last_used_at = Some(100);
         db.upsert_item(&local).unwrap();
         let before = db.backup_snapshot().unwrap();
-        assert!(import_backup(&db, &store, &src, None).is_err());
+        assert!(import_backup(&db, &store, &src, None, &AtomicBool::new(false)).is_err());
         assert_eq!(db.backup_snapshot().unwrap(), before);
         assert_eq!(store.read_blob(&hash, "png").unwrap(), b"original-image");
         assert_eq!(store.total_disk_bytes(), b"original-image".len() as u64);
@@ -982,15 +901,15 @@ mod tests {
         let first = HistoryDb::open_in_memory().unwrap();
         let store = BlobStore::new(&tmp.0.join("first")).unwrap();
         assert_eq!(
-            import_backup(&first, &store, &path, None)
+            import_backup(&first, &store, &path, None, &AtomicBool::new(false))
                 .unwrap()
                 .items_count,
             6
         );
-        export_backup(&first, &store, &path, None).unwrap();
+        export_backup(&first, &store, &path, None, &AtomicBool::new(false)).unwrap();
         let second = HistoryDb::open_in_memory().unwrap();
         let store = BlobStore::new(&tmp.0.join("second")).unwrap();
-        import_backup(&second, &store, &path, None).unwrap();
+        import_backup(&second, &store, &path, None, &AtomicBool::new(false)).unwrap();
         assert_eq!(
             first.backup_snapshot().unwrap(),
             second.backup_snapshot().unwrap()
@@ -1041,6 +960,7 @@ mod tests {
             .blobs_dir()
             .join(&keys[2][..2])
             .join(format!("{}.png", keys[2]));
+        fs::create_dir_all(blocker.parent().unwrap()).unwrap();
         fs::write(&blocker, b"somebody else's file").unwrap();
         staged[0].publish().unwrap();
         staged[1].publish().unwrap();
@@ -1060,7 +980,9 @@ mod tests {
 
         let previous = tmp.join("do-not-replace.rekobak");
         fs::write(&previous, b"previous backup").unwrap();
-        assert!(export_backup(&db, &store, &previous, Some("  ")).is_err());
+        assert!(
+            export_backup(&db, &store, &previous, Some("  "), &AtomicBool::new(false)).is_err()
+        );
         assert_eq!(fs::read(previous).unwrap(), b"previous backup");
         let png=decode_canonical_base64(b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12P4z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC").unwrap();
         let jpeg = crate::platform::image_io::normalize_clipboard_image(&png, "png")
@@ -1098,7 +1020,14 @@ mod tests {
         db.add_item_to_pinboard(pb.id, id).unwrap();
 
         let backup_file = tmp.join("reko.backup");
-        let exp = export_backup(&db, &store, &backup_file, Some("s3cr3t!")).unwrap();
+        let exp = export_backup(
+            &db,
+            &store,
+            &backup_file,
+            Some("s3cr3t!"),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(exp.encrypted);
         assert_eq!(exp.items_count, 1);
         assert_eq!(exp.blobs_count, 2);
@@ -1107,10 +1036,26 @@ mod tests {
         // Wrong password must fail cleanly
         let db2 = HistoryDb::open_in_memory().unwrap();
         let store2 = BlobStore::new(&tmp.join("restore")).unwrap();
-        assert!(import_backup(&db2, &store2, &backup_file, Some("wrong")).is_err());
+        assert!(
+            import_backup(
+                &db2,
+                &store2,
+                &backup_file,
+                Some("wrong"),
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
 
         // Correct password restores item, pinboard, and blob
-        let imp = import_backup(&db2, &store2, &backup_file, Some("s3cr3t!")).unwrap();
+        let imp = import_backup(
+            &db2,
+            &store2,
+            &backup_file,
+            Some("s3cr3t!"),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(imp.items_count, 1);
         assert_eq!(imp.pinboards_count, 1);
         assert_eq!(imp.blobs_count, 2);
@@ -1126,13 +1071,100 @@ mod tests {
             crate::platform::image_io::encode_cg_image(&pixel, "public.jpeg", Some(0.4)).unwrap();
         assert_ne!(jpeg, local_jpeg);
         fs::write(store2.thumb_path(&bhash).unwrap(), &local_jpeg).unwrap();
-        import_backup(&db2, &store2, &backup_file, Some("s3cr3t!")).unwrap();
+        import_backup(
+            &db2,
+            &store2,
+            &backup_file,
+            Some("s3cr3t!"),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(store2.read_thumb(&bhash).unwrap(), local_jpeg);
         let original = fs::read(&backup_file).unwrap();
         fs::write(&thumb, b"broken cached JPEG").unwrap();
-        assert!(export_backup(&db, &store, &backup_file, None).is_err());
+        assert!(export_backup(&db, &store, &backup_file, None, &AtomicBool::new(false)).is_err());
         fs::remove_file(thumb).unwrap();
-        assert!(export_backup(&db, &store, &backup_file, None).is_err());
+        assert!(export_backup(&db, &store, &backup_file, None, &AtomicBool::new(false)).is_err());
         assert_eq!(fs::read(backup_file).unwrap(), original);
+    }
+
+    #[test]
+    fn cancelled_and_oversized_archives_are_never_published() {
+        let tmp = TempDir::new("cancel");
+        let db = HistoryDb::open_in_memory().unwrap();
+        let store = BlobStore::new(&tmp.0.join("data")).unwrap();
+        let path = save_fixture(&tmp.0, &v1_archive());
+        let original = fs::read(&path).unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(export_backup(&db, &store, &path, None, &cancel).is_err());
+        assert!(import_backup(&db, &store, &path, None, &cancel).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        cancel.store(false, Ordering::Relaxed);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_ARCHIVE + 1)
+            .unwrap();
+        assert!(import_backup(&db, &store, &path, None, &cancel).is_err());
+        assert!(db.backup_snapshot().unwrap().0.is_empty());
+    }
+
+    #[test]
+    #[ignore = "measures encrypted backup with 500 MiB of generated attachments"]
+    fn large_encrypted_backup_roundtrip() {
+        let tmp = TempDir::new("budget");
+        let source = BlobStore::new(&tmp.0.join("source")).unwrap();
+        let db = HistoryDb::open_in_memory().unwrap();
+        let mut bytes = vec![0u8; 5 * 1024 * 1024];
+        for i in 0..100 {
+            bytes[0] = i;
+            let (hash, _) = source.put_blob(&bytes, "png").unwrap();
+            let record = NewClipInput {
+                content_hash: compute_content_hash(ClipKind::Image, hash.as_bytes()),
+                kind: ClipKind::Image,
+                plain_text: String::new(),
+                note: String::new(),
+                ocr_text: String::new(),
+                ocr_status: OcrStatus::Done,
+                pinyin_full: String::new(),
+                pinyin_initials: String::new(),
+                blob_hash: Some(hash),
+                blob_ext: Some("png".into()),
+                thumb_hash: None,
+                rtf_blob_hash: None,
+                file_paths: Vec::new(),
+                byte_size: bytes.len() as i64,
+                width: 1024,
+                height: 1280,
+                source_bundle_id: "org.example.fixture".into(),
+                source_app_name: "Fixture".into(),
+                is_pinned: false,
+                created_at: None,
+                last_used_at: None,
+            };
+            db.upsert_item(&record).unwrap();
+        }
+        drop(bytes);
+        let file = tmp.0.join("full.rekobak");
+        let cancel = AtomicBool::new(false);
+        let pwd = Some("local-fixture-only");
+        let start = std::time::Instant::now();
+        let summary = export_backup(&db, &source, &file, pwd, &cancel).unwrap();
+        assert_eq!(summary.blobs_count, 100);
+        eprintln!(
+            "Exported {} bytes in {:?}",
+            file.metadata().unwrap().len(),
+            start.elapsed()
+        );
+        let target = BlobStore::new(&tmp.0.join("restore")).unwrap();
+        let restored = HistoryDb::open_in_memory().unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            import_backup(&restored, &target, &file, pwd, &cancel).unwrap(),
+            summary
+        );
+        eprintln!("Imported in {:?}", start.elapsed());
+        assert_eq!(restored.backup_snapshot().unwrap().0.len(), 100);
     }
 }
