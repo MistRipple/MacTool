@@ -296,6 +296,26 @@ pub(crate) fn is_hdr_image(image: &CGImage) -> bool {
     true
 }
 
+/// Disable display-dependent tone mapping in offscreen contexts. Image data
+/// used for compositing or numeric readback must retain its scene levels.
+pub(crate) fn preserve_hdr_samples(ctx: &CGContext) -> bool {
+    type SetHeadroom = unsafe extern "C" fn(&CGContext, f32) -> bool;
+    static SET_HEADROOM: std::sync::OnceLock<Option<SetHeadroom>> = std::sync::OnceLock::new();
+    let setter = SET_HEADROOM.get_or_init(|| {
+        // Automatic tone mapping and this entry point both start on macOS 15.
+        // SAFETY: the symbol has the signature above and CoreGraphics stays loaded.
+        let addr = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"CGContextSetEDRTargetHeadroom".as_ptr(),
+            )
+        };
+        (!addr.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, SetHeadroom>(addr) })
+    });
+    // CG defines an unknown (zero) target as no tone mapping.
+    setter.is_none_or(|set| unsafe { set(ctx, 0.0) })
+}
+
 /// A fixed-point PQ bitmap can represent luminance above SDR white and can also
 /// be written directly by ImageIO. Keep ordinary captures in their 8-bit profile.
 fn compositing_context(image: &CGImage, hdr: bool) -> Option<CFRetained<CGContext>> {
@@ -315,21 +335,7 @@ fn compositing_context(image: &CGImage, hdr: bool) -> Option<CFRetained<CGContex
     let ctx = if hdr {
         let pq = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceITUR_2100_PQ }))?;
         let ctx = create(16, CGImageByteOrderInfo::Order16Little, &pq)?;
-        // macOS 15 introduced automatic tone mapping for tagged input. A zero
-        // target preserves the captured levels; Ventura has no tone-mapping API.
-        let set_headroom = unsafe {
-            libc::dlsym(
-                libc::RTLD_DEFAULT,
-                c"CGContextSetEDRTargetHeadroom".as_ptr(),
-            )
-        };
-        if !set_headroom.is_null() {
-            let set_headroom: unsafe extern "C" fn(&CGContext, f32) -> bool =
-                unsafe { std::mem::transmute(set_headroom) };
-            if !unsafe { set_headroom(&ctx, 0.0) } {
-                return None;
-            }
-        }
+        preserve_hdr_samples(&ctx).then_some(())?;
         ctx
     } else {
         CGImage::color_space(Some(image))

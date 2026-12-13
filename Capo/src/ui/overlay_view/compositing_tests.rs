@@ -2,7 +2,7 @@ use super::*;
 use crate::core::settings::ExportImageFormat;
 use crate::platform::pasteboard::{
     cgimage_to_rgba, decode_cgimage_from_bytes, display_p3_colorspace, encode_cgimage,
-    save_cgimage_to_new_path,
+    preserve_hdr_samples, save_cgimage_to_new_path,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
@@ -197,7 +197,7 @@ fn spotlight_outline_obeys_filter_order_while_the_veil_is_shared() {
 fn float_context(data: *mut std::ffi::c_void) -> CFRetained<CGContext> {
     let cs =
         CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearDisplayP3 })).unwrap();
-    unsafe {
+    let ctx = unsafe {
         CGBitmapContextCreate(
             data,
             W,
@@ -210,7 +210,9 @@ fn float_context(data: *mut std::ffi::c_void) -> CFRetained<CGContext> {
                 | CGImageByteOrderInfo::Order32Little.0,
         )
     }
-    .unwrap()
+    .unwrap();
+    assert!(preserve_hdr_samples(&ctx));
+    ctx
 }
 
 fn float_pixels(image: &CGImage) -> Vec<f32> {
@@ -249,15 +251,8 @@ fn extended_highlights_survive_annotations_filters_and_image_files() {
         image = unsafe { CFRetained::from_raw(tagged) };
     }
     let mut state = state_with_image(image);
-    let path = std::env::temp_dir().join(format!(
-        "capo-hdr-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&path).unwrap();
+    let stage = mistkit::files::Stage::new(&std::env::temp_dir()).unwrap();
+    let path = stage.path();
     for edits in 0..=3 {
         match edits {
             1 => {
@@ -304,21 +299,19 @@ fn extended_highlights_survive_annotations_filters_and_image_files() {
                 ExportImageFormat::Png => 0.02,
                 ExportImageFormat::Jpeg => 0.10,
             };
+            let levels = [sample(&output, 3, 1), sample(&output, 94, 45)];
             assert!(
-                (sample(&output, 3, 1) - 2.0).abs() < tolerance,
-                "{edits} {format:?} 2×"
-            );
-            assert!(
-                (sample(&output, 94, 45) - 8.0).abs() < tolerance * 3.5,
-                "{edits} {format:?} 8×"
+                (levels[0] - 2.0).abs() < tolerance && (levels[1] - 8.0).abs() < tolerance * 3.5,
+                "{edits} edits, {format:?}: expected [2, 8], got {levels:?}, depth={}, pq={}, source_hdr={}",
+                CGImage::bits_per_component(Some(&decoded)),
+                CGImage::color_space(Some(&decoded)).is_some_and(|cs| cs.is_pq_based()),
+                crate::platform::pasteboard::is_hdr_image(&export)
             );
             if edits >= 2 {
                 assert!(sample(&output, 66, 25) > 4.0);
             }
-            std::fs::remove_file(file).unwrap();
         }
     }
-    std::fs::remove_dir(path).unwrap();
 }
 
 #[test]
