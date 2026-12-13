@@ -25,6 +25,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
+      # Vision and VideoToolbox tests measure native work. Do not compete for
+      # the same accelerator or CPU while doing that work on a hosted runner.
+      RUST_TEST_THREADS: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:

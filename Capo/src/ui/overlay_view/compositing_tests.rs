@@ -227,8 +227,7 @@ fn float_pixels(image: &CGImage) -> Vec<f32> {
     out
 }
 
-#[test]
-fn extended_highlights_survive_annotations_filters_and_image_files() {
+fn hdr_state() -> SharedOverlayState {
     let mut source = vec![1.0f32; W * H * 4];
     for (i, pixel) in source.chunks_exact_mut(4).enumerate() {
         let level = if i % W < 50 { 2.0 } else { 8.0 };
@@ -250,7 +249,26 @@ fn extended_highlights_survive_annotations_filters_and_image_files() {
         let tagged = std::ptr::NonNull::new(unsafe { tag(8.0, &image) }).unwrap();
         image = unsafe { CFRetained::from_raw(tagged) };
     }
-    let mut state = state_with_image(image);
+    state_with_image(image)
+}
+
+#[test]
+fn extended_highlights_survive_annotations_and_filters() {
+    check_extended_highlights(None);
+}
+
+#[test]
+fn extended_highlights_survive_png_export() {
+    check_extended_highlights(Some(ExportImageFormat::Png));
+}
+
+#[test]
+fn extended_highlights_survive_jpeg_export() {
+    check_extended_highlights(Some(ExportImageFormat::Jpeg));
+}
+
+fn check_extended_highlights(format: Option<ExportImageFormat>) {
+    let mut state = hdr_state();
     let stage = mistkit::files::Stage::new(&std::env::temp_dir()).unwrap();
     let path = stage.path();
     for edits in 0..=3 {
@@ -272,8 +290,11 @@ fn extended_highlights_survive_annotations_filters_and_image_files() {
         };
         let sample = |pixels: &[f32], x, y| pixels[(y * W + x) * 4];
         let rendered = float_pixels(&export);
-        assert!((sample(&rendered, 3, 1) - 2.0).abs() < 0.01);
-        assert!((sample(&rendered, 94, 45) - 8.0).abs() < 0.02);
+        let levels = [sample(&rendered, 3, 1), sample(&rendered, 94, 45)];
+        assert!(
+            (levels[0] - 2.0).abs() < 0.01 && (levels[1] - 8.0).abs() < 0.02,
+            "{edits} edits before encoding: expected [2, 8], got {levels:?}"
+        );
         if edits == 1 {
             assert!(sample(&rendered, 22, 22) < 1.0);
         }
@@ -290,7 +311,7 @@ fn extended_highlights_survive_annotations_filters_and_image_files() {
             drop(preview_ctx);
             assert_eq!(displayed, rendered);
         }
-        for format in [ExportImageFormat::Png, ExportImageFormat::Jpeg] {
+        if let Some(format) = format {
             let file = path.join(format!("{edits}.{}", format.extension()));
             save_cgimage_to_new_path(&export, &file, format, 1.0).unwrap();
             let decoded = decode_cgimage_from_bytes(&std::fs::read(&file).unwrap()).unwrap();
