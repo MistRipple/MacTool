@@ -16,8 +16,8 @@ use objc2_app_kit::{
     NSStringDrawing, NSTextContainer, NSTextStorage,
 };
 use objc2_core_foundation::{
-    CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType,
-    CGPoint, CGRect, CGSize,
+    CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CGPoint,
+    CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetData, CGBitmapInfo,
@@ -296,9 +296,10 @@ pub(crate) fn is_hdr_image(image: &CGImage) -> bool {
     true
 }
 
-/// Disable display-dependent tone mapping in offscreen contexts. Image data
-/// used for compositing or numeric readback must retain its scene levels.
-pub(crate) fn preserve_hdr_samples(ctx: &CGContext) -> bool {
+/// Preserve the source headroom in our offscreen PQ bitmap. On macOS 15 a
+/// zero target still tone-maps tagged extended-linear images to SDR white.
+/// Untagged sources keep an unknown target.
+fn match_image_headroom(ctx: &CGContext, image: &CGImage) -> bool {
     type SetHeadroom = unsafe extern "C" fn(&CGContext, f32) -> bool;
     static SET_HEADROOM: std::sync::OnceLock<Option<SetHeadroom>> = std::sync::OnceLock::new();
     let setter = SET_HEADROOM.get_or_init(|| {
@@ -312,8 +313,7 @@ pub(crate) fn preserve_hdr_samples(ctx: &CGContext) -> bool {
         };
         (!addr.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, SetHeadroom>(addr) })
     });
-    // CG defines an unknown (zero) target as no tone mapping.
-    setter.is_none_or(|set| unsafe { set(ctx, 0.0) })
+    setter.is_none_or(|set| unsafe { set(ctx, image_content_headroom(image).unwrap_or(0.0)) })
 }
 
 /// A fixed-point PQ bitmap can represent luminance above SDR white and can also
@@ -335,7 +335,9 @@ fn compositing_context(image: &CGImage, hdr: bool) -> Option<CFRetained<CGContex
     let ctx = if hdr {
         let pq = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceITUR_2100_PQ }))?;
         let ctx = create(16, CGImageByteOrderInfo::Order16Little, &pq)?;
-        preserve_hdr_samples(&ctx).then_some(())?;
+        if !match_image_headroom(&ctx, image) {
+            return None;
+        }
         ctx
     } else {
         CGImage::color_space(Some(image))
@@ -1183,40 +1185,20 @@ pub fn read_pasteboard_for_pin() -> Option<ClipboardPinContent> {
     None
 }
 
-/// Keep the source dynamic range when ImageIO has an explicit decode policy.
-/// The two CFString constants arrived together in macOS 14.
-fn imageio_hdr_option() -> Option<(&'static CFString, &'static CFString)> {
-    // SAFETY: ImageIO exports each symbol as a global CFStringRef. Its
-    // process-lifetime framework owns both strings.
-    unsafe {
-        let request = libc::dlsym(libc::RTLD_DEFAULT, c"kCGImageSourceDecodeRequest".as_ptr());
-        let hdr = libc::dlsym(libc::RTLD_DEFAULT, c"kCGImageSourceDecodeToHDR".as_ptr());
-        Some((
-            *request.cast::<&'static CFString>().as_ref()?,
-            *hdr.cast::<&'static CFString>().as_ref()?,
-        ))
-    }
-}
-
 pub fn decode_cgimage_from_bytes(bytes: &[u8]) -> Option<CFRetained<CGImage>> {
     let cf_data = CFData::from_bytes(bytes);
     let source = unsafe { CGImageSource::with_data(&cf_data, None) }?;
     if unsafe { source.count() } == 0 {
         return None;
     }
-    let yes: &CFType = CFBoolean::new(true);
-    let mut keys = unsafe {
-        vec![
+    let yes = CFBoolean::new(true);
+    let keys = unsafe {
+        [
             objc2_image_io::kCGImageSourceShouldCache,
             objc2_image_io::kCGImageSourceShouldCacheImmediately,
-            objc2_image_io::kCGImageSourceShouldAllowFloat,
         ]
     };
-    let mut vals = vec![yes; keys.len()];
-    if let Some((request, hdr)) = imageio_hdr_option() {
-        keys.push(request);
-        vals.push(hdr);
-    }
+    let vals = [yes, yes];
     let opts = CFDictionary::from_slices(&keys, &vals);
     unsafe { source.image_at_index(0, Some(opts.as_opaque())) }
 }

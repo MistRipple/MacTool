@@ -2,7 +2,7 @@ use super::*;
 use crate::core::settings::ExportImageFormat;
 use crate::platform::pasteboard::{
     cgimage_to_rgba, decode_cgimage_from_bytes, display_p3_colorspace, encode_cgimage,
-    preserve_hdr_samples, save_cgimage_to_new_path,
+    save_cgimage_to_new_path,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
@@ -197,7 +197,7 @@ fn spotlight_outline_obeys_filter_order_while_the_veil_is_shared() {
 fn float_context(data: *mut std::ffi::c_void) -> CFRetained<CGContext> {
     let cs =
         CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearDisplayP3 })).unwrap();
-    let ctx = unsafe {
+    unsafe {
         CGBitmapContextCreate(
             data,
             W,
@@ -210,9 +210,7 @@ fn float_context(data: *mut std::ffi::c_void) -> CFRetained<CGContext> {
                 | CGImageByteOrderInfo::Order32Little.0,
         )
     }
-    .unwrap();
-    assert!(preserve_hdr_samples(&ctx));
-    ctx
+    .unwrap()
 }
 
 fn float_pixels(image: &CGImage) -> Vec<f32> {
@@ -253,7 +251,7 @@ fn hdr_state() -> SharedOverlayState {
 }
 
 #[test]
-fn extended_highlights_survive_annotations_and_filters() {
+fn tagged_highlights_survive_annotations_and_filters() {
     check_extended_highlights(None);
 }
 
