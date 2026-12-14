@@ -28,6 +28,7 @@ impl PanoLaunchpadView {
     }
 
     pub(super) fn open_folder(&self, folder_id: String) {
+        self.cancel_pending_click();
         {
             let mut st = self.ivars().state.borrow_mut();
             let origin = self.find_folder_plate_rect(&st, &folder_id);
@@ -48,6 +49,7 @@ impl PanoLaunchpadView {
     }
 
     pub(super) fn close_folder(&self) {
+        self.cancel_pending_click();
         if self.ivars().state.borrow().editing_folder_title {
             self.commit_folder_title_edit();
         }

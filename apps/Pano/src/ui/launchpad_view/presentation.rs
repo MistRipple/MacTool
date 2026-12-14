@@ -30,6 +30,7 @@ impl PanoLaunchpadView {
         if self.ivars().state.borrow().editing_folder_title {
             self.commit_folder_title_edit();
         }
+        self.cancel_interaction();
         self.set_jiggle_mode(false);
         {
             let mut st = self.ivars().state.borrow_mut();

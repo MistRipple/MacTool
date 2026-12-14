@@ -825,10 +825,11 @@ impl PanoLaunchpadView {
             } => {
                 let gm = self.grid_metrics(st);
                 let dst_page = st.current_page;
-                let same_main_src = match origin {
-                    DragOrigin::MainGrid { page, index } if *page == dst_page => Some(*index),
-                    _ => None,
-                };
+                if matches!(src_item, GridItem::App { .. })
+                    && let Some(target) = self.merge_target(st, pt, origin)
+                {
+                    return Some(target);
+                }
                 let col = (((pt.x - gm.grid_rect.origin.x) / gm.cell_w).floor() as isize)
                     .clamp(0, gm.cols as isize - 1) as usize;
                 let row = (((pt.y - gm.grid_rect.origin.y) / gm.cell_h).floor() as isize)
@@ -836,98 +837,6 @@ impl PanoLaunchpadView {
                 let slot = row * gm.cols + col;
                 let page_items = st.layout.pages.get(dst_page);
                 let page_len = page_items.map(|p| p.len()).unwrap_or(0);
-
-                if matches!(src_item, GridItem::App { .. })
-                    && let Some(items) = page_items
-                {
-                    let folder_merge_rect = |s: usize| -> CGRect {
-                        let c = Self::cell_rect(&gm, s);
-                        let ir = Self::icon_rect_in_cell(c, gm.icon_size);
-                        // Generous drop target covering the entire folder bubble + label + halo
-                        // so dragging an App directly onto a collapsed Folder feels effortless
-                        // and never makes the folder dodge away before locking merge!
-                        let half_pad_x = ((c.size.width - ir.size.width) * 0.30).clamp(16.0, 44.0);
-                        let top_y = (ir.origin.y - 16.0).max(c.origin.y + 2.0);
-                        let bot_y = (c.origin.y + c.size.height - 8.0)
-                            .max(ir.origin.y + ir.size.height + 16.0);
-                        CGRect::new(
-                            CGPoint::new(ir.origin.x - half_pad_x, top_y),
-                            CGSize::new(ir.size.width + half_pad_x * 2.0, bot_y - top_y),
-                        )
-                    };
-                    let app_merge_rect = |s: usize| -> CGRect {
-                        let c = Self::cell_rect(&gm, s);
-                        let ir = Self::icon_rect_in_cell(c, gm.icon_size);
-                        inset_rect(ir, gm.icon_size * 0.10, gm.icon_size * 0.10)
-                    };
-
-                    // 1. Sticky hysteresis for an already-locked merge target (prevents flicker!)
-                    if let Some((pm_p, pm_i)) = st.prev_merge_target
-                        && pm_p == dst_page
-                        && pm_i < items.len()
-                        && same_main_src != Some(pm_i)
-                    {
-                        let sticky = match items[pm_i] {
-                            GridItem::Folder(_) => inset_rect(folder_merge_rect(pm_i), -8.0, -8.0),
-                            GridItem::App { .. } => inset_rect(app_merge_rect(pm_i), -6.0, -6.0),
-                        };
-                        if rect_contains(sticky, pt) {
-                            return Some(DropIntent::MergeIntoFolder {
-                                page: dst_page,
-                                target_index: pm_i,
-                            });
-                        }
-                    }
-
-                    // 2. Direct hit on the natural slot under cursor
-                    if slot < items.len() && same_main_src != Some(slot) {
-                        let mz = match items[slot] {
-                            GridItem::Folder(_) => folder_merge_rect(slot),
-                            GridItem::App { .. } => app_merge_rect(slot),
-                        };
-                        if rect_contains(mz, pt) {
-                            return Some(DropIntent::MergeIntoFolder {
-                                page: dst_page,
-                                target_index: slot,
-                            });
-                        }
-                    }
-
-                    // 3. If reflow had temporarily shifted a Folder tile into the slot under cursor,
-                    //    allow dropping directly onto that visually-displayed Folder bubble too!
-                    if let Some((rp, land_slot)) = st.prev_reflow_slot
-                        && rp == dst_page
-                    {
-                        let per_page = st.settings.per_page();
-                        for (i, item) in items.iter().enumerate() {
-                            if !matches!(item, GridItem::Folder(_)) || same_main_src == Some(i) {
-                                continue;
-                            }
-                            let vis_slot = if let Some(si) = same_main_src {
-                                let compacted = if i > si { i - 1 } else { i };
-                                if compacted >= land_slot {
-                                    (compacted + 1).min(per_page.saturating_sub(1))
-                                } else {
-                                    compacted
-                                }
-                            } else if i >= land_slot {
-                                (i + 1).min(per_page.saturating_sub(1))
-                            } else {
-                                i
-                            };
-                            if vis_slot == slot {
-                                let vis_cell = Self::cell_rect(&gm, vis_slot);
-                                let vis_ir = Self::icon_rect_in_cell(vis_cell, gm.icon_size);
-                                if rect_contains(inset_rect(vis_ir, -8.0, -8.0), pt) {
-                                    return Some(DropIntent::MergeIntoFolder {
-                                        page: dst_page,
-                                        target_index: i,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
 
                 let insert_idx = if slot >= page_len {
                     page_len
@@ -997,6 +906,7 @@ impl PanoLaunchpadView {
         {
             let mut st = self.ivars().state.borrow_mut();
             let per_page = st.settings.per_page();
+            st.selected_index = None;
             let entered_open_folder = drag.entered_open_folder;
             match (drag.source, intent) {
                 (

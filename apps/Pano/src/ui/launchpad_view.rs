@@ -1,3 +1,5 @@
+mod activation;
+use activation::{Slot, TileTarget};
 mod keyboard;
 mod pointer;
 
@@ -34,7 +36,7 @@ use crate::core::model::{AppEntry, AppSettings, GridItem, HotCorner, LayoutData}
 use crate::core::theme::FALLBACK_SCRIM_RGBA;
 use crate::platform::icons::{self, IconCache};
 use crate::ui::glass::{self, GlassStyle, PassThroughView, PassThroughVisualEffectView};
-use crate::ui::tile_layer::{self, LabelWeight, SearchGlyph, TileNode};
+use crate::ui::tile_layer::{self, LabelWeight, SearchGlyph, TileId, TileNode};
 
 #[derive(Debug, Clone)]
 pub enum LaunchpadAction {
@@ -62,13 +64,12 @@ enum HitTarget {
     SearchClear,
     SearchSettings,
     PageDot(usize),
-    GridCell { page: usize, index: usize },
+    Tile(TileTarget),
+    Inert,
     GridFolderLabel { page: usize, index: usize },
     UninstallBadge { path: String },
-    SearchResult(usize),
     FolderTitle,
     FolderPanelBackground,
-    FolderApp(usize),
     EmptyBackground,
 }
 
@@ -145,18 +146,6 @@ struct DragState {
     /// immediately triggering `PullOutOfFolder` or slamming shut while the user glides into them.
     entered_open_folder: bool,
     spring_opened_at: Option<Instant>,
-}
-
-#[derive(Debug, Clone)]
-enum ContextSubject {
-    App {
-        path: String,
-        in_folder: Option<String>,
-    },
-    Folder {
-        folder_id: String,
-    },
-    Background,
 }
 
 #[derive(Clone, Copy)]
@@ -302,14 +291,14 @@ struct ViewState {
     can_undo_optimize: bool,
 
     // Interaction state
-    pressed: Option<HitTarget>,
+    pressed: Option<TileTarget>,
     pressed_pt: CGPoint,
     selected_index: Option<usize>,
     prev_merge_target: Option<(usize, usize)>,
     prev_reflow_slot: Option<(usize, usize)>,
     prev_folder_reflow: Option<usize>,
     drag: Option<DragState>,
-    context_subject: Option<ContextSubject>,
+    context_menu: Option<(Retained<NSMenu>, TileTarget)>,
 
     on_action: Option<Box<dyn Fn(LaunchpadAction)>>,
 }
@@ -549,8 +538,9 @@ define_class!(
                 self.set_tile_pressed(p, false);
             }
 
-            if let Some(d) = drag
+            if let Some(mut d) = drag
                 && d.active {
+                    d.intent=self.compute_drop_intent(&self.ivars().state.borrow(), &d, pt);
                     let (prev_page, prev_main) = self.capture_main_tile_positions();
                     let prev_folder = self.capture_folder_tile_positions();
                     let floating_ghost = self.clear_drag_visual_taking_ghost(&d.source);
@@ -561,10 +551,10 @@ define_class!(
             let Some(orig_pressed) = pressed else {
                 return;
             };
-            let hit = self.hit_test(pt);
             let drift = (pt.x - pressed_pt.x).hypot(pt.y - pressed_pt.y);
-            if hit == orig_pressed || drift <= 14.0 {
-                self.handle_click(orig_pressed);
+            // A small hand tremor must not retarget the click when the tile moves.
+            if drift <= 14.0 || matches!(self.hit_test(pt), HitTarget::Tile(ref hit) if *hit == orig_pressed) {
+                self.activate_tile(orig_pressed);
             }
         }
 
@@ -589,38 +579,26 @@ define_class!(
         fn ctx_noop(&self, _sender: Option<&AnyObject>) {}
 
         #[unsafe(method(ctxOpenApp:))]
-        fn ctx_open_app(&self, _sender: Option<&AnyObject>) {
-            let path = match self.ivars().state.borrow().context_subject.clone() {
-                Some(ContextSubject::App { path, .. }) => Some(path),
-                _ => None,
-            };
-            if let Some(p) = path {
-                self.launch_and_dismiss(p);
+        fn ctx_open_app(&self, sender: Option<&NSMenuItem>) {
+            if let Some(target) = self.menu_target(sender) {
+                self.activate_tile(target);
             }
         }
 
         #[unsafe(method(ctxRevealApp:))]
-        fn ctx_reveal_app(&self, _sender: Option<&AnyObject>) {
-            let path = match self.ivars().state.borrow().context_subject.clone() {
-                Some(ContextSubject::App { path, .. }) => Some(path),
-                _ => None,
-            };
-            if let Some(p) = path {
+        fn ctx_reveal_app(&self, sender: Option<&NSMenuItem>) {
+            if let Some(TileId::App(p)) = self.menu_target(sender).map(|t| t.id) {
                 self.emit(LaunchpadAction::Dismiss);
                 icons::reveal_in_finder(&p);
             }
         }
 
         #[unsafe(method(ctxRemoveFromFolder:))]
-        fn ctx_remove_from_folder(&self, _sender: Option<&AnyObject>) {
-            let target = match self.ivars().state.borrow().context_subject.clone() {
-                Some(ContextSubject::App {
-                    path,
-                    in_folder: Some(fid),
-                }) => Some((fid, path)),
-                _ => None,
-            };
-            if let Some((fid, path)) = target {
+        fn ctx_remove_from_folder(&self, sender: Option<&NSMenuItem>) {
+            let folder_id = self.ivars().state.borrow().open_folder_id.clone();
+            if let Some(TileTarget {id: TileId::App(path),slot: Slot::Folder(_)}) = self.menu_target(sender)
+                && let Some(fid) = folder_id
+            {
                 self.spawn_vanish_ghost_for_app(&path);
                 let (prev_page, prev_main) = self.capture_main_tile_positions();
                 let prev_folder = self.capture_folder_tile_positions();
@@ -631,6 +609,7 @@ define_class!(
                     let per_page = st.settings.per_page();
                     if st.layout.remove_app_from_folder(&fid, &path, per_page) {
                         changed = true;
+                        st.selected_index = None;
                         if st.layout.find_folder(&fid).is_none() {
                             folder_unwrapped = true;
                             st.open_folder_id = None;
@@ -655,12 +634,8 @@ define_class!(
         }
 
         #[unsafe(method(ctxHideApp:))]
-        fn ctx_hide_app(&self, _sender: Option<&AnyObject>) {
-            let path = match self.ivars().state.borrow().context_subject.clone() {
-                Some(ContextSubject::App { path, .. }) => Some(path),
-                _ => None,
-            };
-            if let Some(p) = path {
+        fn ctx_hide_app(&self, sender: Option<&NSMenuItem>) {
+            if let Some(TileId::App(p)) = self.menu_target(sender).map(|t| t.id) {
                 self.spawn_vanish_ghost_for_app(&p);
                 let (prev_page, prev_main) = self.capture_main_tile_positions();
                 let prev_folder = self.capture_folder_tile_positions();
@@ -668,6 +643,7 @@ define_class!(
                 {
                     let mut st = self.ivars().state.borrow_mut();
                     st.layout.hide_app(&p);
+                    st.selected_index = None;
                     if let Some(fid) = st.open_folder_id.clone()
                         && st.layout.find_folder(&fid).is_none() {
                             folder_closed = true;
@@ -697,29 +673,22 @@ define_class!(
         }
 
         #[unsafe(method(ctxTrashApp:))]
-        fn ctx_trash_app(&self, _sender: Option<&AnyObject>) {
-            let path = {
-                let st = self.ivars().state.borrow();
-                match &st.context_subject {
-                    Some(ContextSubject::App { path, .. }) => Some(path.clone()),
-                    _ => None,
-                }
-            };
-            if let Some(path) = path {
+        fn ctx_trash_app(&self, sender: Option<&NSMenuItem>) {
+            if let Some(TileId::App(path)) = self.menu_target(sender).map(|t| t.id) {
                 self.confirm_uninstall_app(path);
             }
         }
 
         #[unsafe(method(ctxOpenFolder:))]
-        fn ctx_open_folder(&self, _sender: Option<&AnyObject>) {
-            if let Some(folder_id) = self.context_folder_id() {
+        fn ctx_open_folder(&self, sender: Option<&NSMenuItem>) {
+            if let Some(TileId::Folder(folder_id)) = self.menu_target(sender).map(|t| t.id) {
                 self.open_folder(folder_id);
             }
         }
 
         #[unsafe(method(ctxRenameFolder:))]
-        fn ctx_rename_folder(&self, _sender: Option<&AnyObject>) {
-            if let Some(folder_id) = self.context_folder_id() {
+        fn ctx_rename_folder(&self, sender: Option<&NSMenuItem>) {
+            if let Some(TileId::Folder(folder_id)) = self.menu_target(sender).map(|t| t.id) {
                 let loc = Self::find_folder_grid_slot(&self.ivars().state.borrow(), &folder_id);
                 if let Some((page, index)) = loc {
                     self.begin_grid_folder_label_edit(page, index);
@@ -731,8 +700,8 @@ define_class!(
         }
 
         #[unsafe(method(ctxDissolveFolder:))]
-        fn ctx_dissolve_folder(&self, _sender: Option<&AnyObject>) {
-            if let Some(folder_id) = self.context_folder_id() {
+        fn ctx_dissolve_folder(&self, sender: Option<&NSMenuItem>) {
+            if let Some(TileId::Folder(folder_id)) = self.menu_target(sender).map(|t| t.id) {
                 let (prev_page, prev_main) = self.capture_main_tile_positions();
                 let mut changed = false;
                 {
@@ -740,6 +709,7 @@ define_class!(
                     let per_page = st.settings.per_page();
                     if st.layout.dissolve_folder(&folder_id, per_page) {
                         changed = true;
+                        st.selected_index = None;
                         if st.open_folder_id.as_deref() == Some(folder_id.as_str()) {
                             st.open_folder_id = None;
                             st.folder_anim = 0.0;
@@ -864,6 +834,7 @@ mod animation;
 mod drag;
 mod folders;
 mod geometry;
+mod hit_test;
 mod menu;
 mod navigation;
 mod presentation;
@@ -930,7 +901,7 @@ impl PanoLaunchpadView {
                 prev_reflow_slot: None,
                 prev_folder_reflow: None,
                 drag: None,
-                context_subject: None,
+                context_menu: None,
                 on_action: Some(Box::new(on_action)),
             }),
             layers: RefCell::new(None),
@@ -985,6 +956,9 @@ impl PanoLaunchpadView {
     }
 
     pub fn set_settings_open(&self, open: bool) {
+        if open {
+            self.cancel_interaction()
+        }
         if open && self.ivars().state.borrow().editing_folder_title {
             self.commit_folder_title_edit();
         }
@@ -1008,6 +982,7 @@ impl PanoLaunchpadView {
         layout: LayoutData,
         settings: AppSettings,
     ) {
+        self.cancel_interaction();
         let should_animate = self.ivars().state.borrow().present_progress > 0.5;
         let (prev_page, prev_main, prev_folder) = if should_animate {
             let (p, m) = self.capture_main_tile_positions();
@@ -1034,7 +1009,7 @@ impl PanoLaunchpadView {
             st.current_page = st.current_page.min(max_p);
             st.scroll_offset = st.current_page as f64;
             st.scroll_vel = 0.0;
-            st.drag = None;
+            st.selected_index = None;
             st.prev_merge_target = None;
             st.prev_reflow_slot = None;
             st.prev_folder_reflow = None;
@@ -1118,6 +1093,7 @@ impl PanoLaunchpadView {
     }
 
     pub fn prepare_for_show(&self) {
+        self.cancel_interaction();
         self.clear_search();
         self.set_jiggle_mode(false);
         let bounds = self.bounds().size;
@@ -1137,12 +1113,9 @@ impl PanoLaunchpadView {
             st.settings_target_anim = 0.0;
             st.editing_folder_title = false;
             st.rename_target = None;
-            st.long_press_since = None;
-            st.pressed = None;
             st.selected_index = None;
             st.prev_merge_target = None;
             st.prev_reflow_slot = None;
-            st.drag = None;
             let max_p = st.layout.pages.len().saturating_sub(1);
             st.current_page = st.current_page.min(max_p);
             st.scroll_offset = st.current_page as f64;
@@ -1207,7 +1180,7 @@ impl PanoLaunchpadView {
     /// background filesystem sync never interrupts an in-progress interaction.
     pub fn is_busy_interacting(&self) -> bool {
         let st = self.ivars().state.borrow();
-        st.drag.is_some() || st.rename_target.is_some()
+        st.pressed.is_some() || st.drag.is_some() || st.rename_target.is_some()
     }
 
     /// Clears cached app icon textures (used on manual Refresh so updated app icons reload).
@@ -1242,51 +1215,6 @@ impl PanoLaunchpadView {
                 }
             }
             HitTarget::PageDot(p) => self.go_to_page(p),
-            HitTarget::SearchResult(idx) => {
-                if jiggle {
-                    return;
-                }
-                let path = self.ivars().state.borrow().search_results.get(idx).cloned();
-                if let Some(path) = path {
-                    self.launch_and_dismiss(path);
-                }
-            }
-            HitTarget::FolderApp(idx) => {
-                if jiggle {
-                    return;
-                }
-                let path = {
-                    let st = self.ivars().state.borrow();
-                    st.open_folder_id
-                        .as_ref()
-                        .and_then(|fid| st.layout.find_folder(fid))
-                        .and_then(|f| f.apps.get(idx))
-                        .cloned()
-                };
-                if let Some(p) = path {
-                    self.launch_and_dismiss(p);
-                }
-            }
-            HitTarget::GridCell { page, index } => {
-                let item = self
-                    .ivars()
-                    .state
-                    .borrow()
-                    .layout
-                    .pages
-                    .get(page)
-                    .and_then(|p| p.get(index))
-                    .cloned();
-                match item {
-                    Some(GridItem::App { path }) => {
-                        if !jiggle {
-                            self.launch_and_dismiss(path);
-                        }
-                    }
-                    Some(GridItem::Folder(f)) => self.open_folder(f.id),
-                    None => {}
-                }
-            }
             _ => {}
         }
     }

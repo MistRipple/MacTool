@@ -1,13 +1,6 @@
 use super::*;
 
 impl PanoLaunchpadView {
-    pub(super) fn context_folder_id(&self) -> Option<String> {
-        match &self.ivars().state.borrow().context_subject {
-            Some(ContextSubject::Folder { folder_id }) => Some(folder_id.clone()),
-            _ => None,
-        }
-    }
-
     pub(super) fn build_context_menu(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
         if self.ivars().state.borrow().settings_open {
             self.emit(LaunchpadAction::CloseSettings);
@@ -21,56 +14,22 @@ impl PanoLaunchpadView {
         let pt = self.convertPoint_fromView(event.locationInWindow(), None);
         let hit = self.hit_test(pt);
 
-        let (subject, settings) = {
-            let st = self.ivars().state.borrow();
-            let subj = match hit {
-                HitTarget::GridCell { page, index } => st
-                    .layout
-                    .pages
-                    .get(page)
-                    .and_then(|p| p.get(index))
-                    .map(|item| match item {
-                        GridItem::App { path } => ContextSubject::App {
-                            path: path.clone(),
-                            in_folder: None,
-                        },
-                        GridItem::Folder(f) => ContextSubject::Folder {
-                            folder_id: f.id.clone(),
-                        },
-                    })
-                    .unwrap_or(ContextSubject::Background),
-                HitTarget::SearchResult(idx) => st
-                    .search_results
-                    .get(idx)
-                    .map(|path| ContextSubject::App {
-                        path: path.clone(),
-                        in_folder: None,
-                    })
-                    .unwrap_or(ContextSubject::Background),
-                HitTarget::FolderApp(idx) => st
-                    .open_folder_id
-                    .as_ref()
-                    .and_then(|fid| {
-                        st.layout
-                            .find_folder(fid)
-                            .and_then(|f| f.apps.get(idx))
-                            .map(|path| ContextSubject::App {
-                                path: path.clone(),
-                                in_folder: Some(fid.clone()),
-                            })
-                    })
-                    .unwrap_or(ContextSubject::Background),
-                _ => ContextSubject::Background,
-            };
-            (subj, st.settings.clone())
+        let target = match hit {
+            HitTarget::Tile(target) => Some(target),
+            HitTarget::GridFolderLabel { page, index } => {
+                self.target_at(Slot::Grid { page, index })
+            }
+            HitTarget::Inert => return None,
+            _ => None,
         };
-
-        self.ivars().state.borrow_mut().context_subject = Some(subject.clone());
-
-        let lang = settings.language.resolve();
+        let lang = self.ivars().state.borrow().settings.language.resolve();
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Pano"));
-        match subject {
-            ContextSubject::App { in_folder, .. } => {
+        self.ivars().state.borrow_mut().context_menu = target.clone().map(|t| (menu.clone(), t));
+        match target {
+            Some(TileTarget {
+                id: TileId::App(_),
+                slot,
+            }) => {
                 self.add_menu_item(
                     &menu,
                     lang.pick("打开", "Open"),
@@ -87,7 +46,7 @@ impl PanoLaunchpadView {
                     false,
                     mtm,
                 );
-                if in_folder.is_some() {
+                if matches!(slot, Slot::Folder(_)) {
                     self.add_menu_item(
                         &menu,
                         lang.pick("移出文件夹", "Remove from Folder"),
@@ -115,7 +74,10 @@ impl PanoLaunchpadView {
                     mtm,
                 );
             }
-            ContextSubject::Folder { .. } => {
+            Some(TileTarget {
+                id: TileId::Folder(_),
+                ..
+            }) => {
                 self.add_menu_item(
                     &menu,
                     lang.pick("打开文件夹", "Open Folder"),
@@ -142,7 +104,8 @@ impl PanoLaunchpadView {
                     mtm,
                 );
             }
-            ContextSubject::Background => {
+            None => {
+                let settings = self.ivars().state.borrow().settings.clone();
                 let can_undo = self.ivars().state.borrow().can_undo_optimize;
                 self.add_menu_item(
                     &menu,

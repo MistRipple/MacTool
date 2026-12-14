@@ -31,7 +31,7 @@ impl PanoLaunchpadView {
         let mut folder_scrolled = false;
         let mut folder_closed_cleanup = false;
         let mut trigger_jiggle = false;
-        let mut release_pressed_for_jiggle: Option<HitTarget> = None;
+        let mut release_pressed_for_jiggle: Option<TileTarget> = None;
         let mut added_trailing_page = false;
         let mut spring_open_folder: Option<String> = None;
         let mut spring_close_folder_back_to_main = false;

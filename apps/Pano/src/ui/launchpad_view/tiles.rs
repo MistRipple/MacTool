@@ -3,7 +3,7 @@ use super::*;
 /// A page owns its layer and any glass views attached to the native strip.
 pub(super) struct GridPage {
     root: Retained<CALayer>,
-    nodes: Vec<TileNode>,
+    pub(super) nodes: Vec<TileNode>,
 }
 
 impl Drop for GridPage {
@@ -220,6 +220,7 @@ impl PanoLaunchpadView {
                         .unwrap_or_default();
                     let icon_cg = st.icon_cache.cgimage_for_app(path, gm.icon_size * scale);
                     tile_layer::build_app_tile_cg(
+                        path,
                         cell,
                         gm.icon_size,
                         icon_cg.as_ref(),
@@ -240,7 +241,7 @@ impl PanoLaunchpadView {
                         page_offset_x,
                         gm.icon_size,
                         &minis,
-                        &folder.name,
+                        folder,
                         scale,
                         Some(&layers.pages_strip_view),
                         mtm,
@@ -363,6 +364,7 @@ impl PanoLaunchpadView {
                         .unwrap_or_default();
                     let icon_cg = st.icon_cache.cgimage_for_app(path, gm.icon_size * scale);
                     let node = tile_layer::build_app_tile_cg(
+                        path,
                         cell,
                         gm.icon_size,
                         icon_cg.as_ref(),
@@ -534,6 +536,7 @@ impl PanoLaunchpadView {
                 .unwrap_or_default();
             let icon_cg = st.icon_cache.cgimage_for_app(path, fm.icon_size * scale);
             let node = tile_layer::build_app_tile_cg(
+                path,
                 cell,
                 fm.icon_size,
                 icon_cg.as_ref(),
@@ -805,31 +808,17 @@ impl PanoLaunchpadView {
         CATransaction::commit();
     }
 
-    pub(super) fn set_tile_pressed(&self, hit: &HitTarget, pressed: bool) {
-        let Some(ref layers) = *self.ivars().layers.borrow() else {
+    pub(super) fn set_tile_pressed(&self, target: &TileTarget, pressed: bool) {
+        let layers = self.ivars().layers.borrow();
+        let Some(node) = layers.as_ref().and_then(|l| l.node(target.slot)) else {
             return;
         };
-        CATransaction::begin();
-        CATransaction::setAnimationDuration(0.06);
-        match hit {
-            HitTarget::GridCell { page, index } => {
-                if let Some(node) = layers.page_tiles(*page).and_then(|p| p.get(*index)) {
-                    node.set_pressed(pressed);
-                }
-            }
-            HitTarget::SearchResult(idx) => {
-                if let Some(node) = layers.search_tiles.get(*idx) {
-                    node.set_pressed(pressed);
-                }
-            }
-            HitTarget::FolderApp(idx) => {
-                if let Some(node) = layers.folder_tiles.get(idx) {
-                    node.set_pressed(pressed);
-                }
-            }
-            _ => {}
+        if node.id == target.id {
+            CATransaction::begin();
+            CATransaction::setAnimationDuration(0.06);
+            node.set_pressed(pressed);
+            CATransaction::commit();
         }
-        CATransaction::commit();
     }
 
     // ---- Drag Visuals on GPU ----

@@ -36,8 +36,9 @@ impl PanoLaunchpadView {
             }
         }
 
+        self.cancel_interaction();
         let hit = self.hit_test(pt);
-        match hit {
+        let target = match hit {
             HitTarget::SearchBox => {
                 self.focus_search();
                 return;
@@ -73,55 +74,19 @@ impl PanoLaunchpadView {
                 self.handle_click(hit);
                 return;
             }
-            _ => {}
-        }
+            HitTarget::Inert => return,
+            HitTarget::Tile(target) => target,
+        };
 
         if self.ivars().state.borrow().search_focused {
             self.focus_grid();
         }
-
-        let drag_source = {
-            let st = self.ivars().state.borrow();
-            if st.search_query.trim().is_empty() {
-                match &hit {
-                    HitTarget::GridCell { page, index } => st
-                        .layout
-                        .pages
-                        .get(*page)
-                        .and_then(|p| p.get(*index))
-                        .cloned()
-                        .map(|item| DragSource::MainGrid {
-                            origin: DragOrigin::MainGrid {
-                                page: *page,
-                                index: *index,
-                            },
-                            item,
-                        }),
-                    HitTarget::FolderApp(index) => st.open_folder_id.as_ref().and_then(|fid| {
-                        st.layout.find_folder(fid).and_then(|f| {
-                            f.apps
-                                .get(*index)
-                                .cloned()
-                                .map(|app_path| DragSource::FolderApp {
-                                    folder_id: fid.clone(),
-                                    index: *index,
-                                    app_path,
-                                })
-                        })
-                    }),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        };
-
-        self.set_tile_pressed(&hit, true);
-
-        let track_long_press = matches!(hit, HitTarget::GridCell { .. } | HitTarget::FolderApp(_));
+        let drag_source = target.drag_source(&self.ivars().state.borrow());
+        self.set_tile_pressed(&target, true);
+        let track_long_press = drag_source.is_some();
         {
             let mut st = self.ivars().state.borrow_mut();
-            st.pressed = Some(hit);
+            st.pressed = Some(target);
             st.pressed_pt = pt;
             st.long_press_since = if track_long_press && !st.jiggle_mode {
                 Some(Instant::now())
@@ -155,6 +120,7 @@ impl PanoLaunchpadView {
         let bounds = self.bounds();
         let fm_opt = self.folder_overlay_metrics();
         let mut just_activated: Option<DragSource> = None;
+        let mut released = None;
         let mut active_intent: Option<DropIntent> = None;
         let mut needs_anim_timer = false;
 
@@ -173,7 +139,7 @@ impl PanoLaunchpadView {
                 if dist >= drag_threshold {
                     drag.active = true;
                     just_activated = Some(drag.source.clone());
-                    st.pressed = None;
+                    released = st.pressed.take();
                 }
             }
 
@@ -315,6 +281,9 @@ impl PanoLaunchpadView {
             st.drag = Some(drag);
         }
 
+        if let Some(target) = released {
+            self.set_tile_pressed(&target, false)
+        }
         if let Some(src) = just_activated {
             self.start_drag_visual(&src, pt);
         }
@@ -353,6 +322,9 @@ impl PanoLaunchpadView {
         };
         let phase = event.phase();
         let momentum = event.momentumPhase();
+        if phase.contains(NSEventPhase::Began) {
+            self.cancel_pending_click();
+        }
         let dx = event.scrollingDeltaX();
         let dy = event.scrollingDeltaY();
 
@@ -463,6 +435,7 @@ impl PanoLaunchpadView {
                         st.current_page
                     };
                     st.current_page = target;
+                    st.selected_index = None;
                     st.scroll_accum_x = 0.0;
                     start_spring = true;
                 }
@@ -470,6 +443,7 @@ impl PanoLaunchpadView {
             self.apply_page_strip_transform();
             self.sync_page_dots();
             if start_spring {
+                self.sync_selection_visuals();
                 self.ensure_anim_timer();
             }
             return;

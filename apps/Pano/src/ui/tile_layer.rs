@@ -305,8 +305,16 @@ pub fn animate_ghost_layer(
     }
 }
 
+/// The identity used to build a tile is also the only identity it can activate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TileId {
+    App(String),
+    Folder(String),
+}
+
 /// Holds GPU layer + optional native `NSGlassEffectView` references for a single App or Folder tile.
 pub struct TileNode {
+    pub id: TileId,
     pub root: Retained<CALayer>,
     pub icon_holder: Retained<CALayer>,
     pub label_layer: Retained<CALayer>,
@@ -619,6 +627,7 @@ pub fn tile_vertical_layout(cell_h: f64, icon_size: f64) -> (f64, f64, f64, f64)
 /// Builds a GPU-backed App tile layer using a pre-cached `CGImage` icon + subtle drop shadow
 /// + cached Retina label + optional hidden iOS-style uninstall `×` badge for jiggle mode.
 pub fn build_app_tile_cg(
+    path: &str,
     cell: CGRect,
     icon_size: f64,
     icon_cg: Option<&Retained<CGImage>>,
@@ -708,6 +717,7 @@ pub fn build_app_tile_cg(
 
     let root_base_pos = root.position();
     TileNode {
+        id: TileId::App(path.to_owned()),
         root,
         icon_holder,
         label_layer,
@@ -731,7 +741,7 @@ pub fn build_folder_tile(
     page_offset_x: f64,
     icon_size: f64,
     mini_icons: &[Retained<CGImage>],
-    name: &str,
+    folder: &crate::core::model::FolderItem,
     scale: f64,
     host_view: Option<&NSView>,
     mtm: MainThreadMarker,
@@ -816,7 +826,13 @@ pub fn build_folder_tile(
         CGPoint::new(snap_px((local_w - label_w) * 0.5, scale), label_y),
         CGSize::new(label_w, label_h),
     );
-    let label_layer = make_label_layer(name, label_rect, font_size, LabelWeight::Medium, scale);
+    let label_layer = make_label_layer(
+        &folder.name,
+        label_rect,
+        font_size,
+        LabelWeight::Medium,
+        scale,
+    );
     root.addSublayer(&label_layer);
 
     let root_base_pos = root.position();
@@ -825,6 +841,7 @@ pub fn build_folder_tile(
         .and_then(|gv| gv.layer())
         .map(|l| l.position());
     TileNode {
+        id: TileId::Folder(folder.id.clone()),
         root,
         icon_holder,
         label_layer,

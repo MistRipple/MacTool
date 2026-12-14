@@ -1,6 +1,6 @@
 [package]
 name = "pano"
-version = "0.1.18"
+version = "0.1.19"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -34,6 +34,7 @@ objc2-foundation = { workspace = true, features = [
     "NSAttributedString",
     "NSBundle",
     "NSData",
+    "NSDate",
     "NSDictionary",
     "NSDistributedNotificationCenter",
     "NSEnumerator",

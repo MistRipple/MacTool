@@ -2,6 +2,7 @@ use super::*;
 
 impl PanoLaunchpadView {
     pub(super) fn update_search_query(&self, text: String) {
+        self.cancel_interaction();
         {
             let mut st = self.ivars().state.borrow_mut();
             st.search_query = text;
@@ -125,20 +126,8 @@ impl PanoLaunchpadView {
                 return true;
             }
             if command == sel!(insertNewline:) {
-                let target = {
-                    let st = self.ivars().state.borrow();
-                    if !st.search_results.is_empty() {
-                        let idx = st
-                            .selected_index
-                            .unwrap_or(0)
-                            .min(st.search_results.len() - 1);
-                        Some(st.search_results[idx].clone())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(path) = target {
-                    self.launch_and_dismiss(path);
+                if !self.ivars().state.borrow().search_query.trim().is_empty() {
+                    self.activate_selected_item();
                 }
                 return true;
             }
@@ -165,6 +154,7 @@ impl PanoLaunchpadView {
     }
 
     pub(super) fn go_to_page(&self, target: usize) {
+        self.cancel_pending_click();
         {
             let mut st = self.ivars().state.borrow_mut();
             let max_p = st.layout.pages.len().saturating_sub(1);
@@ -188,7 +178,7 @@ impl PanoLaunchpadView {
     pub(super) fn move_search_selection(&self, dx: isize, dy: isize) {
         {
             let mut st = self.ivars().state.borrow_mut();
-            let total = st.search_results.len();
+            let total = st.search_results.len().min(st.settings.per_page());
             if total == 0 {
                 return;
             }
@@ -201,6 +191,7 @@ impl PanoLaunchpadView {
     }
 
     pub(super) fn move_grid_selection(&self, dx: isize, dy: isize) {
+        self.cancel_pending_click();
         let mut need_timer = false;
         let mut need_folder_scroll = false;
         {
@@ -301,50 +292,24 @@ impl PanoLaunchpadView {
     }
 
     pub(super) fn activate_selected_item(&self) {
-        enum Act {
-            Launch(String),
-            OpenFolder(String),
-            None,
-        }
-        let act = {
+        let slot = {
             let st = self.ivars().state.borrow();
-            if !st.search_query.trim().is_empty() {
-                if !st.search_results.is_empty() {
-                    let idx = st
-                        .selected_index
-                        .unwrap_or(0)
-                        .min(st.search_results.len() - 1);
-                    Act::Launch(st.search_results[idx].clone())
-                } else {
-                    Act::None
-                }
-            } else if let Some(ref fid) = st.open_folder_id {
-                st.layout
-                    .find_folder(fid)
-                    .and_then(|f| st.selected_index.and_then(|i| f.apps.get(i)))
-                    .map(|p| Act::Launch(p.clone()))
-                    .unwrap_or(Act::None)
-            } else if let Some(idx) = st.selected_index {
-                match st
-                    .layout
-                    .pages
-                    .get(st.current_page)
-                    .and_then(|p| p.get(idx))
-                {
-                    Some(GridItem::App { path }) => Act::Launch(path.clone()),
-                    Some(GridItem::Folder(f)) => Act::OpenFolder(f.id.clone()),
-                    None => Act::None,
-                }
+            let Some(index) = st.selected_index else {
+                return;
+            };
+            if st.open_folder_id.is_some() {
+                Slot::Folder(index)
+            } else if !st.search_query.trim().is_empty() {
+                Slot::Search(index)
             } else {
-                Act::None
+                Slot::Grid {
+                    page: st.current_page,
+                    index,
+                }
             }
         };
-        match act {
-            Act::Launch(p) => self.launch_and_dismiss(p),
-            Act::OpenFolder(fid) => self.open_folder(fid),
-            Act::None => {}
+        if let Some(target) = self.target_at(slot) {
+            self.activate_tile(target);
         }
     }
-
-    // ---- Drag & Drop Intent ----
 }
