@@ -401,7 +401,7 @@ impl PanoLaunchpadView {
         }
 
         if added_trailing_page {
-            self.rebuild_all_grid_layers();
+            self.rebuild_grid();
         }
         if page_moved {
             self.apply_page_strip_transform();
@@ -423,6 +423,9 @@ impl PanoLaunchpadView {
             self.rebuild_folder_overlay_layers();
         }
 
+        if present_moved {
+            self.prepare_adjacent_tiles();
+        }
         if !still_running && let Some(timer) = self.ivars().anim_timer.borrow_mut().take() {
             timer.invalidate();
         }

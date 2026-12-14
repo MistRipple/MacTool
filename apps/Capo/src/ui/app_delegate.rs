@@ -94,6 +94,7 @@ pub struct AppDelegateIvars {
 
     toast_panel: RefCell<Option<Retained<NSPanel>>>,
     toast_timer: RefCell<Option<Retained<NSTimer>>>,
+    _pressure: mistkit::memory::PressureWatch,
     menu_record_item: RefCell<Option<Retained<NSMenuItem>>>,
     menu_record_controls: RefCell<Option<Retained<NSMenuItem>>>,
 }
@@ -295,6 +296,10 @@ impl CapoAppDelegate {
             settings_ctrl: RefCell::new(None),
             toast_panel: RefCell::new(None),
             toast_timer: RefCell::new(None),
+            _pressure: mistkit::memory::PressureWatch::new(
+                mtm,
+                crate::ui::icons::release_idle_images,
+            ),
             menu_record_item: RefCell::new(None),
             menu_record_controls: RefCell::new(None),
         });
@@ -503,22 +508,34 @@ impl CapoAppDelegate {
         let need_create = self.ivars().settings_ctrl.borrow().is_none();
         if need_create {
             let initial = self.ivars().settings.borrow().clone();
-            let self_ptr: *const Self = self;
+            let owner = objc2::rc::Weak::new(self);
+            let shortcuts = owner.clone();
+            let close = owner.clone();
             let ctrl = SettingsWindowController::new(
                 initial,
                 move |updated| {
-                    let this = unsafe { &*self_ptr };
-                    this.reload_after_settings_change(updated)
+                    owner
+                        .load()
+                        .ok_or("Capo has exited")?
+                        .reload_after_settings_change(updated)
                 },
                 move |recording| {
-                    let this = unsafe { &*self_ptr };
-                    this.set_hotkeys_suspended(recording);
+                    if let Some(owner) = shortcuts.load() {
+                        owner.set_hotkeys_suspended(recording);
+                    }
+                },
+                move || {
+                    if let Some(owner) = close.load() {
+                        owner.ivars().settings_ctrl.take();
+                    }
+                    mistkit::memory::release_unused_pages();
                 },
                 self.ivars().mtm,
             );
             *self.ivars().settings_ctrl.borrow_mut() = Some(ctrl);
         }
-        if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
+        let controller = self.ivars().settings_ctrl.borrow().clone();
+        if let Some(ctrl) = controller {
             ctrl.show();
         }
     }
@@ -565,17 +582,15 @@ impl CapoAppDelegate {
 
     fn dismiss_overlays(&self) {
         crate::ui::icons::hide_tooltip();
-        let old: Vec<_> = self
-            .ivars()
-            .overlay_windows
-            .borrow_mut()
-            .drain(..)
-            .collect();
-        for w in old {
-            // Explicitly detach contentView so frozen multi-display 5K CGImages release immediately
-            w.orderOut(None);
-            w.setContentView(None);
+        self.ivars().suspended_overlay.take();
+        for window in self.ivars().overlay_windows.take() {
+            window.orderOut(None);
+            // Detach after the borrow ends. viewDidMoveToWindow invalidates the OCR
+            // timer and drops its task without touching a pinned image or ongoing recording.
+            window.setContentView(None);
         }
+        crate::ui::icons::release_idle_images();
+        mistkit::memory::release_unused_pages();
     }
 
     fn handle_overlay_action(&self, action: OverlayAction) {

@@ -17,9 +17,7 @@ use settings::{
     apply_theme_and_lang_live, apply_updated_settings, open_settings_window,
     refresh_settings_if_open,
 };
-use stack::{
-    consume_stack_item, handle_stack_bar_event, handle_stack_hotkey, toggle_paste_stack_mode,
-};
+use stack::{consume_stack_item, handle_stack_hotkey, toggle_paste_stack_mode};
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -103,7 +101,8 @@ pub struct AppState {
     pub last_activity_at: RefCell<Instant>,
     pub current_poll_interval: Cell<f64>,
     pub poll_timer: RefCell<Option<Retained<NSTimer>>>,
-    pub idle_trim_timer: RefCell<Option<Retained<NSTimer>>>,
+    resume: RefCell<Option<crate::ui::history_view::Resume>>,
+    pressure: std::cell::OnceCell<mistkit::memory::PressureWatch>,
     pub pause_until: Cell<Option<Instant>>,
     pub manually_paused: Cell<bool>,
 
@@ -112,6 +111,7 @@ pub struct AppState {
     pub panel: RefCell<Option<Retained<RekoPanel>>>,
     pub history_view: RefCell<Option<Rc<HistoryPanelView>>>,
     pub settings_ctrl: RefCell<Option<Rc<SettingsWindowController>>>,
+    settings_tab: Cell<SettingsTab>,
     pub hud: RefCell<Option<RekoHud>>,
     pub stack_bar: RefCell<Option<PasteStackBar>>,
     pub hotkeys: RefCell<Option<HotKeyManager>>,
@@ -198,14 +198,16 @@ define_class!(
                 last_activity_at: RefCell::new(Instant::now()),
                 current_poll_interval: Cell::new(0.35),
                 poll_timer: RefCell::new(None),
-                idle_trim_timer: RefCell::new(None),
+                resume: RefCell::new(None),
+                pressure: std::cell::OnceCell::new(),
                 pause_until: Cell::new(None),
                 manually_paused: Cell::new(false),
                 status_item: RefCell::new(None),
                 panel: RefCell::new(None),
                 history_view: RefCell::new(None),
                 settings_ctrl: RefCell::new(None),
-                hud: RefCell::new(Some(RekoHud::new(mtm))),
+                settings_tab: Cell::new(SettingsTab::General),
+                hud: RefCell::new(None),
                 stack_bar: RefCell::new(None),
                 hotkeys: RefCell::new(None),
                 panel_visible: Cell::new(false),
@@ -219,57 +221,14 @@ define_class!(
                 sync_menu_cb: RefCell::new(None),
             });
 
-            // Wire PasteStack floating bar
-            {
-                let st_weak = Rc::downgrade(&state);
-                let bar = PasteStackBar::new(
-                    move |ev| {
-                        let Some(st) = st_weak.upgrade() else { return };
-                        let Some(m) = MainThreadMarker::new() else { return };
-                        handle_stack_bar_event(&st, ev, m);
-                    },
-                    mtm,
-                );
-                *state.stack_bar.borrow_mut() = Some(bar);
-            }
-
-            // Build main floating panel & dual-layout view
-            let initial_lang = Lang::resolve(settings.language);
-            updater_ui::set_english(initial_lang == Lang::En);
-            let initial_frame =
-                compute_panel_frame(settings.layout_mode, settings.popup_position, mtm);
-            let panel = RekoPanel::new(initial_frame, mtm);
-            panel.set_theme(settings.theme);
-            let st_for_actions = Rc::downgrade(&state);
-            let history_view = HistoryPanelView::new(
-                initial_frame,
-                blobs,
-                initial_lang,
-                settings.theme,
-                Rc::new(move |action| {
-                    let Some(st) = st_for_actions.upgrade() else { return };
-                    let Some(m) = MainThreadMarker::new() else { return };
-                    handle_history_action(&st, action, m);
-                }),
-                mtm,
-            );
-            panel.setContentView(Some(history_view.root_view()));
-
-            {
-                let hv_weak = Rc::downgrade(&history_view);
-                panel.set_key_handler(move |cmd| {
-                    let Some(hv) = hv_weak.upgrade() else {
-                        return false;
-                    };
-                    let Some(m) = MainThreadMarker::new() else {
-                        return false;
-                    };
-                    hv.handle_key_command(cmd, m)
-                });
-            }
-
-            *state.panel.borrow_mut() = Some(panel);
-            *state.history_view.borrow_mut() = Some(history_view);
+            updater_ui::set_english(Lang::resolve(settings.language)==Lang::En);
+            let weak=Rc::downgrade(&state);
+            state.pressure.get_or_init(||mistkit::memory::PressureWatch::new(mtm, move ||{
+                if let Some(st) = weak.upgrade()
+                    && let Some(view) = st.history_view.borrow().as_ref() {
+                    view.trim_caches();
+                }
+            }));
 
             if settings.launch_at_login && let Err(error) = autostart::set_autostart_enabled(true) {
                 show_hud(&state, &error.to_string(), mtm);
@@ -692,58 +651,98 @@ fn show_panel(st: &Rc<AppState>, mtm: MainThreadMarker) {
 // A Reko-owned editor or prompt may temporarily be foreground. Keep the target
 // from the original summon when returning from that action.
 fn present_history_panel(st: &Rc<AppState>, mtm: MainThreadMarker) {
-    // Pick up recently copied content before presenting the panel.
     let _ = poll_pasteboard_now(st, false, mtm);
-
-    if let Some(t) = st.idle_trim_timer.borrow_mut().take() {
-        t.invalidate();
-    }
-
     let settings = st.settings.borrow().clone();
     let lang = Lang::resolve(settings.language);
     let frame = compute_panel_frame(settings.layout_mode, settings.popup_position, mtm);
-
-    if let Some(ref panel) = *st.panel.borrow() {
-        panel.set_theme(settings.theme);
-        panel.setFrame_display(frame, true);
-        if let Some(ref hv) = *st.history_view.borrow() {
-            hv.apply_size_and_layout(frame.size, settings.layout_mode, lang, settings.theme, mtm);
-        }
-        reload_panel_data(st, mtm);
-        panel.orderFrontRegardless();
-        panel.makeKeyWindow();
-        if let Some(ref hv) = *st.history_view.borrow() {
-            hv.focus_search();
-        }
+    if st.panel.borrow().is_none() {
+        create_history_panel(st, frame, &settings, lang, mtm);
     }
-
+    let panel = st.panel.borrow().clone().expect("history panel");
+    let hv = st.history_view.borrow().clone().expect("history content");
+    panel.set_theme(settings.theme);
+    panel.setFrame_display(frame, false);
+    hv.apply_size_and_layout(frame.size, settings.layout_mode, lang, settings.theme, mtm);
     st.panel_visible.set(true);
+    reload_panel_data(st, mtm);
+    panel.orderFrontRegardless();
+    panel.makeKeyWindow();
+    hv.focus_search();
     install_outside_click_monitor(st);
 }
 
+fn create_history_panel(
+    state: &Rc<AppState>,
+    initial_frame: CGRect,
+    settings: &AppSettings,
+    initial_lang: Lang,
+    mtm: MainThreadMarker,
+) {
+    let panel = RekoPanel::new(initial_frame, mtm);
+
+    let st_for_actions = Rc::downgrade(state);
+    let history_view = HistoryPanelView::new(
+        initial_frame,
+        state.blobs.clone(),
+        initial_lang,
+        settings.theme,
+        Rc::new(move |action| {
+            let Some(st) = st_for_actions.upgrade() else {
+                return;
+            };
+            let Some(m) = MainThreadMarker::new() else {
+                return;
+            };
+            handle_history_action(&st, action, m);
+        }),
+        mtm,
+    );
+    history_view.restore(&state.search_query.borrow(), state.resume.take());
+    panel.setContentView(Some(history_view.root_view()));
+
+    {
+        let hv_weak = Rc::downgrade(&history_view);
+        panel.set_key_handler(move |cmd| {
+            let Some(hv) = hv_weak.upgrade() else {
+                return false;
+            };
+            let Some(m) = MainThreadMarker::new() else {
+                return false;
+            };
+            hv.handle_key_command(cmd, m)
+        });
+    }
+
+    *state.panel.borrow_mut() = Some(panel);
+    *state.history_view.borrow_mut() = Some(history_view);
+}
+
 fn hide_panel(st: &Rc<AppState>) {
+    if !st.panel_visible.replace(false) {
+        return;
+    }
     remove_outside_click_monitor(st);
-    if let Some(ref panel) = *st.panel.borrow() {
+    if let Some(panel) = st.panel.borrow().clone() {
         panel.orderOut(None);
     }
-    st.panel_visible.set(false);
-
-    // Schedule memory cache trim 60s after hiding to keep resident RSS < 25 MB.
-    if let Some(old) = st.idle_trim_timer.borrow_mut().take() {
-        old.invalidate();
-    }
+    // Finish the current key or button action before detaching its responder chain.
     let weak = Rc::downgrade(st);
-    let block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
-        if let Some(s) = weak.upgrade()
-            && !s.panel_visible.get()
-            && let Some(ref hv) = *s.history_view.borrow()
+    let release = RcBlock::new(move || {
+        if let Some(st) = weak.upgrade()
+            && !st.panel_visible.get()
         {
-            hv.trim_caches();
+            if let Some(view) = st.history_view.take() {
+                st.resume.replace(Some(view.snapshot()));
+            }
+            if let Some(panel) = st.panel.take() {
+                panel.setContentView(None);
+                mistkit::memory::release_unused_pages();
+            }
         }
     });
-    let timer =
-        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(60.0, false, &block) };
-    *st.idle_trim_timer.borrow_mut() = Some(timer);
+    unsafe {
+        objc2_foundation::NSOperationQueue::mainQueue().addOperationWithBlock(&release);
+    }
 }
 
 fn install_outside_click_monitor(st: &Rc<AppState>) {
@@ -787,6 +786,9 @@ fn remove_outside_click_monitor(st: &AppState) {
 }
 
 fn reload_panel_data(st: &Rc<AppState>, mtm: MainThreadMarker) {
+    if !st.panel_visible.get() {
+        return;
+    }
     let filter = st.active_filter.get();
     let query = st.search_query.borrow().clone();
     let data = st
@@ -859,6 +861,9 @@ fn current_theme(st: &AppState) -> ThemeMode {
 }
 
 fn show_hud(st: &AppState, msg: &str, mtm: MainThreadMarker) {
+    if st.hud.borrow().is_none() {
+        st.hud.replace(Some(RekoHud::new(mtm)));
+    }
     if let Some(ref hud) = *st.hud.borrow() {
         hud.show(msg, 1.15, current_theme(st), mtm);
     }

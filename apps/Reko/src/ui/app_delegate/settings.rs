@@ -68,6 +68,7 @@ pub(super) fn open_settings_window(
         }
     };
     let existing = st.settings_ctrl.borrow().clone();
+    let tab = tab.or_else(|| existing.is_none().then(|| st.settings_tab.get()));
     let ctrl = existing.unwrap_or_else(|| {
         let weak = Rc::downgrade(st);
         let ctrl = SettingsWindowController::new(
@@ -89,6 +90,11 @@ pub(super) fn open_settings_window(
 
 fn handle_settings_event(st: &Rc<AppState>, ev: SettingsEvent, mtm: MainThreadMarker) {
     match ev {
+        SettingsEvent::Closed(tab) => {
+            st.settings_tab.set(tab);
+            st.settings_ctrl.take();
+            mistkit::memory::release_unused_pages();
+        }
         SettingsEvent::SettingsUpdated(new_settings) => {
             apply_updated_settings(st, new_settings, mtm);
         }

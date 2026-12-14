@@ -1,20 +1,22 @@
 //! Offline macOS Vision OCR and text selection for screenshots.
 
-use std::sync::{Arc, Mutex, mpsc};
-
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{AnyThread, msg_send};
-use objc2_core_foundation::CGRect;
-use objc2_core_graphics::CGImage;
-use objc2_core_text::CTLine;
-use objc2_foundation::{NSArray, NSAttributedString, NSDictionary, NSError, NSRange, NSString};
-use objc2_vision::{
-    VNImageRequestHandler, VNRecognizeTextRequest, VNRectangleObservation, VNRequest,
-    VNRequestTextRecognitionLevel,
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
 };
 
 use crate::core::geometry::{Point, Rect};
+#[cfg(test)]
+use objc2::rc::Retained;
+#[cfg(test)]
+use objc2::runtime::AnyObject;
+use objc2_core_foundation::CGRect;
+use objc2_core_graphics::CGImage;
+use objc2_core_text::CTLine;
+#[cfg(test)]
+use objc2_foundation::NSDictionary;
+use objc2_foundation::{NSAttributedString, NSRange, NSString};
 
 #[derive(Debug, Clone)]
 pub struct OcrLine {
@@ -185,157 +187,23 @@ fn character_rects(
 /// preview, and drag-selection anchor lookup so visual feedback always matches selection mode.
 const OCR_HIT_PAD: f64 = 6.0;
 
-/// Runs accurate Vision text recognition synchronously on the calling thread (call from a background thread).
-pub fn recognize_text_sync(image: &CGImage) -> Result<OcrResult, String> {
-    recognize(image, None)
-}
-
-enum RecognitionError {
-    Cancelled,
-    Vision(Retained<NSError>),
-}
-
-impl std::fmt::Display for RecognitionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Cancelled => f.write_str("OCR 已取消"),
-            Self::Vision(error) => {
-                write!(f, "Vision OCR 执行失败: {}", error.localizedDescription())
-            }
-        }
-    }
-}
-
-fn is_reader_failure(domain: &str, code: isize) -> bool {
-    domain == "TextRecognition.CRImageReaderError" && code == 1
-}
-
-fn recognize(image: &CGImage, task: Option<&Mutex<TaskState>>) -> Result<OcrResult, String> {
-    match recognize_native(image, task) {
-        Err(RecognitionError::Vision(error))
-            if is_reader_failure(&error.domain().to_string(), error.code()) =>
-        {
-            let cancelled =
-                || task.is_some_and(|t| matches!(*t.lock().unwrap(), TaskState::Cancelled));
-            if cancelled() {
-                return Err(RecognitionError::Cancelled.to_string());
-            }
-            crate::platform::ocr_worker::recover(image, cancelled).map_err(|second| {
-                if cancelled() {
-                    RecognitionError::Cancelled.to_string()
-                } else {
-                    format!(
-                        "{}。独立进程恢复失败: {second}",
-                        RecognitionError::Vision(error)
-                    )
-                }
-            })
-        }
-        other => other.map_err(|e| e.to_string()),
-    }
-}
-
-/// Called only in the isolated recovery process, which performs a single request.
+/// Called only by the one-shot process, before AppKit startup.
 pub(super) fn recognize_in_worker(image: &CGImage) -> Result<OcrResult, String> {
-    recognize_native(image, None).map_err(|e| e.to_string())
-}
-
-fn recognize_native(
-    image: &CGImage,
-    task: Option<&Mutex<TaskState>>,
-) -> Result<OcrResult, RecognitionError> {
-    let request = VNRecognizeTextRequest::new();
-    // Accurate revision 2 supports Simplified/Traditional Chinese and English on our
-    // deployment target. Prefer it for interactive latency while this OS offers it,
-    // and let Vision choose the compute device in both processes.
-    #[allow(deprecated)]
-    let preferred_revision = objc2_vision::VNRecognizeTextRequestRevision2;
-    let supported: Retained<objc2_foundation::NSIndexSet> =
-        unsafe { msg_send![objc2::class!(VNRecognizeTextRequest), supportedRevisions] };
-    if supported.containsIndex(preferred_revision) {
-        unsafe { request.setRevision(preferred_revision) };
-    }
-    request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
-    request.setUsesLanguageCorrection(true);
-
-    // Explicit Simplified/Traditional Chinese + English covers CJK, Latin, numbers, and code
-    // accurately. Keep `automaticallyDetectsLanguage = false` because Vision's auto-language pass
-    // can add 30-90s latency on macOS 26/27.
-    let lang_zh_hans = NSString::from_str("zh-Hans");
-    let lang_zh_hant = NSString::from_str("zh-Hant");
-    let lang_en = NSString::from_str("en-US");
-    let langs = NSArray::from_retained_slice(&[lang_zh_hans, lang_zh_hant, lang_en]);
-    request.setRecognitionLanguages(&langs);
-
-    let sel_auto = objc2::sel!(setAutomaticallyDetectsLanguage:);
-    let responds_auto: bool = unsafe { msg_send![&*request, respondsToSelector: sel_auto] };
-    if responds_auto {
-        unsafe {
-            let _: () = msg_send![&*request, setAutomaticallyDetectsLanguage: false];
-        }
-    }
-
-    let empty_opts: Retained<NSDictionary<objc2_vision::VNImageOption, AnyObject>> =
-        NSDictionary::new();
-    let handler = unsafe {
-        VNImageRequestHandler::initWithCGImage_options(
-            VNImageRequestHandler::alloc(),
-            image,
-            &empty_opts,
-        )
-    };
-
-    let base_req: &VNRequest = &request;
-    let requests = NSArray::from_slice(&[base_req]);
-    if let Some(task) = task {
-        let mut state = task.lock().unwrap();
-        if matches!(*state, TaskState::Cancelled) {
-            return Err(RecognitionError::Cancelled);
-        }
-        *state = TaskState::Running(CancelRequest(request.clone()));
-    }
-    let performed = handler.performRequests_error(&requests);
-    if let Some(task) = task {
-        let mut state = task.lock().unwrap();
-        if matches!(*state, TaskState::Cancelled) {
-            return Err(RecognitionError::Cancelled);
-        }
-        *state = TaskState::Finished;
-    }
-    performed.map_err(RecognitionError::Vision)?;
-
     let mut lines = Vec::new();
-    if let Some(results) = request.results() {
-        for obs in results.iter() {
-            let candidates = obs.topCandidates(1);
-            if let Some(best) = candidates.firstObject() {
-                let text = best.string().to_string();
-                let confidence = best.confidence();
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let raw_box: CGRect = unsafe { msg_send![&*obs, boundingBox] };
-                let line_rect = vision_cgrect_to_norm_top_left(raw_box);
-                let char_norm_rects = character_rects(&text, line_rect, |range| {
-                    // Vision may return nil for a valid range with no box (e.g. whitespace).
-                    let rect: Option<Retained<VNRectangleObservation>> = unsafe {
-                        msg_send![&*best, boundingBoxForRange: range, error: std::ptr::null_mut::<*mut NSError>()]
-                    };
-                    let cb: CGRect = unsafe { msg_send![&*rect?, boundingBox] };
-                    (cb.size.width > 0.0 && cb.size.height > 0.0)
-                        .then(|| vision_cgrect_to_norm_top_left(cb))
-                });
-
-                lines.push(OcrLine {
-                    text,
-                    confidence,
-                    norm_rect: line_rect,
-                    char_norm_rects,
-                });
-            }
-        }
+    for line in mistkit::recognition::recognize(image)? {
+        let line_rect = vision_cgrect_to_norm_top_left(line.bounds());
+        let char_norm_rects = character_rects(&line.text, line_rect, |range| {
+            let cb = line.bounds_for_range(range)?;
+            (cb.size.width > 0.0 && cb.size.height > 0.0)
+                .then(|| vision_cgrect_to_norm_top_left(cb))
+        });
+        lines.push(OcrLine {
+            confidence: line.confidence(),
+            text: line.text,
+            norm_rect: line_rect,
+            char_norm_rects,
+        });
     }
-
     sort_lines_reading_order(&mut lines);
 
     let full_text = lines
@@ -551,26 +419,14 @@ pub struct SendCGImage(pub objc2_core_foundation::CFRetained<CGImage>);
 // CGImage is immutable. The owned retain follows the image to its worker thread.
 unsafe impl Send for SendCGImage {}
 
-// The worker alone configures/performs the request. Vision's cancel operation
-// is specifically intended to interrupt a request executing on another thread.
-struct CancelRequest(Retained<VNRecognizeTextRequest>);
-unsafe impl Send for CancelRequest {}
-impl CancelRequest {
-    fn cancel(self) {
-        unsafe { self.0.cancel() };
-    }
-}
-
-enum TaskState {
-    Pending,
-    Running(CancelRequest),
-    Cancelled,
-    Finished,
+struct Job {
+    pending: Mutex<Option<SendCGImage>>,
+    cancelled: AtomicBool,
 }
 
 pub struct OcrTask {
     rx: mpsc::Receiver<Result<OcrResult, String>>,
-    state: Arc<Mutex<TaskState>>,
+    state: Arc<Job>,
 }
 
 impl OcrTask {
@@ -581,47 +437,40 @@ impl OcrTask {
 
 impl Drop for OcrTask {
     fn drop(&mut self) {
-        let old = std::mem::replace(&mut *self.state.lock().unwrap(), TaskState::Cancelled);
-        if let TaskState::Running(request) = old {
-            // Neither Vision cancellation nor model compilation should block AppKit.
-            std::thread::spawn(move || objc2::rc::autoreleasepool(|_| request.cancel()));
-        }
+        self.state.cancelled.store(true, Ordering::Release);
     }
 }
 
-static SCREENSHOT_OCR: Mutex<()> = Mutex::new(());
-
-/// Screenshot OCR is serialized so reopening the tool while Vision unwinds a
-/// cancelled request cannot launch a second model on top of the first one.
-/// A dropped request waiting its turn will never construct a Vision model.
-pub fn start_ocr(image: objc2_core_foundation::CFRetained<CGImage>) -> OcrTask {
-    let (tx, rx) = mpsc::channel();
-    let state = Arc::new(Mutex::new(TaskState::Pending));
-    let worker_state = Arc::clone(&state);
-    let wrapped = SendCGImage(image);
-    std::thread::spawn(move || {
-        let img = wrapped;
-        let _turn = SCREENSHOT_OCR.lock().unwrap();
-        if matches!(*worker_state.lock().unwrap(), TaskState::Cancelled) {
-            return;
-        }
-        let res = objc2::rc::autoreleasepool(|_| recognize(&img.0, Some(&worker_state)));
-        let _ = tx.send(res);
-    });
-    OcrTask { rx, state }
+fn recognition_queue() -> &'static dispatch2::DispatchQueue {
+    static QUEUE: std::sync::OnceLock<dispatch2::DispatchRetained<dispatch2::DispatchQueue>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| dispatch2::DispatchQueue::new("dev.capo.recognition", None))
 }
 
-pub fn recognize_text_async(
-    image: objc2_core_foundation::CFRetained<CGImage>,
-) -> mpsc::Receiver<Result<OcrResult, String>> {
+/// Pins and overlays share a serial queue. Only the live UI task retains a
+/// waiting image. Cancelling it drops the pixels even when another job is busy.
+pub fn start_ocr(image: objc2_core_foundation::CFRetained<CGImage>) -> OcrTask {
     let (tx, rx) = mpsc::channel();
-    let wrapped = SendCGImage(image);
-    std::thread::spawn(move || {
-        let img = wrapped;
-        let res = objc2::rc::autoreleasepool(|_| recognize_text_sync(&img.0));
-        let _ = tx.send(res);
+    let state = Arc::new(Job {
+        pending: Mutex::new(Some(SendCGImage(image))),
+        cancelled: AtomicBool::new(false),
     });
-    rx
+    let weak = Arc::downgrade(&state);
+    recognition_queue().exec_async(move || {
+        let Some(job) = weak.upgrade() else { return };
+        let Some(image) = job.pending.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return;
+        };
+        let result = objc2::rc::autoreleasepool(|_| {
+            crate::platform::ocr_worker::recognize(&image.0, || {
+                job.cancelled.load(Ordering::Acquire)
+            })
+        });
+        drop(image);
+        mistkit::memory::release_unused_pages();
+        let _ = tx.send(result);
+    });
+    OcrTask { rx, state }
 }
 
 #[cfg(test)]
@@ -703,13 +552,6 @@ mod tests {
             norm_rect,
             char_norm_rects: character_rects(text, norm_rect, rect),
         }
-    }
-
-    #[test]
-    fn only_the_observed_reader_error_triggers_recovery() {
-        assert!(is_reader_failure("TextRecognition.CRImageReaderError", 1));
-        assert!(!is_reader_failure("TextRecognition.CRImageReaderError", 2));
-        assert!(!is_reader_failure("VNErrorDomain", 1)); // VNErrorRequestCancelled
     }
 
     #[test]
@@ -866,18 +708,18 @@ mod tests {
         let _turn = VISION_TEST.lock().unwrap_or_else(|p| p.into_inner());
         let image = bilingual_fixture();
         // Hold the worker slot to deterministically cancel before Vision starts.
-        let slot = SCREENSHOT_OCR.lock().unwrap();
+        let (slot, wait) = mpsc::channel::<()>();
+        recognition_queue().exec_async(move || {
+            let _ = wait.recv();
+        });
         let previous = start_ocr(image.clone());
-        let previous_state = previous.state.clone();
+        let previous_state = Arc::downgrade(&previous.state);
         assert!(matches!(
             previous.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
         drop(previous);
-        assert!(matches!(
-            *previous_state.lock().unwrap(),
-            TaskState::Cancelled
-        ));
+        assert!(previous_state.upgrade().is_none());
         let replacement = start_ocr(image);
         drop(slot);
         let res = replacement
@@ -925,7 +767,12 @@ mod tests {
 
         for run in 0..2 {
             let started = std::time::Instant::now();
-            let res = recognize_text_sync(&img).expect("Vision OCR must succeed without e5rtError");
+            let task = start_ocr(img.clone());
+            let res = task
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(180))
+                .unwrap()
+                .expect("Vision OCR must succeed");
             let elapsed = started.elapsed();
             assert!(
                 !res.lines.is_empty(),

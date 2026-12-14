@@ -34,7 +34,7 @@ use crate::core::geometry::{Point, Rect};
 use crate::core::pin_state::PinState;
 use crate::core::pixel_ops::ColorFormat;
 use crate::core::settings::{CapoSettings, ExportImageFormat, current_lang};
-use crate::platform::ocr::{OcrResult, recognize_text_async};
+use crate::platform::ocr::{OcrResult, start_ocr};
 use crate::platform::pasteboard::{
     cgimage_to_nsimage, copy_cgimage_to_pasteboard, copy_string_to_pasteboard,
     sample_cgimage_pixel, save_cgimage_to_new_path, save_cgimage_to_path, timestamped_output_path,
@@ -734,7 +734,7 @@ impl CapoPinView {
         if self.ivars().ocr_timer.borrow().is_some() {
             return;
         }
-        let rx = recognize_text_async(self.ivars().image.clone());
+        let rx = start_ocr(self.ivars().image.clone());
         let view = Weak::new(self);
         let block = RcBlock::new(move |timer: std::ptr::NonNull<NSTimer>| {
             let Some(view) = view.load() else {
@@ -816,7 +816,6 @@ impl CapoPinView {
     }
 
     fn request_close(&self) {
-        self.prepare_to_close();
         let cb = self.ivars().on_close.borrow_mut().take();
         if let Some(cb) = cb {
             cb(self.pin_id());
@@ -1112,7 +1111,8 @@ impl PinManager {
                 let mut list = entries.borrow_mut();
                 if let Some(pos) = list.iter().position(|e| e.id == close_id) {
                     let entry = list.remove(pos);
-                    entry.panel.orderOut(None);
+                    drop(list);
+                    entry.detach();
                 }
             },
             on_toast,
@@ -1155,10 +1155,8 @@ impl PinManager {
     }
 
     pub fn close_all(&self) {
-        let drained: Vec<_> = self.entries.borrow_mut().drain(..).collect();
-        for entry in drained {
-            entry.view.prepare_to_close();
-            entry.panel.orderOut(None);
+        for entry in self.entries.take() {
+            entry.detach();
         }
         self.all_hidden.set(false);
     }
@@ -1167,5 +1165,14 @@ impl PinManager {
 impl Default for PinManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl PinEntry {
+    fn detach(self) {
+        self.view.prepare_to_close();
+        self.panel.orderOut(None);
+        self.panel.setContentView(None);
+        mistkit::memory::release_unused_pages();
     }
 }

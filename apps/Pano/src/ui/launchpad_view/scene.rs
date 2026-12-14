@@ -232,7 +232,7 @@ impl PanoLaunchpadView {
             drag_host_view,
             drag_floating_layer: None,
             drag_hint_layer: None,
-            main_tiles: Vec::new(),
+            grid_pages: Default::default(),
             search_tiles: Vec::new(),
             folder_tiles: Vec::new(),
             dot_layers: Vec::new(),

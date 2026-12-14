@@ -354,8 +354,7 @@ impl PanoLaunchpadView {
                 for (idx, item) in items.iter().enumerate() {
                     if let GridItem::App { path } = item
                         && let Some(badge_local) = layers
-                            .main_tiles
-                            .get(page)
+                            .page_tiles(page)
                             .and_then(|pg| pg.get(idx))
                             .and_then(|n| n.delete_badge_rect)
                     {

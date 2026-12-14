@@ -9,6 +9,21 @@ pub(super) fn toggle_paste_stack_mode(st: &Rc<AppState>, mtm: MainThreadMarker) 
         }
         (now_active, stack.len(), stack.order)
     };
+    if active && st.stack_bar.borrow().is_none() {
+        let st_weak = Rc::downgrade(st);
+        let bar = PasteStackBar::new(
+            move |ev| {
+                let Some(st) = st_weak.upgrade() else { return };
+                let Some(m) = MainThreadMarker::new() else {
+                    return;
+                };
+                handle_stack_bar_event(&st, ev, m);
+            },
+            mtm,
+        );
+        *st.stack_bar.borrow_mut() = Some(bar);
+    }
+
     if let Some(ref bar) = *st.stack_bar.borrow() {
         bar.update(active, len, order, current_lang(st), current_theme(st), mtm);
     }

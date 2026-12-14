@@ -1,14 +1,12 @@
 use std::ffi::{c_int, c_uint};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{msg_send, sel};
+use objc2::rc::autoreleasepool;
+#[cfg(test)]
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSArray, NSDictionary, NSError, NSString};
 
 use crate::core::blob_store::BlobStore;
 use crate::core::db::HistoryDb;
@@ -21,100 +19,67 @@ unsafe extern "C" {
     fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) -> c_int;
 }
 
-static VISION_LOADED: Mutex<bool> = Mutex::new(false);
+use mistkit::recognition::{self, Input};
+use std::io::Write;
+use std::process::Command;
 
-/// Loads macOS `Vision.framework` strictly on demand via `dlopen` so pure-text users
-/// pay zero memory/startup cost and `otool -L` never hard-links `Vision`/`CoreML`/`Metal`.
-fn ensure_vision_loaded() -> bool {
-    let mut loaded = VISION_LOADED.lock().unwrap_or_else(|e| e.into_inner());
-    if !*loaded {
-        // Keep one successful handle for the process lifetime. A failed load can be retried.
-        let path = c"/System/Library/Frameworks/Vision.framework/Vision";
-        *loaded = !unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY) }.is_null();
-    }
-    *loaded
+/// Inherit the already-open, validated attachment. Neither its name nor the recognized
+/// text is disclosed to process listings. ImageIO reads directly from the file descriptor.
+pub fn run_if_requested() -> Option<i32> {
+    recognition::requested().then(worker)
 }
 
-/// Runs macOS native offline `VNRecognizeTextRequest` on a `CGImage` (supports Chinese + English).
-pub fn recognize_text_from_cg_image(cg_image: &CGImage) -> Result<String, String> {
-    if !ensure_vision_loaded() {
-        return Err("无法加载 macOS Vision 框架".to_string());
-    }
-
-    autoreleasepool(|_| unsafe {
-        let handler_cls = AnyClass::get(c"VNImageRequestHandler")
-            .ok_or_else(|| "缺少 VNImageRequestHandler 类".to_string())?;
-        let req_cls = AnyClass::get(c"VNRecognizeTextRequest")
-            .ok_or_else(|| "缺少 VNRecognizeTextRequest 类".to_string())?;
-
-        // Create VNRecognizeTextRequest with Accurate level + Chinese/English support.
-        let req_alloc: *mut AnyObject = msg_send![req_cls, alloc];
-        let req_raw: *mut AnyObject = msg_send![req_alloc, init];
-        let Some(req) = Retained::from_raw(req_raw) else {
-            return Err("初始化 VNRecognizeTextRequest 失败".to_string());
-        };
-        // VNRequestTextRecognitionLevelAccurate = 0
-        let _: () = msg_send![&*req, setRecognitionLevel: 0isize];
-        let _: () = msg_send![&*req, setUsesLanguageCorrection: true];
-        let auto_sel = sel!(setAutomaticallyDetectsLanguage:);
-        let supports_auto: bool = msg_send![&*req, respondsToSelector: auto_sel];
-        if supports_auto {
-            let _: () = msg_send![&*req, setAutomaticallyDetectsLanguage: true];
-        }
-        let langs = NSArray::from_retained_slice(&[
-            NSString::from_str("zh-Hans"),
-            NSString::from_str("zh-Hant"),
-            NSString::from_str("en-US"),
-        ]);
-        let _: () = msg_send![&*req, setRecognitionLanguages: &*langs];
-
-        // Create VNImageRequestHandler(cgImage:options:)
-        let empty_opts: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
-        let h_alloc: *mut AnyObject = msg_send![handler_cls, alloc];
-        let h_raw: *mut AnyObject =
-            msg_send![h_alloc, initWithCGImage: cg_image, options: &*empty_opts];
-        let Some(handler) = Retained::from_raw(h_raw) else {
-            return Err("初始化 VNImageRequestHandler 失败".to_string());
-        };
-
-        let requests = NSArray::from_retained_slice(std::slice::from_ref(&req));
-        let mut err: *mut NSError = std::ptr::null_mut();
-        let ok: bool = msg_send![&*handler, performRequests: &*requests, error: &mut err];
-        if !ok {
-            let msg = if !err.is_null() {
-                (*err).localizedDescription().to_string()
-            } else {
-                "未知 Vision OCR 错误".to_string()
-            };
-            return Err(msg);
-        }
-
-        let results: Option<Retained<NSArray<AnyObject>>> = msg_send![&*req, results];
-        let Some(observations) = results else {
-            return Ok(String::new());
-        };
-
-        let mut lines = Vec::new();
-        let count = observations.count();
-        for i in 0..count {
-            let obs = observations.objectAtIndex(i);
-            let candidates: Option<Retained<NSArray<AnyObject>>> =
-                msg_send![&*obs, topCandidates: 1usize];
-            if let Some(cands) = candidates
-                && cands.count() > 0
-            {
-                let top = cands.objectAtIndex(0);
-                let text: Option<Retained<NSString>> = msg_send![&*top, string];
-                if let Some(ns) = text {
-                    let s = ns.to_string();
-                    if !s.trim().is_empty() {
-                        lines.push(s);
-                    }
-                }
+fn worker() -> i32 {
+    let result = autoreleasepool(|_| {
+        let image = decode_file_cg_image(std::path::Path::new("/dev/fd/0"), Some(OCR_MAX_PX))?;
+        let mut text = String::new();
+        for line in recognition::recognize(&image)? {
+            if !text.is_empty() {
+                text.push('\n');
             }
+            text.push_str(&line.text);
         }
-        Ok(lines.join("\n"))
-    })
+        Ok::<_, String>(text)
+    });
+    let mut out = std::io::stdout().lock();
+    if writeln!(out).is_ok()
+        && serde_json::to_writer(&mut out, &result).is_ok()
+        && out.flush().is_ok()
+    {
+        0
+    } else {
+        1
+    }
+}
+
+fn recognize_attachment(
+    path: &std::path::Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<String, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| err.to_string())?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err("Invalid image file".into());
+    }
+    let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    #[cfg(not(test))]
+    command.arg(recognition::FLAG);
+    #[cfg(test)]
+    command
+        .args([
+            "--exact",
+            "platform::ocr::tests::recognition_process",
+            "--nocapture",
+        ])
+        .env("REKO_OCR_TEST", "1");
+    let bytes = recognition::run(command, Input::Attachment(file), 4 * 1024 * 1024, cancelled)
+        .map_err(|err| err.to_string())?;
+    let record = bytes.rsplit(|b| *b == b'\n').next().unwrap_or_default();
+    serde_json::from_slice(record).map_err(|e| e.to_string())?
 }
 
 struct WorkerState {
@@ -233,28 +198,25 @@ fn process_pending(
                 };
                 let mut recognized = None;
                 if let Ok(path) = blobs.blob_path(&hash, &ext) {
-                    if let Ok(image) = decode_file_cg_image(&path, Some(OCR_MAX_PX)) {
-                        for attempt in 1..=3 {
-                            if !state.should_scan(manual) {
-                                return Ok(());
+                    for attempt in 1..=3 {
+                        if !state.should_scan(manual) {
+                            return Ok(());
+                        }
+                        match recognize_attachment(&path, || !state.should_scan(manual)) {
+                            Ok(text) => {
+                                recognized = Some(text);
+                                break;
                             }
-                            match recognize_text_from_cg_image(&image) {
-                                Ok(text) => {
-                                    recognized = Some(text);
-                                    break;
-                                }
-                                Err(_) => {
-                                    eprintln!(
-                                        "Reko OCR: Vision request failed (attempt {attempt}/3)"
-                                    );
-                                    if attempt < 3 {
-                                        thread::sleep(Duration::from_millis(200 * attempt))
-                                    }
+                            Err(_) => {
+                                eprintln!("Reko OCR: Vision request failed (attempt {attempt}/3)");
+                                if attempt < 3 {
+                                    thread::sleep(Duration::from_millis(200 * attempt))
                                 }
                             }
                         }
-                    } else {
-                        eprintln!("Reko OCR: image decode failed");
+                    }
+                    if !state.should_scan(manual) {
+                        return Ok(());
                     }
                 } else {
                     eprintln!("Reko OCR: invalid attachment");
@@ -281,6 +243,17 @@ mod tests {
     use crate::core::model::{ClipKind, FilterTab, compute_content_hash, sha256_hex};
     use crate::platform::image_io::normalize_clipboard_image;
     use std::time::Instant;
+
+    #[test]
+    fn recognition_process() {
+        if std::env::var_os("REKO_OCR_TEST").is_some() {
+            std::process::exit(super::worker())
+        }
+        let fixture = mistkit::filesystem::Stage::new(&std::env::temp_dir()).unwrap();
+        let path = fixture.path().join("invalid");
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(recognize_attachment(&path, || false).is_err());
+    }
 
     fn await_commit(worker: &OcrWorker, seq: u64) {
         let start = Instant::now();

@@ -234,7 +234,7 @@ struct SceneLayers {
     drag_floating_layer: Option<Retained<CALayer>>,
     drag_hint_layer: Option<Retained<CALayer>>,
 
-    main_tiles: Vec<Vec<TileNode>>,
+    grid_pages: std::collections::BTreeMap<usize, tiles::GridPage>,
     search_tiles: Vec<TileNode>,
     folder_tiles: Vec<TileNode>,
     dot_layers: Vec<Retained<CALayer>>,
@@ -641,7 +641,7 @@ define_class!(
                     }
                 }
                 if changed {
-                    self.rebuild_all_grid_layers();
+                    self.rebuild_grid();
                     self.apply_main_flip_animations(prev_page, &prev_main, None, None, true);
                     self.rebuild_folder_overlay_layers();
                     if !folder_unwrapped {
@@ -683,7 +683,7 @@ define_class!(
                         st.search_results = st.layout.search_apps(&st.search_query, &st.apps);
                     }
                 }
-                self.rebuild_all_grid_layers();
+                self.rebuild_grid();
                 self.apply_main_flip_animations(prev_page, &prev_main, None, None, false);
                 self.rebuild_search_results_layers();
                 self.rebuild_folder_overlay_layers();
@@ -749,7 +749,7 @@ define_class!(
                     }
                 }
                 if changed {
-                    self.rebuild_all_grid_layers();
+                    self.rebuild_grid();
                     self.apply_main_flip_animations(prev_page, &prev_main, None, None, true);
                     self.rebuild_folder_overlay_layers();
                     self.sync_folder_overlay_anim();
@@ -874,6 +874,7 @@ impl PanoLaunchpadView {
     pub fn new<F: Fn(LaunchpadAction) + 'static>(
         frame: CGRect,
         settings: AppSettings,
+        initial_page: usize,
         on_action: F,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
@@ -893,7 +894,7 @@ impl PanoLaunchpadView {
                 present_vel: 0.0,
                 present_target: 0.0,
                 present_done_cb: None,
-                current_page: 0,
+                current_page: initial_page,
                 scroll_offset: 0.0,
                 scroll_vel: 0.0,
                 scroll_accum_x: 0.0,
@@ -1061,7 +1062,7 @@ impl PanoLaunchpadView {
             )
         };
         self.sync_backdrop_visuals();
-        self.rebuild_all_grid_layers();
+        self.rebuild_grid();
         if should_animate {
             self.apply_main_flip_animations(prev_page, &prev_main, None, None, true);
         }
@@ -1107,6 +1108,13 @@ impl PanoLaunchpadView {
 
     pub fn snapshot_layout(&self) -> LayoutData {
         self.ivars().state.borrow().layout.clone()
+    }
+
+    pub(super) fn finish_presentation(&self) -> usize {
+        if let Some(timer) = self.ivars().anim_timer.take() {
+            timer.invalidate();
+        }
+        self.ivars().state.borrow().current_page
     }
 
     pub fn prepare_for_show(&self) {

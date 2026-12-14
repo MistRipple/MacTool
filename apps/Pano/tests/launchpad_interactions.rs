@@ -38,6 +38,7 @@ fn main() {
     let view = PanoLaunchpadView::new(
         frame,
         settings.clone(),
+        0,
         move |a| sink.borrow_mut().push(a),
         mtm,
     );

@@ -361,6 +361,13 @@ fn compositing_context(image: &CGImage, hdr: bool) -> Option<CFRetained<CGContex
     Some(ctx)
 }
 
+/// CGImageCreateWithImageInRect can retain the entire display's storage.
+/// Materialize a long-lived pin at its native pixel size, honoring its HDR headroom.
+pub(crate) fn detached_pin(image: &CGImage) -> Option<CFRetained<CGImage>> {
+    let ctx = compositing_context(image, is_hdr_image(image))?;
+    CGBitmapContextCreateImage(Some(&ctx))
+}
+
 fn rectangular_redaction_pixels(bounds: Rect, crop: Rect, scale: f64) -> Rect {
     Rect::new(
         ((crop.x + bounds.x) * scale).round(),

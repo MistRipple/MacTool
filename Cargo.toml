@@ -27,7 +27,6 @@ objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-image-io = { version = "0.3.2", default-features = false }
 objc2-quartz-core = { version = "0.3.2", default-features = false }
 objc2-screen-capture-kit = { version = "0.3.2", default-features = false }
-objc2-vision = { version = "0.3.2", default-features = false }
 serde = "1"
 serde_json = "1"
 sha2 = "0.10"

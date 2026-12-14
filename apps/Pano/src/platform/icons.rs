@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use mistkit::memory::ImageCache;
+use std::collections::HashSet;
 use std::path::Path;
 
+use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::AnyObject;
-use objc2::{AnyThread, msg_send};
 use objc2_app_kit::{
     NSBitmapImageRep, NSCalibratedRGBColorSpace, NSCompositingOperation, NSGraphicsContext,
     NSImageInterpolation, NSWorkspace, NSWorkspaceOpenConfiguration,
@@ -16,9 +16,7 @@ use objc2_foundation::{NSArray, NSFileManager, NSString, NSURL};
 /// rasterized via Apple's native `NSImageInterpolation::High` resampler (1:1 physical pixels on
 /// screen — zero `CALayer` bilinear downsampling softness, zero retained `NSImage` wrapper bloat).
 pub struct IconCache {
-    /// Keyed by `Box<str>` so `cgimage_for_app(&str, ..)` does ZERO heap allocations on cache hit.
-    /// Each app holds at most 1–2 pixel buckets (grid size + folder mini size).
-    cg_cache: HashMap<Box<str>, Vec<(u32, Retained<CGImage>)>>,
+    cg_cache: ImageCache<Retained<CGImage>>,
 }
 
 impl Default for IconCache {
@@ -30,7 +28,7 @@ impl Default for IconCache {
 impl IconCache {
     pub fn new() -> Self {
         Self {
-            cg_cache: HashMap::new(),
+            cg_cache: ImageCache::new(12 * 1024 * 1024),
         }
     }
 
@@ -39,9 +37,7 @@ impl IconCache {
     /// oversized uncompressed texture waste.
     pub fn cgimage_for_app(&mut self, path: &str, target_px: f64) -> Option<Retained<CGImage>> {
         let px: u32 = (((target_px.ceil() as u32).clamp(32, 512) + 1) & !1).min(512);
-        if let Some(entries) = self.cg_cache.get(path)
-            && let Some((_, cg)) = entries.iter().find(|(p, _)| *p == px)
-        {
+        if let Some(cg) = self.cg_cache.get(path, px) {
             return Some(cg.clone());
         }
 
@@ -57,41 +53,16 @@ impl IconCache {
             let ns_path = NSString::from_str(lookup_path);
             let img = ws.iconForFile(&ns_path);
 
-            render_icon_exact_px(&img, px).or_else(|| {
-                let mut proposed =
-                    CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(px as f64, px as f64));
-                let cg_ptr: *mut CGImage = unsafe {
-                    msg_send![
-                        &*img,
-                        CGImageForProposedRect: &mut proposed as *mut CGRect,
-                        context: std::ptr::null::<AnyObject>(),
-                        hints: std::ptr::null::<AnyObject>()
-                    ]
-                };
-                if cg_ptr.is_null() {
-                    None
-                } else {
-                    unsafe { Retained::retain(cg_ptr) }
-                }
-            })
+            render_icon_exact_px(&img, px)
         })?;
-
-        if let Some(entries) = self.cg_cache.get_mut(path) {
-            if entries.len() >= 4 {
-                entries.remove(0);
-            }
-            entries.push((px, retained.clone()));
-        } else {
-            self.cg_cache
-                .insert(path.into(), vec![(px, retained.clone())]);
-        }
+        let cost = CGImage::bytes_per_row(Some(&retained))
+            .saturating_mul(CGImage::height(Some(&retained)));
+        self.cg_cache.insert(path, px, retained.clone(), cost);
         Some(retained)
     }
 
-    /// Evicts cached `CGImage` textures for apps that are no longer installed.
     pub fn retain_paths(&mut self, valid_paths: &HashSet<&str>) {
-        self.cg_cache
-            .retain(|p, _| valid_paths.contains(p.as_ref()));
+        self.cg_cache.retain_keys(|path| valid_paths.contains(path));
     }
 
     pub fn clear(&mut self) {

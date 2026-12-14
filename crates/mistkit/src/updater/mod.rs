@@ -33,7 +33,7 @@ pub fn is_helper(pid: i32) -> bool {
                 && String::from_utf8_lossy(&p.stdout)
                     .split_whitespace()
                     .next_back()
-                    == Some(FLAG)
+                    .is_some_and(|arg| matches!(arg, FLAG | crate::recognition::FLAG))
         })
 }
 

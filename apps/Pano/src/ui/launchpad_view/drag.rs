@@ -75,7 +75,7 @@ impl PanoLaunchpadView {
                 origin: DragOrigin::MainGrid { page, index },
                 ..
             } => {
-                if let Some(node) = layers.main_tiles.get(*page).and_then(|p| p.get(*index)) {
+                if let Some(node) = layers.page_tiles(*page).and_then(|p| p.get(*index)) {
                     node.set_hidden_for_drag(true);
                 }
             }
@@ -94,7 +94,7 @@ impl PanoLaunchpadView {
             }
         }
         if let Some((fp, fi, mini_idx)) = folder_mini_hide
-            && let Some(node) = layers.main_tiles.get(fp).and_then(|p| p.get(fi))
+            && let Some(node) = layers.page_tiles(fp).and_then(|p| p.get(fi))
         {
             node.set_mini_icon_hidden(mini_idx, true);
         }
@@ -246,12 +246,12 @@ impl PanoLaunchpadView {
 
             if prev_merge != new_merge {
                 if let Some((op, oi)) = prev_merge
-                    && let Some(node) = layers.main_tiles.get(op).and_then(|p| p.get(oi))
+                    && let Some(node) = layers.page_tiles(op).and_then(|p| p.get(oi))
                 {
                     node.set_merge_target(false);
                 }
                 if let Some((np, ni)) = new_merge
-                    && let Some(node) = layers.main_tiles.get(np).and_then(|p| p.get(ni))
+                    && let Some(node) = layers.page_tiles(np).and_then(|p| p.get(ni))
                 {
                     node.set_merge_target(true);
                 }
@@ -259,7 +259,7 @@ impl PanoLaunchpadView {
 
             if let Some((old_p, _)) = prev_reflow
                 && new_reflow.is_none_or(|(np, _)| np != old_p)
-                && let Some(page_nodes) = layers.main_tiles.get(old_p)
+                && let Some(page_nodes) = layers.page_tiles(old_p)
             {
                 for node in page_nodes {
                     node.set_drag_shift(0.0, 0.0, true);
@@ -267,7 +267,7 @@ impl PanoLaunchpadView {
             }
 
             if let Some((dst_page, land_slot)) = new_reflow {
-                if let Some(page_nodes) = layers.main_tiles.get(dst_page) {
+                if let Some(page_nodes) = layers.page_tiles(dst_page) {
                     let same_page_src = match &drag_src {
                         Some(DragSource::MainGrid {
                             origin:
@@ -420,12 +420,12 @@ impl PanoLaunchpadView {
         layers.insertion_bar_layer.setHidden(true);
         layers.folder_drop_slot_layer.setHidden(true);
         if let Some((op, oi)) = prev_merge
-            && let Some(node) = layers.main_tiles.get(op).and_then(|p| p.get(oi))
+            && let Some(node) = layers.page_tiles(op).and_then(|p| p.get(oi))
         {
             node.set_merge_target(false);
         }
         if let Some((rp, _)) = prev_reflow
-            && let Some(page_nodes) = layers.main_tiles.get(rp)
+            && let Some(page_nodes) = layers.page_tiles(rp)
         {
             for node in page_nodes {
                 node.set_drag_shift(0.0, 0.0, false);
@@ -443,7 +443,7 @@ impl PanoLaunchpadView {
                 origin: DragOrigin::MainGrid { page, index },
                 ..
             } => {
-                if let Some(node) = layers.main_tiles.get(*page).and_then(|p| p.get(*index)) {
+                if let Some(node) = layers.page_tiles(*page).and_then(|p| p.get(*index)) {
                     node.set_hidden_for_drag(false);
                 }
             }
@@ -462,7 +462,7 @@ impl PanoLaunchpadView {
             }
         }
         if let Some((fp, fi, mini_idx)) = folder_mini_restore
-            && let Some(node) = layers.main_tiles.get(fp).and_then(|p| p.get(fi))
+            && let Some(node) = layers.page_tiles(fp).and_then(|p| p.get(fi))
         {
             node.set_mini_icon_hidden(mini_idx, false);
         }
@@ -492,7 +492,7 @@ impl PanoLaunchpadView {
         let Some(ref layers) = *layers_opt else {
             return (page, out);
         };
-        let Some(nodes) = layers.main_tiles.get(page) else {
+        let Some(nodes) = layers.page_tiles(page) else {
             return (page, out);
         };
         for (item, node) in items.iter().zip(nodes.iter()) {
@@ -551,7 +551,7 @@ impl PanoLaunchpadView {
         let Some(ref layers) = *layers_opt else {
             return;
         };
-        let Some(nodes) = layers.main_tiles.get(page) else {
+        let Some(nodes) = layers.page_tiles(page) else {
             return;
         };
 
@@ -1163,7 +1163,7 @@ impl PanoLaunchpadView {
         }
 
         if changed {
-            self.rebuild_all_grid_layers();
+            self.rebuild_grid();
             self.apply_main_flip_animations(
                 prev_page,
                 &prev_main,

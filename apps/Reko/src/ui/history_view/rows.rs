@@ -1,7 +1,91 @@
 use super::*;
 
+define_class!(
+    #[unsafe(super(NSScrollView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = RefCell<std::rc::Weak<HistoryPanelView>>]
+    pub(super) struct HistoryScroll;
+    unsafe impl NSObjectProtocol for HistoryScroll {}
+    impl HistoryScroll {
+        #[unsafe(method(reflectScrolledClipView:))]
+        fn reflect(&self,clip:&objc2_app_kit::NSClipView) {
+            let _:()=unsafe{msg_send![super(self),reflectScrolledClipView:clip]};
+            if let Some(owner)=self.ivars().borrow().upgrade(){
+                owner.render_visible_rows(MainThreadMarker::from(self));
+            }
+        }
+    }
+);
+
+impl HistoryScroll {
+    pub(super) fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(RefCell::default());
+        unsafe { msg_send![super(this),initWithFrame:frame] }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    horizontal: bool,
+    viewport: CGSize,
+    card: CGSize,
+}
+
+impl Geometry {
+    fn new(mode: LayoutMode, viewport: CGSize) -> Self {
+        let horizontal = mode == LayoutMode::HorizontalBottom;
+        let card = if horizontal {
+            CGSize::new(240., (viewport.height - 8.).max(168.))
+        } else {
+            CGSize::new((viewport.width - 4.).max(200.), 62.)
+        };
+        Self {
+            horizontal,
+            viewport,
+            card,
+        }
+    }
+    fn stride(self) -> f64 {
+        if self.horizontal {
+            self.card.width + 10.
+        } else {
+            self.card.height + 6.
+        }
+    }
+    fn document(self, count: usize) -> CGSize {
+        let end = self.stride() * count as f64;
+        if self.horizontal {
+            CGSize::new(end.max(self.viewport.width), self.card.height + 4.)
+        } else {
+            CGSize::new(self.card.width, (end + 2.).max(self.viewport.height))
+        }
+    }
+    fn frame(self, index: usize) -> CGRect {
+        let start = self.stride() * index as f64;
+        CGRect::new(
+            if self.horizontal {
+                CGPoint::new(start, 2.)
+            } else {
+                CGPoint::new(0., start + 2.)
+            },
+            self.card,
+        )
+    }
+    fn visible(self, rect: CGRect, count: usize) -> std::ops::Range<usize> {
+        let (start, len) = if self.horizontal {
+            (rect.origin.x, rect.size.width)
+        } else {
+            (rect.origin.y - 2., rect.size.height)
+        };
+        let first = (start / self.stride()).floor() as usize;
+        let end = ((start + len) / self.stride()).ceil() as usize;
+        first.saturating_sub(2).min(count)..end.saturating_add(2).min(count)
+    }
+}
+
 impl HistoryPanelView {
     pub(super) fn rebuild_list(self: &Rc<Self>, mtm: MainThreadMarker) {
+        self.rendering.set(true);
         clear_subviews(&self.list_doc);
         self.card_views.borrow_mut().clear();
 
@@ -9,7 +93,6 @@ impl HistoryPanelView {
         let mode = self.layout_mode.get();
         let lang = self.lang.get();
         let pal = self.palette(mtm);
-        let now = now_unix_secs();
 
         if items.is_empty() {
             let area = self.list_scroll.frame().size;
@@ -59,12 +142,60 @@ impl HistoryPanelView {
             );
             sub.setAlignment(NSTextAlignment::Center);
             self.list_doc.addSubview(&sub);
+            self.rendering.set(false);
             return;
         }
 
         let sel_idx = self.selected_idx.get().min(items.len() - 1);
         self.selected_idx.set(sel_idx);
 
+        let geometry = Geometry::new(mode, self.list_scroll.frame().size);
+        self.list_doc
+            .setFrame(CGRect::new(CGPoint::ZERO, geometry.document(items.len())));
+        if let Some(origin) = self.resume_scroll.take() {
+            self.list_doc.scrollPoint(origin);
+        }
+        self.rendering.set(false);
+        self.render_visible_rows(mtm);
+    }
+
+    pub(super) fn reveal_selection(self: &Rc<Self>, idx: usize, mtm: MainThreadMarker) {
+        let geometry = Geometry::new(self.layout_mode.get(), self.list_scroll.frame().size);
+        self.list_doc.scrollRectToVisible(geometry.frame(idx));
+        self.render_visible_rows(mtm);
+    }
+
+    fn render_visible_rows(self: &Rc<Self>, mtm: MainThreadMarker) {
+        if self.rendering.replace(true) {
+            return;
+        }
+        self.sync_rows(mtm);
+        self.rendering.set(false);
+    }
+
+    fn sync_rows(self: &Rc<Self>, mtm: MainThreadMarker) {
+        let items = self.items.borrow();
+        if items.is_empty() {
+            return;
+        }
+        let geometry = Geometry::new(self.layout_mode.get(), self.list_scroll.frame().size);
+        let range = geometry.visible(self.list_scroll.contentView().bounds(), items.len());
+        let mut cards = self.card_views.borrow_mut();
+        if cards.len() == range.len() && cards.keys().copied().eq(range.clone()) {
+            return;
+        }
+        cards.retain(|idx, card| {
+            if range.contains(idx) {
+                true
+            } else {
+                card.removeFromSuperview();
+                false
+            }
+        });
+        let lang = self.lang.get();
+        let now = now_unix_secs();
+        let pal = self.palette(mtm);
+        let sel_idx = self.selected_idx.get();
         let weak_self = Rc::downgrade(self);
         let on_select: SelectCb = Rc::new(move |idx: usize| {
             if let Some(v) = weak_self.upgrade()
@@ -90,68 +221,51 @@ impl HistoryPanelView {
             Some(v.build_context_menu(id, m))
         });
 
-        if mode == LayoutMode::HorizontalBottom {
-            let card_w = 240.0;
-            let card_h = (self.list_scroll.frame().size.height - 8.0).max(168.0);
-            let gap = 10.0;
-            let mut x = 0.0_f64;
-
-            for (idx, item) in items.iter().enumerate() {
-                let (drag_text, drag_file) = self.drag_payload_for(item);
-                let card = ClipCardView::new(
-                    CGRect::new(CGPoint::new(x, 2.0), CGSize::new(card_w, card_h)),
-                    item.id,
-                    idx,
-                    drag_text,
-                    drag_file,
-                    idx == sel_idx,
-                    pal,
-                    on_select.clone(),
-                    on_activate.clone(),
-                    on_menu.clone(),
-                    mtm,
-                );
+        for idx in range {
+            let std::collections::btree_map::Entry::Vacant(entry) = cards.entry(idx) else {
+                continue;
+            };
+            let item = &items[idx];
+            let (drag_text, drag_file) = self.drag_payload_for(item);
+            let card = ClipCardView::new(
+                geometry.frame(idx),
+                item.id,
+                idx,
+                drag_text,
+                drag_file,
+                idx == sel_idx,
+                pal,
+                on_select.clone(),
+                on_activate.clone(),
+                on_menu.clone(),
+                mtm,
+            );
+            if geometry.horizontal {
                 self.populate_horizontal_card(
-                    &card, item, idx, card_w, card_h, now, lang, pal, mtm,
-                );
-                self.list_doc.addSubview(&card);
-                self.card_views.borrow_mut().push(card);
-                x += card_w + gap;
-            }
-            self.list_doc.setFrame(CGRect::new(
-                CGPoint::ZERO,
-                CGSize::new(x.max(self.list_scroll.frame().size.width), card_h + 4.0),
-            ));
-        } else {
-            let list_w = (self.list_scroll.frame().size.width - 4.0).max(200.0);
-            let row_h = 62.0;
-            let gap = 6.0;
-            let mut y = 2.0_f64;
-
-            for (idx, item) in items.iter().enumerate() {
-                let (drag_text, drag_file) = self.drag_payload_for(item);
-                let card = ClipCardView::new(
-                    CGRect::new(CGPoint::new(0.0, y), CGSize::new(list_w, row_h)),
-                    item.id,
+                    &card,
+                    item,
                     idx,
-                    drag_text,
-                    drag_file,
-                    idx == sel_idx,
+                    geometry.card.width,
+                    geometry.card.height,
+                    now,
+                    lang,
                     pal,
-                    on_select.clone(),
-                    on_activate.clone(),
-                    on_menu.clone(),
                     mtm,
                 );
-                self.populate_vertical_row(&card, item, idx, list_w, now, lang, pal, mtm);
-                self.list_doc.addSubview(&card);
-                self.card_views.borrow_mut().push(card);
-                y += row_h + gap;
+            } else {
+                self.populate_vertical_row(
+                    &card,
+                    item,
+                    idx,
+                    geometry.card.width,
+                    now,
+                    lang,
+                    pal,
+                    mtm,
+                );
             }
-            self.list_doc.setFrame(CGRect::new(
-                CGPoint::ZERO,
-                CGSize::new(list_w, y.max(self.list_scroll.frame().size.height)),
-            ));
+            self.list_doc.addSubview(&card);
+            entry.insert(card);
         }
     }
 
@@ -205,9 +319,7 @@ impl HistoryPanelView {
                     l.setCornerRadius(7.0);
                     l.setMasksToBounds(true);
                 }
-                if let Some(img) = self.load_thumbnail_image(item) {
-                    iv.setImage(Some(&img));
-                }
+                self.show_image(item, &iv, true, mtm);
                 card.addSubview(&iv);
                 text_x = 64.0;
             }
@@ -367,9 +479,7 @@ impl HistoryPanelView {
                     l.setCornerRadius(8.0);
                     l.setMasksToBounds(true);
                 }
-                if let Some(img) = self.load_thumbnail_image(item) {
-                    iv.setImage(Some(&img));
-                }
+                self.show_image(item, &iv, true, mtm);
                 card.addSubview(&iv);
             }
             ClipKind::Color => {
@@ -468,6 +578,37 @@ impl HistoryPanelView {
             );
             kb.setAlignment(NSTextAlignment::Right);
             card.addSubview(&kb);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn viewport_covers_partial_rows_and_bounds_live_cards_in_all_layouts() {
+        for mode in [
+            LayoutMode::VerticalCompact,
+            LayoutMode::VerticalSplit,
+            LayoutMode::HorizontalBottom,
+        ] {
+            let size = CGSize::new(980., 460.);
+            let grid = Geometry::new(mode, size);
+            let doc = grid.document(150);
+            for i in 0..150 {
+                let frame = grid.frame(i);
+                assert!(frame.origin.x + frame.size.width <= doc.width);
+                assert!(frame.origin.y + frame.size.height <= doc.height);
+                let visible = grid.visible(CGRect::new(frame.origin, size), 150);
+                assert!(visible.contains(&i));
+                assert!(visible.len() <= 12);
+            }
+            assert!(grid.visible(CGRect::new(CGPoint::ZERO, size), 0).is_empty());
+            assert_eq!(
+                grid.visible(CGRect::new(CGPoint::new(-20., -20.), size), 150)
+                    .start,
+                0
+            );
         }
     }
 }

@@ -62,6 +62,7 @@ pub enum SettingsTab {
 
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
+    Closed(SettingsTab),
     SettingsUpdated(AppSettings),
     SetHotkeysSuspended(bool),
     ClearUnpinnedHistory,
@@ -121,6 +122,7 @@ enum ControlAction {
 
 pub struct SettingsTargetIvars {
     on_resign: RefCell<Option<Box<dyn Fn()>>>,
+    on_close: RefCell<Option<Box<dyn Fn()>>>,
     on_fire: RefCell<Option<SettingsFireCb>>,
 }
 
@@ -133,6 +135,12 @@ define_class!(
     unsafe impl NSObjectProtocol for SettingsTarget {}
 
     unsafe impl NSWindowDelegate for SettingsTarget {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self,_notification:&NSNotification){
+            let callback=self.ivars().on_close.take();
+            if let Some(callback)=callback{callback();}
+        }
+
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             if let Some(cb) = self.ivars().on_resign.borrow().as_ref() { cb(); }
@@ -264,6 +272,7 @@ impl SettingsWindowController {
             .alloc::<SettingsTarget>()
             .set_ivars(SettingsTargetIvars {
                 on_resign: RefCell::new(None),
+                on_close: RefCell::new(None),
                 on_fire: RefCell::new(None),
             });
         let target: Retained<SettingsTarget> = unsafe { msg_send![super(t_alloc), init] };
@@ -305,9 +314,15 @@ impl SettingsWindowController {
                 c.rebuild_all(mtm);
             }
         }));
+        let weak = Rc::downgrade(&ctrl);
+        ctrl.target.ivars().on_close.replace(Some(Box::new(move || {
+            if let Some(controller) = weak.upgrade() {
+                controller.stop_hotkey_recording();
+                (controller.on_event)(SettingsEvent::Closed(controller.active_tab.get()));
+            }
+        })));
         ctrl.window
             .setDelegate(Some(ProtocolObject::from_ref(&*ctrl.target)));
-        ctrl.rebuild_all(mtm);
         ctrl
     }
 

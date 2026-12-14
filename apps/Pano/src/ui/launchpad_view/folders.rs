@@ -125,7 +125,7 @@ impl PanoLaunchpadView {
             self.rebuild_folder_overlay_layers();
         } else if let Some((p, idx)) = main_grid_slot
             && let Some(ref layers) = *self.ivars().layers.borrow()
-            && let Some(node) = layers.main_tiles.get(p).and_then(|pg| pg.get(idx))
+            && let Some(node) = layers.page_tiles(p).and_then(|pg| pg.get(idx))
         {
             node.label_layer.setHidden(true);
         }
@@ -227,7 +227,7 @@ impl PanoLaunchpadView {
         if let Some(ref layers) = *self.ivars().layers.borrow() {
             layers.title_edit_pill_layer.setHidden(true);
             if let Some(FolderRenameTarget::MainGridLabel { page, index, .. }) = target
-                && let Some(node) = layers.main_tiles.get(*page).and_then(|pg| pg.get(*index))
+                && let Some(node) = layers.page_tiles(*page).and_then(|pg| pg.get(*index))
             {
                 node.label_layer.setHidden(false);
             }
@@ -277,7 +277,7 @@ impl PanoLaunchpadView {
             self.rebuild_folder_overlay_layers();
         }
         if renamed {
-            self.rebuild_all_grid_layers();
+            self.rebuild_grid();
             self.emit(LaunchpadAction::LayoutChanged);
         }
     }

@@ -597,6 +597,19 @@ pub fn show_tooltip_for_view(anchor_view: &NSView, text: &str, mtm: MainThreadMa
 }
 
 /// Immediately hides the floating tooltip bubble.
+pub(super) fn release_idle_images() {
+    ICON_CACHE.with(|icons| icons.borrow_mut().fill(None));
+    TOOLTIP_BUBBLE.with(|slot| {
+        if slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|tip| !tip.panel.isVisible())
+        {
+            slot.take();
+        }
+    });
+}
+
 pub fn hide_tooltip() {
     TOOLTIP_BUBBLE.with(|slot| {
         if let Some(ref st) = *slot.borrow() {

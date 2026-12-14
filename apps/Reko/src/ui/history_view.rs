@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
@@ -17,9 +17,7 @@ use objc2_app_kit::{
     NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{
-    NSArray, NSData, NSNotification, NSObject, NSObjectProtocol, NSString, NSURL,
-};
+use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
 
 use crate::core::actions::TextQuickAction;
 use crate::core::blob_store::BlobStore;
@@ -518,6 +516,13 @@ define_class!(
 // Main Dual-Layout History Panel View
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+pub(super) struct Resume {
+    selection: Option<i64>,
+    edit: Option<(ClipItem, String)>,
+    origin: CGPoint,
+}
+
 pub struct HistoryPanelView {
     backdrop: Retained<NSView>,
     root: Retained<FlippedView>,
@@ -534,7 +539,7 @@ pub struct HistoryPanelView {
     filter_doc: Retained<FlippedView>,
     top_hairline: Retained<FlippedView>,
     bottom_hairline: Retained<FlippedView>,
-    list_scroll: Retained<NSScrollView>,
+    list_scroll: Retained<rows::HistoryScroll>,
     list_doc: Retained<FlippedView>,
     preview_pane: Retained<FlippedView>,
     footer_bar: Retained<FlippedView>,
@@ -551,10 +556,14 @@ pub struct HistoryPanelView {
     theme_mode: Cell<ThemeMode>,
     layout_mode: Cell<LayoutMode>,
     active_filter: Cell<FilterTab>,
-    items: Rc<RefCell<Vec<ClipItem>>>,
-    pinboards: Rc<RefCell<Vec<Pinboard>>>,
-    selected_idx: Rc<Cell<usize>>,
-    card_views: Rc<RefCell<Vec<Retained<ClipCardView>>>>,
+    items: RefCell<Vec<ClipItem>>,
+    pinboards: RefCell<Vec<Pinboard>>,
+    selected_idx: Cell<usize>,
+    card_views: RefCell<BTreeMap<usize, Retained<ClipCardView>>>,
+    rendering: Cell<bool>,
+    resume_scroll: Cell<Option<CGPoint>>,
+    resume_selection: Cell<Option<i64>>,
+    needs_preview: Cell<bool>,
     edit_mode: Cell<bool>,
     draft: RefCell<Option<String>>,
     inline_text_view: RefCell<Option<Retained<NSTextView>>>,
@@ -564,12 +573,12 @@ pub struct HistoryPanelView {
     plain_text_default: Cell<bool>,
     auto_paste_enabled: Cell<bool>,
     tcc_trusted: Cell<bool>,
-    image_cache: RefCell<HashMap<String, Retained<NSImage>>>,
-    icon_cache: RefCell<HashMap<String, Retained<NSImage>>>,
+    preview_loader: Rc<images::PreviewLoader>,
     on_action: ActionCallback,
 }
 
 mod chrome;
+mod images;
 mod menu;
 mod preview;
 mod rows;
@@ -763,9 +772,9 @@ impl HistoryPanelView {
         );
         root.addSubview(&top_hairline);
 
-        let list_scroll = NSScrollView::initWithFrame(
-            mtm.alloc::<NSScrollView>(),
+        let list_scroll = rows::HistoryScroll::new(
             CGRect::new(CGPoint::new(14.0, 90.0), CGSize::new(356.0, 412.0)),
+            mtm,
         );
         list_scroll.setDrawsBackground(false);
         list_scroll.setBorderType(NSBorderType::NoBorder);
@@ -852,10 +861,14 @@ impl HistoryPanelView {
             theme_mode: Cell::new(initial_theme),
             layout_mode: Cell::new(LayoutMode::VerticalSplit),
             active_filter: Cell::new(FilterTab::All),
-            items: Rc::new(RefCell::new(Vec::new())),
-            pinboards: Rc::new(RefCell::new(Vec::new())),
-            selected_idx: Rc::new(Cell::new(0)),
-            card_views: Rc::new(RefCell::new(Vec::new())),
+            items: RefCell::default(),
+            pinboards: RefCell::default(),
+            selected_idx: Cell::new(0),
+            card_views: RefCell::default(),
+            rendering: Cell::new(false),
+            resume_scroll: Cell::new(None),
+            resume_selection: Cell::new(None),
+            needs_preview: Cell::new(false),
             edit_mode: Cell::new(false),
             draft: RefCell::new(None),
             inline_text_view: RefCell::new(None),
@@ -865,8 +878,7 @@ impl HistoryPanelView {
             plain_text_default: Cell::new(true),
             auto_paste_enabled: Cell::new(false),
             tcc_trusted: Cell::new(false),
-            image_cache: RefCell::new(HashMap::new()),
-            icon_cache: RefCell::new(HashMap::new()),
+            preview_loader: Rc::new(images::PreviewLoader::new()),
             on_action,
         });
 
@@ -941,7 +953,7 @@ impl HistoryPanelView {
                 }));
         }
 
-        view_rc.relayout_chrome(frame.size, mtm);
+        *view_rc.list_scroll.ivars().borrow_mut() = Rc::downgrade(&view_rc);
         view_rc
     }
 
@@ -965,9 +977,43 @@ impl HistoryPanelView {
     }
 
     pub fn trim_caches(&self) {
-        let mut cache = self.image_cache.borrow_mut();
-        if cache.len() > 20 {
-            cache.clear();
+        self.preview_loader.trim();
+    }
+
+    pub(super) fn snapshot(&self) -> Resume {
+        let selection = self
+            .items
+            .borrow()
+            .get(self.selected_idx.get())
+            .map(|item| item.id);
+        let edit = if self.edit_mode.get() {
+            let text = self
+                .inline_text_view
+                .borrow()
+                .as_ref()
+                .map(|v| v.string().to_string())
+                .or_else(|| self.draft.take());
+            self.selected_item().zip(text)
+        } else {
+            None
+        };
+        Resume {
+            selection,
+            edit,
+            origin: self.list_scroll.contentView().bounds().origin,
+        }
+    }
+    pub(super) fn restore(&self, query: &str, resume: Option<Resume>) {
+        self.search_field.setStringValue(&NSString::from_str(query));
+        self.search_clear_btn.setHidden(query.is_empty());
+        if let Some(resume) = resume {
+            self.resume_scroll.set(Some(resume.origin));
+            self.resume_selection.set(resume.selection);
+            if let Some((item, text)) = resume.edit {
+                self.edit_mode.set(true);
+                self.draft.replace(Some(text));
+                self.items.borrow_mut().push(item);
+            }
         }
     }
 
@@ -987,8 +1033,7 @@ impl HistoryPanelView {
         self.root.setFrame(rect);
         update_backdrop_mask(&self.backdrop, size, 18.0);
         self.relayout_chrome(size, mtm);
-        self.rebuild_list(mtm);
-        self.rebuild_preview(mtm);
+        self.needs_preview.set(true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1025,7 +1070,10 @@ impl HistoryPanelView {
         self.active_filter.set(active_filter);
         *self.pinboards.borrow_mut() = pinboards;
         let selected = self.selected_item();
-        let prev_id = selected.as_ref().map(|i| i.id);
+        let prev_id = self
+            .resume_selection
+            .take()
+            .or_else(|| selected.as_ref().map(|i| i.id));
         if self.edit_mode.get()
             && let Some(item) = selected
             && !items.iter().any(|row| row.id == item.id)
@@ -1041,7 +1089,7 @@ impl HistoryPanelView {
 
         self.rebuild_filter_bar(mtm);
         self.rebuild_list(mtm);
-        if !self.edit_mode.get() {
+        if self.needs_preview.replace(false) || !self.edit_mode.get() {
             self.rebuild_preview(mtm);
         }
     }
@@ -1247,14 +1295,14 @@ impl HistoryPanelView {
         self.end_editing();
 
         let cards = self.card_views.borrow();
-        if let Some(old_card) = cards.get(prev) {
+        if let Some(old_card) = cards.get(&prev) {
             old_card.set_selected(false);
         }
-        if let Some(new_card) = cards.get(clamped) {
+        if let Some(new_card) = cards.get(&clamped) {
             new_card.set_selected(true);
-            new_card.scrollRectToVisible(new_card.bounds());
         }
         drop(cards);
+        self.reveal_selection(clamped, mtm);
 
         if self.layout_mode.get() == LayoutMode::VerticalSplit {
             self.rebuild_preview(mtm);
@@ -1283,48 +1331,8 @@ impl HistoryPanelView {
         }
     }
 
-    fn load_thumbnail_image(&self, item: &ClipItem) -> Option<Retained<NSImage>> {
-        let hash = item.blob_hash.as_deref()?;
-        let key = format!("t:{hash}");
-        if let Some(img) = self.image_cache.borrow().get(&key) {
-            return Some(img.clone());
-        }
-        let bytes = self.blobs.read_thumb(hash).ok().or_else(|| {
-            let ext = item.blob_ext.as_deref().unwrap_or("png");
-            self.blobs.read_blob(hash, ext).ok()
-        })?;
-        let data = NSData::with_bytes(&bytes);
-        let img = NSImage::initWithData(NSImage::alloc(), &data)?;
-        let mut cache = self.image_cache.borrow_mut();
-        if cache.len() > 80 {
-            cache.clear();
-        }
-        cache.insert(key, img.clone());
-        Some(img)
-    }
-
-    fn load_full_image(&self, item: &ClipItem) -> Option<Retained<NSImage>> {
-        let hash = item.blob_hash.as_deref()?;
-        let ext = item.blob_ext.as_deref().unwrap_or("png");
-        let bytes = self.blobs.read_blob(hash, ext).ok()?;
-        let data = NSData::with_bytes(&bytes);
-        NSImage::initWithData(NSImage::alloc(), &data)
-    }
-
     fn load_app_icon(&self, bundle_id: &str) -> Option<Retained<NSImage>> {
-        if bundle_id.is_empty() {
-            return None;
-        }
-        if let Some(img) = self.icon_cache.borrow().get(bundle_id) {
-            return Some(img.clone());
-        }
-        let icon = icon_for_bundle_id(bundle_id)?;
-        let mut cache = self.icon_cache.borrow_mut();
-        if cache.len() > 64 {
-            cache.clear();
-        }
-        cache.insert(bundle_id.to_string(), icon.clone());
-        Some(icon)
+        icon_for_bundle_id(bundle_id)
     }
 }
 

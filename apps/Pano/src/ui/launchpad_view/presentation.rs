@@ -242,7 +242,7 @@ impl PanoLaunchpadView {
             CATransaction::commit();
         }
         self.position_embedded_fields();
-        self.rebuild_all_grid_layers();
+        self.rebuild_grid();
         if self.ivars().state.borrow().open_folder_id.is_some() {
             self.rebuild_folder_overlay_layers();
         }

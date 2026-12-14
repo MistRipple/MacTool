@@ -17,18 +17,34 @@ use objc2_image_io::{
     kCGImageSourceShouldCacheImmediately, kCGImageSourceThumbnailMaxPixelSize,
 };
 
-/// Zero-CoreImage, zero-Metal wallpaper blur cache:
-/// - Resolves static images, built-in `.madesktop` dynamic/solar descriptors, and shuffle folders
-/// - Hardware-decodes the right solar time-of-day frame at ~512px via ImageIO (`~576 KB`)
-/// - Runs an O(1)-per-pixel 3-pass separable box blur (converges cleanly to Gaussian blur in < 1 ms)
-/// - Applies subtle macOS vibrancy & computes exact perceived luminance for adaptive text contrast.
-///
-/// Eliminates ~25–30 MB of CoreImage/Metal/IOSurface overhead while keeping identical 5K visual quality.
+/// Only immutable, fully rendered Quartz bitmaps cross back to the main queue.
+pub(crate) struct Backdrop(pub Retained<CGImage>, pub f64);
+unsafe impl Send for Backdrop {}
+
+pub(crate) struct Render {
+    path: String,
+    hour: u32,
+    revision: u64,
+}
+impl Render {
+    pub(crate) fn run(self) -> (u64, Option<Backdrop>) {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&self.path));
+        (
+            self.revision,
+            render_pure_rust_blur(&url, self.hour).map(|(image, light)| Backdrop(image, light)),
+        )
+    }
+}
+
+/// One in-flight render and at most one waiting request, even when the user
+/// changes displays or repeatedly opens and closes the grid during decoding.
 #[derive(Default)]
 pub struct WallpaperCache {
-    cached_key: Option<String>,
-    cached_cg: Option<Retained<CGImage>>,
-    cached_luminance: f64,
+    revision: u64,
+    key: Option<String>,
+    image: Option<Backdrop>,
+    next: Option<Render>,
+    running: bool,
 }
 
 impl WallpaperCache {
@@ -36,58 +52,63 @@ impl WallpaperCache {
         Self::default()
     }
 
-    /// Returns a softly blurred `CGImage` of `screen`'s live desktop wallpaper and its perceived
-    /// luminance (`0.0` pitch black .. `1.0` pure white) for adaptive UI legibility.
-    pub fn blurred_cgimage(&mut self, screen: &NSScreen) -> (Option<Retained<CGImage>>, f64) {
-        self.ensure_loaded(screen);
-        (self.cached_cg.clone(), self.cached_luminance)
+    pub(crate) fn prepare(&mut self, screen: &NSScreen) -> (Option<Retained<CGImage>>, f64) {
+        let resolved = NSWorkspace::sharedWorkspace()
+            .desktopImageURLForScreen(screen)
+            .and_then(|url| {
+                let path = url.path()?.to_string();
+                resolve_wallpaper_image_url(&url, Path::new(&path))?
+                    .path()
+                    .map(|p| p.to_string())
+            });
+        if let Some(path) = resolved {
+            let hour = current_local_hour();
+            let stamp = file_mtime_sig(Path::new(&path));
+            let key = format!("{path}@{stamp}@{hour}");
+            if self.key.as_ref() != Some(&key) {
+                self.invalidate();
+                self.key = Some(key);
+                self.next = Some(Render {
+                    path,
+                    hour,
+                    revision: self.revision,
+                });
+            }
+        } else {
+            self.invalidate();
+        }
+        self.current()
     }
 
-    fn ensure_loaded(&mut self, screen: &NSScreen) {
-        let ws = NSWorkspace::sharedWorkspace();
-        let Some(url) = ws.desktopImageURLForScreen(screen) else {
-            self.cached_key = None;
-            self.cached_cg = None;
-            self.cached_luminance = 0.35;
-            return;
-        };
-        let Some(path_ns) = url.path() else {
-            self.cached_key = None;
-            self.cached_cg = None;
-            self.cached_luminance = 0.35;
-            return;
-        };
-        let path_str = path_ns.to_string();
-        let hour = current_local_hour();
-        let raw_path = Path::new(&path_str);
-        let resolved_url = resolve_wallpaper_image_url(&url, raw_path);
-        let file_sig = resolved_url
+    pub(crate) fn begin(&mut self) -> Option<Render> {
+        if self.running {
+            return None;
+        }
+        let request = self.next.take()?;
+        self.running = true;
+        Some(request)
+    }
+
+    pub(crate) fn finish(&mut self, (revision, image): (u64, Option<Backdrop>)) -> bool {
+        self.running = false;
+        if revision != self.revision {
+            return false;
+        }
+        self.image = image;
+        self.image.is_some()
+    }
+
+    pub(crate) fn current(&self) -> (Option<Retained<CGImage>>, f64) {
+        self.image
             .as_ref()
-            .and_then(|u| u.path())
-            .map(|p| file_mtime_sig(Path::new(&p.to_string())))
-            .unwrap_or_else(|| file_mtime_sig(raw_path));
-        let cache_key = format!("{path_str}@{file_sig}@{hour}");
-
-        if self.cached_key.as_deref() == Some(cache_key.as_str()) {
-            return;
-        }
-        self.cached_key = Some(cache_key);
-        self.cached_cg = None;
-        self.cached_luminance = 0.35;
-
-        let Some(resolved_url) = resolved_url else {
-            return;
-        };
-
-        if let Some((cg, lum)) = render_pure_rust_blur(&resolved_url, hour) {
-            self.cached_cg = Some(cg);
-            self.cached_luminance = lum;
-        }
+            .map_or((None, 0.35), |image| (Some(image.0.clone()), image.1))
     }
 
     pub fn invalidate(&mut self) {
-        self.cached_key = None;
-        self.cached_cg = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.key = None;
+        self.image = None;
+        self.next = None;
     }
 }
 
@@ -441,6 +462,26 @@ fn current_local_hour() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_wallpaper_is_replaced_and_a_stale_render_cannot_win() {
+        let mut cache = WallpaperCache::new();
+        let job = |revision| Render {
+            path: String::new(),
+            hour: 1,
+            revision,
+        };
+        cache.next = Some(job(0));
+        let busy = cache.begin().unwrap();
+        cache.invalidate();
+        cache.next = Some(job(cache.revision));
+        assert!(cache.begin().is_none());
+        assert!(!cache.finish((busy.revision, None)));
+        assert_eq!(cache.begin().unwrap().revision, 1);
+        cache.invalidate();
+        assert!(!cache.finish((1, None)));
+        assert!(cache.begin().is_none());
+    }
 
     #[test]
     fn resolves_builtin_madesktop_wallpaper_thumbnail_when_present() {

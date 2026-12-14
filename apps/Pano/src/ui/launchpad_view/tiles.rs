@@ -1,22 +1,59 @@
 use super::*;
 
-impl PanoLaunchpadView {
-    /// Rebuilds the GPU `CALayer` + native `NSGlassEffectView` tree for all pages.
-    pub(super) fn rebuild_all_grid_layers(&self) {
-        autoreleasepool(|_| self.rebuild_all_grid_layers_inner());
+/// A page owns its layer and any glass views attached to the native strip.
+pub(super) struct GridPage {
+    root: Retained<CALayer>,
+    nodes: Vec<TileNode>,
+}
+
+impl Drop for GridPage {
+    fn drop(&mut self) {
+        for node in &self.nodes {
+            if let Some(glass) = &node.glass_view {
+                glass.removeFromSuperview();
+            }
+        }
+        self.root.removeFromSuperlayer();
+    }
+}
+
+impl SceneLayers {
+    fn page_ready(&self, state: &ViewState, index: usize) -> bool {
+        self.grid_pages
+            .get(&index)
+            .is_some_and(|page| page.nodes.len() == state.layout.pages[index].len())
     }
 
-    pub(super) fn rebuild_all_grid_layers_inner(&self) {
-        let mtm = MainThreadMarker::from(self);
+    pub(super) fn page_tiles(&self, index: usize) -> Option<&[TileNode]> {
+        self.grid_pages
+            .get(&index)
+            .map(|page| page.nodes.as_slice())
+    }
+}
+
+/// The strip can overscroll at either edge. A fractional offset exposes two pages.
+fn visible_pages(offset: f64, count: usize) -> std::ops::Range<usize> {
+    if count == 0 {
+        return 0..0;
+    }
+    let x = offset.clamp(0.0, (count - 1) as f64);
+    x.floor() as usize..x.ceil() as usize + 1
+}
+
+impl PanoLaunchpadView {
+    /// Replace grid geometry and the currently visible page layers in a single transaction.
+    pub(super) fn rebuild_grid(&self) {
+        autoreleasepool(|_| self.rebuild_grid_inner());
+    }
+
+    fn rebuild_grid_inner(&self) {
         let bounds = self.bounds();
         let mut st = self.ivars().state.borrow_mut();
-        let gm = self.grid_metrics(&st);
         let scale = st.backing_scale;
         st.grid_dirty = false;
         st.last_grid_bounds = bounds.size;
         st.last_grid_scale = scale;
-        let pages_snapshot = st.layout.pages.clone();
-        let page_count = pages_snapshot.len().max(1);
+        let page_count = st.layout.pages.len().max(1);
 
         let mut layers_opt = self.ivars().layers.borrow_mut();
         let Some(ref mut layers) = *layers_opt else {
@@ -26,21 +63,7 @@ impl PanoLaunchpadView {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
 
-        // Remove old glass subviews & sublayers from pages_strip_view
-        let old_subviews: Vec<Retained<NSView>> =
-            layers.pages_strip_view.subviews().iter().collect();
-        for sv in old_subviews {
-            sv.removeFromSuperview();
-        }
-        if let Some(strip_layer) = layers.pages_strip_view.layer()
-            && let Some(old) = unsafe { strip_layer.sublayers() }
-        {
-            let to_remove: Vec<Retained<CALayer>> = old.iter().collect();
-            for sub in to_remove {
-                sub.removeFromSuperlayer();
-            }
-        }
-        layers.main_tiles.clear();
+        layers.grid_pages.clear();
 
         // Keep pages_strip_view fixed at origin (0, 0) spanning all pages, and drive paging purely
         // via GPU CALayer transform — ALWAYS reset transform to Identity before `setFrame` so
@@ -62,110 +85,7 @@ impl PanoLaunchpadView {
             });
         }
 
-        let strip_layer = layers.pages_strip_view.layer();
-        for (page_idx, items) in pages_snapshot.iter().enumerate() {
-            let page_offset_x = page_idx as f64 * bounds.size.width;
-            let page_layer = CALayer::layer();
-            page_layer.setFrame(CGRect::new(CGPoint::new(page_offset_x, 0.0), bounds.size));
-
-            let mut page_nodes = Vec::with_capacity(items.len());
-            for (idx, item) in items.iter().enumerate() {
-                let cell = Self::cell_rect(&gm, idx);
-                let node = match item {
-                    GridItem::App { path } => {
-                        let name = st
-                            .apps
-                            .get(path)
-                            .map(|a| a.effective_name(&st.layout.custom_names).to_string())
-                            .unwrap_or_default();
-                        let icon_cg = st.icon_cache.cgimage_for_app(path, gm.icon_size * scale);
-                        tile_layer::build_app_tile_cg(
-                            cell,
-                            gm.icon_size,
-                            icon_cg.as_ref(),
-                            &name,
-                            tile_layer::is_uninstallable_app(path),
-                            scale,
-                        )
-                    }
-                    GridItem::Folder(folder) => {
-                        let minis: Vec<_> = folder
-                            .apps
-                            .iter()
-                            .take(9)
-                            .filter_map(|p| st.icon_cache.cgimage_for_app(p, 64.0))
-                            .collect();
-                        tile_layer::build_folder_tile(
-                            cell,
-                            page_offset_x,
-                            gm.icon_size,
-                            &minis,
-                            &folder.name,
-                            scale,
-                            Some(&layers.pages_strip_view),
-                            mtm,
-                        )
-                    }
-                };
-                if let Some(ref d) = st.drag
-                    && d.active
-                {
-                    match &d.source {
-                        DragSource::MainGrid {
-                            origin:
-                                DragOrigin::MainGrid {
-                                    page: sp,
-                                    index: si,
-                                },
-                            ..
-                        }
-                        | DragSource::MainIntoOpenFolder {
-                            origin:
-                                DragOrigin::MainGrid {
-                                    page: sp,
-                                    index: si,
-                                },
-                            ..
-                        } if *sp == page_idx && *si == idx => {
-                            node.set_hidden_for_drag(true);
-                        }
-                        DragSource::FolderApp {
-                            folder_id,
-                            index: mi,
-                            ..
-                        }
-                        | DragSource::MainGrid {
-                            origin:
-                                DragOrigin::Folder {
-                                    folder_id,
-                                    index: mi,
-                                },
-                            ..
-                        }
-                        | DragSource::MainIntoOpenFolder {
-                            origin:
-                                DragOrigin::Folder {
-                                    folder_id,
-                                    index: mi,
-                                },
-                            ..
-                        } if matches!(item, GridItem::Folder(f) if &f.id == folder_id) => {
-                            node.set_mini_icon_hidden(*mi, true);
-                        }
-                        _ => {}
-                    }
-                }
-                if st.jiggle_mode {
-                    node.set_jiggle(true, page_idx * 40 + idx);
-                }
-                page_layer.addSublayer(&node.root);
-                page_nodes.push(node);
-            }
-            if let Some(ref sl) = strip_layer {
-                sl.addSublayer(&page_layer);
-            }
-            layers.main_tiles.push(page_nodes);
-        }
+        self.mount_visible_pages(&mut st, layers, bounds);
 
         // Rebuild bottom page dots
         if let Some(old) = unsafe { layers.page_dots_layer.sublayers() } {
@@ -176,7 +96,7 @@ impl PanoLaunchpadView {
         }
         layers.dot_layers.clear();
         for (i, dr) in self
-            .page_dot_rects(pages_snapshot.len())
+            .page_dot_rects(st.layout.pages.len())
             .into_iter()
             .enumerate()
         {
@@ -195,6 +115,183 @@ impl PanoLaunchpadView {
         }
 
         CATransaction::commit();
+    }
+
+    /// Retain at most the nearest three pages during a swipe. Fully populate
+    /// both visible pages before committing the translation, even on a jump.
+    fn mount_visible_pages(&self, st: &mut ViewState, layers: &mut SceneLayers, bounds: CGRect) {
+        let center =
+            (st.scroll_offset.round() as usize).min(st.layout.pages.len().saturating_sub(1));
+        layers
+            .grid_pages
+            .retain(|&index, _| index.abs_diff(center) <= 1);
+        for index in visible_pages(st.scroll_offset, st.layout.pages.len()) {
+            if !layers.page_ready(st, index) {
+                self.fill_page(st, layers, index, bounds, None);
+            }
+        }
+    }
+
+    /// Memory pressure can discard adjacent pages without interrupting an active swipe.
+    pub(in crate::ui) fn discard_offscreen_pages(&self) {
+        let st = self.ivars().state.borrow();
+        let visible = visible_pages(st.scroll_offset, st.layout.pages.len());
+        if let Some(layers) = self.ivars().layers.borrow_mut().as_mut() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layers.grid_pages.retain(|index, _| visible.contains(index));
+            CATransaction::commit();
+        }
+    }
+
+    /// Use a small portion of the existing opening animation to prepare neighbors.
+    /// Never start a timer or render the rest of the catalog in the background.
+    pub(super) fn prepare_adjacent_tiles(&self) {
+        let mut st = self.ivars().state.borrow_mut();
+        if st.present_target < 0.5 || st.swiping || st.drag.is_some() || st.layout.pages.len() < 2 {
+            return;
+        }
+        let mut scene = self.ivars().layers.borrow_mut();
+        let Some(layers) = scene.as_mut() else { return };
+        let center =
+            (st.scroll_offset.round() as usize).min(st.layout.pages.len().saturating_sub(1));
+        let deadline = Instant::now() + std::time::Duration::from_millis(2);
+        for index in center.saturating_sub(1)..=(center + 1).min(st.layout.pages.len() - 1) {
+            if layers.page_ready(&st, index) {
+                continue;
+            }
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            self.fill_page(&mut st, layers, index, self.bounds(), Some(deadline));
+            CATransaction::commit();
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+    }
+
+    fn fill_page(
+        &self,
+        st: &mut ViewState,
+        layers: &mut SceneLayers,
+        page_idx: usize,
+        bounds: CGRect,
+        deadline: Option<Instant>,
+    ) {
+        let mtm = MainThreadMarker::from(self);
+        let gm = self.grid_metrics(st);
+        let scale = st.backing_scale;
+        let items = &st.layout.pages[page_idx];
+        let page_offset_x = page_idx as f64 * bounds.size.width;
+        let page = layers.grid_pages.entry(page_idx).or_insert_with(|| {
+            let root = CALayer::layer();
+            root.setFrame(CGRect::new(CGPoint::new(page_offset_x, 0.0), bounds.size));
+            if let Some(sl) = layers.pages_strip_view.layer() {
+                sl.addSublayer(&root);
+            }
+            GridPage {
+                root,
+                nodes: Vec::with_capacity(items.len()),
+            }
+        });
+        for (idx, item) in items.iter().enumerate().skip(page.nodes.len()) {
+            let cell = Self::cell_rect(&gm, idx);
+            let node = match item {
+                GridItem::App { path } => {
+                    let name = st
+                        .apps
+                        .get(path)
+                        .map(|a| a.effective_name(&st.layout.custom_names).to_string())
+                        .unwrap_or_default();
+                    let icon_cg = st.icon_cache.cgimage_for_app(path, gm.icon_size * scale);
+                    tile_layer::build_app_tile_cg(
+                        cell,
+                        gm.icon_size,
+                        icon_cg.as_ref(),
+                        &name,
+                        tile_layer::is_uninstallable_app(path),
+                        scale,
+                    )
+                }
+                GridItem::Folder(folder) => {
+                    let minis: Vec<_> = folder
+                        .apps
+                        .iter()
+                        .take(9)
+                        .filter_map(|p| st.icon_cache.cgimage_for_app(p, 64.0))
+                        .collect();
+                    tile_layer::build_folder_tile(
+                        cell,
+                        page_offset_x,
+                        gm.icon_size,
+                        &minis,
+                        &folder.name,
+                        scale,
+                        Some(&layers.pages_strip_view),
+                        mtm,
+                    )
+                }
+            };
+            if let Some(ref d) = st.drag
+                && d.active
+            {
+                match &d.source {
+                    DragSource::MainGrid {
+                        origin:
+                            DragOrigin::MainGrid {
+                                page: sp,
+                                index: si,
+                            },
+                        ..
+                    }
+                    | DragSource::MainIntoOpenFolder {
+                        origin:
+                            DragOrigin::MainGrid {
+                                page: sp,
+                                index: si,
+                            },
+                        ..
+                    } if *sp == page_idx && *si == idx => {
+                        node.set_hidden_for_drag(true);
+                    }
+                    DragSource::FolderApp {
+                        folder_id,
+                        index: mi,
+                        ..
+                    }
+                    | DragSource::MainGrid {
+                        origin:
+                            DragOrigin::Folder {
+                                folder_id,
+                                index: mi,
+                            },
+                        ..
+                    }
+                    | DragSource::MainIntoOpenFolder {
+                        origin:
+                            DragOrigin::Folder {
+                                folder_id,
+                                index: mi,
+                            },
+                        ..
+                    } if matches!(item, GridItem::Folder(f) if &f.id == folder_id) => {
+                        node.set_mini_icon_hidden(*mi, true);
+                    }
+                    _ => {}
+                }
+            }
+            if st.jiggle_mode {
+                node.set_jiggle(true, page_idx * 40 + idx);
+            }
+            if st.current_page == page_idx && st.selected_index == Some(idx) {
+                node.set_selected(true);
+            }
+            page.root.addSublayer(&node.root);
+            page.nodes.push(node);
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                break;
+            }
+        }
     }
 
     pub(super) fn rebuild_search_results_layers(&self) {
@@ -504,8 +601,8 @@ impl PanoLaunchpadView {
         if let Some(ref layers) = *self.ivars().layers.borrow() {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
-            for (p_idx, page) in layers.main_tiles.iter().enumerate() {
-                for (i_idx, node) in page.iter().enumerate() {
+            for (&p_idx, page) in &layers.grid_pages {
+                for (i_idx, node) in page.nodes.iter().enumerate() {
                     node.set_jiggle(active, p_idx * 40 + i_idx);
                 }
             }
@@ -520,18 +617,18 @@ impl PanoLaunchpadView {
         self.emit(LaunchpadAction::UninstallApp(path));
     }
 
-    /// Pure GPU 120Hz strip translation — moves all App layers & live NSGlassEffectView folders
-    /// with zero AppKit NSView re-layout overhead!
+    /// Translate the strip without relaying out already mounted tiles.
     pub(super) fn apply_page_strip_transform(&self) {
-        let width = self.bounds().size.width;
-        let (scroll, scale) = {
-            let st = self.ivars().state.borrow();
-            (st.scroll_offset, st.backing_scale.max(1.0))
-        };
-        let tx = tile_layer::snap_px(-scroll * width, scale);
-        if let Some(ref layers) = *self.ivars().layers.borrow() {
+        let bounds = self.bounds();
+        let mut st = self.ivars().state.borrow_mut();
+        let tx = tile_layer::snap_px(
+            -st.scroll_offset * bounds.size.width,
+            st.backing_scale.max(1.0),
+        );
+        if let Some(ref mut layers) = *self.ivars().layers.borrow_mut() {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
+            self.mount_visible_pages(&mut st, layers, bounds);
             if let Some(sl) = layers.pages_strip_view.layer() {
                 sl.setTransform(if tx.abs() < 0.01 {
                     CATransform3D::new_scale(1.0, 1.0, 1.0)
@@ -655,8 +752,8 @@ impl PanoLaunchpadView {
                 node.set_selected(st.selected_index == Some(i));
             }
         } else {
-            for (p, page_nodes) in layers.main_tiles.iter().enumerate() {
-                for (i, node) in page_nodes.iter().enumerate() {
+            for (&p, page) in &layers.grid_pages {
+                for (i, node) in page.nodes.iter().enumerate() {
                     node.set_selected(p == st.current_page && st.selected_index == Some(i));
                 }
             }
@@ -672,7 +769,7 @@ impl PanoLaunchpadView {
         CATransaction::setAnimationDuration(0.06);
         match hit {
             HitTarget::GridCell { page, index } => {
-                if let Some(node) = layers.main_tiles.get(*page).and_then(|p| p.get(*index)) {
+                if let Some(node) = layers.page_tiles(*page).and_then(|p| p.get(*index)) {
                     node.set_pressed(pressed);
                 }
             }
@@ -692,4 +789,19 @@ impl PanoLaunchpadView {
     }
 
     // ---- Drag Visuals on GPU ----
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_pages;
+
+    #[test]
+    fn page_window_tracks_swipes_jumps_and_bounce() {
+        assert_eq!(visible_pages(1.0, 0), 0..0);
+        assert_eq!(visible_pages(-0.125, 6), 0..1);
+        assert_eq!(visible_pages(1.0, 6), 1..2);
+        assert_eq!(visible_pages(2.25, 6), 2..4);
+        assert_eq!(visible_pages(5.2, 6), 5..6);
+        assert_eq!(visible_pages(432.5, 1000), 432..434);
+    }
 }

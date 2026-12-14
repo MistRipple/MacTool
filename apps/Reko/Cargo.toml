@@ -1,6 +1,6 @@
 [package]
 name = "reko"
-version = "0.1.3"
+version = "0.1.4"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -21,7 +21,7 @@ path = "tests/named_pasteboard.rs"
 harness = false
 
 [dependencies]
-mistkit = { workspace = true, features = ["update-ui"] }
+mistkit = { workspace = true, features = ["vision", "update-ui"] }
 
 libc.workspace = true
 

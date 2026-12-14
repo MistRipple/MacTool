@@ -352,9 +352,7 @@ impl HistoryPanelView {
                     l.setCornerRadius(8.0);
                     l.setMasksToBounds(true);
                 }
-                if let Some(img) = self.load_full_image(&item) {
-                    iv.setImage(Some(&img));
-                }
+                self.show_image(&item, &iv, false, mtm);
                 self.preview_pane.addSubview(&iv);
 
                 let ocr_y = y + img_h + 8.0;

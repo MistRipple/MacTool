@@ -10,6 +10,9 @@ pub use reko::{core, platform};
 use crate::ui::app_delegate::{RekoAppDelegate, TOGGLE_NOTIFICATION_NAME};
 
 fn main() {
+    if let Some(status) = platform::ocr::run_if_requested() {
+        std::process::exit(status);
+    }
     mistkit::updater::run_if_requested(
         env!("CARGO_PKG_NAME"),
         reko::core::updater::UPDATE_PUBLIC_KEY_HEX,

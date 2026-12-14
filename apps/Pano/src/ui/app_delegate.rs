@@ -62,6 +62,9 @@ pub struct AppDelegateIvars {
     launchpad_view: RefCell<Option<Retained<PanoLaunchpadView>>>,
     settings_ctrl: RefCell<Option<Retained<SettingsWindowController>>>,
     wallpaper_cache: RefCell<WallpaperCache>,
+    last_page: Cell<usize>,
+    release_timer: RefCell<Option<Retained<NSTimer>>>,
+    pressure: std::cell::OnceCell<mistkit::memory::PressureWatch>,
     apps: RefCell<Rc<[AppEntry]>>,
     layout_cache: RefCell<Option<LayoutData>>,
     layout_store: storage::LayoutStore,
@@ -130,13 +133,13 @@ define_class!(
                 move |open| modal_delegate.ivars().modal_open.set(open),
             );
 
-            // When launched at login with `--background`, wait 1.5s so macOS login stays instant,
-            // then silently pre-warm the hidden window, Liquid Glass tiles, icons, and blurred
-            // wallpaper once so even the VERY FIRST click opens in < 1ms with zero hitch!
-            if self.ivars().start_in_background.get() {
-                self.schedule_background_prewarm();
-            } else {
-                self.ensure_window_ready(mtm);
+            let owner = objc2::rc::Weak::new(self);
+            self.ivars().pressure.get_or_init(|| mistkit::memory::PressureWatch::new(mtm, move || {
+                if let Some(owner) = owner.load() {
+                    owner.trim_memory();
+                }
+            }));
+            if !self.ivars().start_in_background.get() {
                 self.show_launchpad(mtm);
             }
 
@@ -262,6 +265,9 @@ impl PanoAppDelegate {
             launchpad_view: RefCell::new(None),
             settings_ctrl: RefCell::new(None),
             wallpaper_cache: RefCell::new(WallpaperCache::new()),
+            last_page: Cell::new(0),
+            release_timer: RefCell::new(None),
+            pressure: std::cell::OnceCell::new(),
             apps: RefCell::new(Rc::from(Vec::new())),
             layout_cache: RefCell::new(None),
             layout_store: storage::LayoutStore::new(storage::layout_path()),
@@ -334,46 +340,6 @@ impl PanoAppDelegate {
         }
     }
 
-    /// One-shot 1.5s delayed offscreen warmup for `--background` boot:
-    /// pre-builds window, Liquid Glass tiles, icon cache, and blurred wallpaper silently
-    /// (zero focus steal, zero persistent timer) so even the very first Dock click is < 1ms.
-    fn schedule_background_prewarm(&self) {
-        let delegate_ref: Retained<PanoAppDelegate> = self.retain();
-        let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
-            let mtm = MainThreadMarker::from(&*delegate_ref);
-            delegate_ref.prewarm_offscreen(mtm);
-        });
-        let _ =
-            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.5, false, &block) };
-    }
-
-    fn prewarm_offscreen(&self, mtm: MainThreadMarker) {
-        // If the user already opened Pano within the first 1.5s, everything is already warm!
-        if self.ivars().is_launchpad_open.get() || self.ivars().window.borrow().is_some() {
-            return;
-        }
-        self.ensure_window_ready(mtm);
-        let Some(screen) = screen_for_mouse(mtm).or_else(|| NSScreen::mainScreen(mtm)) else {
-            return;
-        };
-        let (wallpaper, luminance) = self
-            .ivars()
-            .wallpaper_cache
-            .borrow_mut()
-            .blurred_cgimage(&screen);
-        let scale = screen.backingScaleFactor();
-        let frame = screen.frame();
-        let visible_frame = screen.visibleFrame();
-        if let Some(ref cover) = *self.ivars().menubar_cover.borrow() {
-            cover.update_for_screen(frame, visible_frame, wallpaper.as_ref(), luminance);
-            cover.set_visual_opacity(0.0, 0.0);
-        }
-        if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
-            view.set_wallpaper(wallpaper, scale, luminance);
-            view.prepare_for_show();
-        }
-    }
-
     fn setup_launchpad_window(&self, mtm: MainThreadMarker) {
         let frame = screen_for_mouse(mtm)
             .or_else(|| NSScreen::mainScreen(mtm))
@@ -389,12 +355,16 @@ impl PanoAppDelegate {
         }
 
         let content_bounds = CGRect::new(CGPoint::new(0.0, 0.0), frame.size);
-        let delegate_ref: Retained<PanoAppDelegate> = self.retain();
+        let delegate_ref = objc2::rc::Weak::new(self);
         let initial_settings = self.ivars().settings.borrow().clone();
         let launchpad_view = PanoLaunchpadView::new(
             content_bounds,
             initial_settings,
+            self.ivars().last_page.get(),
             move |action| {
+                let Some(delegate_ref) = delegate_ref.load() else {
+                    return;
+                };
                 let mtm = MainThreadMarker::from(&*delegate_ref);
                 delegate_ref.handle_launchpad_action(action, mtm);
             },
@@ -408,7 +378,7 @@ impl PanoAppDelegate {
 
         // Seamless level-26 top menu-bar cover window: hides macOS status bar cleanly in
         // Accessory mode while keeping the bottom Dock (level 20) 100% visible & interactive.
-        let cover_delegate: Retained<PanoAppDelegate> = self.retain();
+        let cover_delegate = objc2::rc::Weak::new(self);
         let strip_frame = CGRect::new(
             CGPoint::new(frame.origin.x, frame.origin.y + frame.size.height - 32.0),
             CGSize::new(frame.size.width, 32.0),
@@ -416,6 +386,9 @@ impl PanoAppDelegate {
         let menubar_cover = MenuBarCoverWindow::new(
             strip_frame,
             move || {
+                let Some(cover_delegate) = cover_delegate.load() else {
+                    return;
+                };
                 if let Some(ref view) = *cover_delegate.ivars().launchpad_view.borrow() {
                     view.handle_blank_click();
                 } else {
@@ -431,8 +404,11 @@ impl PanoAppDelegate {
             cover_for_sync.set_visual_opacity(present_ease, folder_anim);
         });
 
-        let settings_delegate: Retained<PanoAppDelegate> = self.retain();
+        let settings_delegate = objc2::rc::Weak::new(self);
         launchpad_view.set_settings_sync_hook(move |t, opening| {
+            let Some(settings_delegate) = settings_delegate.load() else {
+                return;
+            };
             if let Some(ref ctrl) = *settings_delegate.ivars().settings_ctrl.borrow() {
                 ctrl.set_present_progress(t, opening);
             }
@@ -583,20 +559,53 @@ impl PanoAppDelegate {
         }
     }
 
+    fn start_wallpaper(&self, mtm: MainThreadMarker) {
+        let Some(job) = self.ivars().wallpaper_cache.borrow_mut().begin() else {
+            return;
+        };
+        let weak = objc2::rc::Weak::new(self);
+        mistkit::app::background(
+            mtm,
+            move || job.run(),
+            move |result, mtm| {
+                let Some(owner) = weak.load() else {
+                    return;
+                };
+                let iv = owner.ivars();
+                let ready = iv.wallpaper_cache.borrow_mut().finish(result);
+                if ready
+                    && iv.is_launchpad_open.get()
+                    && let Some(screen) = iv.window.borrow().as_ref().and_then(|w| w.screen())
+                {
+                    let (image, light) = iv.wallpaper_cache.borrow().current();
+                    if let Some(cover) = iv.menubar_cover.borrow().as_ref() {
+                        cover.update_for_screen(
+                            screen.frame(),
+                            screen.visibleFrame(),
+                            image.as_ref(),
+                            light,
+                        );
+                    }
+                    if let Some(view) = iv.launchpad_view.borrow().as_ref() {
+                        view.set_wallpaper(image, screen.backingScaleFactor(), light);
+                    }
+                }
+                owner.start_wallpaper(mtm);
+            },
+        );
+    }
+
     fn show_launchpad(&self, mtm: MainThreadMarker) {
-        self.ensure_window_ready(mtm);
-        // `< 0.05 ms` stat check: guarantees newly installed apps appear on frame 1 even if
-        // opened immediately before the 500ms kqueue debounce fires (zero work when unchanged).
-        self.sync_installed_apps_if_changed(mtm);
         let Some(screen) = screen_for_mouse(mtm).or_else(|| NSScreen::mainScreen(mtm)) else {
             return;
         };
-
-        let (wallpaper, luminance) = self
-            .ivars()
-            .wallpaper_cache
-            .borrow_mut()
-            .blurred_cgimage(&screen);
+        if let Some(timer) = self.ivars().release_timer.take() {
+            timer.invalidate();
+        }
+        let (wallpaper, luminance) = self.ivars().wallpaper_cache.borrow_mut().prepare(&screen);
+        self.start_wallpaper(mtm);
+        self.sync_installed_apps_if_changed(mtm);
+        self.ensure_window_ready(mtm);
         let scale = screen.backingScaleFactor();
 
         let frame = screen.frame();
@@ -653,7 +662,7 @@ impl PanoAppDelegate {
     }
 
     // Wait for the current action (including any updater sheet) to finish choosing its host.
-    // Background startup and prewarming only retain the error until the user opens Pano.
+    // Background startup only retains the error until the user opens Pano.
     fn queue_layout_notice(&self) {
         if !self.ivars().is_launchpad_open.get()
             || self.ivars().pending_layout_error.borrow().is_none()
@@ -742,42 +751,91 @@ impl PanoAppDelegate {
             view.set_settings_open(false);
         }
 
-        let win_opt = self.ivars().window.borrow().clone();
-        let cover_opt = self.ivars().menubar_cover.borrow().clone();
-        // Immediately stop intercepting pointer events on frame 0 of closing so desktop apps
-        // or system Gatekeeper alerts are clickable immediately without waiting for fade-out.
-        if let Some(ref w) = win_opt {
+        // Keep the outgoing surface available for an immediate reversal until the spring ends.
+        if let Some(w) = self.ivars().window.borrow().as_ref() {
             w.setIgnoresMouseEvents(true);
         }
-        if let Some(ref c) = cover_opt {
+        if let Some(c) = self.ivars().menubar_cover.borrow().as_ref() {
             c.setIgnoresMouseEvents(true);
         }
-        let delegate_done: Retained<PanoAppDelegate> = self.retain();
-
-        if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
+        let view = self.ivars().launchpad_view.borrow().clone();
+        if let Some(view) = view {
+            let owner = objc2::rc::Weak::new(self);
             view.begin_close_animation(move || {
-                if delegate_done.ivars().anim_gen.get() == epoch {
-                    if let Some(ref ctrl) = *delegate_done.ivars().settings_ctrl.borrow() {
-                        ctrl.close();
-                    }
-                    if let Some(ref c) = cover_opt {
-                        c.orderOut(None);
-                    }
-                    if let Some(ref w) = win_opt {
-                        w.orderOut(None);
-                    }
+                if let Some(owner) = owner.load() {
+                    owner.finish_close(epoch);
                 }
             });
         } else {
-            if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
-                ctrl.close();
+            self.finish_close(epoch);
+        }
+    }
+
+    fn finish_close(&self, epoch: u64) {
+        let iv = self.ivars();
+        if iv.anim_gen.get() != epoch || iv.is_launchpad_open.get() {
+            return;
+        }
+        let controller = iv.settings_ctrl.borrow_mut().take();
+        if let Some(controller) = controller {
+            controller.close();
+        }
+        if iv.anim_gen.get() != epoch {
+            return;
+        }
+        if let Some(cover) = iv.menubar_cover.borrow().as_ref() {
+            cover.orderOut(None);
+        }
+        if let Some(window) = iv.window.borrow().as_ref() {
+            window.orderOut(None);
+        }
+        // A quick re-open can reuse the grid. This one-shot timer owns no views and
+        // is cancelled on re-entry; memory pressure bypasses the grace period.
+        let owner = objc2::rc::Weak::new(self);
+        let release = RcBlock::new(move |_: NonNull<NSTimer>| {
+            if let Some(owner) = owner.load()
+                && owner.ivars().anim_gen.get() == epoch
+            {
+                owner.release_hidden_grid();
             }
-            if let Some(ref c) = cover_opt {
-                c.orderOut(None);
-            }
-            if let Some(ref w) = win_opt {
-                w.orderOut(None);
+        });
+        let timer =
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(4., false, &release) };
+        iv.release_timer.replace(Some(timer));
+    }
+
+    fn trim_memory(&self) {
+        let iv = self.ivars();
+        if iv.release_timer.borrow().is_some() {
+            self.release_hidden_grid();
+        } else {
+            iv.wallpaper_cache.borrow_mut().invalidate();
+            if let Some(view) = iv.launchpad_view.borrow().as_ref() {
+                view.clear_icon_cache();
+                view.discard_offscreen_pages();
             }
         }
+    }
+
+    fn release_hidden_grid(&self) {
+        let iv = self.ivars();
+        if iv.is_launchpad_open.get() {
+            return;
+        }
+        if let Some(timer) = iv.release_timer.take() {
+            timer.invalidate();
+        }
+        if let Some(view) = iv.launchpad_view.take() {
+            iv.last_page.set(view.finish_presentation());
+            iv.layout_cache.replace(Some(view.snapshot_layout()));
+        }
+        if let Some(cover) = iv.menubar_cover.take() {
+            cover.setContentView(None);
+        }
+        if let Some(window) = iv.window.take() {
+            window.setContentView(None);
+        }
+        iv.wallpaper_cache.borrow_mut().invalidate();
+        mistkit::memory::release_unused_pages();
     }
 }

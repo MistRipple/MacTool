@@ -1,6 +1,6 @@
 [package]
 name = "capo"
-version = "0.1.7"
+version = "0.1.8"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -16,7 +16,8 @@ name = "overlay_presentation"
 harness = false # AppKit requires the process main thread.
 
 [dependencies]
-mistkit = { workspace = true, features = ["transfer"] }
+memmap2 = "0.9"
+mistkit = { workspace = true, features = ["vision", "transfer"] }
 
 libc.workspace = true
 serde_json.workspace = true
@@ -223,18 +224,6 @@ objc2-screen-capture-kit = { workspace = true, features = [
     "SCError",
     "SCShareableContent",
     "SCStream",
-] }
-
-objc2-vision = { workspace = true, features = [
-    "std",
-    "alloc",
-    "objc2-core-foundation",
-    "objc2-core-graphics",
-    "VNObservation",
-    "VNRecognizeTextRequest",
-    "VNRequest",
-    "VNRequestHandler",
-    "VNTypes",
 ] }
 
 objc2-av-foundation = { workspace = true, features = [

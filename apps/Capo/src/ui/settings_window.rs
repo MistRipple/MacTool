@@ -9,13 +9,13 @@ use std::cell::{Cell, RefCell};
 
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSButtonType, NSColor,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
     NSFont, NSOpenPanel, NSPopUpButton, NSScreen, NSSegmentStyle, NSSegmentedControl, NSTextField,
-    NSView, NSWindow, NSWindowStyleMask,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObjectProtocol, NSString};
@@ -127,6 +127,7 @@ pub struct SettingsControllerIvars {
     on_change: SettingsChangedCallback,
     on_recording_toggle: RecordingToggleCallback,
     controls: RefCell<Option<SettingsControls>>,
+    on_close: RefCell<Option<Box<dyn FnOnce()>>>,
     mtm: MainThreadMarker,
 }
 
@@ -137,6 +138,15 @@ define_class!(
     pub struct SettingsWindowController;
 
     unsafe impl NSObjectProtocol for SettingsWindowController {}
+
+    unsafe impl NSWindowDelegate for SettingsWindowController {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self,_note:&objc2_foundation::NSNotification){
+            if self.ivars().window.ivars().recording_slot.take().is_some(){self.notify_recording_state(false);}
+            let callback=self.ivars().on_close.take();
+            if let Some(callback)=callback{callback();}
+        }
+    }
 
     impl SettingsWindowController {
         #[unsafe(method(langChanged:))]
@@ -321,6 +331,7 @@ impl SettingsWindowController {
         initial: CapoSettings,
         on_change: impl Fn(&CapoSettings) -> Result<(), String> + 'static,
         on_recording_toggle: impl Fn(bool) + 'static,
+        on_close: impl FnOnce() + 'static,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
         let w = 540.0;
@@ -362,10 +373,12 @@ impl SettingsWindowController {
             on_change: RefCell::new(Some(Box::new(on_change))),
             on_recording_toggle: RefCell::new(Some(Box::new(on_recording_toggle))),
             controls: RefCell::new(None),
+            on_close: RefCell::new(Some(Box::new(on_close))),
             mtm,
         });
         let ctrl: Retained<Self> = unsafe { msg_send![super(alloc), init] };
 
+        window.setDelegate(Some(ProtocolObject::from_ref(&*ctrl)));
         let controller = Weak::from_retained(&ctrl);
         *window.ivars().on_key.borrow_mut() = Some(Box::new(move |spec_opt| {
             let Some(this) = controller.load() else {

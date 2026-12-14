@@ -390,7 +390,18 @@ impl SharedOverlayState {
             ExportVerb::Copy => OverlayAction::Copy(image),
             ExportVerb::Save => OverlayAction::Save(image),
             ExportVerb::Pin => OverlayAction::Pin {
-                image,
+                image: if self.doc.items().is_empty()
+                    && (CGImage::width(Some(&image)) < CGImage::width(Some(&self.source_image))
+                        || CGImage::height(Some(&image))
+                            < CGImage::height(Some(&self.source_image)))
+                {
+                    let Some(pin) = crate::platform::pasteboard::detached_pin(&image) else {
+                        return OverlayAction::ExportFailed;
+                    };
+                    pin
+                } else {
+                    image
+                },
                 global_appkit_rect: display_flipped_rect_to_global_appkit(
                     rect,
                     self.screen_appkit_frame,
