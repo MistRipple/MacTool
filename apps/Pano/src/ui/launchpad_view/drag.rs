@@ -88,7 +88,7 @@ impl PanoLaunchpadView {
                 origin: DragOrigin::Folder { index, .. },
                 ..
             } => {
-                if let Some(node) = layers.folder_tiles.get(*index) {
+                if let Some(node) = layers.folder_tiles.get(index) {
                     node.set_hidden_for_drag(true);
                 }
             }
@@ -334,7 +334,7 @@ impl PanoLaunchpadView {
                     )
                 };
 
-                for (i, node) in layers.folder_tiles.iter().enumerate() {
+                for (&i, node) in &layers.folder_tiles {
                     if same_folder_src == Some(i) {
                         continue;
                     }
@@ -371,7 +371,7 @@ impl PanoLaunchpadView {
                     .setCornerRadius(plate_size * 0.225);
                 layers.folder_drop_slot_layer.setHidden(false);
             } else {
-                for node in &layers.folder_tiles {
+                for node in layers.folder_tiles.values() {
                     node.set_drag_shift(0.0, 0.0, true);
                 }
                 layers.folder_drop_slot_layer.setHidden(true);
@@ -431,7 +431,7 @@ impl PanoLaunchpadView {
                 node.set_drag_shift(0.0, 0.0, false);
             }
         }
-        for node in &layers.folder_tiles {
+        for node in layers.folder_tiles.values() {
             node.set_drag_shift(0.0, 0.0, false);
         }
         match source {
@@ -456,7 +456,7 @@ impl PanoLaunchpadView {
                 origin: DragOrigin::Folder { index, .. },
                 ..
             } => {
-                if let Some(node) = layers.folder_tiles.get(*index) {
+                if let Some(node) = layers.folder_tiles.get(index) {
                     node.set_hidden_for_drag(false);
                 }
             }
@@ -521,7 +521,10 @@ impl PanoLaunchpadView {
         let Some(ref layers) = *layers_opt else {
             return out;
         };
-        for (path, node) in folder.apps.iter().zip(layers.folder_tiles.iter()) {
+        for (&idx, node) in &layers.folder_tiles {
+            let Some(path) = folder.apps.get(idx) else {
+                continue;
+            };
             out.insert(path.clone(), tile_layer::live_layer_position(&node.root));
         }
         out
@@ -618,12 +621,10 @@ impl PanoLaunchpadView {
         let Some(ref layers) = *layers_opt else {
             return;
         };
-        for (idx, (path, node)) in folder
-            .apps
-            .iter()
-            .zip(layers.folder_tiles.iter())
-            .enumerate()
-        {
+        for (&idx, node) in &layers.folder_tiles {
+            let Some(path) = folder.apps.get(idx) else {
+                continue;
+            };
             if let Some((lp, drop_pt)) = landed_app
                 && lp == path
             {

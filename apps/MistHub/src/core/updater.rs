@@ -61,12 +61,6 @@ pub fn verify_manifest_with_pubkey(
         )
         .map_err(|e| e.localized(false))
 }
-pub fn verify_archive_bytes(bytes: &[u8], manifest: &UpdateManifest) -> Result<(), String> {
-    manifest
-        .verify_archive(bytes, MAX_ARCHIVE_BYTES)
-        .map_err(|e| e.localized(false))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,7 +106,7 @@ mod tests {
         )
         .unwrap();
 
-        verify_archive_bytes(archive, &parsed).unwrap();
+        parsed.verify_archive(archive, MAX_ARCHIVE_BYTES).unwrap();
 
         // Tampered version fails verification
         let mut tampered = parsed.clone();
@@ -179,7 +173,7 @@ mod tests {
             "arm64",
         )
         .unwrap();
-        verify_archive_bytes(dmg_bytes, &m).unwrap();
+        m.verify_archive(dmg_bytes, MAX_ARCHIVE_BYTES).unwrap();
     }
 
     #[test]

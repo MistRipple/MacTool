@@ -14,24 +14,71 @@ use objc2_foundation::{
 use std::sync::Mutex;
 
 const MANIFEST_LIMIT: usize = 256 * 1024;
-type Completion = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
+use super::{Archive, archive::Writer};
+use std::io::Write;
+type Completion<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 type Progress = Box<dyn Fn(u64, u64) + Send + Sync>;
+
+enum Sink {
+    Bytes(Vec<u8>, Completion<Vec<u8>>),
+    File(Option<Writer>, Completion<Archive>),
+}
+impl Sink {
+    fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Bytes(buf, _) => {
+                buf.extend_from_slice(data);
+                Ok(())
+            }
+            Self::File(file, _) => {
+                if file.is_none() {
+                    *file = Some(Writer::new()?);
+                }
+                file.as_mut().unwrap().write_all(data)
+            }
+        }
+    }
+    fn finish(self, result: Result<(), String>) {
+        match self {
+            Self::Bytes(buf, done) => done(result.map(|()| buf)),
+            Self::File(file, done) => done(result.and_then(|()| {
+                file.ok_or("Empty download")?
+                    .finish()
+                    .map_err(|e| e.to_string())
+            })),
+        }
+    }
+}
+struct Body {
+    sink: Option<Sink>,
+    count: usize,
+}
 struct Transfer {
     limit: usize,
+    exact: bool,
     english: bool,
-    buffer: Mutex<Vec<u8>>,
+    body: Mutex<Body>,
     progress: Option<Progress>,
-    complete: Mutex<Option<Completion>>,
 }
 impl Transfer {
-    fn finish(&self, result: Result<Vec<u8>, String>) {
-        let cb = self
-            .complete
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        if let Some(cb) = cb {
-            cb(result);
+    fn finish(&self, result: Result<(), String>) {
+        let (sink, count) = {
+            let mut body = self.body.lock().unwrap_or_else(|p| p.into_inner());
+            (body.sink.take(), body.count)
+        };
+        if let Some(sink) = sink {
+            sink.finish(result.and_then(|()| {
+                if count == 0 || (self.exact && count != self.limit) {
+                    Err(if self.english {
+                        "Incomplete response."
+                    } else {
+                        "下载内容不完整。"
+                    }
+                    .into())
+                } else {
+                    Ok(())
+                }
+            }));
         }
     }
     fn overflow(&self) {
@@ -83,19 +130,35 @@ define_class!(
         #[unsafe(method(URLSession:dataTask:didReceiveData:))]
         fn chunk(&self, _session: &NSURLSession, task: &NSURLSessionDataTask, data: &NSData) {
             let state = self.ivars();
-            let mut bytes = state.buffer.lock().unwrap_or_else(|p| p.into_inner());
-            if !fits(bytes.len(), data.len(), state.limit) {
-                drop(bytes);
+            let mut body = state.body.lock().unwrap_or_else(|p| p.into_inner());
+            if !fits(body.count, data.len(), state.limit) {
+                drop(body);
                 task.cancel();
                 state.overflow();
                 return;
             }
-            // NSURLSession owns the immutable NSData for this callback only.
-            bytes.extend_from_slice(unsafe { data.as_bytes_unchecked() });
-            let count = bytes.len();
-            drop(bytes);
+            let Some(sink) = body.sink.as_mut() else {
+                return;
+            };
+            // The callback owns NSData throughout the synchronous write.
+            if let Err(e) = sink.append(unsafe { data.as_bytes_unchecked() }) {
+                drop(body);
+                task.cancel();
+                state.finish(Err(e.to_string()));
+                return;
+            }
+            body.count += data.len();
+            let count = body.count as u64;
+            drop(body);
             if let Some(progress) = &state.progress {
-                progress(count as u64, state.limit as u64);
+                progress(
+                    count,
+                    if state.exact {
+                        state.limit as u64
+                    } else {
+                        task.countOfBytesExpectedToReceive().max(0) as u64
+                    },
+                );
             }
         }
     }
@@ -109,22 +172,7 @@ define_class!(
         ) {
             session.finishTasksAndInvalidate();
             let state = self.ivars();
-            let result = if let Some(err) = error {
-                Err(err.localizedDescription().to_string())
-            } else {
-                let bytes =
-                    std::mem::take(&mut *state.buffer.lock().unwrap_or_else(|p| p.into_inner()));
-                if bytes.is_empty() {
-                    Err(if state.english {
-                        "Empty response."
-                    } else {
-                        "响应内容为空。"
-                    }
-                    .into())
-                } else {
-                    Ok(bytes)
-                }
-            };
+            let result = error.map_or(Ok(()), |err| Err(err.localizedDescription().to_string()));
             state.finish(result);
         }
     }
@@ -135,16 +183,54 @@ pub fn manifest(
     english: bool,
     complete: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static,
 ) -> Option<Retained<NSURLSessionDataTask>> {
-    fetch(url, 15.0, MANIFEST_LIMIT, english, None, Box::new(complete))
+    bytes(url, 15., MANIFEST_LIMIT, english, complete)
 }
+pub fn bytes(
+    url: &str,
+    timeout: f64,
+    limit: usize,
+    english: bool,
+    complete: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static,
+) -> Option<Retained<NSURLSessionDataTask>> {
+    fetch(
+        url,
+        timeout,
+        limit,
+        english,
+        false,
+        None,
+        Sink::Bytes(Vec::new(), Box::new(complete)),
+    )
+}
+
 pub(super) fn archive(
     url: &str,
     size: u64,
     english: bool,
     progress: Option<Progress>,
-    complete: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static,
+    complete: impl FnOnce(Result<Archive, String>) + Send + 'static,
 ) -> Option<Retained<NSURLSessionDataTask>> {
-    if size == 0 || size > MAX_UPDATE_ARCHIVE_BYTES as u64 {
+    file(
+        url,
+        Some(size),
+        MAX_UPDATE_ARCHIVE_BYTES,
+        english,
+        progress,
+        complete,
+    )
+}
+
+/// A known length is mandatory for signed updates. Registry archives can
+/// omit the size but must still respect the caller's hard limit and digest.
+pub fn file(
+    url: &str,
+    size: Option<u64>,
+    max: usize,
+    english: bool,
+    progress: Option<Progress>,
+    complete: impl FnOnce(Result<Archive, String>) + Send + 'static,
+) -> Option<Retained<NSURLSessionDataTask>> {
+    if max == 0 || size.is_some_and(|n| n == 0 || n > max as u64) {
         complete(Err(if english {
             "Invalid archive size."
         } else {
@@ -155,11 +241,12 @@ pub(super) fn archive(
     }
     fetch(
         url,
-        120.0,
-        size as usize,
+        120.,
+        size.map_or(max, |n| n as usize),
         english,
+        size.is_some(),
         progress,
-        Box::new(complete),
+        Sink::File(None, Box::new(complete)),
     )
 }
 fn fetch(
@@ -167,13 +254,14 @@ fn fetch(
     timeout: f64,
     limit: usize,
     english: bool,
+    exact: bool,
     progress: Option<Progress>,
-    complete: Completion,
+    sink: Sink,
 ) -> Option<Retained<NSURLSessionDataTask>> {
     let Some(url) = NSURL::URLWithString(&NSString::from_str(url))
         .filter(|url| url.scheme().is_some_and(|s| s.to_string() == "https"))
     else {
-        complete(Err(if english {
+        sink.finish(Err(if english {
             "Invalid update URL."
         } else {
             "更新地址无效。"
@@ -187,8 +275,11 @@ fn fetch(
         limit,
         english,
         progress,
-        buffer: Mutex::new(Vec::with_capacity(limit.min(64 * 1024))),
-        complete: Mutex::new(Some(complete)),
+        exact,
+        body: Mutex::new(Body {
+            sink: Some(sink),
+            count: 0,
+        }),
     });
     let delegate: Retained<MistTransferDelegate> = unsafe { msg_send![super(alloc), init] };
     let session = unsafe {
@@ -211,6 +302,40 @@ fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_transfer_commits_once_and_rejects_cancellation_and_truncation() {
+        for (data, cancel) in [
+            (&b"abc"[..], false),
+            (&b"ab"[..], false),
+            (&b"abc"[..], true),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut sink = Sink::File(None, Box::new(move |r| tx.send(r).unwrap()));
+            for part in data.chunks(2) {
+                sink.append(part).unwrap();
+            }
+            let tx = Transfer {
+                limit: 3,
+                exact: true,
+                english: true,
+                body: Mutex::new(Body {
+                    sink: Some(sink),
+                    count: data.len(),
+                }),
+                progress: None,
+            };
+            tx.finish(if cancel { Err("cancel".into()) } else { Ok(()) });
+            tx.finish(Ok(()));
+            let result = rx.recv().unwrap();
+            assert_eq!(result.is_ok(), !cancel && data.len() == 3);
+            if let Ok(archive) = result {
+                assert_eq!(archive.size(), 3);
+                assert_eq!(archive.sha256(), crate::updater::manifest::sha256_hex(data));
+                assert_eq!(std::fs::read(archive.path()).unwrap(), data);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
     #[test]
     fn checks_every_chunk_before_growing_the_buffer() {
         assert!(fits(0, MANIFEST_LIMIT, MANIFEST_LIMIT));

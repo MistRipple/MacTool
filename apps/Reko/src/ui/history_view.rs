@@ -21,7 +21,7 @@ use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSSt
 
 use crate::core::actions::TextQuickAction;
 use crate::core::blob_store::BlobStore;
-use crate::core::db::now_unix_secs;
+use crate::core::db::{HistoryDb, HistoryRow, now_unix_secs};
 use crate::core::i18n::Lang;
 use crate::core::model::{
     ClipItem, ClipKind, FilterTab, LayoutMode, OcrStatus, Pinboard, ThemeMode, extract_url_host,
@@ -35,6 +35,7 @@ use crate::ui::glass::{
 };
 use crate::ui::panel::PanelKeyCommand;
 use crate::ui::theme::ThemePalette;
+use std::sync::Arc;
 
 /// High-level actions emitted by `HistoryPanelView` to `RekoAppDelegate`.
 #[derive(Debug, Clone)]
@@ -61,7 +62,8 @@ pub enum HistoryAction {
     },
     CopyOcrText(i64),
     SaveImageAs(i64),
-    OpenUrl(String),
+    OpenUrl(i64),
+    BodyUnavailable,
     RevealInFinder(String),
     AddToPasteStack(i64),
     IgnoreSourceApp {
@@ -98,7 +100,8 @@ type FireTagCb = Box<dyn Fn(usize)>;
 pub struct ClipCardIvars {
     item_id: Cell<i64>,
     item_index: Cell<usize>,
-    drag_text: RefCell<Option<String>>,
+    drag_text: Option<String>,
+    drag_db: Option<(Arc<HistoryDb>, String)>,
     drag_file_paths: Vec<String>,
     mouse_down_point: Cell<Option<CGPoint>>,
     did_drag: Cell<bool>,
@@ -216,6 +219,7 @@ impl ClipCardView {
         item_id: i64,
         item_index: usize,
         drag_text: Option<String>,
+        drag_db: Option<(Arc<HistoryDb>, String)>,
         drag_file_paths: Vec<String>,
         selected: bool,
         palette: ThemePalette,
@@ -227,7 +231,8 @@ impl ClipCardView {
         let this = mtm.alloc::<Self>().set_ivars(ClipCardIvars {
             item_id: Cell::new(item_id),
             item_index: Cell::new(item_index),
-            drag_text: RefCell::new(drag_text),
+            drag_text,
+            drag_db,
             drag_file_paths,
             mouse_down_point: Cell::new(None),
             did_drag: Cell::new(false),
@@ -333,7 +338,23 @@ impl ClipCardView {
             items.push(item);
         }
         // A text-only drop target can still request the full text or newline-separated paths.
-        let text = self.ivars().drag_text.borrow();
+        let full;
+        let text = if let Some((db, hash)) = &self.ivars().drag_db {
+            let Ok(Some(row)) = db.get_item(self.ivars().item_id.get()) else {
+                return Vec::new();
+            };
+            if row.content_hash != *hash {
+                return Vec::new();
+            }
+            full = Some(if row.kind == ClipKind::Image {
+                row.ocr_text
+            } else {
+                row.plain_text
+            });
+            &full
+        } else {
+            &self.ivars().drag_text
+        };
         if let Some(text) = text.as_deref().filter(|text| !text.is_empty()) {
             if items.is_empty() {
                 items.push(NSPasteboardItem::new());
@@ -456,6 +477,7 @@ define_class!(
 enum TargetPayload {
     Action(HistoryAction),
     ClearSearch,
+    Expand,
     EnterInlineEdit,
     SaveInlineEdit { and_paste: bool },
     CancelInlineEdit,
@@ -519,7 +541,7 @@ define_class!(
 #[derive(Default)]
 pub(super) struct Resume {
     selection: Option<i64>,
-    edit: Option<(ClipItem, String)>,
+    edit: Option<(HistoryRow, String)>,
     origin: CGPoint,
 }
 
@@ -556,7 +578,11 @@ pub struct HistoryPanelView {
     theme_mode: Cell<ThemeMode>,
     layout_mode: Cell<LayoutMode>,
     active_filter: Cell<FilterTab>,
-    items: RefCell<Vec<ClipItem>>,
+    db: Arc<HistoryDb>,
+    items: RefCell<Vec<HistoryRow>>,
+    expanded: RefCell<Option<ClipItem>>,
+    preview_epoch: Cell<u64>,
+    reader: RefCell<Option<TextPane>>,
     pinboards: RefCell<Vec<Pinboard>>,
     selected_idx: Cell<usize>,
     card_views: RefCell<BTreeMap<usize, Retained<ClipCardView>>>,
@@ -587,6 +613,7 @@ impl HistoryPanelView {
     pub fn new(
         frame: CGRect,
         blobs: BlobStore,
+        db: Arc<HistoryDb>,
         initial_lang: Lang,
         initial_theme: ThemeMode,
         on_action: ActionCallback,
@@ -857,6 +884,10 @@ impl HistoryPanelView {
             menu_table,
             menu_target,
             blobs,
+            db,
+            expanded: Default::default(),
+            preview_epoch: Cell::new(0),
+            reader: Default::default(),
             lang: Cell::new(initial_lang),
             theme_mode: Cell::new(initial_theme),
             layout_mode: Cell::new(LayoutMode::VerticalSplit),
@@ -925,10 +956,8 @@ impl HistoryPanelView {
                             (v.on_action)(HistoryAction::SearchChanged(String::new()));
                             v.focus_search();
                         }
-                        TargetPayload::EnterInlineEdit => {
-                            v.edit_mode.set(true);
-                            v.rebuild_preview(mtm);
-                        }
+                        TargetPayload::Expand => v.request_body(false, mtm),
+                        TargetPayload::EnterInlineEdit => v.request_body(true, mtm),
                         TargetPayload::CancelInlineEdit => {
                             v.edit_mode.set(false);
                             v.rebuild_preview(mtm);
@@ -936,12 +965,14 @@ impl HistoryPanelView {
                         }
                         TargetPayload::SaveInlineEdit { and_paste } => {
                             if let Some(item) = v.selected_item() {
-                                let new_text = v
+                                let Some(new_text) = v
                                     .inline_text_view
                                     .borrow()
                                     .as_ref()
                                     .map(|tv| tv.string().to_string())
-                                    .unwrap_or(item.plain_text);
+                                else {
+                                    return;
+                                };
                                 (v.on_action)(HistoryAction::SaveEditedText {
                                     id: item.id,
                                     new_text,
@@ -978,6 +1009,7 @@ impl HistoryPanelView {
 
     pub fn trim_caches(&self) {
         self.preview_loader.trim();
+        self.reader.take();
     }
 
     pub(super) fn snapshot(&self) -> Resume {
@@ -985,7 +1017,7 @@ impl HistoryPanelView {
             .items
             .borrow()
             .get(self.selected_idx.get())
-            .map(|item| item.id);
+            .map(|row| row.summary.id);
         let edit = if self.edit_mode.get() {
             let text = self
                 .inline_text_view
@@ -993,7 +1025,7 @@ impl HistoryPanelView {
                 .as_ref()
                 .map(|v| v.string().to_string())
                 .or_else(|| self.draft.take());
-            self.selected_item().zip(text)
+            self.selected_row().zip(text)
         } else {
             None
         };
@@ -1062,28 +1094,31 @@ impl HistoryPanelView {
 
     pub fn set_data(
         self: &Rc<Self>,
-        mut items: Vec<ClipItem>,
+        mut items: Vec<HistoryRow>,
         pinboards: Vec<Pinboard>,
         active_filter: FilterTab,
         mtm: MainThreadMarker,
     ) {
         self.active_filter.set(active_filter);
         *self.pinboards.borrow_mut() = pinboards;
-        let selected = self.selected_item();
+        let selected = self.selected_row();
         let prev_id = self
             .resume_selection
             .take()
-            .or_else(|| selected.as_ref().map(|i| i.id));
+            .or_else(|| selected.as_ref().map(|i| i.summary.id));
         if self.edit_mode.get()
             && let Some(item) = selected
-            && !items.iter().any(|row| row.id == item.id)
+            && !items.iter().any(|row| row.summary.id == item.summary.id)
         {
             // Keep the draft addressable even when new copies push the entry off the first page.
             items.push(item);
         }
         let next_idx = prev_id
-            .and_then(|pid| items.iter().position(|it| it.id == pid))
+            .and_then(|pid| items.iter().position(|it| it.summary.id == pid))
             .unwrap_or(0);
+        if self.items.borrow().get(self.selected_idx.get()) != items.get(next_idx) {
+            self.invalidate_body();
+        }
         *self.items.borrow_mut() = items;
         self.selected_idx.set(next_idx);
 
@@ -1099,7 +1134,62 @@ impl HistoryPanelView {
         self.draft.borrow_mut().take();
     }
 
+    fn invalidate_body(&self) {
+        self.preview_epoch
+            .set(self.preview_epoch.get().wrapping_add(1));
+        if self.expanded.take().is_some() {
+            // The reusable reader must not retain a full body when leaving the preview.
+            self.reader.take();
+        }
+    }
+
+    fn request_body(self: &Rc<Self>, edit: bool, mtm: MainThreadMarker) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        if !row.clipped || self.expanded.borrow().is_some() {
+            self.edit_mode.set(edit);
+            self.rebuild_preview(mtm);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.invalidate_body();
+        let seq = self.preview_epoch.get();
+        let db = self.db.clone();
+        let id = row.summary.id;
+        mistkit::app::background(
+            mtm,
+            move || db.get_item(id),
+            move |result, mtm| {
+                let Some(view) = weak.upgrade() else {
+                    return;
+                };
+                if view.preview_epoch.get() != seq
+                    || view
+                        .items
+                        .borrow()
+                        .get(view.selected_idx.get())
+                        .is_none_or(|it| it.summary.id != id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(Some(full)) if full.content_hash == row.summary.content_hash => {
+                        view.expanded.replace(Some(full));
+                        view.edit_mode.set(edit);
+                        view.rebuild_preview(mtm);
+                    }
+                    _ => (view.on_action)(HistoryAction::BodyUnavailable),
+                }
+            },
+        );
+    }
+
     pub fn selected_item(&self) -> Option<ClipItem> {
+        self.selected_row().map(|r| r.summary)
+    }
+
+    fn selected_row(&self) -> Option<HistoryRow> {
         let items = self.items.borrow();
         items.get(self.selected_idx.get()).cloned()
     }
@@ -1187,7 +1277,7 @@ impl HistoryPanelView {
                 true
             }
             PanelKeyCommand::QuickDigit(idx) => {
-                let maybe = self.items.borrow().get(idx).map(|i| i.id);
+                let maybe = self.items.borrow().get(idx).map(|i| i.summary.id);
                 if let Some(id) = maybe {
                     (self.on_action)(HistoryAction::ActivateItem {
                         id,
@@ -1210,8 +1300,7 @@ impl HistoryPanelView {
                     && item.is_text_editable()
                 {
                     if self.layout_mode.get() == LayoutMode::VerticalSplit {
-                        self.edit_mode.set(true);
-                        self.rebuild_preview(mtm);
+                        self.request_body(true, mtm);
                     } else {
                         (self.on_action)(HistoryAction::PromptEditDialog(item.id));
                     }
@@ -1291,6 +1380,7 @@ impl HistoryPanelView {
         if prev == clamped {
             return;
         }
+        self.invalidate_body();
         self.selected_idx.set(clamped);
         self.end_editing();
 
@@ -1309,7 +1399,7 @@ impl HistoryPanelView {
         }
     }
 
-    fn drag_payload_for(&self, item: &ClipItem) -> (Option<String>, Vec<String>) {
+    fn drag_paths(&self, item: &ClipItem) -> Vec<String> {
         match item.kind {
             ClipKind::Image => {
                 let path = item.blob_hash.as_deref().and_then(|hash| {
@@ -1319,15 +1409,10 @@ impl HistoryPanelView {
                         .ok()
                         .map(|path| path.to_string_lossy().into_owned())
                 });
-                let ocr = if item.ocr_text.trim().is_empty() {
-                    None
-                } else {
-                    Some(item.ocr_text.clone())
-                };
-                (ocr, path.into_iter().collect())
+                path.into_iter().collect()
             }
-            ClipKind::File => (Some(item.plain_text.clone()), item.file_paths.clone()),
-            _ => (Some(item.plain_text.clone()), Vec::new()),
+            ClipKind::File => item.file_paths.clone(),
+            _ => Vec::new(),
         }
     }
 
@@ -1343,43 +1428,58 @@ fn clear_subviews(view: &NSView) {
     }
 }
 
-fn make_scrollable_text_view(
-    frame: CGRect,
-    text: &str,
-    editable: bool,
-    pal: ThemePalette,
-    mtm: MainThreadMarker,
-) -> (Retained<NSScrollView>, Retained<NSTextView>) {
-    let sv = NSScrollView::initWithFrame(mtm.alloc::<NSScrollView>(), frame);
-    sv.setDrawsBackground(false);
-    sv.setBorderType(NSBorderType::NoBorder);
-    sv.setHasVerticalScroller(true);
-    sv.setHasHorizontalScroller(false);
-    sv.setScrollerStyle(NSScrollerStyle::Overlay);
-    sv.setWantsLayer(true);
-    if let Some(l) = sv.layer() {
-        l.setCornerRadius(8.0);
-        l.setMasksToBounds(true);
-    }
+type TextPane = (Retained<NSScrollView>, Retained<NSTextView>);
+impl HistoryPanelView {
+    fn text_view(
+        &self,
+        frame: CGRect,
+        text: &str,
+        editable: bool,
+        pal: ThemePalette,
+        mtm: MainThreadMarker,
+    ) -> TextPane {
+        if !editable && let Some((sv, tv)) = self.reader.borrow().as_ref() {
+            sv.setFrame(frame);
+            tv.setFrame(CGRect::new(CGPoint::ZERO, frame.size));
+            tv.setTextColor(Some(&ThemePalette::color(pal.text_primary)));
+            tv.setString(&NSString::from_str(text));
+            tv.scrollPoint(CGPoint::ZERO);
+            return (sv.clone(), tv.clone());
+        }
+        let sv = NSScrollView::initWithFrame(mtm.alloc::<NSScrollView>(), frame);
+        sv.setDrawsBackground(false);
+        sv.setBorderType(NSBorderType::NoBorder);
+        sv.setHasVerticalScroller(true);
+        sv.setHasHorizontalScroller(false);
+        sv.setScrollerStyle(NSScrollerStyle::Overlay);
+        sv.setWantsLayer(true);
+        if let Some(l) = sv.layer() {
+            l.setCornerRadius(8.0);
+            l.setMasksToBounds(true);
+        }
 
-    let tv = NSTextView::initWithFrame(
-        mtm.alloc::<NSTextView>(),
-        CGRect::new(CGPoint::ZERO, frame.size),
-    );
-    tv.setDrawsBackground(editable);
-    if editable {
-        tv.setBackgroundColor(&ThemePalette::color(pal.surface_input));
+        let tv = NSTextView::initWithFrame(
+            mtm.alloc::<NSTextView>(),
+            CGRect::new(CGPoint::ZERO, frame.size),
+        );
+        tv.setDrawsBackground(editable);
+        if editable {
+            tv.setBackgroundColor(&ThemePalette::color(pal.surface_input));
+        }
+        tv.setEditable(editable);
+        tv.setSelectable(true);
+        tv.setRichText(false);
+        tv.setVerticallyResizable(true);
+        tv.setHorizontallyResizable(false);
+        tv.setFont(Some(&NSFont::systemFontOfSize_weight(12.5, unsafe {
+            NSFontWeightRegular
+        })));
+        tv.setTextColor(Some(&ThemePalette::color(pal.text_primary)));
+        tv.setString(&NSString::from_str(text));
+        sv.setDocumentView(Some(&tv));
+        if !editable {
+            self.reader.replace(Some((sv.clone(), tv.clone())));
+        }
+        (sv, tv)
     }
-    tv.setEditable(editable);
-    tv.setSelectable(true);
-    tv.setRichText(false);
-    tv.setVerticallyResizable(true);
-    tv.setHorizontallyResizable(false);
-    tv.setFont(Some(&NSFont::systemFontOfSize_weight(12.5, unsafe {
-        NSFontWeightRegular
-    })));
-    tv.setTextColor(Some(&ThemePalette::color(pal.text_primary)));
-    tv.setString(&NSString::from_str(text));
-    sv.setDocumentView(Some(&tv));
-    (sv, tv)
 }

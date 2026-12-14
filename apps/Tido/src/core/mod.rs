@@ -201,7 +201,7 @@ pub struct Row {
     pub delta: i64,
     pub id: String,
     stamp: Option<Stamp>,
-    keeper: Option<(PathBuf, Stamp)>,
+    keeper: Option<std::sync::Arc<(PathBuf, Stamp)>>,
     tree: Option<[u8; 32]>,
     pub modified: i64,
     pub hold: Option<Hold>,
@@ -227,7 +227,7 @@ impl Row {
         }
     }
     pub fn keeper_path(&self) -> Option<&Path> {
-        self.keeper.as_ref().map(|(p, _)| p.as_path())
+        self.keeper.as_deref().map(|(p, _)| p.as_path())
     }
     pub fn selectable(&self) -> bool {
         self.hold.is_none() && self.stamp.is_some()
@@ -253,6 +253,35 @@ pub struct Report {
     pub baseline: bool,
 }
 impl Report {
+    /// Estimate owned allocations once on the worker. Account shared objects
+    /// only once, without walking the full index on every tab change.
+    pub fn retained_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = self.rows.capacity() * size_of::<Row>();
+        for row in &self.rows {
+            bytes += row.path.capacity() + row.note.capacity() + row.id.capacity();
+            if let Some(keeper) = &row.keeper
+                && seen.insert(std::sync::Arc::as_ptr(keeper).cast::<()>())
+            {
+                bytes +=
+                    keeper.0.capacity() + size_of::<(PathBuf, Stamp)>() + 2 * size_of::<usize>();
+            }
+            if let Some(snapshot) = &row.snapshot
+                && seen.insert(std::sync::Arc::as_ptr(snapshot).cast::<()>())
+            {
+                bytes += size_of::<history::Snapshot>()
+                    + snapshot.root.capacity()
+                    + snapshot.ignored.capacity() * size_of::<PathBuf>()
+                    + snapshot
+                        .ignored
+                        .iter()
+                        .map(PathBuf::capacity)
+                        .sum::<usize>();
+            }
+        }
+        bytes + self.space.as_ref().map_or(0, space::Tree::retained_bytes)
+    }
+
     fn exhaust(&mut self) {
         self.truncated = true;
         self.exhausted = true;
@@ -262,13 +291,14 @@ impl Report {
         let Some(row) = self.rows.get(index) else {
             return;
         };
-        let (Kind::Copy, Some(stamp), Some((old_path, old_stamp))) =
+        let (Kind::Copy, Some(stamp), Some(old)) =
             (row.kind, row.stamp.clone(), row.keeper.clone())
         else {
             return;
         };
         let group = row.group;
-        let new = (row.path.clone(), stamp);
+        let (old_path, old_stamp) = old.as_ref();
+        let new = std::sync::Arc::new((row.path.clone(), stamp));
         for (i, entry) in self
             .rows
             .iter_mut()
@@ -280,7 +310,7 @@ impl Report {
                 entry.stamp = None;
                 entry.keeper = None;
             } else {
-                if entry.path == old_path {
+                if &entry.path == old_path {
                     entry.kind = Kind::Copy;
                     entry.stamp = Some(old_stamp.clone());
                 }

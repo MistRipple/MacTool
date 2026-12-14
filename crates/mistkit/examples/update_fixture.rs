@@ -34,7 +34,8 @@ fn main() {
             &sk.sign(m.record().payload("fixture-update-v1").as_bytes())
                 .to_bytes(),
         );
-        let plan = updater::prepare(app, &data, &m.to_pretty_json());
+        let archive = updater::Archive::read_exact(data.as_slice(), m.size).unwrap();
+        let plan = updater::prepare(app, &archive, &m.to_pretty_json());
         if mode == "reject" {
             assert!(plan.is_err(), "invalid bundle passed preparation");
             return;

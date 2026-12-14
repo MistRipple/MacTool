@@ -23,6 +23,12 @@ pub(super) struct Tree {
 }
 
 impl Tree {
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<Node>()
+            + self.names.capacity()
+            + self.stack.capacity() * size_of::<u32>()
+            + self.path.capacity()
+    }
     fn name(&self, node: &Node) -> &std::ffi::OsStr {
         std::ffi::OsStr::from_bytes(&self.names[node.name.start as usize..node.name.end as usize])
     }

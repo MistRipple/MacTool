@@ -121,6 +121,8 @@ pub struct AppState {
     pub pin_window: Cell<bool>,
     pub active_filter: Cell<FilterTab>,
     pub search_query: RefCell<String>,
+    query_active: Cell<bool>,
+    query_pending: Cell<bool>,
     pub previous_app: RefCell<Option<Retained<NSRunningApplication>>>,
     pub outside_click_monitor: RefCell<Option<Retained<AnyObject>>>,
     pub paste_stack: RefCell<PasteStack>,
@@ -214,6 +216,7 @@ define_class!(
                 pin_window: Cell::new(false),
                 active_filter: Cell::new(FilterTab::All),
                 search_query: RefCell::new(String::new()),
+                query_active:Cell::new(false),query_pending:Cell::new(false),
                 previous_app: RefCell::new(None),
                 outside_click_monitor: RefCell::new(None),
                 paste_stack: RefCell::new(initial_stack),
@@ -684,6 +687,7 @@ fn create_history_panel(
     let history_view = HistoryPanelView::new(
         initial_frame,
         state.blobs.clone(),
+        state.db.clone(),
         initial_lang,
         settings.theme,
         Rc::new(move |action| {
@@ -789,41 +793,66 @@ fn reload_panel_data(st: &Rc<AppState>, mtm: MainThreadMarker) {
     if !st.panel_visible.get() {
         return;
     }
+    // Coalesce rapid keystrokes and clipboard events. One query may be in
+    // flight, and only the most recent visible panel can consume a result.
+    if st.query_active.replace(true) {
+        st.query_pending.set(true);
+        return;
+    }
     let filter = st.active_filter.get();
     let query = st.search_query.borrow().clone();
-    let data = st
-        .db
-        .query_items(filter, &query, 150)
-        .and_then(|items| Ok((items, st.db.list_pinboards()?)));
-    let (items, pinboards) = match data {
-        Ok(data) => data,
-        Err(error) => {
-            show_hud(st, &error, mtm);
-            return;
-        }
-    };
-    let settings = st.settings.borrow().clone();
-    let lang = Lang::resolve(settings.language);
-    let (stack_active, stack_len) = {
-        let stack = st.paste_stack.borrow();
-        (stack.active, stack.len())
-    };
-    let trusted = is_accessibility_trusted();
+    let db = st.db.clone();
+    let weak = Rc::downgrade(st);
+    mistkit::app::background(
+        mtm,
+        move || {
+            db.query_items(filter, &query, 150)
+                .and_then(|items| Ok((items, db.list_pinboards()?)))
+        },
+        move |data, mtm| {
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            let st = &state;
+            st.query_active.set(false);
+            if st.query_pending.replace(false) {
+                reload_panel_data(st, mtm);
+                return;
+            }
+            if !st.panel_visible.get() {
+                return;
+            }
+            let (items, pinboards) = match data {
+                Ok(data) => data,
+                Err(error) => {
+                    show_hud(st, &error, mtm);
+                    return;
+                }
+            };
+            let settings = st.settings.borrow().clone();
+            let lang = Lang::resolve(settings.language);
+            let (stack_active, stack_len) = {
+                let stack = st.paste_stack.borrow();
+                (stack.active, stack.len())
+            };
+            let trusted = is_accessibility_trusted();
 
-    if let Some(ref hv) = *st.history_view.borrow() {
-        hv.update_status_flags(
-            lang,
-            settings.theme,
-            st.pin_window.get(),
-            stack_active,
-            stack_len,
-            settings.plain_text_default,
-            settings.auto_paste,
-            trusted,
-            mtm,
-        );
-        hv.set_data(items, pinboards, filter, mtm);
-    }
+            if let Some(ref hv) = *st.history_view.borrow() {
+                hv.update_status_flags(
+                    lang,
+                    settings.theme,
+                    st.pin_window.get(),
+                    stack_active,
+                    stack_len,
+                    settings.plain_text_default,
+                    settings.auto_paste,
+                    trusted,
+                    mtm,
+                );
+                hv.set_data(items, pinboards, filter, mtm);
+            }
+        },
+    );
 }
 
 fn load_item(st: &AppState, id: i64, mtm: MainThreadMarker) -> Option<ClipItem> {

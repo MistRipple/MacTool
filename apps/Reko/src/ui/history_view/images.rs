@@ -1,5 +1,5 @@
 use super::*;
-use crate::platform::image_io::{THUMBNAIL_MAX_PX, decode_file_cg_image};
+use crate::platform::image_io::THUMBNAIL_MAX_PX;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use std::collections::VecDeque;
@@ -68,7 +68,7 @@ impl PreviewLoader {
                 } else {
                     source.blob_path(&hash, &ext)
                 };
-                let image = decode_file_cg_image(&path.ok()?, Some(px as i32)).ok()?;
+                let image = mistkit::thumbnail::from_file(&path.ok()?, px as i32)?;
                 Some(Decoded(image))
             },
             move |result, mtm| {

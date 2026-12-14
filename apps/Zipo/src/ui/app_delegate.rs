@@ -25,7 +25,7 @@ use crate::ui::updater_ui::{
     save_auto_check_pref, start_update_check,
 };
 use crate::ui::widgets::{apply_app_appearance, show_alert};
-use crate::ui::{cleanup_preview_cache, has_active_tasks, open_system_extensions_settings};
+use crate::ui::{cleanup_preview_cache, last_window_closed, open_system_extensions_settings};
 
 thread_local! {
     static ACTIVE_DELEGATE: RefCell<Option<Retained<ZipoAppDelegate>>> =
@@ -389,7 +389,7 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
-            !has_active_tasks()
+            last_window_closed()
         }
 
         #[unsafe(method(applicationWillTerminate:))]

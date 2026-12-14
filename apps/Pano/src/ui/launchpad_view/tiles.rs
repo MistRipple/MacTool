@@ -32,6 +32,21 @@ impl SceneLayers {
 }
 
 /// The strip can overscroll at either edge. A fractional offset exposes two pages.
+/// Include one row outside each edge, even while the content bounces.
+fn folder_window(offset: f64, rows: usize, cols: usize, len: usize) -> std::ops::Range<usize> {
+    let first = (offset.floor() as usize).saturating_sub(1);
+    let end = (offset.ceil() as usize).saturating_add(rows + 1);
+    first.saturating_mul(cols).min(len)..end.saturating_mul(cols).min(len)
+}
+
+#[test]
+fn folder_window_handles_bounce_and_partial_last_rows() {
+    assert_eq!(folder_window(-0.25, 5, 7, 300), 0..42);
+    assert_eq!(folder_window(7.2, 5, 7, 300), 42..98);
+    assert_eq!(folder_window(38., 5, 7, 300), 259..300);
+    assert_eq!(folder_window(0., 5, 7, 0), 0..0);
+}
+
 fn visible_pages(offset: f64, count: usize) -> std::ops::Range<usize> {
     if count == 0 {
         return 0..0;
@@ -370,14 +385,7 @@ impl PanoLaunchpadView {
     pub(super) fn rebuild_folder_overlay_layers(&self) {
         let mut st = self.ivars().state.borrow_mut();
         let scale = st.backing_scale;
-        let open_id = st.open_folder_id.clone();
-        let folder = open_id
-            .as_ref()
-            .and_then(|fid| st.layout.find_folder(fid))
-            .cloned();
         let editing_title = st.editing_folder_title;
-        let selected_idx = st.selected_index;
-        let jiggle = st.jiggle_mode;
         let fm_opt = self.folder_overlay_metrics_for_state(&st);
         if let Some(ref fm) = fm_opt {
             st.folder_scroll_y = st.folder_scroll_y.clamp(0.0, fm.max_scroll_y);
@@ -398,12 +406,17 @@ impl PanoLaunchpadView {
         if let Some(old_title) = layers.folder_title_layer.take() {
             old_title.removeFromSuperlayer();
         }
-        for node in layers.folder_tiles.drain(..) {
+        for (_, node) in std::mem::take(&mut layers.folder_tiles) {
             node.root.removeFromSuperlayer();
         }
         layers.folder_drop_slot_layer.setHidden(true);
 
-        if let (Some(folder), Some(fm)) = (folder, fm_opt) {
+        if let Some(fm) = fm_opt
+            && let Some(folder) = st
+                .open_folder_id
+                .as_ref()
+                .and_then(|id| st.layout.find_folder(id))
+        {
             if !editing_title {
                 let title_font = (self.bounds().size.height * 0.021).clamp(22.0, 30.0);
                 let title_l = tile_layer::make_label_layer(
@@ -460,56 +473,86 @@ impl PanoLaunchpadView {
                 .folder_scroll_layer
                 .setPosition(CGPoint::new(0.0, tile_layer::snap_px(-scroll_y, scale)));
 
-            let active_folder_drag_idx = st.drag.as_ref().and_then(|d| {
-                if d.active {
-                    d.source.same_open_folder_index(open_id.as_deref())
-                } else {
-                    None
-                }
-            });
-
-            // Mount ALL folder apps 1-to-1 inside `folder_scroll_layer` (vertical GPU scroll if > max rows!)
-            for (idx, path) in folder.apps.iter().enumerate() {
-                let col = idx % fm.cols;
-                let row = idx / fm.cols;
-                let cell = CGRect::new(
-                    CGPoint::new(
-                        (fm.grid_rect.origin.x - fm.panel_rect.origin.x) + col as f64 * fm.cell_w,
-                        (fm.grid_rect.origin.y - fm.panel_rect.origin.y) + row as f64 * fm.cell_h,
-                    ),
-                    CGSize::new(fm.cell_w, fm.cell_h),
-                );
-                let name = st
-                    .apps
-                    .get(path)
-                    .map(|a| a.effective_name(&st.layout.custom_names).to_string())
-                    .unwrap_or_default();
-                let icon_cg = st.icon_cache.cgimage_for_app(path, fm.icon_size * scale);
-                let node = tile_layer::build_app_tile_cg(
-                    cell,
-                    fm.icon_size,
-                    icon_cg.as_ref(),
-                    &name,
-                    tile_layer::is_uninstallable_app(path),
-                    scale,
-                );
-                if selected_idx == Some(idx) {
-                    node.set_selected(true);
-                }
-                if active_folder_drag_idx == Some(idx) {
-                    node.set_hidden_for_drag(true);
-                }
-                if jiggle {
-                    node.set_jiggle(true, idx);
-                }
-                layers.folder_scroll_layer.addSublayer(&node.root);
-                layers.folder_tiles.push(node);
-            }
-
+            Self::mount_folder_rows(&mut st, layers, &fm);
             Self::sync_folder_edge_fade_mask(layers, &fm, scroll_y);
         }
 
         CATransaction::commit();
+    }
+
+    fn mount_folder_rows(st: &mut ViewState, layers: &mut SceneLayers, fm: &FolderOverlayMetrics) {
+        let active_folder_drag_idx = st.drag.as_ref().and_then(|d| {
+            if d.active {
+                d.source
+                    .same_open_folder_index(st.open_folder_id.as_deref())
+            } else {
+                None
+            }
+        });
+
+        let selected_idx = st.selected_index;
+        let jiggle = st.jiggle_mode;
+        let scale = st.backing_scale;
+        let Some(folder) = st
+            .open_folder_id
+            .as_ref()
+            .and_then(|id| st.layout.find_folder(id))
+        else {
+            return;
+        };
+        let range = folder_window(
+            st.folder_scroll_y / fm.cell_h,
+            fm.visible_rows,
+            fm.cols,
+            folder.apps.len(),
+        );
+        layers.folder_tiles.retain(|idx, node| {
+            let keep = range.contains(idx) || Some(*idx) == active_folder_drag_idx;
+            if !keep {
+                node.root.removeFromSuperlayer();
+            }
+            keep
+        });
+        for idx in range {
+            if layers.folder_tiles.contains_key(&idx) {
+                continue;
+            }
+            let path = &folder.apps[idx];
+            let col = idx % fm.cols;
+            let row = idx / fm.cols;
+            let cell = CGRect::new(
+                CGPoint::new(
+                    (fm.grid_rect.origin.x - fm.panel_rect.origin.x) + col as f64 * fm.cell_w,
+                    (fm.grid_rect.origin.y - fm.panel_rect.origin.y) + row as f64 * fm.cell_h,
+                ),
+                CGSize::new(fm.cell_w, fm.cell_h),
+            );
+            let name = st
+                .apps
+                .get(path)
+                .map(|a| a.effective_name(&st.layout.custom_names).to_string())
+                .unwrap_or_default();
+            let icon_cg = st.icon_cache.cgimage_for_app(path, fm.icon_size * scale);
+            let node = tile_layer::build_app_tile_cg(
+                cell,
+                fm.icon_size,
+                icon_cg.as_ref(),
+                &name,
+                tile_layer::is_uninstallable_app(path),
+                scale,
+            );
+            if selected_idx == Some(idx) {
+                node.set_selected(true);
+            }
+            if active_folder_drag_idx == Some(idx) {
+                node.set_hidden_for_drag(true);
+            }
+            if jiggle {
+                node.set_jiggle(true, idx);
+            }
+            layers.folder_scroll_layer.addSublayer(&node.root);
+            layers.folder_tiles.insert(idx, node);
+        }
     }
 
     pub(super) fn sync_folder_edge_fade_mask(
@@ -574,13 +617,14 @@ impl PanoLaunchpadView {
                 self.folder_overlay_metrics_for_state(&st),
             )
         };
-        if let Some(ref layers) = *self.ivars().layers.borrow() {
+        if let Some(ref mut layers) = *self.ivars().layers.borrow_mut() {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
             layers
                 .folder_scroll_layer
                 .setPosition(CGPoint::new(0.0, tile_layer::snap_px(-scroll_y, scale)));
             if let Some(fm) = fm_opt {
+                Self::mount_folder_rows(&mut self.ivars().state.borrow_mut(), layers, &fm);
                 Self::sync_folder_edge_fade_mask(layers, &fm, scroll_y);
             }
             CATransaction::commit();
@@ -606,7 +650,7 @@ impl PanoLaunchpadView {
                     node.set_jiggle(active, p_idx * 40 + i_idx);
                 }
             }
-            for (idx, node) in layers.folder_tiles.iter().enumerate() {
+            for (&idx, node) in &layers.folder_tiles {
                 node.set_jiggle(active, idx);
             }
             CATransaction::commit();
@@ -748,7 +792,7 @@ impl PanoLaunchpadView {
                 node.set_selected(st.selected_index == Some(i));
             }
         } else if st.open_folder_id.is_some() {
-            for (i, node) in layers.folder_tiles.iter().enumerate() {
+            for (&i, node) in &layers.folder_tiles {
                 node.set_selected(st.selected_index == Some(i));
             }
         } else {
@@ -779,7 +823,7 @@ impl PanoLaunchpadView {
                 }
             }
             HitTarget::FolderApp(idx) => {
-                if let Some(node) = layers.folder_tiles.get(*idx) {
+                if let Some(node) = layers.folder_tiles.get(idx) {
                     node.set_pressed(pressed);
                 }
             }

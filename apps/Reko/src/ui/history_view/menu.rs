@@ -11,6 +11,7 @@ impl HistoryPanelView {
             .items
             .borrow()
             .iter()
+            .map(|r| &r.summary)
             .find(|i| i.id == item_id)
             .cloned()
         else {
@@ -121,7 +122,7 @@ impl HistoryPanelView {
             add_item(
                 &menu,
                 lang.t("在默认浏览器中打开", "Open in Default Browser"),
-                HistoryAction::OpenUrl(item.plain_text.clone()),
+                HistoryAction::OpenUrl(item.id),
             );
         }
         if item.kind == ClipKind::File

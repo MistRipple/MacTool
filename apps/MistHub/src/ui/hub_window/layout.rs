@@ -66,24 +66,26 @@ impl HubWindowController {
             None
         };
         *self.ivars().active_scroll_key.borrow_mut() = next_key;
-        *self.ivars().active_scroll_view.borrow_mut() = None;
         self.ivars().pending_scroll_y.set(saved_y);
 
-        self.ivars().live_progress_views.borrow_mut().clear();
-        self.ivars().feedback_slots.borrow_mut().clear();
-        self.ivars().feedback_subtitles.borrow_mut().clear();
-        *self.ivars().detail_carousel_scroll.borrow_mut() = None;
-        *self.ivars().submit_form_refs.borrow_mut() = None;
         self.build_sidebar_nav(mtm);
         self.build_content(mtm);
         self.render_toast(mtm);
     }
 
     pub(super) fn build_content(&self, mtm: MainThreadMarker) {
+        self.detach_catalog_view();
+        *self.ivars().active_scroll_view.borrow_mut() = None;
+        self.ivars().live_progress_views.borrow_mut().clear();
+        self.ivars().feedback_slots.borrow_mut().clear();
+        self.ivars().feedback_subtitles.borrow_mut().clear();
+        self.detach_carousel();
+        *self.ivars().submit_form_refs.borrow_mut() = None;
         let host = &self.ivars().content_host;
         clear_subviews(host);
 
-        if let Some(detail_id) = self.ivars().selected_detail_app_id.borrow().clone() {
+        let detail_id = self.ivars().selected_detail_app_id.borrow().clone();
+        if let Some(detail_id) = detail_id {
             if self
                 .ivars()
                 .catalog
@@ -97,6 +99,7 @@ impl HubWindowController {
             *self.ivars().selected_detail_app_id.borrow_mut() = None;
         }
 
+        self.ivars().screenshots.borrow_mut().clear();
         match self.ivars().active_tab.get() {
             NavTab::Featured => self.build_store_pane(host, StoreFilter::All, mtm),
             NavTab::System => {

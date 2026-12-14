@@ -11,7 +11,7 @@ use objc2_core_graphics::CGImage;
 use crate::core::blob_store::BlobStore;
 use crate::core::db::HistoryDb;
 use crate::core::model::OcrStatus;
-use crate::platform::image_io::{OCR_MAX_PX, decode_file_cg_image};
+use crate::platform::image_io::OCR_MAX_PX;
 
 const QOS_CLASS_UTILITY: c_uint = 0x11;
 
@@ -31,7 +31,8 @@ pub fn run_if_requested() -> Option<i32> {
 
 fn worker() -> i32 {
     let result = autoreleasepool(|_| {
-        let image = decode_file_cg_image(std::path::Path::new("/dev/fd/0"), Some(OCR_MAX_PX))?;
+        let image = mistkit::thumbnail::from_file(std::path::Path::new("/dev/fd/0"), OCR_MAX_PX)
+            .ok_or("ImageIO 无法解码 OCR 图像")?;
         let mut text = String::new();
         for line in recognition::recognize(&image)? {
             if !text.is_empty() {
@@ -328,15 +329,17 @@ mod tests {
             OcrStatus::Failed
         );
         assert_eq!(
-            db.query_items(FilterTab::Image, "ceshi", 1).unwrap()[0].id,
+            db.query_items(FilterTab::Image, "ceshi", 1).unwrap()[0]
+                .summary
+                .id,
             id
         );
 
         worker.set_enabled(false);
         let (restored_hash, path) = store.put_blob(&image.primary_bytes, &image.ext).unwrap();
         assert_eq!(restored_hash, hash);
-        assert!(decode_file_cg_image(&path, Some(0)).is_err());
-        let limited = decode_file_cg_image(&path, Some(640)).unwrap();
+        assert!(mistkit::thumbnail::from_file(&path, 0).is_none());
+        let limited = mistkit::thumbnail::from_file(&path, 640).unwrap();
         assert_eq!(CGImage::width(Some(&limited)), 640);
         db.queue_unindexed_images_for_ocr().unwrap();
         worker.rescan_once();
@@ -345,7 +348,11 @@ mod tests {
         assert_eq!(item.ocr_status, OcrStatus::Done);
         for term in ["ORCHARD", "公司", "发票", "fapiao", "gsfp", "ceshi"] {
             assert_eq!(
-                db.query_items(FilterTab::Image, term, 2).unwrap(),
+                db.query_items(FilterTab::Image, term, 2)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| db.get_item(r.summary.id).unwrap().unwrap())
+                    .collect::<Vec<_>>(),
                 std::slice::from_ref(&item),
                 "search {term:?} in OCR text {:?}",
                 item.ocr_text

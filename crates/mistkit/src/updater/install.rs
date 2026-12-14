@@ -73,7 +73,7 @@ impl Install {
             english,
             Some(notify),
             move |download| {
-                let staged = download.and_then(|bytes| {
+                let staged = download.and_then(|archive| {
                     if cancelled.load(Ordering::Acquire) {
                         return Err("Cancelled".into());
                     }
@@ -83,7 +83,7 @@ impl Install {
                             progress(Phase::Verifying);
                         }
                     });
-                    prepare(&target, &bytes, &manifest.to_pretty_json())
+                    prepare(&target, &archive, &manifest.to_pretty_json())
                 });
                 DispatchQueue::main().exec_async(move || {
                     let mtm = MainThreadMarker::new().expect("main dispatch queue");

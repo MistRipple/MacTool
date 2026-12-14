@@ -945,7 +945,7 @@ pub fn fetch_avatar_to_cache(avatar_url: &str, login: &str) -> Option<PathBuf> {
     } else {
         format!("{avatar_url}?s=128&_ts={ts}")
     };
-    let bytes = fetch_url_bytes_blocking(&sized_url, 12.0).ok()?;
+    let bytes = fetch_url_bytes_blocking(&sized_url, 12.0, 2 * 1024 * 1024).ok()?;
     if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
         return None;
     }

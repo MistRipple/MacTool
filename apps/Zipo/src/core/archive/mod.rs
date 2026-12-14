@@ -10,10 +10,76 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::core::formats::ArchiveFormat;
 use crate::core::model::{
-    ArchiveError, ArchiveListing, CompressOptions, CompressResult, ExtractMode, ExtractOptions,
-    ExtractResult, ProgressUpdate,
+    ArchiveEntry, ArchiveError, ArchiveListing, CompressOptions, CompressResult, ExtractMode,
+    ExtractOptions, ExtractResult, ProgressUpdate,
 };
 use crate::core::safety::{DEFAULT_MAX_EXTRACT_BYTES, is_macos_metadata_path, unique_output_path};
+
+// Bound the owned directory model across all readers. The native archive
+// decoder may keep its own index, so reject expensive declared counts before
+// reserving a second vector. Never expose a partial listing to Smart Extract.
+const DIRECTORY_BUDGET: usize = 256 * 1024 * 1024;
+struct Directory {
+    items: Vec<ArchiveEntry>,
+    strings: usize,
+}
+impl Directory {
+    fn limit() -> ArchiveError {
+        ArchiveError::Format(
+            "归档目录元数据超过 256 MiB / Archive directory exceeds 256 MiB".into(),
+        )
+    }
+    fn new(hint: usize) -> Result<Self, ArchiveError> {
+        if hint > DIRECTORY_BUDGET / size_of::<ArchiveEntry>() {
+            return Err(Self::limit());
+        }
+        let mut items = Vec::new();
+        items
+            .try_reserve_exact(hint)
+            .map_err(|e| ArchiveError::Io(e.to_string()))?;
+        Ok(Self { items, strings: 0 })
+    }
+    fn push(&mut self, item: ArchiveEntry) -> Result<(), ArchiveError> {
+        let cost = self
+            .strings
+            .saturating_add(item.path.capacity())
+            .saturating_add(item.method.capacity());
+        let max_items = DIRECTORY_BUDGET.saturating_sub(cost) / size_of::<ArchiveEntry>();
+        if self.items.len() >= max_items {
+            return Err(Self::limit());
+        }
+        if self.items.len() == self.items.capacity() {
+            let next = (self.items.len() * 2).max(256).min(max_items);
+            self.items
+                .try_reserve_exact(next - self.items.len())
+                .map_err(|e| ArchiveError::Io(e.to_string()))?;
+        }
+        if self.items.capacity() > max_items {
+            return Err(Self::limit());
+        }
+        self.strings = cost;
+        self.items.push(item);
+        Ok(())
+    }
+}
+
+#[test]
+fn directory_rejects_oversized_count_and_strings_before_publishing() {
+    assert!(Directory::new(usize::MAX).is_err());
+    let mut dir = Directory::new(0).unwrap();
+    dir.strings = DIRECTORY_BUDGET - 1;
+    let err = dir.push(ArchiveEntry {
+        path: "two".into(),
+        is_dir: false,
+        uncompressed_size: 0,
+        compressed_size: 0,
+        modified_unix: None,
+        encrypted: false,
+        method: String::new(),
+        raw_index: 0,
+    });
+    assert!(err.is_err() && dir.items.is_empty());
+}
 
 pub type ProgressCallback<'a> = &'a mut dyn FnMut(ProgressUpdate);
 

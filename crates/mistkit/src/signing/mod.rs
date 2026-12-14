@@ -36,8 +36,10 @@ impl Record<'_> {
         .map_err(|e| e.to_string())
     }
     pub fn archive(&self, bytes: &[u8]) -> Result<(), String> {
-        if bytes.len() as u64 != self.size || format!("{:x}", Sha256::digest(bytes)) != self.sha256
-        {
+        self.check_digest(bytes.len() as u64, &format!("{:x}", Sha256::digest(bytes)))
+    }
+    pub(crate) fn check_digest(&self, size: u64, digest: &str) -> Result<(), String> {
+        if size != self.size || digest != self.sha256 {
             return Err("Archive integrity check failed".into());
         }
         Ok(())

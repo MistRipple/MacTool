@@ -29,7 +29,7 @@ pub fn list_rar(
         .open_for_listing()
         .map_err(|e| map_rar_err(e, has_pw))?;
 
-    let mut entries = Vec::new();
+    let mut entries = super::Directory::new(0)?;
     let mut has_encrypted_entries = false;
     let mut idx = 0usize;
 
@@ -61,7 +61,7 @@ pub fn list_rar(
                     "RAR".to_string()
                 },
                 raw_index: idx,
-            });
+            })?;
             idx += 1;
         }
         open = before_file.skip().map_err(|e| map_rar_err(e, has_pw))?;
@@ -71,7 +71,7 @@ pub fn list_rar(
         archive_path: path.to_path_buf(),
         format: ArchiveFormat::Rar,
         archive_file_size,
-        entries,
+        entries: entries.items,
         has_encrypted_entries,
         headers_encrypted: has_pw && has_encrypted_entries,
     })

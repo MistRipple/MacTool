@@ -8,7 +8,7 @@ pub mod widgets;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSWorkspace};
@@ -21,16 +21,51 @@ pub const EXTENSION_BUNDLE_ID: &str = "dev.zipo.app.finder-sync";
 
 static ACTIVE_TASK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-pub fn begin_background_task() {
-    ACTIVE_TASK_COUNT.fetch_add(1, Ordering::SeqCst);
+static AWAITING_EXIT: AtomicBool = AtomicBool::new(false);
+
+/// A task owns its lifetime through delivery of its final main-queue callback.
+struct BackgroundTask;
+impl BackgroundTask {
+    fn begin() -> Self {
+        ACTIVE_TASK_COUNT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
 }
 
-pub fn end_background_task() {
-    ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
+fn has_active_tasks() -> bool {
+    ACTIVE_TASK_COUNT.load(Ordering::Acquire) != 0
 }
 
-pub fn has_active_tasks() -> bool {
-    ACTIVE_TASK_COUNT.load(Ordering::SeqCst) > 0 || updater_ui::is_downloading_update()
+fn last_window_closed() -> bool {
+    let busy = has_active_tasks();
+    AWAITING_EXIT.store(busy, Ordering::Release);
+    !busy
+}
+
+impl Drop for BackgroundTask {
+    fn drop(&mut self) {
+        if ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::AcqRel) != 1
+            || !AWAITING_EXIT.load(Ordering::Acquire)
+        {
+            return;
+        }
+        // Recheck after the delegate stack unwinds. Another file, password dialog
+        // or minimized window can now own the process.
+        DispatchQueue::main().exec_async(|| {
+            if has_active_tasks() || !AWAITING_EXIT.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            let mtm = objc2::MainThreadMarker::new().unwrap();
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            if !app
+                .windows()
+                .iter()
+                .any(|w| w.isVisible() || w.isMiniaturized())
+            {
+                app.terminate(None);
+            }
+        });
+    }
 }
 
 pub fn dispatch_main_after(delay_ms: u64, f: impl FnOnce() + Send + 'static) {

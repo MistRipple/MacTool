@@ -177,6 +177,9 @@ struct State {
     mode: Mode,
     scope: Scope,
     report: Option<Report>,
+    retained: usize,
+    last_visit: Instant,
+    released_path: Option<PathBuf>,
     selected: BTreeSet<usize>,
     sort: sort::Sort,
     scroll_y: f64,
@@ -197,6 +200,9 @@ impl State {
             mode,
             scope,
             report: None,
+            retained: 0,
+            last_visit: Instant::now(),
+            released_path: None,
             selected: BTreeSet::new(),
             sort: sort::Sort::initial(mode),
             scroll_y: 0.,
@@ -223,11 +229,13 @@ impl State {
                 None => r.back(),
             }
         {
+            self.retained = r.retained_bytes();
             self.reset()
         }
     }
 
     fn reset(&mut self) {
+        self.released_path = None;
         self.scroll_y = 0.;
         self.review_y = 0.;
         self.selected.clear();
@@ -339,8 +347,46 @@ impl Panels {
                 self.current.scope.ignored.clone(),
             )
         });
+        self.current.last_visit = Instant::now();
         let old = std::mem::replace(&mut self.current, next);
         self.parked.insert(old.mode, old);
+    }
+    fn trim(&mut self, jobs: &Jobs, budget: usize, lang: Lang) -> Vec<(Mode, Report)> {
+        let mut total = self
+            .parked
+            .values()
+            .chain(std::iter::once(&self.current))
+            .filter(|s| s.report.is_some())
+            .map(|s| s.retained)
+            .sum::<usize>();
+        let mut candidates = self
+            .parked
+            .values_mut()
+            .filter(|s| {
+                s.report.is_some()
+                    && s.selected.is_empty()
+                    && !s.review
+                    && !jobs.0.contains_key(&s.mode)
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|s| s.last_visit);
+        let mut released = Vec::new();
+        for s in candidates {
+            if total <= budget && budget != 0 {
+                break;
+            }
+            total = total.saturating_sub(s.retained);
+            s.retained = 0;
+            s.released_path = Some(s.path().to_owned());
+            released.push((s.mode, s.report.take().unwrap()));
+            s.message = lang
+                .t(
+                    "已回收后台结果，重新扫描可恢复浏览位置。",
+                    "Background results released. Scan again to restore the location.",
+                )
+                .into();
+        }
+        released
     }
     fn get_mut(&mut self, mode: Mode) -> Option<&mut State> {
         if self.current.mode == mode {
@@ -410,7 +456,11 @@ struct Controls {
     bar: Retained<NSProgressIndicator>,
     cancel: Retained<MistCapsuleButton>,
 }
+// Soft budget for completed results. Active scans, review and explicit selections
+// are protected until their owner releases them.
+const REPORT_BUDGET: usize = 48 * 1024 * 1024;
 struct Vars {
+    pressure: RefCell<Option<mistkit::memory::PressureWatch>>,
     window: Retained<NSWindow>,
     panels: RefCell<Panels>,
     jobs: RefCell<Jobs>,
@@ -560,6 +610,7 @@ pub fn run() {
         parked: HashMap::new(),
     };
     let obj = mtm.alloc::<Controller>().set_ivars(Vars {
+        pressure: RefCell::new(None),
         window,
         panels: RefCell::new(panels),
         jobs: RefCell::new(Jobs::default()),
@@ -575,11 +626,36 @@ pub fn run() {
         toast_host: RefCell::new(None),
     });
     let ctrl: Retained<Controller> = unsafe { msg_send![super(obj), init] };
+    let weak = objc2::rc::Weak::new(&*ctrl);
+    ctrl.ivars()
+        .pressure
+        .replace(Some(mistkit::memory::PressureWatch::new(mtm, move || {
+            if let Some(ctrl) = weak.load() {
+                ctrl.limit_reports(0);
+            }
+        })));
     ACTIVE.with(|c| c.replace(Some(ctrl.clone())));
     app.setDelegate(Some(ProtocolObject::from_ref(&*ctrl)));
     app.run();
 }
 impl Controller {
+    fn limit_reports(&self, budget: usize) {
+        let v = self.ivars();
+        let released = v
+            .panels
+            .borrow_mut()
+            .trim(&v.jobs.borrow(), budget, language());
+        if !released.is_empty() {
+            for (mode, _) in &released {
+                self.indicate(*mode, InlineFeedbackState::Idle);
+            }
+            mistkit::app::background(
+                self.mtm(),
+                move || drop(released),
+                |(), _| mistkit::memory::release_unused_pages(),
+            );
+        }
+    }
     fn add_protected_paths(&self) {
         let l = language();
         if self.busy() {

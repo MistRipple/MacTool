@@ -44,9 +44,9 @@ use crate::ui::updater_ui::{
 };
 use crate::ui::widgets::{
     AppleSegmentedPill, BadgeTone, CardStyle, DotTone, MenoCardView, MenoFlippedView,
-    MenoHoverRowView, apply_app_appearance, clear_active_hover_row, make_file_type_title_label,
-    make_inset_separator, make_label, make_push_button, make_sidebar_icon_badge,
-    make_symbol_icon_button, make_transparent_hit_button, sf_symbol, show_alert,
+    MenoHoverRowView, apply_app_appearance, clear_active_hover_row, make_inset_separator,
+    make_label, make_push_button, make_sidebar_icon_badge, make_symbol_icon_button,
+    make_transparent_hit_button, set_file_type_title, sf_symbol, show_alert,
 };
 use crate::ui::{
     ExtensionStatus, check_extension_status, copy_text_to_pasteboard,
@@ -174,6 +174,7 @@ pub struct SettingsWindowIvars {
     rescan_spinner: Retained<NSProgressIndicator>,
     add_custom_btn: Retained<NSButton>,
     types_hint_lbl: Retained<NSTextField>,
+    file_rows: RefCell<rows::FileRows>,
     list_doc_view: Retained<MenoFlippedView>,
     list_scroll: Retained<NSScrollView>,
 
@@ -205,6 +206,9 @@ define_class!(
     unsafe impl NSObjectProtocol for MenoSettingsController {}
 
     impl MenoSettingsController {
+        #[unsafe(method(menoFileListScrolled:))]
+        fn file_list_scrolled(&self,_:&objc2_foundation::NSNotification){ self.mount_file_rows(); }
+
         #[unsafe(method(menoSelectTab:))]
         fn act_select_tab(&self, sender: &NSButton) {
             let tab = match sender.tag() {

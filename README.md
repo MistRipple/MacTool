@@ -33,6 +33,7 @@ open dist/development/Tido/Tido.app
 
 - [MistKit](crates/mistkit/) 提供文件事务、签名验证、更新、偏好设置和按需启用的原生控件。
 - [xtask](tools/xtask/) 是工作区唯一的构建、验收及发行工具。`cargo xtask help` 显示命令。
+- [资源生命周期与复测](docs/resources.md) 说明窗口、列表、图像、下载和扫描结果的所有权及验证方法。
 - [开发与发布指南](docs/distribution.md) 记录验证范围、证书边界、历史包和不可覆盖的正式目录。
 - [历史归档](docs/history/history.md) 保留原仓库的分支、标签与提交映射。
 

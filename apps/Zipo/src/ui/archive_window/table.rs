@@ -47,7 +47,11 @@ impl ZipoWindowController {
         let Some(doc_view) = clip.documentView() else {
             return;
         };
+        let Some(listing) = vars.listing.borrow().clone() else {
+            return;
+        };
         let rows = vars.rows.borrow();
+        let searching = !vars.search_query.borrow().trim().is_empty();
         let frame = clip.bounds();
         let view = visible(frame.origin.y, frame.size.height, rows.len());
         controls.retain(|pos, (v, _)| {
@@ -70,9 +74,11 @@ impl ZipoWindowController {
             if controls.contains_key(&idx) {
                 continue;
             }
-            let row = &rows[idx];
+            let row = rows[idx];
+            let entry = &listing.entries[row.index];
+            let path = row.path(&listing.entries);
             let y = 4.0 + (idx as f64) * row_h;
-            let checked = selected_set.contains(&row.full_path);
+            let checked = selected_set.contains(path);
             let row_view = ArchiveRowView::new(
                 CGRect::new(CGPoint::new(4.0, y), CGSize::new(list_w - 8.0, row_h - 2.0)),
                 win_addr,
@@ -101,16 +107,16 @@ impl ZipoWindowController {
             }
 
             // Icon (folder vs file vs locked)
-            let icon_name = if row.is_dir {
+            let icon_name = if row.is_dir() {
                 "folder.fill"
-            } else if row.encrypted {
+            } else if entry.encrypted {
                 "lock.doc.fill"
             } else {
                 "doc"
             };
-            let icon_tint = if row.is_dir {
+            let icon_tint = if row.is_dir() {
                 NSColor::controlAccentColor()
-            } else if row.encrypted {
+            } else if entry.encrypted {
                 NSColor::systemOrangeColor()
             } else {
                 NSColor::secondaryLabelColor()
@@ -127,18 +133,22 @@ impl ZipoWindowController {
             // Filename label (row handles single-click select & double-click open/preview)
             let name_w = (list_w - 386.0).max(160.0);
             let name_lbl = make_label(
-                &row.name,
+                if searching {
+                    path
+                } else {
+                    path.rsplit('/').next().unwrap()
+                },
                 CGRect::new(CGPoint::new(50.0, 6.0), CGSize::new(name_w, 17.0)),
-                &NSFont::systemFontOfSize_weight(12.5, if row.is_dir { 0.25 } else { 0.0 }),
+                &NSFont::systemFontOfSize_weight(12.5, if row.is_dir() { 0.25 } else { 0.0 }),
                 &NSColor::labelColor(),
                 NSTextAlignment::Left,
                 mtm,
             );
 
-            let size_str = if row.is_dir {
+            let size_str = if row.is_dir() {
                 "—".to_string()
             } else {
-                format_bytes(row.size)
+                format_bytes(entry.uncompressed_size)
             };
             let size_lbl = make_label(
                 &size_str,
@@ -150,10 +160,10 @@ impl ZipoWindowController {
             );
 
             let method_lbl = make_label(
-                if row.is_dir {
+                if row.is_dir() {
                     lang.pick("文件夹", "Folder")
                 } else {
-                    &row.method
+                    &entry.method
                 },
                 CGRect::new(CGPoint::new(method_x_in_row, 6.0), CGSize::new(96.0, 16.0)),
                 &NSFont::systemFontOfSize(11.0),
@@ -163,7 +173,7 @@ impl ZipoWindowController {
             );
 
             let date_lbl = make_label(
-                &format_unix_timestamp(row.modified_unix),
+                &format_unix_timestamp(entry.modified_unix),
                 CGRect::new(CGPoint::new(date_x_in_row, 6.0), CGSize::new(112.0, 16.0)),
                 &NSFont::monospacedDigitSystemFontOfSize_weight(11.0, 0.0),
                 &NSColor::tertiaryLabelColor(),

@@ -1,8 +1,10 @@
 //! Two processes of the same executable, one update transaction. The helper
 //! owns the stage, lock and rollback until it can observe the new application.
+mod archive;
 #[cfg(feature = "transfer")]
 pub mod install;
 pub mod manifest;
+pub use archive::Archive;
 #[cfg(feature = "transfer")]
 pub mod transfer;
 use crate::{
@@ -83,7 +85,7 @@ fn receive(r: &mut impl Read) -> io::Result<Vec<u8>> {
     r.read_exact(&mut buf)?;
     Ok(buf)
 }
-pub fn prepare(app: &Path, archive: &[u8], json: &str) -> Result<Prepared, String> {
+pub fn prepare(app: &Path, archive: &Archive, json: &str) -> Result<Prepared, String> {
     let exe = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|e| e.to_string())?;
@@ -94,7 +96,7 @@ pub fn prepare(app: &Path, archive: &[u8], json: &str) -> Result<Prepared, Strin
     }
     UpdateManifest::from_json_bytes(json.as_bytes())?
         .record()
-        .archive(archive)?;
+        .check_digest(archive.size(), archive.sha256())?;
     let mut child = Command::new(exe)
         .arg(FLAG)
         .stdin(Stdio::piped())
@@ -103,13 +105,14 @@ pub fn prepare(app: &Path, archive: &[u8], json: &str) -> Result<Prepared, Strin
         .map_err(|e| e.to_string())?;
     let mut response = BufReader::new(child.stdout.take().unwrap());
     let mut pipe = child.stdin.take().unwrap();
-    let result = send(&mut pipe, json.as_bytes()).and_then(|()| pipe.write_all(archive));
+    let result = send(&mut pipe, json.as_bytes()).and_then(|()| archive.send(&mut pipe));
     let plan = Prepared {
         child: Some(child),
         input: Some(pipe),
     };
+    result.map_err(|e| format!("Failed to send update archive: {e}"))?;
     let mut line = String::new();
-    if response.read_line(&mut line).is_ok() && line.trim() == "READY" && result.is_ok() {
+    if response.read_line(&mut line).is_ok() && line.trim() == "READY" {
         return Ok(plan);
     }
     Err(format!("Update preparation failed: {}", line.trim()))
@@ -177,13 +180,12 @@ fn worker(product: &str, key: &str) -> Result<(), String> {
     ) {
         return Err("Not an upgrade".into());
     }
-    let mut bytes = vec![0; record.size as usize];
-    input.read_exact(&mut bytes).map_err(ioerr)?;
-    record.archive(&bytes)?;
+    let archive = Archive::read_exact(&mut input, record.size).map_err(ioerr)?;
+    record.check_digest(archive.size(), archive.sha256())?;
     let mut stage = Stage::new(app.parent().ok_or("Missing parent directory")?).map_err(ioerr)?;
-    let incoming = bundle::unpack_zip(&stage, &bytes)?;
+    let incoming = bundle::unpack_zip(&stage, archive.path())?;
     record.check_bundle(&incoming, &old.id)?;
-    drop(bytes);
+    drop(archive);
     // Confirm atomic swap support on this volume before asking the parent to quit.
     let a = stage.path().join("probe-a");
     let b = stage.path().join("probe-b");

@@ -18,10 +18,6 @@ const PREF_LAST_AUTO_CHECK: &str = "lastAutoCheckEpoch";
 
 static DOWNLOADING_UPDATE: AtomicBool = AtomicBool::new(false);
 
-pub fn is_downloading_update() -> bool {
-    DOWNLOADING_UPDATE.load(Ordering::SeqCst)
-}
-
 pub use mistkit::preferences::{load_auto_check_pref, save_auto_check_pref};
 
 pub use mistkit::bundle::current_bundle_info;
@@ -191,9 +187,11 @@ fn download_and_install_update(manifest: UpdateManifest, current_bundle: PathBuf
         english: matches!(current_lang(), zipo::core::i18n::Lang::En),
         cancelled: Default::default(),
     };
+    let task = super::BackgroundTask::begin();
     install.start(
         |_| {},
-        |result, mtm| {
+        move |result, mtm| {
+            let _task = task;
             DOWNLOADING_UPDATE.store(false, Ordering::SeqCst);
             match result {
                 Ok(()) => objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None),

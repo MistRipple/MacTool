@@ -34,7 +34,7 @@ pub fn list_7z(
     let archive = reader.archive();
     let headers_encrypted = has_pw && archive.is_solid;
 
-    let mut entries = Vec::with_capacity(archive.files.len());
+    let mut entries = super::Directory::new(archive.files.len())?;
     let mut has_encrypted_entries = false;
 
     for (idx, file) in archive.files.iter().enumerate() {
@@ -67,14 +67,14 @@ pub fn list_7z(
                 "LZMA2".to_string()
             },
             raw_index: idx,
-        });
+        })?;
     }
 
     Ok(ArchiveListing {
         archive_path: path.to_path_buf(),
         format: ArchiveFormat::SevenZ,
         archive_file_size,
-        entries,
+        entries: entries.items,
         has_encrypted_entries,
         headers_encrypted,
     })

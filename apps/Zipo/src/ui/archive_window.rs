@@ -1,4 +1,5 @@
 mod browser;
+mod projection;
 mod welcome;
 
 use std::cell::{Cell, RefCell};
@@ -44,16 +45,25 @@ use crate::ui::{
     ExtensionStatus, open_with_default_app, preview_cache_root, query_extension_status,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct DisplayRow {
-    /// Full normalized path inside archive (for folder, folder path without trailing slash).
-    full_path: String,
-    name: String,
-    is_dir: bool,
-    size: u64,
-    modified_unix: Option<i64>,
-    encrypted: bool,
-    method: String,
+    index: usize,
+    /// A nonzero length denotes an explicit or inferred directory.
+    folder_len: usize,
+}
+
+impl DisplayRow {
+    fn path(self, entries: &[ArchiveEntry]) -> &str {
+        let path = entries[self.index].path.trim_matches('/');
+        if self.folder_len == 0 {
+            path
+        } else {
+            &path[..self.folder_len]
+        }
+    }
+    fn is_dir(self) -> bool {
+        self.folder_len != 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -179,12 +189,15 @@ impl ArchiveRowView {
 
 pub struct ArchiveWindowIvars {
     window: Retained<NSWindow>,
-    listing: RefCell<Option<std::rc::Rc<ArchiveListing>>>,
+    listing: RefCell<Option<Arc<ArchiveListing>>>,
     loading: RefCell<Option<PathBuf>>,
     work: RefCell<Arc<AtomicBool>>,
     password: RefCell<Option<String>>,
     current_dir: RefCell<String>,
     search_query: RefCell<String>,
+    projection: projection::Projection,
+    table_scroll: RefCell<Option<Retained<NSScrollView>>>,
+    breadcrumb: RefCell<Option<Retained<NSTextField>>>,
     selected_paths: RefCell<HashSet<String>>,
     anchor_row: Cell<Option<usize>>,
     rows: RefCell<Vec<DisplayRow>>,
@@ -212,9 +225,11 @@ define_class!(
         fn window_will_close(&self, _notification: &NSNotification) {
             self.detach_table();
             self.ivars().is_closed.set(true);
+            self.ivars().projection.cancel();
             self.ivars().work.borrow().store(true,Ordering::Release);
             let addr = (&*self.ivars().window as *const NSWindow) as usize;
             notify_window_closed(addr);
+            mistkit::memory::release_unused_pages();
         }
 
         #[unsafe(method(windowDidResize:))]
@@ -374,10 +389,7 @@ define_class!(
                 .as_ref()
                 .map(|sf| sf.stringValue().to_string())
                 .unwrap_or_default();
-            *self.ivars().search_query.borrow_mut() = q;
-            if let Some(mtm) = MainThreadMarker::new() {
-                self.rebuild_ui(mtm);
-            }
+            self.search(q, MainThreadMarker::from(self));
         }
 
         #[unsafe(method(zipoToggleRowCheck:))]
@@ -387,7 +399,8 @@ define_class!(
             };
             let btn: &NSButton = unsafe { &*(obj as *const AnyObject as *const NSButton) };
             let idx = btn.tag() as usize;
-            let row_path = self.ivars().rows.borrow().get(idx).map(|r| r.full_path.clone());
+            let Some(listing)=self.ivars().listing.borrow().clone() else {return;};
+        let row_path = self.ivars().rows.borrow().get(idx).map(|r| r.path(&listing.entries).to_owned());
             if let Some(path) = row_path {
                 {
                     let mut set = self.ivars().selected_paths.borrow_mut();
@@ -408,17 +421,18 @@ define_class!(
                 return;
             };
             let btn: &NSButton = unsafe { &*(obj as *const AnyObject as *const NSButton) };
-            let select_all = btn.state() == NSControlStateValueOn;
+            let Some(listing)=self.ivars().listing.borrow().clone() else {return;};
+        let select_all = btn.state() == NSControlStateValueOn;
             {
                 let rows = self.ivars().rows.borrow();
                 let mut set = self.ivars().selected_paths.borrow_mut();
                 if select_all {
                     for r in rows.iter() {
-                        set.insert(r.full_path.clone());
+                        set.insert(r.path(&listing.entries).to_owned());
                     }
                 } else {
                     for r in rows.iter() {
-                        set.remove(&r.full_path);
+                        set.remove(r.path(&listing.entries));
                     }
                 }
             }
@@ -474,6 +488,9 @@ impl ZipoWindowController {
             password: RefCell::new(None),
             current_dir: RefCell::new(String::new()),
             search_query: RefCell::new(String::new()),
+            projection: Default::default(),
+            table_scroll: RefCell::default(),
+            breadcrumb: RefCell::default(),
             selected_paths: RefCell::new(HashSet::new()),
             anchor_row: Cell::new(None),
             rows: RefCell::new(Vec::new()),
@@ -553,6 +570,9 @@ impl ZipoWindowController {
         click_count: isize,
         mods: NSEventModifierFlags,
     ) {
+        let Some(listing) = self.ivars().listing.borrow().clone() else {
+            return;
+        };
         let Some(row) = self.ivars().rows.borrow().get(idx).cloned() else {
             return;
         };
@@ -561,16 +581,16 @@ impl ZipoWindowController {
             // Ensure double-clicked row is selected visually, then open folder or preview file
             {
                 let mut set = self.ivars().selected_paths.borrow_mut();
-                if !set.contains(&row.full_path) {
+                if !set.contains(row.path(&listing.entries)) {
                     set.clear();
-                    set.insert(row.full_path.clone());
+                    set.insert(row.path(&listing.entries).to_owned());
                 }
             }
             self.ivars().anchor_row.set(Some(idx));
             self.sync_selection_visuals();
 
-            if row.is_dir {
-                *self.ivars().current_dir.borrow_mut() = row.full_path;
+            if row.is_dir() {
+                *self.ivars().current_dir.borrow_mut() = row.path(&listing.entries).to_owned();
                 *self.ivars().search_query.borrow_mut() = String::new();
                 self.ivars().selected_paths.borrow_mut().clear();
                 self.ivars().anchor_row.set(None);
@@ -578,7 +598,7 @@ impl ZipoWindowController {
                     self.rebuild_ui(mtm);
                 }
             } else {
-                self.preview_entry(&row.full_path);
+                self.preview_entry(row.path(&listing.entries));
             }
             return;
         }
@@ -596,16 +616,16 @@ impl ZipoWindowController {
                 let lo = anchor.min(idx);
                 let hi = anchor.max(idx).min(rows.len().saturating_sub(1));
                 for r in &rows[lo..=hi] {
-                    set.insert(r.full_path.clone());
+                    set.insert(r.path(&listing.entries).to_owned());
                 }
             } else if cmd {
-                if !set.insert(row.full_path.clone()) {
-                    set.remove(&row.full_path);
+                if !set.insert(row.path(&listing.entries).to_owned()) {
+                    set.remove(row.path(&listing.entries));
                 }
                 self.ivars().anchor_row.set(Some(idx));
             } else {
                 set.clear();
-                set.insert(row.full_path.clone());
+                set.insert(row.path(&listing.entries).to_owned());
                 self.ivars().anchor_row.set(Some(idx));
             }
         }
@@ -613,12 +633,17 @@ impl ZipoWindowController {
     }
 
     fn sync_selection_visuals(&self) {
+        let Some(listing) = self.ivars().listing.borrow().clone() else {
+            return;
+        };
         let rows = self.ivars().rows.borrow();
         let selected = self.ivars().selected_paths.borrow();
         let controls = self.ivars().row_controls.borrow();
 
         for (&i, (row_view, chk)) in controls.iter() {
-            let is_sel = rows.get(i).is_some_and(|r| selected.contains(&r.full_path));
+            let is_sel = rows
+                .get(i)
+                .is_some_and(|r| selected.contains(r.path(&listing.entries)));
             row_view.set_selected(is_sel);
             chk.setState(if is_sel {
                 NSControlStateValueOn
@@ -630,7 +655,9 @@ impl ZipoWindowController {
         if let Some(ref all_chk) = *self.ivars().select_all_chk.borrow() {
             let all_selected = !rows.is_empty()
                 && selected.len() >= rows.len()
-                && rows.iter().all(|r| selected.contains(&r.full_path));
+                && rows
+                    .iter()
+                    .all(|r| selected.contains(r.path(&listing.entries)));
             all_chk.setState(if all_selected {
                 NSControlStateValueOn
             } else {
@@ -659,18 +686,26 @@ impl ZipoWindowController {
             .replace(cancel.clone())
             .store(true, Ordering::Release);
         self.ivars().loading.replace(Some(path.clone()));
+        self.ivars().projection.cancel();
         self.ivars().listing.replace(None);
+        self.ivars().rows.take();
         self.rebuild_ui(mtm);
         let lang = current_lang();
         self.ivars().window.setTitle(&NSString::from_str(
             lang.pick("正在读取归档…", "Reading archive…"),
         ));
-        std::thread::spawn(move || {
-            let result = list_archive(&path, password.as_deref(), &cancel);
-            DispatchQueue::main().exec_async(move || {
-                let Some(mtm) = MainThreadMarker::new() else {
-                    return;
-                };
+        // Native readers can own their entire directory before yielding entries.
+        // Keep their peak allocations from overlapping on rapid open/close.
+        static READER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        mistkit::app::background(
+            mtm,
+            move || {
+                let _permit = READER.lock().unwrap_or_else(|e| e.into_inner());
+                let result = list_archive(&path, password.as_deref(), &cancel);
+                mistkit::memory::release_unused_pages();
+                (path, password, cancel, result)
+            },
+            move |(path, password, cancel, result), mtm| {
                 crate::ui::app_delegate::with_window_by_addr(addr, |w| {
                     if !cancel.load(Ordering::Acquire)
                         && Arc::ptr_eq(&w.ivars().work.borrow(), &cancel)
@@ -679,8 +714,8 @@ impl ZipoWindowController {
                         w.finish_loading(path, password, result, mtm);
                     }
                 });
-            });
-        });
+            },
+        );
     }
 
     fn finish_loading(
@@ -701,7 +736,7 @@ impl ZipoWindowController {
             .setTitle(&NSString::from_str(&format!("Zipo — {name}")));
         match result {
             Ok(listing) => {
-                *self.ivars().listing.borrow_mut() = Some(std::rc::Rc::new(listing));
+                *self.ivars().listing.borrow_mut() = Some(Arc::new(listing));
                 *self.ivars().password.borrow_mut() = password;
                 *self.ivars().current_dir.borrow_mut() = String::new();
                 *self.ivars().search_query.borrow_mut() = String::new();
@@ -872,6 +907,8 @@ impl ZipoWindowController {
 
     fn rebuild_ui(&self, mtm: MainThreadMarker) {
         self.detach_table();
+        self.ivars().table_scroll.take();
+        self.ivars().breadcrumb.take();
         let win_size = self.ivars().window.frame().size;
         let w = win_size.width.max(660.0);
         let h = win_size.height.max(440.0);
@@ -879,6 +916,7 @@ impl ZipoWindowController {
 
         let listing_opt = self.ivars().listing.borrow().clone();
         if let Some(listing) = listing_opt {
+            self.ensure_projection(mtm);
             self.build_archive_browser_ui(&listing, full_rect, mtm);
         } else {
             self.build_welcome_ui(full_rect, mtm);
@@ -909,105 +947,6 @@ fn build_status_summary(listing: &ArchiveListing) -> String {
     }
 }
 
-fn build_display_rows(entries: &[ArchiveEntry], current_dir: &str, query: &str) -> Vec<DisplayRow> {
-    let q = query.trim().to_ascii_lowercase();
-    if !q.is_empty() {
-        let mut matched: Vec<DisplayRow> = entries
-            .iter()
-            .filter(|e| e.path.to_ascii_lowercase().contains(&q))
-            .map(|e| DisplayRow {
-                full_path: e.path.clone(),
-                name: e.path.clone(),
-                is_dir: e.is_dir,
-                size: e.uncompressed_size,
-                modified_unix: e.modified_unix,
-                encrypted: e.encrypted,
-                method: e.method.clone(),
-            })
-            .collect();
-        matched.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| natord::compare(&a.name, &b.name))
-        });
-        return matched;
-    }
-
-    let prefix = if current_dir.is_empty() {
-        String::new()
-    } else {
-        format!("{}/", current_dir.trim_matches('/'))
-    };
-
-    let mut folders: BTreeMap<String, DisplayRow> = BTreeMap::new();
-    let mut files: Vec<DisplayRow> = Vec::new();
-
-    for e in entries {
-        let clean = e.path.trim_matches('/');
-        if clean.is_empty() {
-            continue;
-        }
-        let rest = if prefix.is_empty() {
-            clean
-        } else if let Some(stripped) = clean.strip_prefix(&prefix) {
-            stripped
-        } else {
-            continue;
-        };
-        if rest.is_empty() {
-            continue;
-        }
-
-        if let Some((dir_name, _tail)) = rest.split_once('/') {
-            let full_folder = if prefix.is_empty() {
-                dir_name.to_string()
-            } else {
-                format!("{prefix}{dir_name}")
-            };
-            folders
-                .entry(full_folder.clone())
-                .or_insert_with(|| DisplayRow {
-                    full_path: full_folder,
-                    name: dir_name.to_string(),
-                    is_dir: true,
-                    size: 0,
-                    modified_unix: e.modified_unix,
-                    encrypted: false,
-                    method: String::new(),
-                });
-        } else if e.is_dir {
-            let full_folder = clean.to_string();
-            folders
-                .entry(full_folder.clone())
-                .or_insert_with(|| DisplayRow {
-                    full_path: full_folder,
-                    name: rest.to_string(),
-                    is_dir: true,
-                    size: 0,
-                    modified_unix: e.modified_unix,
-                    encrypted: false,
-                    method: String::new(),
-                });
-        } else {
-            files.push(DisplayRow {
-                full_path: clean.to_string(),
-                name: rest.to_string(),
-                is_dir: false,
-                size: e.uncompressed_size,
-                modified_unix: e.modified_unix,
-                encrypted: e.encrypted,
-                method: e.method.clone(),
-            });
-        }
-    }
-
-    let mut out: Vec<DisplayRow> = folders.into_values().collect();
-    out.sort_by(|a, b| natord::compare(&a.name, &b.name));
-    files.sort_by(|a, b| natord::compare(&a.name, &b.name));
-    out.extend(files);
-    out
-}
-
 pub fn pick_destination_folder(mtm: MainThreadMarker) -> Option<PathBuf> {
     let lang = current_lang();
     let panel = NSOpenPanel::openPanel(mtm);
@@ -1028,3 +967,46 @@ pub fn pick_destination_folder(mtm: MainThreadMarker) -> Option<PathBuf> {
 }
 
 mod table;
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    #[test]
+    fn rows_share_archive_paths_and_preserve_nested_folder_and_search_semantics() {
+        let entries: Vec<_> = [
+            "图/甲/Foto10.jpg",
+            "图/甲/foto2.jpg",
+            "图/乙.txt",
+            "图库/skip",
+            "图/甲",
+            "图/甲/foto1.jpg",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| ArchiveEntry {
+            path: path.into(),
+            is_dir: index == 4,
+            uncompressed_size: 0,
+            compressed_size: 0,
+            modified_unix: None,
+            encrypted: false,
+            method: String::new(),
+            raw_index: index,
+        })
+        .collect();
+        let paths = |dir: &str, query: &str| {
+            projection::build_display_rows(&entries, dir, query, &AtomicBool::new(false))
+                .into_iter()
+                .map(|row| row.path(&entries))
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            projection::build_display_rows(&entries, "", "foto", &AtomicBool::new(true)).is_empty()
+        );
+        assert_eq!(paths("/图/", ""), ["图/甲", "图/乙.txt"]);
+        assert_eq!(paths("图/甲", "").len(), 3);
+        assert_eq!(paths("图库", "甲/fOtO").len(), 3);
+        assert_eq!(paths("图", "甲/foto2"), ["图/甲/foto2.jpg"]);
+        assert_eq!(paths("", "图库"), ["图库/skip"]);
+    }
+}

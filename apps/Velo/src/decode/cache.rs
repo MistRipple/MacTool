@@ -112,11 +112,33 @@ struct QueueState {
     jobs: VecDeque<DecodeJob>,
     in_flight: HashSet<PathBuf>,
     pinned_by_requester: HashMap<u64, PathBuf>,
+    neighbors: HashMap<u64, HashSet<PathBuf>>,
     latest_gen_by_requester: HashMap<u64, u64>,
     shutdown: bool,
 }
 
 impl QueueState {
+    fn discard_unused(&mut self) -> Vec<CacheEntry> {
+        let unused: Vec<_> = self
+            .cache
+            .entries
+            .keys()
+            .filter(|p| {
+                !self.pinned_by_requester.values().any(|v| v == *p)
+                    && !self.neighbors.values().any(|paths| paths.contains(*p))
+            })
+            .cloned()
+            .collect();
+        unused
+            .into_iter()
+            .filter_map(|path| {
+                let entry = self.cache.entries.remove(&path)?;
+                self.cache.total_bytes -= entry.image.estimated_bytes;
+                Some(entry)
+            })
+            .collect()
+    }
+
     fn is_stale(&self, requester_id: u64, job_gen: u64) -> bool {
         self.latest_gen_by_requester.get(&requester_id) != Some(&job_gen)
     }
@@ -172,7 +194,23 @@ impl ImageLoader {
         if let Ok(mut q) = self.queue.0.lock() {
             q.pinned_by_requester.remove(&requester_id);
             q.latest_gen_by_requester.remove(&requester_id);
+            q.neighbors.remove(&requester_id);
             q.jobs.retain(|job| job.requester_id != requester_id);
+            let unused = q.discard_unused();
+            drop(q);
+            drop(unused);
+            mistkit::memory::release_unused_pages();
+        }
+    }
+
+    pub fn trim_memory(&self) {
+        if let Ok(mut q) = self.queue.0.lock() {
+            q.neighbors.clear();
+            q.jobs.retain(|job| job.callback.is_some());
+            let unused = q.discard_unused();
+            drop(q);
+            drop(unused);
+            mistkit::memory::release_unused_pages();
         }
     }
 
@@ -233,6 +271,10 @@ impl ImageLoader {
         gen_id: u64,
         prefetch: Vec<PathBuf>,
     ) {
+        q.neighbors
+            .insert(requester_id, prefetch.iter().cloned().collect());
+        q.jobs
+            .retain(|job| job.requester_id != requester_id || job.callback.is_some());
         for neighbor in prefetch {
             if neighbor == path
                 || q.cache.entries.contains_key(&neighbor)
@@ -311,7 +353,13 @@ fn finish_decode(
 ) -> Option<impl FnOnce() + Send + 'static> {
     let mut state = queue.0.lock().ok()?;
     state.in_flight.remove(&job.path);
-    if state.is_stale(job.requester_id, job.generation) {
+    if state.is_stale(job.requester_id, job.generation)
+        || (job.callback.is_none()
+            && !state
+                .neighbors
+                .get(&job.requester_id)
+                .is_some_and(|n| n.contains(&job.path)))
+    {
         return None;
     }
     let q = &mut *state;
@@ -509,6 +557,29 @@ mod tests {
             assert!(!q.cache.entries.contains_key(&decoding.path));
             assert_eq!(q.cache.entries.contains_key(&new.path), reuse);
         }
+    }
+
+    #[test]
+    fn cache_follows_remaining_windows_and_never_repopulates_after_pressure() {
+        let loader = loader_without_workers();
+        let path = PathBuf::from("shared");
+        loader.request_current(1, path.clone(), vec![PathBuf::from("a")], |_, _| {});
+        let job = start_next_job(&loader);
+        finish_decode(&loader.queue, job, Ok(image(&path, 64))).unwrap()();
+        assert!(
+            loader
+                .request_current(2, path.clone(), vec![PathBuf::from("b")], |_, _| {})
+                .is_some()
+        );
+        loader.unregister_requester(1);
+        let job = start_next_job(&loader);
+        loader.trim_memory();
+        assert!(finish_decode(&loader.queue, job, Ok(image("b", 32))).is_none());
+        assert_eq!(loader.queue.0.lock().unwrap().cache.total_bytes, 64);
+        loader.unregister_requester(2);
+        let q = loader.queue.0.lock().unwrap();
+        assert_eq!(q.cache.total_bytes, 0);
+        assert!(q.cache.entries.is_empty());
     }
 
     #[test]

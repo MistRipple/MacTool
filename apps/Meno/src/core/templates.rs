@@ -6,25 +6,26 @@ use crate::core::config::{FileTypeEntry, NamingStyle, TemplateKind};
 use crate::core::i18n::Lang;
 use crate::core::naming::{base_stem_for_lang, candidate_filename};
 
-/// Generate the valid initial byte payload for a newly created file.
-pub fn template_bytes(
+/// Stream custom files directly into the same private stage as generated formats.
+fn write_template(
+    output: &mut fs::File,
     entry: &FileTypeEntry,
     custom_templates_dir: &Path,
-) -> Result<Vec<u8>, String> {
-    match entry.template_kind {
-        TemplateKind::Empty => Ok(Vec::new()),
-        TemplateKind::Rtf => Ok(MINIMAL_RTF.as_bytes().to_vec()),
-        TemplateKind::Html => Ok(MINIMAL_HTML.as_bytes().to_vec()),
-        TemplateKind::Json => Ok(b"{\n  \n}\n".to_vec()),
+) -> Result<(), String> {
+    let payload = match entry.template_kind {
+        TemplateKind::Empty => Vec::new(),
+        TemplateKind::Rtf => MINIMAL_RTF.as_bytes().to_vec(),
+        TemplateKind::Html => MINIMAL_HTML.as_bytes().to_vec(),
+        TemplateKind::Json => b"{\n  \n}\n".to_vec(),
         TemplateKind::Xml => {
-            Ok(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root>\n</root>\n".to_vec())
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root>\n</root>\n".to_vec()
         }
-        TemplateKind::Svg => Ok(MINIMAL_SVG.as_bytes().to_vec()),
-        TemplateKind::Shell => Ok(b"#!/usr/bin/env bash\nset -euo pipefail\n\n".to_vec()),
-        TemplateKind::Drawio => Ok(MINIMAL_DRAWIO.as_bytes().to_vec()),
-        TemplateKind::Docx => Ok(build_minimal_docx()),
-        TemplateKind::Xlsx => Ok(build_minimal_xlsx()),
-        TemplateKind::Pptx => Ok(build_minimal_pptx()),
+        TemplateKind::Svg => MINIMAL_SVG.as_bytes().to_vec(),
+        TemplateKind::Shell => b"#!/usr/bin/env bash\nset -euo pipefail\n\n".to_vec(),
+        TemplateKind::Drawio => MINIMAL_DRAWIO.as_bytes().to_vec(),
+        TemplateKind::Docx => build_minimal_docx(),
+        TemplateKind::Xlsx => build_minimal_xlsx(),
+        TemplateKind::Pptx => build_minimal_pptx(),
         TemplateKind::CustomFile => {
             if let Some(ref filename) = entry.custom_template_filename {
                 let safe_name = Path::new(filename)
@@ -32,12 +33,25 @@ pub fn template_bytes(
                     .and_then(|s| s.to_str())
                     .ok_or_else(|| "自定义模板文件名无效".to_string())?;
                 let path = custom_templates_dir.join(safe_name);
-                fs::read(&path).map_err(|e| format!("读取自定义模板 {} 失败: {e}", path.display()))
-            } else {
-                Ok(Vec::new())
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut src = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&path)
+                    .map_err(|e| format!("读取自定义模板 {} 失败: {e}", path.display()))?;
+                let meta = src.metadata().map_err(|e| e.to_string())?;
+                if !meta.is_file() {
+                    return Err("自定义模板需要普通文件".into());
+                }
+                let copied = std::io::copy(&mut src, output).map_err(|e| e.to_string())?;
+                if copied != meta.len() {
+                    return Err("复制期间模板发生更改".into());
+                }
             }
+            return Ok(());
         }
-    }
+    };
+    output.write_all(&payload).map_err(|e| e.to_string())
 }
 
 /// The template belongs to its pending configuration transaction.
@@ -86,7 +100,6 @@ pub fn create_file_in_dir_with_lang(
     if !dir.is_dir() {
         return Err(format!("目标目录不存在: {}", dir.display()));
     }
-    let payload = template_bytes(entry, custom_templates_dir)?;
     let stem = base_stem_for_lang(entry, naming_style, lang);
 
     let stage = mistkit::filesystem::Stage::new(dir).map_err(|e| e.to_string())?;
@@ -96,9 +109,8 @@ pub fn create_file_in_dir_with_lang(
         .create_new(true)
         .open(&staged)
         .map_err(|e| e.to_string())?;
-    file.write_all(&payload)
-        .and_then(|()| file.sync_data())
-        .map_err(|e| e.to_string())?;
+    write_template(&mut file, entry, custom_templates_dir)?;
+    file.sync_data().map_err(|e| e.to_string())?;
     drop(file);
     for attempt in 0..10_000u32 {
         let filename = candidate_filename(&stem, &entry.extension, naming_style, attempt);
@@ -545,6 +557,35 @@ mod tests {
         assert!(fs::read(&p1).unwrap().starts_with(b"PK\x03\x04"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_files_copy_exactly_and_reject_symlinks() {
+        let dir = std::env::temp_dir().join(format!("meno-stream-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let payload = (0..=255u8).cycle().take(1_048_583).collect::<Vec<_>>();
+        fs::write(dir.join("input"), &payload).unwrap();
+        let entry = FileTypeEntry {
+            id: "demo".into(),
+            extension: "bin".into(),
+            display_name: "Demo".into(),
+            windows_stem: "Test".into(),
+            enabled: true,
+            app_name: None,
+            app_bundle_id: None,
+            source: EntrySource::Custom,
+            template_kind: TemplateKind::CustomFile,
+            custom_template_filename: Some("input".into()),
+        };
+        let create =
+            || create_file_in_dir_with_lang(&dir, &entry, NamingStyle::MacOS, Lang::En, &dir);
+        let output = create().unwrap();
+        assert_eq!(fs::read(&output).unwrap(), payload);
+        fs::remove_file(dir.join("input")).unwrap();
+        std::os::unix::fs::symlink(&output, dir.join("input")).unwrap();
+        assert!(create().is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

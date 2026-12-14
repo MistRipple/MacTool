@@ -225,14 +225,21 @@ impl HistoryPanelView {
             let std::collections::btree_map::Entry::Vacant(entry) = cards.entry(idx) else {
                 continue;
             };
-            let item = &items[idx];
-            let (drag_text, drag_file) = self.drag_payload_for(item);
+            let row = &items[idx];
+            let item = &row.summary;
+            let drag_text = if item.kind == ClipKind::Image {
+                &item.ocr_text
+            } else {
+                &item.plain_text
+            };
             let card = ClipCardView::new(
                 geometry.frame(idx),
                 item.id,
                 idx,
-                drag_text,
-                drag_file,
+                (!row.clipped && !drag_text.is_empty()).then(|| drag_text.clone()),
+                row.clipped
+                    .then(|| (self.db.clone(), item.content_hash.clone())),
+                self.drag_paths(item),
                 idx == sel_idx,
                 pal,
                 on_select.clone(),
@@ -551,6 +558,8 @@ impl HistoryPanelView {
                     format_byte_size(item.byte_size)
                 )
             }
+        } else if self.items.borrow().get(idx).is_some_and(|r| r.clipped) {
+            format_byte_size(item.byte_size)
         } else {
             match lang {
                 Lang::Zh => format!("{} 字符", item.plain_text.chars().count()),

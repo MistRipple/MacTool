@@ -383,7 +383,7 @@ impl<'a> Scanner<'a> {
     fn entries(&mut self, p: &Path) -> Option<Directory<'a>> {
         Directory::open(p, self.s, self.prog, &mut self.out)
     }
-    fn walk(&mut self, root: &Path, mode: Mode) -> Vec<Row> {
+    fn walk(&mut self, root: &Path, mode: Mode) -> Vec<duplicates::Candidate> {
         if self.s.excluded(root) || mode == Mode::Dev && build::in_cache(self.s, root) {
             return vec![];
         }
@@ -467,10 +467,7 @@ impl<'a> Scanner<'a> {
                             self.out.exhaust();
                             break;
                         }
-                        let mut row = Row::display(p, Kind::Copy, m.blocks() * 512);
-                        row.stamp = Some(Stamp::new(&m));
-                        row.modified = m.mtime();
-                        files.push(row);
+                        files.push(duplicates::Candidate::new(p, &m));
                     }
                     _ => {}
                 }

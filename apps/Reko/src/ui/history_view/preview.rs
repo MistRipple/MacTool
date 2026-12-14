@@ -23,7 +23,7 @@ impl HistoryPanelView {
         let w = self.preview_pane.frame().size.width;
         let h = self.preview_pane.frame().size.height;
 
-        let Some(item) = self.selected_item() else {
+        let Some(row) = self.selected_row() else {
             // Balanced preview empty state instead of a blank void box
             let cy = (h * 0.40).max(60.0);
             if let Some(img) = sf_symbol("sparkles.rectangle.stack", 28.0) {
@@ -67,7 +67,10 @@ impl HistoryPanelView {
             return;
         };
 
-        let draft = self.draft.borrow().clone();
+        let expanded = self.expanded.borrow();
+        let item = expanded.as_ref().unwrap_or(&row.summary);
+        let clipped = row.clipped && expanded.is_none() && !self.edit_mode.get();
+        let draft = self.draft.borrow();
         let editor_text = draft.as_deref().unwrap_or(&item.plain_text);
         let pad = 14.0;
         let now = now_unix_secs();
@@ -352,7 +355,7 @@ impl HistoryPanelView {
                     l.setCornerRadius(8.0);
                     l.setMasksToBounds(true);
                 }
-                self.show_image(&item, &iv, false, mtm);
+                self.show_image(item, &iv, false, mtm);
                 self.preview_pane.addSubview(&iv);
 
                 let ocr_y = y + img_h + 8.0;
@@ -431,7 +434,7 @@ impl HistoryPanelView {
                     );
                     ocr_box.addSubview(&copy_ocr);
 
-                    let ocr_sv = make_scrollable_text_view(
+                    let ocr_sv = self.text_view(
                         CGRect::new(
                             CGPoint::new(6.0, 26.0),
                             CGSize::new(w - pad * 2.0 - 12.0, (ocr_box_h - 32.0).max(32.0)),
@@ -476,7 +479,7 @@ impl HistoryPanelView {
                         c.g,
                         c.b
                     );
-                    let (sv, tv) = make_scrollable_text_view(
+                    let (sv, tv) = self.text_view(
                         CGRect::new(
                             CGPoint::new(pad, y + 122.0),
                             CGSize::new(w - pad * 2.0, (body_h - 122.0).max(60.0)),
@@ -516,14 +519,14 @@ impl HistoryPanelView {
                     self.bind_btn(
                         ButtonRegion::Preview,
                         &open_btn,
-                        TargetPayload::Action(HistoryAction::OpenUrl(item.plain_text.clone())),
+                        TargetPayload::Action(HistoryAction::OpenUrl(item.id)),
                     );
                     self.preview_pane.addSubview(&open_btn);
                     text_y += 32.0;
                     text_h = (text_h - 32.0).max(60.0);
                 }
 
-                let (sv, tv) = make_scrollable_text_view(
+                let (sv, tv) = self.text_view(
                     CGRect::new(
                         CGPoint::new(pad, text_y),
                         CGSize::new(w - pad * 2.0, text_h),
@@ -551,7 +554,26 @@ impl HistoryPanelView {
             }
         }
 
+        if clipped {
+            let button = make_pill_button(
+                lang.t("查看全文", "Full text"),
+                CGRect::new(CGPoint::new(w - pad - 88., h - 30.), CGSize::new(88., 22.)),
+                pal.green_bg,
+                &ThemePalette::color(pal.green_text),
+                11.,
+                unsafe { NSFontWeightMedium },
+                6.,
+                mtm,
+            );
+            self.bind_btn(ButtonRegion::Preview, &button, TargetPayload::Expand);
+            self.preview_pane.addSubview(&button);
+        }
         let meta_str = match (lang, item.kind) {
+            _ if clipped => format!(
+                "{} · {}",
+                lang.t("节选", "Excerpt"),
+                format_byte_size(item.byte_size)
+            ),
             (Lang::Zh, ClipKind::Image) => format!(
                 "{} × {} px · {} · 复制 {} 次",
                 item.width,
@@ -605,7 +627,7 @@ impl HistoryPanelView {
             &meta_str,
             CGRect::new(
                 CGPoint::new(pad, h - 24.0),
-                CGSize::new(w - pad * 2.0, 16.0),
+                CGSize::new(w - pad * 2.0 - if clipped { 94. } else { 0. }, 16.0),
             ),
             10.5,
             unsafe { NSFontWeightRegular },

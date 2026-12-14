@@ -28,7 +28,7 @@ pub fn list_zip(
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(map_zip_err)?;
 
-    let mut entries = Vec::with_capacity(archive.len());
+    let mut entries = super::Directory::new(archive.len())?;
     let mut has_encrypted_entries = false;
 
     for i in 0..archive.len() {
@@ -56,14 +56,14 @@ pub fn list_zip(
             encrypted,
             method: format!("{:?}", raw.compression()),
             raw_index: i,
-        });
+        })?;
     }
 
     Ok(ArchiveListing {
         archive_path: path.to_path_buf(),
         format: ArchiveFormat::Zip,
         archive_file_size,
-        entries,
+        entries: entries.items,
         has_encrypted_entries,
         headers_encrypted: false,
     })

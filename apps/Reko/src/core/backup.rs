@@ -1066,7 +1066,7 @@ mod tests {
             Some(&bhash)
         );
         let source = store2.blob_path(&bhash, "png").unwrap();
-        let pixel = crate::platform::image_io::decode_file_cg_image(&source, Some(320)).unwrap();
+        let pixel = mistkit::thumbnail::from_file(&source, 320).unwrap();
         let local_jpeg =
             crate::platform::image_io::encode_cg_image(&pixel, "public.jpeg", Some(0.4)).unwrap();
         assert_ne!(jpeg, local_jpeg);

@@ -37,6 +37,8 @@ ed25519-dalek = { workspace = true, features = ["fast"]}
 serde_json.workspace = true
 
 objc2-core-graphics = {workspace = true, optional = true, features = ["std", "CGImage"]}
+objc2-image-io = {workspace = true, optional = true, features = ["std","objc2-core-graphics","CGImageSource"]}
+
 [dependencies.objc2-core-foundation]
 workspace = true
 features = ["std","CFCGTypes"]
@@ -48,6 +50,11 @@ optional = true
 features = ["std","objc2-core-foundation","objc2-core-graphics","CAGradientLayer","CALayer"]
 
 [features]
+thumbnail = [
+    "dep:objc2-image-io", "dep:objc2-core-graphics", "dep:objc2-core-foundation",
+    "objc2-core-foundation/CFBase", "objc2-core-foundation/CFDictionary",
+    "objc2-core-foundation/CFNumber", "objc2-core-foundation/CFURL",
+]
 vision = ["dep:objc2-core-foundation", "dep:objc2-core-graphics", "objc2-foundation/NSArray"]
 controls = [
  "widgets","objc2-app-kit/NSButtonCell","dep:objc2-quartz-core","objc2-app-kit/objc2-quartz-core",

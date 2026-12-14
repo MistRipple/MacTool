@@ -6,6 +6,8 @@ pub mod memory;
 pub mod preferences;
 pub mod recognition;
 pub mod signing;
+#[cfg(feature = "thumbnail")]
+pub mod thumbnail;
 pub mod updater;
 
 #[cfg(feature = "widgets")]

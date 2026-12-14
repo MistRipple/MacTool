@@ -220,14 +220,12 @@ pub fn single_app(dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// Keep expanded contents separate from the transaction's control files.
-pub fn unpack_zip(stage: &crate::filesystem::Stage, bytes: &[u8]) -> Result<PathBuf, String> {
-    let zip = stage.path().join("release.zip");
+pub fn unpack_zip(stage: &crate::filesystem::Stage, zip: &Path) -> Result<PathBuf, String> {
     let extracted = stage.path().join("expanded");
     fs::create_dir(&extracted).map_err(|e| e.to_string())?;
-    fs::write(&zip, bytes).map_err(|e| e.to_string())?;
     if !std::process::Command::new("/usr/bin/ditto")
         .args(["-x", "-k"])
-        .arg(&zip)
+        .arg(zip)
         .arg(&extracted)
         .status()
         .is_ok_and(|s| s.success())

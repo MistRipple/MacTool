@@ -25,7 +25,9 @@ pub fn verify(product: &str, id: &str, pk: &str, raw: &[u8], archive: &[u8]) -> 
     semver::Version::parse(record.version).map_err(|e| e.to_string())?;
     record.archive(archive)?;
     let stage = crate::filesystem::Stage::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
-    let app = crate::bundle::unpack_zip(&stage, archive)?;
+    let path = stage.path().join("release.zip");
+    fs::write(&path, archive).map_err(|e| e.to_string())?;
+    let app = crate::bundle::unpack_zip(&stage, &path)?;
     record.check_bundle(&app, id)?;
     Ok(())
 }

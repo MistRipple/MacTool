@@ -179,7 +179,7 @@ fn search_requires_every_long_and_short_word_across_columns() {
         .query_items(FilterTab::All, "  财  needle\t% _  ", 10)
         .unwrap();
     assert_eq!(
-        hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+        hits.iter().map(|hit| hit.summary.id).collect::<Vec<_>>(),
         vec![wanted]
     );
     let many = format!("needle {} % _", "财 ".repeat(1200));
@@ -189,7 +189,7 @@ fn search_requires_every_long_and_short_word_across_columns() {
     assert!(
         short
             .iter()
-            .all(|hit| hit.note == "财" && hit.plain_text.contains("%_"))
+            .all(|hit| hit.summary.note == "财" && hit.summary.plain_text.contains("%_"))
     );
     assert!(
         db.query_items(FilterTab::All, "needle \\", 10)
@@ -574,17 +574,17 @@ fn fts5_trigram_short_like_pinyin_and_pinboard_protection() {
     // FTS5 trigram Chinese substring search (>=3 chars)
     let r_cn = db.query_items(FilterTab::All, "发票抬", 50).unwrap();
     assert_eq!(r_cn.len(), 1);
-    assert_eq!(r_cn[0].id, id1);
+    assert_eq!(r_cn[0].summary.id, id1);
 
     // Short 2-char Chinese search via LIKE fallback
     let r_short = db.query_items(FilterTab::All, "发票", 50).unwrap();
     assert_eq!(r_short.len(), 1);
-    assert_eq!(r_short[0].id, id1);
+    assert_eq!(r_short[0].summary.id, id1);
 
     // Pinyin initials search
     let r_py = db.query_items(FilterTab::All, "gsfp", 50).unwrap();
     assert_eq!(r_py.len(), 1);
-    assert_eq!(r_py[0].id, id1);
+    assert_eq!(r_py[0].summary.id, id1);
 
     // Pinboard protects item from clear_unpinned and prune_to_limits
     let pb = db.create_pinboard("常用财务", "#10B981").unwrap();
@@ -592,9 +592,50 @@ fn fts5_trigram_short_like_pinyin_and_pinboard_protection() {
 
     let in_pb = db.query_items(FilterTab::Pinboard(pb.id), "", 50).unwrap();
     assert_eq!(in_pb.len(), 1);
-    assert_eq!(in_pb[0].id, id1);
+    assert_eq!(in_pb[0].summary.id, id1);
 
     db.clear_unpinned().unwrap();
     assert!(db.get_item(id1).unwrap().is_some());
     assert!(db.get_item(id2).unwrap().is_none());
+}
+
+#[test]
+fn history_projects_text_but_preserves_full_search_payload_and_board_order() {
+    let db = HistoryDb::open_in_memory().unwrap();
+    let text = format!("{}hidden-needle", "界".repeat(5000));
+    let (id, _) = db
+        .upsert_item(&sample_text(&text, "", "longpinyin", "lp"))
+        .unwrap();
+    for name in ["One", "Two"] {
+        let pb = db.create_pinboard(name, "#123456").unwrap();
+        db.add_item_to_pinboard(pb.id, id).unwrap();
+    }
+    let hits = db
+        .query_items(FilterTab::All, "hidden-needle", 150)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].clipped);
+    assert_eq!(hits[0].summary.plain_text.chars().count(), 4096);
+    assert_eq!(
+        hits[0].summary.pinboard_ids,
+        db.pinboard_ids_for_item(id).unwrap()
+    );
+    assert!(hits[0].summary.pinyin_full.is_empty());
+    assert_eq!(db.get_item(id).unwrap().unwrap().plain_text, text);
+}
+
+#[test]
+fn history_preserves_exact_limit_and_flags_embedded_nuls() {
+    let db = HistoryDb::open_in_memory().unwrap();
+    for (text, clipped) in [("界".repeat(4096), false), ("first\0last".into(), true)] {
+        let (id, _) = db.upsert_item(&sample_text(&text, "", "", "")).unwrap();
+        let hit = db
+            .query_items(FilterTab::All, "", 10)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.summary.id == id)
+            .unwrap();
+        assert_eq!(hit.clipped, clipped);
+        assert_eq!(db.get_item(id).unwrap().unwrap().plain_text, text);
+    }
 }

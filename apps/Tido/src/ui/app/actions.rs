@@ -7,6 +7,7 @@ impl Controller {
         if (0..=9).contains(&tag) {
             let mode = MODES[tag as usize];
             v.panels.borrow_mut().switch(mode);
+            self.limit_reports(REPORT_BUDGET);
             self.render();
             if mode == Mode::Changes && !self.current_busy() {
                 self.launch(vec![])

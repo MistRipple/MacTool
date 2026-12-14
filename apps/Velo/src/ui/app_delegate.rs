@@ -36,6 +36,7 @@ struct WindowEntry {
 
 pub struct AppDelegateIvars {
     loader: Arc<ImageLoader>,
+    _pressure: mistkit::memory::PressureWatch,
     windows: RefCell<Vec<WindowEntry>>,
     pending_paths: RefCell<Vec<PathBuf>>,
     launched: Cell<bool>,
@@ -254,8 +255,11 @@ impl VeloAppDelegate {
         let open_in_new_window = load_open_in_new_window_pref();
         let auto_check_updates = load_auto_check_pref();
 
+        let loader = Arc::new(ImageLoader::new());
+        let trim = loader.clone();
         let this = mtm.alloc::<Self>().set_ivars(AppDelegateIvars {
-            loader: Arc::new(ImageLoader::new()),
+            loader,
+            _pressure: mistkit::memory::PressureWatch::new(mtm, move || trim.trim_memory()),
             windows: RefCell::new(Vec::new()),
             pending_paths: RefCell::new(initial_paths),
             launched: Cell::new(false),

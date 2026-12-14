@@ -165,7 +165,19 @@ pub(super) fn handle_history_action(
                 Err(error) => show_hud(st, &error.to_string(), mtm),
             }
         }
-        HistoryAction::OpenUrl(url) => {
+        HistoryAction::BodyUnavailable => show_hud(
+            st,
+            current_lang(st).t(
+                "原记录已更改或读取失败",
+                "The original item changed or could not be loaded",
+            ),
+            mtm,
+        ),
+        HistoryAction::OpenUrl(id) => {
+            let Some(item) = load_item(st, id, mtm) else {
+                return;
+            };
+            let url = item.plain_text;
             if !st.pin_window.get() {
                 hide_panel(st);
             }

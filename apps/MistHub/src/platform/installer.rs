@@ -7,33 +7,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-use block2::{DynBlock, RcBlock};
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2::{AnyThread, DeclaredClass, define_class, msg_send};
-use objc2_foundation::{
-    NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL, NSURLRequest,
-    NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
-    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
-    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
-};
-
 use misthub::core::catalog::{
     InstallSource, ManagedAppSpec, REGISTRY_RAW_JSON_URL, RemoteReleaseInfo, parse_registry_json,
 };
 use misthub::core::updater::{
     ArchiveFormat, MAX_ARCHIVE_BYTES, MISTHUB_ALLOWED_PREFIXES, MISTHUB_LATEST_MANIFEST_URL,
     MISTHUB_PUBLIC_KEY_HEX, MISTHUB_SIGNING_PREFIX, UpdateManifest, current_release_arch,
-    detect_archive_format, is_newer_version, sha256_hex, verify_archive_bytes,
-    verify_manifest_with_pubkey,
+    detect_archive_format, is_newer_version, verify_manifest_with_pubkey,
 };
+use mistkit::updater::{Archive, transfer};
 
 use crate::platform::{
     actions, load_cached_registry, remote_icon_cache_path, remote_screenshot_cache_path,
     save_cached_registry, terminate_running_app,
 };
-
-const NSURL_ERROR_CANCELLED: isize = -999;
 
 #[derive(Debug, Clone)]
 pub enum InstallStage {
@@ -75,56 +62,11 @@ pub struct SyncSnapshot {
 // Native NSURLSession GET helper
 // ---------------------------------------------------------------------------
 
-pub fn fetch_url_bytes_blocking(url_str: &str, timeout_secs: f64) -> Result<Vec<u8>, String> {
-    let ns_url_str = NSString::from_str(url_str);
-    let url = NSURL::URLWithString(&ns_url_str).ok_or_else(|| format!("无效的 URL：{url_str}"))?;
-
-    let req = NSURLRequest::requestWithURL_cachePolicy_timeoutInterval(
-        &url,
-        NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData,
-        timeout_secs,
-    );
-
-    let cfg = NSURLSessionConfiguration::ephemeralSessionConfiguration();
-    let session = NSURLSession::sessionWithConfiguration(&cfg);
-
-    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
-    let tx_mutex = Mutex::new(Some(tx));
-    let session_ref = session.clone();
-
-    let block = RcBlock::new(
-        move |data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
-            session_ref.finishTasksAndInvalidate();
-            let result = if !error.is_null() {
-                let err = unsafe { &*error };
-                Err(err.localizedDescription().to_string())
-            } else {
-                let status = if !response.is_null() {
-                    let resp = unsafe { &*response };
-                    resp.downcast_ref::<NSHTTPURLResponse>()
-                        .map(|h| h.statusCode())
-                        .unwrap_or(200)
-                } else {
-                    200
-                };
-                if status != 200 {
-                    Err(format!("HTTP {status}"))
-                } else if data.is_null() {
-                    Err("空响应体".to_string())
-                } else {
-                    let d = unsafe { &*data };
-                    Ok(d.to_vec())
-                }
-            };
-            if let Some(sender) = tx_mutex.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = sender.send(result);
-            }
-        },
-    );
-
-    let task = unsafe { session.dataTaskWithRequest_completionHandler(&req, &block) };
-    task.resume();
-
+pub fn fetch_url_bytes_blocking(url: &str, timeout: f64, limit: usize) -> Result<Vec<u8>, String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _task = transfer::bytes(url, timeout, limit, false, move |result| {
+        let _ = tx.send(result);
+    });
     rx.recv().map_err(|_| "网络请求通道中断".to_string())?
 }
 
@@ -136,7 +78,7 @@ pub fn check_misthub_self_update_blocking(
     if MISTHUB_PUBLIC_KEY_HEX.chars().all(|c| c == '0') {
         return SelfUpdateCheckResult::NotConfiguredYet;
     }
-    let raw = match fetch_url_bytes_blocking(MISTHUB_LATEST_MANIFEST_URL, 10.0) {
+    let raw = match fetch_url_bytes_blocking(MISTHUB_LATEST_MANIFEST_URL, 10.0, 256 * 1024) {
         Ok(b) => b,
         Err(e) => return SelfUpdateCheckResult::Failed(e),
     };
@@ -181,7 +123,7 @@ fn cache_remote_icon_if_needed(spec: &ManagedAppSpec) {
     if is_fresh {
         return;
     }
-    if let Ok(bytes) = fetch_url_bytes_blocking(&spec.icon_url, 8.0)
+    if let Ok(bytes) = fetch_url_bytes_blocking(&spec.icon_url, 8.0, 2 * 1024 * 1024)
         && !bytes.is_empty()
         && bytes.len() <= 2 * 1024 * 1024
         && let Some(parent) = cache_path.parent()
@@ -208,7 +150,7 @@ pub fn fetch_screenshot_to_cache(app_id: &str, idx: usize, url: &str) -> Option<
     if is_fresh {
         return Some(cache_path);
     }
-    let bytes = fetch_url_bytes_blocking(url, 12.0).ok()?;
+    let bytes = fetch_url_bytes_blocking(url, 12.0, 8 * 1024 * 1024).ok()?;
     if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
         return None;
     }
@@ -221,6 +163,64 @@ pub fn fetch_screenshot_to_cache(app_id: &str, idx: usize, url: &str) -> Option<
     Some(cache_path)
 }
 
+fn fetch_release(spec: &ManagedAppSpec, arch: &str) -> Option<RemoteReleaseInfo> {
+    cache_remote_icon_if_needed(spec);
+    let mut info = RemoteReleaseInfo {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        releases_url: spec.releases_url.clone(),
+        downloads: spec.github_downloads.filter(|n| *n > 0),
+        build: None,
+        dmg_url: String::new(),
+        zip_url: String::new(),
+        version: String::new(),
+        min_macos: String::new(),
+        size_bytes: None,
+        notes: None,
+        verified_manifest: None,
+    };
+    match &spec.install_source {
+        InstallSource::Ed25519Manifest {
+            manifest_url,
+            signing_prefix,
+            public_key_hex,
+            allowed_download_prefixes,
+        } => {
+            let raw = fetch_url_bytes_blocking(manifest_url, 10.0, 256 * 1024).ok()?;
+            let manifest = UpdateManifest::from_json_bytes(&raw).ok()?;
+            let prefixes = allowed_download_prefixes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            verify_manifest_with_pubkey(&manifest, signing_prefix, public_key_hex, &prefixes, arch)
+                .ok()?;
+            info.version = manifest.version.clone();
+            info.build = Some(manifest.build);
+            info.zip_url = manifest.url.clone();
+            info.size_bytes = Some(manifest.size);
+            info.min_macos = manifest.min_macos.clone();
+            info.notes = (!manifest.notes.trim().is_empty()).then(|| manifest.notes.clone());
+            info.verified_manifest = Some(manifest);
+        }
+        InstallSource::VerifiedArchive {
+            version,
+            download_url,
+            size_bytes,
+            notes,
+            ..
+        } => {
+            info.version = version.clone();
+            info.dmg_url = download_url.clone();
+            info.zip_url = download_url.clone();
+            info.size_bytes = *size_bytes;
+            info.min_macos = "13.0".into();
+            info.notes = notes.clone();
+        }
+        InstallSource::ExternalOnly => return None,
+    }
+    Some(info)
+}
+
 /// Concurrently fetches `MistRipple/misthub-registry` `registry.json` (persisting a local disk
 /// cache for offline fallback), every listed app's signed `latest.json` (or verified archive info),
 /// remote icons, and MistHub's own update status.
@@ -229,7 +229,7 @@ pub fn fetch_all_updates_concurrent(misthub_ver: String, misthub_build: u32) -> 
 
     // 1. Fetch live public registry and MistHub self-update in parallel
     let registry_handle = std::thread::spawn(|| {
-        let raw = fetch_url_bytes_blocking(REGISTRY_RAW_JSON_URL, 9.0).ok()?;
+        let raw = fetch_url_bytes_blocking(REGISTRY_RAW_JSON_URL, 9.0, 4 * 1024 * 1024).ok()?;
         let parsed = parse_registry_json(&raw).ok()?;
         Some((raw, parsed))
     });
@@ -245,133 +245,23 @@ pub fn fetch_all_updates_concurrent(misthub_ver: String, misthub_build: u32) -> 
         _ => (load_cached_registry().unwrap_or_default(), false),
     };
 
-    // 2. Concurrently verify each app's latest.json & cache community icons
-    let mut app_handles = Vec::with_capacity(catalog.len());
-    for spec in &catalog {
-        let spec_clone = spec.clone();
-        app_handles.push(std::thread::spawn(move || {
-            cache_remote_icon_if_needed(&spec_clone);
-            match &spec_clone.install_source {
-                InstallSource::Ed25519Manifest {
-                    manifest_url,
-                    signing_prefix,
-                    public_key_hex,
-                    allowed_download_prefixes,
-                } => {
-                    let raw = fetch_url_bytes_blocking(manifest_url, 10.0).ok()?;
-                    let manifest = UpdateManifest::from_json_bytes(&raw).ok()?;
-                    let prefixes: Vec<&str> = allowed_download_prefixes
-                        .iter()
-                        .map(String::as_str)
-                        .collect();
-                    verify_manifest_with_pubkey(
-                        &manifest,
-                        signing_prefix,
-                        public_key_hex,
-                        &prefixes,
-                        arch,
-                    )
-                    .ok()?;
-                    Some((
-                        spec_clone.id,
-                        spec_clone.name,
-                        spec_clone.releases_url,
-                        Some(manifest),
-                        None,
-                    ))
+    // Bound simultaneous sessions even for a large community catalog. Each worker borrows
+    // its spec, produces one release at a time and never holds the lock across I/O.
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let results = Mutex::new(HashMap::with_capacity(catalog.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..catalog.len().min(4) {
+            scope.spawn(|| {
+                while let Some(spec) = catalog.get(cursor.fetch_add(1, Ordering::Relaxed)) {
+                    if let Some(info) = fetch_release(spec, arch) {
+                        results.lock().unwrap().insert(spec.id.clone(), info);
+                    }
                 }
-                InstallSource::VerifiedArchive {
-                    version,
-                    download_url,
-                    size_bytes,
-                    notes,
-                    ..
-                } => Some((
-                    spec_clone.id.clone(),
-                    spec_clone.name.clone(),
-                    spec_clone.releases_url.clone(),
-                    None,
-                    Some((
-                        version.clone(),
-                        download_url.clone(),
-                        *size_bytes,
-                        notes.clone(),
-                    )),
-                )),
-                InstallSource::ExternalOnly => None,
-            }
-        }));
-    }
-
-    let mut remote_map: HashMap<String, RemoteReleaseInfo> = HashMap::new();
-
-    let mut verified_manifests = 0usize;
-    for handle in app_handles {
-        if let Ok(Some((id, name, releases_url, manifest_opt, archive_opt))) = handle.join() {
-            if let Some(manifest) = manifest_opt {
-                verified_manifests += 1;
-                let entry = remote_map
-                    .entry(id.clone())
-                    .or_insert_with(|| RemoteReleaseInfo {
-                        id,
-                        name,
-                        version: manifest.version.clone(),
-                        build: Some(manifest.build),
-                        dmg_url: String::new(),
-                        zip_url: manifest.url.clone(),
-                        releases_url,
-                        size_bytes: Some(manifest.size),
-                        min_macos: manifest.min_macos.clone(),
-                        notes: (!manifest.notes.trim().is_empty()).then(|| manifest.notes.clone()),
-                        downloads: None,
-                        verified_manifest: None,
-                    });
-
-                entry.version = manifest.version.clone();
-                entry.build = Some(manifest.build);
-                entry.zip_url = manifest.url.clone();
-                entry.size_bytes = Some(manifest.size);
-                entry.min_macos = manifest.min_macos.clone();
-                if !manifest.notes.trim().is_empty() {
-                    entry.notes = Some(manifest.notes.clone());
-                }
-                entry.verified_manifest = Some(manifest);
-            } else if let Some((version, download_url, size_bytes, notes)) = archive_opt {
-                verified_manifests += 1;
-                let entry = remote_map
-                    .entry(id.clone())
-                    .or_insert_with(|| RemoteReleaseInfo {
-                        id,
-                        name,
-                        version: version.clone(),
-                        build: None,
-                        dmg_url: download_url.clone(),
-                        zip_url: download_url.clone(),
-                        releases_url,
-                        size_bytes,
-                        min_macos: "13.0".to_string(),
-                        notes: notes.clone(),
-                        downloads: None,
-                        verified_manifest: None,
-                    });
-                entry.version = version;
-                entry.size_bytes = size_bytes.or(entry.size_bytes);
-                if notes.is_some() {
-                    entry.notes = notes;
-                }
-            }
+            });
         }
-    }
-
-    // Backfill GitHub Release download counts from registry `githubStats` for community & official apps
-    for spec in &catalog {
-        if let Some(gh_dl) = spec.github_downloads
-            && gh_dl > 0
-            && let Some(entry) = remote_map.get_mut(&spec.id)
-        {
-            entry.downloads = Some(entry.downloads.unwrap_or(0).max(gh_dl));
-        }
-    }
+    });
+    let remote_map = results.into_inner().unwrap();
+    let verified_manifests = remote_map.len();
 
     let self_update = self_handle
         .join()
@@ -392,196 +282,47 @@ pub fn fetch_all_updates_concurrent(misthub_ver: String, misthub_build: u32) -> 
 
 type ProgressFn = Arc<dyn Fn(u64, u64, f64) + Send + Sync>;
 
-struct StreamState {
-    buffer: Vec<u8>,
-    expected_total: u64,
-    http_error: Option<String>,
-    started_at: Instant,
-    last_report: Instant,
-    cancelled: Arc<AtomicBool>,
-    on_progress: ProgressFn,
-    done_tx: Option<std::sync::mpsc::Sender<Result<Vec<u8>, String>>>,
-}
-
-struct StreamDelegateIvars {
-    state: Arc<Mutex<StreamState>>,
-}
-
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[ivars = StreamDelegateIvars]
-    struct HubDownloadDelegate;
-
-    unsafe impl NSObjectProtocol for HubDownloadDelegate {}
-    unsafe impl NSURLSessionDelegate for HubDownloadDelegate {}
-
-    unsafe impl NSURLSessionTaskDelegate for HubDownloadDelegate {
-        #[unsafe(method(URLSession:task:didCompleteWithError:))]
-        fn did_complete(
-            &self,
-            session: &NSURLSession,
-            _task: &NSURLSessionTask,
-            error: Option<&NSError>,
-        ) {
-            session.finishTasksAndInvalidate();
-            let mut st = self.ivars().state.lock().unwrap_or_else(|e| e.into_inner());
-            let cancelled = st.cancelled.load(Ordering::SeqCst);
-            let result = if cancelled || error.is_some_and(|e| e.code() == NSURL_ERROR_CANCELLED) {
-                Err("__CANCELLED__".to_string())
-            } else if let Some(err_msg) = st.http_error.take() {
-                Err(err_msg)
-            } else if let Some(err) = error {
-                Err(err.localizedDescription().to_string())
-            } else {
-                Ok(std::mem::take(&mut st.buffer))
-            };
-            if let Some(tx) = st.done_tx.take() {
-                let _ = tx.send(result);
-            }
-        }
-    }
-
-    unsafe impl NSURLSessionDataDelegate for HubDownloadDelegate {
-        #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
-        fn did_receive_response(
-            &self,
-            _session: &NSURLSession,
-            _data_task: &NSURLSessionDataTask,
-            response: &NSURLResponse,
-            completion_handler: &DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
-        ) {
-            let mut allow = true;
-            {
-                let mut st = self.ivars().state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.cancelled.load(Ordering::SeqCst) {
-                    allow = false;
-                } else if let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() {
-                    let status = http.statusCode();
-                    if status != 200 {
-                        st.http_error = Some(format!("下载失败：HTTP {status}"));
-                        allow = false;
-                    } else {
-                        let expected = response.expectedContentLength();
-                        if expected > MAX_ARCHIVE_BYTES as i64 {
-                            st.http_error = Some("下载包体积超过安全上限".to_string());
-                            allow = false;
-                        } else if expected > 0 && st.expected_total == 0 {
-                            st.expected_total = expected as u64;
-                        }
-                    }
-                } else {
-                    st.http_error = Some("未收到有效的 HTTP 响应".to_string());
-                    allow = false;
-                }
-            }
-            let disp = if allow {
-                NSURLSessionResponseDisposition::Allow
-            } else {
-                NSURLSessionResponseDisposition::Cancel
-            };
-            completion_handler.call((disp,));
-        }
-
-        #[unsafe(method(URLSession:dataTask:didReceiveData:))]
-        fn did_receive_data(
-            &self,
-            _session: &NSURLSession,
-            data_task: &NSURLSessionDataTask,
-            data: &NSData,
-        ) {
-            let report = {
-                let mut st = self.ivars().state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.cancelled.load(Ordering::SeqCst) {
-                    data_task.cancel();
-                    return;
-                }
-                let incoming = data.len();
-                if st.buffer.len().saturating_add(incoming) > MAX_ARCHIVE_BYTES {
-                    st.http_error = Some("下载体积超过安全上限".to_string());
-                    data_task.cancel();
-                    return;
-                }
-                // Zero-copy slice read directly from NSData into pre-allocated buffer
-                let chunk = unsafe { data.as_bytes_unchecked() };
-                st.buffer.extend_from_slice(chunk);
-                let received = st.buffer.len() as u64;
-                let total = st.expected_total;
-                let now = Instant::now();
-                let elapsed = now.duration_since(st.started_at).as_secs_f64().max(0.05);
-                let speed = received as f64 / elapsed;
-                if received >= total || now.duration_since(st.last_report).as_millis() >= 60 {
-                    st.last_report = now;
-                    Some((Arc::clone(&st.on_progress), received, total, speed))
-                } else {
-                    None
-                }
-            };
-            if let Some((cb, received, total, speed)) = report {
-                cb(received, total, speed);
-            }
-        }
-    }
-);
-
-impl HubDownloadDelegate {
-    fn new(state: Arc<Mutex<StreamState>>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(StreamDelegateIvars { state });
-        unsafe { msg_send![super(this), init] }
-    }
-}
-
 fn download_archive_streaming(
-    url_str: &str,
-    expected_total: u64,
+    url: &str,
+    expected: Option<u64>,
     cancelled: Arc<AtomicBool>,
     on_progress: ProgressFn,
-) -> Result<Vec<u8>, String> {
-    let ns_url_str = NSString::from_str(url_str);
-    let url =
-        NSURL::URLWithString(&ns_url_str).ok_or_else(|| format!("无效的下载地址：{url_str}"))?;
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    let now = Instant::now();
-    let state = Arc::new(Mutex::new(StreamState {
-        buffer: Vec::with_capacity((expected_total as usize).min(MAX_ARCHIVE_BYTES)),
-        expected_total,
-        http_error: None,
-        started_at: now,
-        last_report: now,
-        cancelled: Arc::clone(&cancelled),
-        on_progress,
-        done_tx: Some(tx),
-    }));
-
-    let delegate = HubDownloadDelegate::new(state);
-    let cfg = NSURLSessionConfiguration::ephemeralSessionConfiguration();
-    let session = unsafe {
-        let proto: &ProtocolObject<dyn NSURLSessionDelegate> = ProtocolObject::from_ref(&*delegate);
-        NSURLSession::sessionWithConfiguration_delegate_delegateQueue(&cfg, Some(proto), None)
-    };
-    let req = NSURLRequest::requestWithURL_cachePolicy_timeoutInterval(
-        &url,
-        NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData,
-        120.0,
+) -> Result<Archive, String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let start = Instant::now();
+    let last = std::sync::atomic::AtomicU64::new(0);
+    let task = transfer::file(
+        url,
+        expected,
+        MAX_ARCHIVE_BYTES,
+        false,
+        Some(Box::new(move |count, total| {
+            let elapsed = start.elapsed();
+            let now = elapsed.as_millis() as u64;
+            if count == total || now.saturating_sub(last.load(Ordering::Relaxed)) >= 60 {
+                last.store(now, Ordering::Relaxed);
+                on_progress(count, total, count as f64 / elapsed.as_secs_f64().max(0.05));
+            }
+        })),
+        move |result| {
+            let _ = tx.send(result);
+        },
     );
-    let task = session.dataTaskWithRequest(&req);
-    task.resume();
-
     loop {
-        if cancelled.load(Ordering::SeqCst) {
-            task.cancel();
+        if cancelled.load(Ordering::Acquire) {
+            if let Some(task) = task.as_ref() {
+                task.cancel();
+            }
+            return Err("__CANCELLED__".into());
         }
         match rx.recv_timeout(std::time::Duration::from_millis(80)) {
-            Ok(res) => return res,
+            Ok(result) => return result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("下载会话异常中断".to_string());
-            }
+            Err(_) => return Err("下载会话异常中断".into()),
         }
     }
 }
 
-// ---------------------------------------------------------------------------
 // Managed App Install / Upgrade Pipeline (Ed25519 Manifest OR Registry Verified Archive)
 // ---------------------------------------------------------------------------
 
@@ -636,7 +377,7 @@ pub fn install_or_upgrade_app<F>(
                 }
                 None => {
                     on_stage(InstallStage::FetchingManifest);
-                    let raw = match fetch_url_bytes_blocking(manifest_url, 12.0) {
+                    let raw = match fetch_url_bytes_blocking(manifest_url, 12.0, 256 * 1024) {
                         Ok(b) => b,
                         Err(e) => {
                             on_stage(InstallStage::Failed(format!("拉取签名清单失败：{e}")));
@@ -727,9 +468,9 @@ pub fn install_or_upgrade_app<F>(
         }
     });
 
-    let archive_bytes = match download_archive_streaming(
+    let archive = match download_archive_streaming(
         &plan.download_url,
-        expected_total,
+        plan.expected_size,
         Arc::clone(&cancelled),
         progress_fn,
     ) {
@@ -760,17 +501,7 @@ pub fn install_or_upgrade_app<F>(
     }
 
     emit(InstallStage::Verifying);
-    if let Some(expected_len) = plan.expected_size
-        && archive_bytes.len() as u64 != expected_len
-    {
-        emit(InstallStage::Failed(format!(
-            "安装包体积不匹配（预期 {} 字节，实际 {} 字节）",
-            expected_len,
-            archive_bytes.len()
-        )));
-        return;
-    }
-    let actual_sha = sha256_hex(&archive_bytes);
+    let actual_sha = archive.sha256();
     let expected_sha = plan.expected_sha256.trim().to_ascii_lowercase();
     if actual_sha != expected_sha {
         emit(InstallStage::Failed(format!(
@@ -780,7 +511,7 @@ pub fn install_or_upgrade_app<F>(
     }
 
     emit(InstallStage::Extracting);
-    match extract_and_atomic_install(&spec, &archive_bytes, &plan, &emit) {
+    match extract_and_atomic_install(&spec, archive.path(), &plan, &emit) {
         Ok(installed_ver) => {
             emit(InstallStage::Completed {
                 version: installed_ver,
@@ -847,10 +578,8 @@ impl Drop for DmgMountGuard {
     }
 }
 
-fn unpack_dmg(stage: &Stage, bytes: &[u8]) -> Result<PathBuf, String> {
-    let dmg = stage.path().join("package.dmg");
-    fs::write(&dmg, bytes).map_err(|e| e.to_string())?;
-    let guard = DmgMountGuard::attach(&dmg, &stage.path().join("dmg-mount"))?;
+fn unpack_dmg(stage: &Stage, dmg: &Path) -> Result<PathBuf, String> {
+    let guard = DmgMountGuard::attach(dmg, &stage.path().join("dmg-mount"))?;
     let mounted = bundle::single_app(guard.mount_point())?;
     let incoming = stage
         .path()
@@ -922,7 +651,7 @@ fn check_upgrade(old: &bundle::Info, new: &bundle::Info) -> Result<(), String> {
 
 fn extract_and_atomic_install(
     spec: &ManagedAppSpec,
-    archive_bytes: &[u8],
+    archive: &Path,
     plan: &ResolvedDownloadPlan,
     emit: &impl Fn(InstallStage),
 ) -> Result<String, String> {
@@ -939,8 +668,8 @@ fn extract_and_atomic_install(
         .map(|_| bundle::inspect(&target_app).ok_or("Cannot inspect installed application"))
         .transpose()?;
     let incoming = match format {
-        ArchiveFormat::Zip => bundle::unpack_zip(&stage, archive_bytes)?,
-        ArchiveFormat::Dmg => unpack_dmg(&stage, archive_bytes)?,
+        ArchiveFormat::Zip => bundle::unpack_zip(&stage, archive)?,
+        ArchiveFormat::Dmg => unpack_dmg(&stage, archive)?,
     };
     let verified = bundle::verify(
         &incoming,
@@ -1006,15 +735,14 @@ pub fn stage_and_spawn_misthub_self_update(
     )?;
 
     let cancelled = Arc::new(AtomicBool::new(false));
-    let zip_bytes = download_archive_streaming(
+    let archive = download_archive_streaming(
         &manifest.url,
-        manifest.size,
+        Some(manifest.size),
         cancelled,
         Arc::new(|_, _, _| {}),
     )?;
-    verify_archive_bytes(&zip_bytes, manifest)?;
 
-    mistkit::updater::prepare(running_bundle, &zip_bytes, &manifest.to_pretty_json())?.commit(&[])
+    mistkit::updater::prepare(running_bundle, &archive, &manifest.to_pretty_json())?.commit(&[])
 }
 
 #[cfg(test)]
@@ -1044,9 +772,11 @@ mod tests {
             String::from_utf8_lossy(&create.stderr)
         );
 
-        let dmg_bytes = fs::read(&dmg_path).unwrap();
         let stage = Stage::new(root).unwrap();
-        let extracted_app = unpack_dmg(&stage, &dmg_bytes).expect("unpack dmg");
+        let file = fs::File::open(&dmg_path).unwrap();
+        let size = file.metadata().unwrap().len();
+        let payload = Archive::read_exact(file, size).unwrap();
+        let extracted_app = unpack_dmg(&stage, payload.path()).expect("unpack staged dmg");
         assert!(extracted_app.join("Contents/Info.plist").is_file());
         let mount_dir = stage.path().join("dmg-mount");
         assert!(

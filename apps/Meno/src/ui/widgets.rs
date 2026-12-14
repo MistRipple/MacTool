@@ -642,14 +642,7 @@ pub fn make_sidebar_icon_badge(
 
 pub use mistkit::ui::make_label;
 
-pub fn make_file_type_title_label(
-    display_name: &str,
-    ext: &str,
-    mtm: MainThreadMarker,
-) -> Retained<NSTextField> {
-    let lbl = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-    lbl.setAlignment(NSTextAlignment::Left);
-
+pub fn set_file_type_title(lbl: &NSTextField, display_name: &str, ext: &str) {
     let full = format!("{display_name}  .{ext}");
     let attr = NSMutableAttributedString::initWithString(
         NSMutableAttributedString::alloc(),
@@ -686,7 +679,6 @@ pub fn make_file_type_title_label(
     }
 
     lbl.setAttributedStringValue(&attr);
-    lbl
 }
 
 pub fn make_push_button(title: &str, frame: CGRect, mtm: MainThreadMarker) -> Retained<NSButton> {

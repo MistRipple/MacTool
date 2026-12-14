@@ -120,3 +120,47 @@ fn launch_options_ignore_mac_psn_and_parse_panel_and_scan() {
     assert_eq!(opts.root.as_deref(), Some(dir.as_path()));
     assert!(opts.auto_scan);
 }
+
+#[test]
+fn pressure_preserves_active_selected_and_scanning_panels() {
+    let mut panels = panel_set();
+    let mut jobs = Jobs::default();
+    for mode in [Mode::Space, Mode::Large, Mode::Duplicates, Mode::Smart] {
+        panels.switch(mode);
+        panels.current.report = Some(Report::default());
+        panels.current.retained = 100;
+    }
+    panels
+        .parked
+        .get_mut(&Mode::Large)
+        .unwrap()
+        .selected
+        .insert(0);
+    jobs.0.insert(Mode::Duplicates, job(1, false));
+    assert_eq!(panels.trim(&jobs, 0, language()).len(), 1);
+    assert!(panels.current.report.is_some());
+    assert!(panels.parked[&Mode::Space].report.is_none());
+    assert!(panels.parked[&Mode::Large].report.is_some());
+    assert!(panels.parked[&Mode::Duplicates].report.is_some());
+}
+
+#[test]
+fn budget_evicts_oldest_unselected_report_and_keeps_view_context() {
+    let mut panels = panel_set();
+    for mode in [Mode::Space, Mode::Large, Mode::Smart] {
+        panels.switch(mode);
+        panels.current.report = Some(Report::default());
+        panels.current.query = "demo".into();
+        panels.current.retained = 100;
+    }
+    panels.parked.get_mut(&Mode::Space).unwrap().last_visit =
+        Instant::now() - Duration::from_secs(5);
+    let removed = panels.trim(&Jobs::default(), 200, language());
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].0, Mode::Space);
+    let evicted = &panels.parked[&Mode::Space];
+    assert_eq!(evicted.query, "demo");
+    assert!(evicted.released_path.is_some());
+    assert!(panels.parked[&Mode::Large].report.is_some());
+    assert!(panels.trim(&Jobs::default(), 200, language()).is_empty());
+}

@@ -4,23 +4,21 @@ pub mod widgets;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::fs;
 use std::path::Path;
 
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSImage, NSWorkspace};
 use objc2_core_foundation::CGSize;
-use objc2_foundation::{NSData, NSString};
+use objc2_foundation::NSString;
 
 use crate::platform::github_auth::avatar_cache_path;
-use crate::platform::{remote_icon_cache_path, remote_screenshot_cache_path};
+use crate::platform::remote_icon_cache_path;
 
 const MAX_CACHED_ICONS: usize = 64;
-const MAX_CACHED_SCREENSHOTS: usize = 10;
 
 /// Minimal zero-dependency bounded LRU cache for decoded `NSImage` assets so memory stays flat
-/// regardless of how many apps or high-DPI screenshots the user browses.
+/// as the user browses a large catalog.
 struct BoundedImageCache {
     cap: usize,
     order: VecDeque<String>,
@@ -59,11 +57,6 @@ impl BoundedImageCache {
         self.map.insert(key, img);
     }
 
-    fn retain_prefix(&mut self, prefix: &str) {
-        self.map.retain(|k, _| k.starts_with(prefix));
-        self.order.retain(|k| k.starts_with(prefix));
-    }
-
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
@@ -73,22 +66,16 @@ impl BoundedImageCache {
 thread_local! {
     static APP_ICON_CACHE: RefCell<BoundedImageCache> =
         RefCell::new(BoundedImageCache::new(MAX_CACHED_ICONS));
-    static AVATAR_CACHE: RefCell<HashMap<String, Retained<NSImage>>> =
-        RefCell::new(HashMap::new());
-    static SCREENSHOT_CACHE: RefCell<BoundedImageCache> =
-        RefCell::new(BoundedImageCache::new(MAX_CACHED_SCREENSHOTS));
+    static AVATAR_CACHE: RefCell<BoundedImageCache> = RefCell::new(BoundedImageCache::new(4));
 }
 
-/// Evicts decoded screenshots belonging to apps other than `active_app_id` (or all screenshots
-/// when leaving app detail views) so decoded bitmap memory returns to macOS immediately.
-pub fn evict_screenshots_except(active_app_id: Option<&str>) {
-    SCREENSHOT_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        match active_app_id {
-            Some(id) => cache.retain_prefix(&format!("{id}:")),
-            None => cache.clear(),
-        }
-    });
+fn thumbnail(path: &Path, px: i32) -> Option<Retained<NSImage>> {
+    let cg = mistkit::thumbnail::from_file(path, px)?;
+    Some(NSImage::initWithCGImage_size(
+        NSImage::alloc(),
+        &cg,
+        CGSize::ZERO,
+    ))
 }
 
 /// Clears the in-memory avatar cache entry so newly fetched GitHub avatars render immediately.
@@ -98,7 +85,9 @@ pub fn invalidate_github_avatar_cache(login: &str) {
         if key.is_empty() {
             c.borrow_mut().clear();
         } else {
-            c.borrow_mut().remove(&key);
+            let mut cache = c.borrow_mut();
+            cache.map.remove(&key);
+            cache.order.retain(|k| k != &key);
         }
     });
 }
@@ -107,26 +96,6 @@ pub fn invalidate_github_avatar_cache(login: &str) {
 /// icons render immediately without restarting MistHub.
 pub fn clear_app_icon_cache() {
     APP_ICON_CACHE.with(|c| c.borrow_mut().clear());
-    SCREENSHOT_CACHE.with(|c| c.borrow_mut().clear());
-}
-
-/// Returns a cached README screenshot `NSImage` for an app's Detail view if already downloaded.
-pub fn cached_screenshot_image(app_id: &str, idx: usize, url: &str) -> Option<Retained<NSImage>> {
-    let key = format!("{app_id}:{idx}");
-    if let Some(cached) = SCREENSHOT_CACHE.with(|c| c.borrow_mut().get(&key)) {
-        return Some(cached);
-    }
-    let path = remote_screenshot_cache_path(app_id, idx, url)?;
-    let bytes = fs::read(path).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let data = NSData::with_bytes(&bytes);
-    let img = NSImage::initWithData(NSImage::alloc(), &data)?;
-    SCREENSHOT_CACHE.with(|c| {
-        c.borrow_mut().insert(key, img.clone());
-    });
-    Some(img)
 }
 
 /// Returns the cached circular-ready GitHub avatar image if already downloaded.
@@ -135,16 +104,11 @@ pub fn cached_github_avatar_image(login: &str) -> Option<Retained<NSImage>> {
     if key.is_empty() {
         return None;
     }
-    if let Some(cached) = AVATAR_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    if let Some(cached) = AVATAR_CACHE.with(|c| c.borrow_mut().get(&key)) {
         return Some(cached);
     }
     let path = avatar_cache_path(&key)?;
-    let bytes = fs::read(path).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let data = NSData::with_bytes(&bytes);
-    let img = NSImage::initWithData(NSImage::alloc(), &data)?;
+    let img = thumbnail(&path, 256)?;
     AVATAR_CACHE.with(|c| {
         c.borrow_mut().insert(key, img.clone());
     });
@@ -177,12 +141,7 @@ pub fn resolve_app_icon(app_id: &str, local_app_path: Option<&Path>) -> Option<R
     }
 
     let cache_path = remote_icon_cache_path(app_id)?;
-    let bytes = fs::read(cache_path).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let data = NSData::with_bytes(&bytes);
-    let img = NSImage::initWithData(NSImage::alloc(), &data)?;
+    let img = thumbnail(&cache_path, 256)?;
     APP_ICON_CACHE.with(|c| {
         c.borrow_mut().insert(cache_key, img.clone());
     });

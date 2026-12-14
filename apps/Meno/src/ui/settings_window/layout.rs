@@ -930,6 +930,7 @@ impl MenoSettingsController {
             rescan_spinner,
             add_custom_btn,
             types_hint_lbl,
+            file_rows: Default::default(),
             list_doc_view,
             list_scroll,
             updates_title_lbl,
@@ -951,6 +952,17 @@ impl MenoSettingsController {
         });
         let ctrl: Retained<Self> = unsafe { msg_send![super(this), init] };
 
+        let clip = ctrl.ivars().list_scroll.contentView();
+        clip.setPostsBoundsChangedNotifications(true);
+        unsafe {
+            objc2_foundation::NSNotificationCenter::defaultCenter()
+                .addObserver_selector_name_object(
+                    &ctrl,
+                    objc2::sel!(menoFileListScrolled:),
+                    Some(objc2_app_kit::NSViewBoundsDidChangeNotification),
+                    Some(&clip),
+                );
+        }
         let target: &AnyObject = &ctrl;
         unsafe {
             for btn in &ctrl.ivars().nav_buttons {

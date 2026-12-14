@@ -375,9 +375,6 @@ impl HubWindowController {
             }
         }
         if let Some(mtm) = MainThreadMarker::new() {
-            self.ivars().live_progress_views.borrow_mut().clear();
-            self.ivars().feedback_slots.borrow_mut().clear();
-            self.ivars().feedback_subtitles.borrow_mut().clear();
             self.build_content(mtm);
         }
     }

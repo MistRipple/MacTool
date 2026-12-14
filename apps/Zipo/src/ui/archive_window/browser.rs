@@ -204,16 +204,7 @@ impl ZipoWindowController {
         );
         up_btn.setEnabled(!cur_dir.is_empty());
 
-        let breadcrumb_text = if !query.trim().is_empty() {
-            match lang {
-                Lang::Zh => format!("搜索结果：“{}”", query.trim()),
-                Lang::En => format!("Search results for \"{}\"", query.trim()),
-            }
-        } else if cur_dir.is_empty() {
-            lang.pick("根目录 /", "Root /").to_string()
-        } else {
-            format!("/ {cur_dir}")
-        };
+        let breadcrumb_text = projection::breadcrumb(&cur_dir, &query);
         let breadcrumb_lbl = make_label(
             &breadcrumb_text,
             CGRect::new(CGPoint::new(96.0, 95.0), CGSize::new(w - 116.0, 18.0)),
@@ -223,6 +214,9 @@ impl ZipoWindowController {
             mtm,
         );
 
+        self.ivars()
+            .breadcrumb
+            .replace(Some(breadcrumb_lbl.clone()));
         // Shared pixel-aligned column layout between header bar and list rows
         let list_w = w - 28.0;
         let row_origin_x = 14.0; // scroll_view.x (10) + row_view.x (4)
@@ -300,7 +294,6 @@ impl ZipoWindowController {
         );
 
         // 3. Scrollable Entries Table (y: 145 .. h - 38)
-        let rows = build_display_rows(&listing.entries, &cur_dir, &query);
         self.ivars().anchor_row.set(None);
         self.ivars().row_controls.borrow_mut().clear();
 
@@ -312,28 +305,8 @@ impl ZipoWindowController {
         scroll_view.setHasVerticalScroller(true);
         scroll_view.setDrawsBackground(false);
 
-        let row_h = table::HEIGHT;
-        let doc_h = ((rows.len() as f64) * row_h + 12.0).max(scroll_h);
-        let doc_view = ZipoFlippedView::new(
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(list_w, doc_h)),
-            mtm,
-        );
-
-        if rows.is_empty() {
-            let empty_lbl = make_label(
-                lang.pick("当前目录为空或无匹配项", "No matching items in this folder"),
-                CGRect::new(CGPoint::new(20.0, 48.0), CGSize::new(list_w - 40.0, 22.0)),
-                &NSFont::systemFontOfSize(13.0),
-                &NSColor::tertiaryLabelColor(),
-                NSTextAlignment::Center,
-                mtm,
-            );
-            doc_view.addSubview(&empty_lbl);
-        }
-        self.ivars().rows.replace(rows);
-        scroll_view.setDocumentView(Some(&doc_view));
-        self.attach_table(&scroll_view);
-        self.sync_selection_visuals();
+        self.ivars().table_scroll.replace(Some(scroll_view.clone()));
+        self.replace_document(mtm);
 
         // 4. Bottom Status Bar (y: h - 36 .. h)
         let sep_btm = ZipoCardView::new(

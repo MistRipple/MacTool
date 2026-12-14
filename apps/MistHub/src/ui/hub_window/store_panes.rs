@@ -80,7 +80,6 @@ impl HubWindowController {
 
         let catalog = self.ivars().catalog.borrow();
         let local_map = self.ivars().local_apps.borrow();
-        let remote_map = self.ivars().remote_apps.borrow();
         let active_tasks = self.ivars().active_tasks.borrow();
         let self_upd = self.ivars().install_queue.borrow().manifest().cloned();
 
@@ -102,6 +101,7 @@ impl HubWindowController {
             mtm,
         );
         let mut cur_y = 14.0;
+        let mut entries = Vec::new();
 
         if let Some(m) = self_upd {
             let banner = self.build_self_update_banner(&m, card_w, mtm);
@@ -300,30 +300,18 @@ impl HubWindowController {
             cur_y += 180.0;
         } else {
             for (idx, spec) in filtered {
-                let local = local_map.get(&spec.id);
-                let remote = remote_map.get(&spec.id);
-                let active_task = active_tasks.get(&spec.id);
-                let card = self.build_app_card(
-                    idx as isize,
-                    spec,
-                    local,
-                    remote,
-                    active_task,
-                    card_w,
-                    mtm,
-                );
-                let ch = card.frame().size.height;
-                card.setFrame(CGRect::new(
-                    CGPoint::new(pad_x, cur_y),
-                    CGSize::new(card_w, ch),
+                let h = catalog_view::card_height(active_tasks.contains_key(&spec.id));
+                entries.push((
+                    idx,
+                    CGRect::new(CGPoint::new(pad_x, cur_y), CGSize::new(card_w, h)),
                 ));
-                doc.addSubview(&card);
-                cur_y += ch + 16.0;
+                cur_y += h + 16.0;
             }
         }
 
         self.finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, cur_y + 4.0);
         host.addSubview(&scroll);
+        self.attach_catalog_view(&scroll, doc, entries, mtm);
     }
 
     pub(super) fn build_featured_hero(
@@ -463,9 +451,7 @@ impl HubWindowController {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
         let status = evaluate_app_status(local, remote);
-        let has_progress = active_task.is_some();
-
-        let card_h = if has_progress { 154.0 } else { 104.0 };
+        let card_h = catalog_view::card_height(active_task.is_some());
 
         let card = MistCardView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h)),
@@ -829,6 +815,7 @@ impl HubWindowController {
             mtm,
         );
         let mut cur_y = 14.0;
+        let mut entries = Vec::new();
 
         let self_upd = self.ivars().install_queue.borrow().manifest().cloned();
         if let Some(m) = self_upd {
@@ -974,22 +961,12 @@ impl HubWindowController {
             cur_y += 92.0;
         } else {
             for (idx, spec) in updatable_apps {
-                let card = self.build_app_card(
-                    idx as isize,
-                    spec,
-                    local_map.get(&spec.id),
-                    remote_map.get(&spec.id),
-                    active_tasks.get(&spec.id),
-                    card_w,
-                    mtm,
-                );
-                let ch = card.frame().size.height;
-                card.setFrame(CGRect::new(
-                    CGPoint::new(pad_x, cur_y),
-                    CGSize::new(card_w, ch),
+                let h = catalog_view::card_height(active_tasks.contains_key(&spec.id));
+                entries.push((
+                    idx,
+                    CGRect::new(CGPoint::new(pad_x, cur_y), CGSize::new(card_w, h)),
                 ));
-                doc.addSubview(&card);
-                cur_y += ch + 16.0;
+                cur_y += h + 16.0;
             }
         }
 
@@ -1020,26 +997,17 @@ impl HubWindowController {
             cur_y += 24.0;
 
             for (idx, spec) in recent_installed {
-                let card = self.build_app_card(
-                    idx as isize,
-                    spec,
-                    local_map.get(&spec.id),
-                    remote_map.get(&spec.id),
-                    None,
-                    card_w,
-                    mtm,
-                );
-                let ch = card.frame().size.height;
-                card.setFrame(CGRect::new(
-                    CGPoint::new(pad_x, cur_y),
-                    CGSize::new(card_w, ch),
+                let h = catalog_view::card_height(active_tasks.contains_key(&spec.id));
+                entries.push((
+                    idx,
+                    CGRect::new(CGPoint::new(pad_x, cur_y), CGSize::new(card_w, h)),
                 ));
-                doc.addSubview(&card);
-                cur_y += ch + 16.0;
+                cur_y += h + 16.0;
             }
         }
 
         self.finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, cur_y + 12.0);
         host.addSubview(&scroll);
+        self.attach_catalog_view(&scroll, doc, entries, mtm);
     }
 }

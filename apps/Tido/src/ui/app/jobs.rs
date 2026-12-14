@@ -53,7 +53,10 @@ impl Controller {
         let mut s = self.state();
         let mode = s.mode;
         let scope = s.scope.clone();
-        let restore = s.path().to_path_buf();
+        let restore = s
+            .released_path
+            .clone()
+            .unwrap_or_else(|| s.path().to_path_buf());
         let removing = !rows.is_empty();
         let p = Arc::new(Progress::default());
         let seq = v.seq.get() + 1;
@@ -92,9 +95,11 @@ impl Controller {
                     if !p.stop() && mode == Mode::Space {
                         r.restore_path(&restore)
                     }
+                    r.rows.shrink_to_fit();
                     (Some(r), None)
                 };
                 std::thread::sleep(Duration::from_millis(420).saturating_sub(start.elapsed()));
+                let retained = report.as_ref().map_or(0, Report::retained_bytes);
                 later(0, move |c| {
                     let v = c.ivars();
                     if !v.jobs.borrow_mut().finish(mode, seq) {
@@ -159,11 +164,12 @@ impl Controller {
                         }
                     } else if ok {
                         // Changes refreshes on every visit. Keep the user's place and filter.
-                        if mode == Mode::Changes {
+                        if mode == Mode::Changes || s.released_path.take().is_some() {
                             s.message.clear();
                         } else {
                             s.reset();
                         }
+                        s.retained = retained;
                         s.report = report
                     } else {
                         s.message = l
@@ -173,6 +179,11 @@ impl Controller {
                             Some((l.t("已取消扫描", "Scan cancelled").into(), ToastTone::Info));
                     }
                     drop(panels);
+                    c.limit_reports(REPORT_BUDGET);
+                    // Large scan frontiers and deduplication maps have been dropped by now.
+                    if p.visited.load(Relaxed) >= 10_000 {
+                        mistkit::memory::release_unused_pages();
+                    }
                     if active || removing {
                         c.render()
                     }

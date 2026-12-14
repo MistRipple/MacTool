@@ -726,13 +726,13 @@ impl HistoryDb {
         }
     }
 
-    /// Queries items matching `filter` and optional `query` (hybrid FTS5 trigram + short LIKE).
+    /// Returns display-only history rows matching `filter` and optional `query` (hybrid FTS5 trigram + short LIKE).
     pub fn query_items(
         &self,
         filter: FilterTab,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<ClipItem>, String> {
+    ) -> Result<Vec<HistoryRow>, String> {
         let _lock = self.lock_connection();
         let (join_clause, mut filter_where) = match filter {
             FilterTab::All => ("", "1=1".to_string()),
@@ -780,7 +780,7 @@ impl HistoryDb {
             );
         }
         let stmt = self.prepare(&format!(
-            "{SELECT_ITEM_COLS} FROM clip_items c {fts_join} {join_clause} WHERE {filter_where}
+            "{HISTORY_COLS} FROM clip_items c {fts_join} {join_clause} WHERE {filter_where}
              ORDER BY c.is_pinned DESC, c.last_used_at DESC, c.id DESC LIMIT ?"
         ))?;
         for (index, value) in bindings.iter().enumerate() {
@@ -792,11 +792,30 @@ impl HistoryDb {
         )?;
         let mut items = Vec::new();
         while self.next_row(&stmt)? {
-            items.push(read_clip_row(&stmt)?);
+            let summary = read_clip_row(&stmt)?;
+            // SQLite text substrings also stop at embedded NULs. Compare byte lengths
+            // so a short-looking excerpt can never silently replace the full record.
+            let clipped = summary.plain_text.len() as i64 != stmt.required_i64(23)?
+                || summary.ocr_text.len() as i64 != stmt.required_i64(24)?;
+            items.push(HistoryRow { summary, clipped });
         }
         drop(stmt);
-        for item in &mut items {
-            item.pinboard_ids = self.pinboard_ids_for_item(item.id)?;
+        if !items.is_empty() {
+            let ids = items.iter().map(|r| r.summary.id).collect::<Vec<_>>();
+            let stmt = self.prepare(
+                "SELECT j.key,p.pinboard_id FROM json_each(?1) j
+                JOIN pinboard_items p ON p.item_id=j.value ORDER BY j.key,p.pinboard_id",
+            )?;
+            stmt.bind_str(1, &serde_json::to_string(&ids).map_err(|e| e.to_string())?)?;
+            while self.next_row(&stmt)? {
+                let pos = stmt.required_i64(0)? as usize;
+                items
+                    .get_mut(pos)
+                    .ok_or("Invalid row")?
+                    .summary
+                    .pinboard_ids
+                    .push(stmt.required_i64(1)?);
+            }
         }
         Ok(items)
     }
@@ -1011,6 +1030,21 @@ impl HistoryDb {
         )
     }
 }
+
+/// Never use display text as a paste, drag or edit payload. Resolve the ID for those operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRow {
+    pub summary: ClipItem,
+    pub clipped: bool,
+}
+
+// Search predicates still run against the full text and FTS index.
+const HISTORY_COLS:&str="SELECT
+    c.id,c.content_hash,c.kind,substr(c.plain_text,1,4096),c.note,substr(c.ocr_text,1,4096),c.ocr_status,
+    '','',c.blob_hash,c.blob_ext,c.thumb_hash,c.rtf_blob_hash,
+    c.file_paths_json,c.byte_size,c.width,c.height,c.source_bundle_id,c.source_app_name,
+    c.is_pinned,c.copy_count,c.created_at,c.last_used_at,
+    length(CAST(c.plain_text AS BLOB)),length(CAST(c.ocr_text AS BLOB))";
 
 const SELECT_ITEM_COLS: &str = "SELECT
     c.id, c.content_hash, c.kind, c.plain_text, c.note, c.ocr_text, c.ocr_status,

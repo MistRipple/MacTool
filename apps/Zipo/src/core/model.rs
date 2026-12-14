@@ -50,7 +50,10 @@ impl ArchiveListing {
     }
 
     pub fn total_uncompressed(&self) -> u64 {
-        self.entries.iter().map(|e| e.uncompressed_size).sum()
+        self.entries
+            .iter()
+            .map(|e| e.uncompressed_size)
+            .fold(0, u64::saturating_add)
     }
 
     /// Returns whether all non-metadata top-level entries share a single common root folder.

@@ -30,9 +30,7 @@ use zipo::core::safety::DEFAULT_MAX_EXTRACT_BYTES;
 use crate::ui::widgets::{
     SurfaceStyle, ZipoCardView, ZipoDropView, make_label, make_push_button, sf_symbol, show_alert,
 };
-use crate::ui::{
-    begin_background_task, dispatch_main_after, end_background_task, reveal_in_finder,
-};
+use crate::ui::{BackgroundTask, dispatch_main_after, reveal_in_finder};
 
 thread_local! {
     static ACTIVE_PROGRESS_WINDOWS: RefCell<Vec<Retained<TaskProgressWindow>>> =
@@ -376,12 +374,11 @@ define_class!(
             let cb = self.ivars().on_submit.borrow_mut().take();
             // Run callback BEFORE closing this window so zero-residency never terminates the app
             // between dismissing PasswordDialog and presenting the next TaskProgressWindow.
-            begin_background_task();
+            let _task=BackgroundTask::begin();
             if let Some(cb) = cb {
                 cb(pw);
             }
             self.close_self();
-            end_background_task();
         }
 
         #[unsafe(method(zipoCancelPassword:))]
@@ -1271,7 +1268,7 @@ pub fn run_compress_with_progress(opts: CompressOptions, mtm: MainThreadMarker) 
     let progress_win = TaskProgressWindow::show(&title, "archivebox.fill", cancel.clone(), mtm);
     let win_addr = (&*progress_win.ivars().window as *const NSWindow) as usize;
 
-    begin_background_task();
+    let task = BackgroundTask::begin();
     std::thread::spawn(move || {
         let mut last_tick = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(1))
@@ -1288,8 +1285,8 @@ pub fn run_compress_with_progress(opts: CompressOptions, mtm: MainThreadMarker) 
         let result = compress_archive(&opts, &cancel, &mut cb);
 
         DispatchQueue::main().exec_async(move || {
+            let _task = task;
             let Some(mtm) = MainThreadMarker::new() else {
-                end_background_task();
                 return;
             };
             let lang = current_lang();
@@ -1324,7 +1321,6 @@ pub fn run_compress_with_progress(opts: CompressOptions, mtm: MainThreadMarker) 
                     close_progress_window_by_addr(win_addr);
                 }
             }
-            end_background_task();
         });
     });
 }
@@ -1358,7 +1354,7 @@ pub fn run_extract_with_progress(
         max_bytes: DEFAULT_MAX_EXTRACT_BYTES,
     };
 
-    begin_background_task();
+    let task = BackgroundTask::begin();
     std::thread::spawn(move || {
         let mut last_tick = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(1))
@@ -1375,8 +1371,8 @@ pub fn run_extract_with_progress(
         let result = extract_archive(&opts, &cancel, &mut cb);
 
         DispatchQueue::main().exec_async(move || {
+            let _task = task;
             let Some(mtm) = MainThreadMarker::new() else {
-                end_background_task();
                 return;
             };
             let lang = current_lang();
@@ -1448,7 +1444,6 @@ pub fn run_extract_with_progress(
                     close_progress_window_by_addr(win_addr);
                 }
             }
-            end_background_task();
         });
     });
 }

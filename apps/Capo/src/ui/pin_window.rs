@@ -23,12 +23,14 @@ use objc2_app_kit::{
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGImage};
+use objc2_core_graphics::{CGColor, CGContext, CGImage};
 use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSLocalizedDescriptionKey, NSNotification, NSObject,
     NSObjectProtocol, NSString, NSTimer, NSURL,
 };
-use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResize, kCAGravityResizeAspectFill};
+use objc2_quartz_core::{
+    CALayer, CALayerDelegate, CATransaction, kCAGravityResize, kCAGravityResizeAspectFill,
+};
 
 use crate::core::geometry::{Point, Rect};
 use crate::core::pin_state::PinState;
@@ -166,7 +168,25 @@ impl CapoPinPanel {
 type PinCloseCallback = RefCell<Option<Box<dyn Fn(u64)>>>;
 type PinToastCallback = RefCell<Option<Box<dyn Fn(&str)>>>;
 
+// Paint once into the display layer's own backing store. A CGImage supplied
+// as layer contents otherwise leaves decoded crops in the compositor cache.
+// Keep the original capture independently for full resolution copy, OCR and drag.
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[ivars = CFRetained<CGImage>]
+    struct PinSurface;
+
+    unsafe impl NSObjectProtocol for PinSurface {}
+    unsafe impl CALayerDelegate for PinSurface {
+        #[unsafe(method(drawLayer:inContext:))]
+        fn draw(&self,layer:&CALayer,ctx:&CGContext){
+            CGContext::draw_image(Some(ctx),layer.bounds(),Some(self.ivars()));
+        }
+    }
+);
+
 pub struct PinViewIvars {
+    _surface: Retained<PinSurface>,
     state: RefCell<PinState>,
     image: CFRetained<CGImage>,
     image_host_view: Retained<NSView>,
@@ -446,13 +466,13 @@ impl CapoPinView {
         image_layer.setBorderColor(Some(&border));
         image_layer.setCornerRadius(4.0);
         image_layer.setMasksToBounds(true);
-        let any_img: &AnyObject = unsafe { &*((&*image) as *const CGImage as *const AnyObject) };
-        unsafe {
-            image_layer.setContents(Some(any_img));
-        }
+        let surface: Retained<PinSurface> =
+            unsafe { msg_send![super(PinSurface::alloc().set_ivars(image.clone())), init] };
+        image_layer.setDelegate(Some(ProtocolObject::from_ref(&*surface)));
         CATransaction::commit();
         image_host_view.setLayer(Some(&image_layer));
         image_host_view.setWantsLayer(true);
+        image_layer.setNeedsDisplay();
 
         let hud_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         hud_label.setFrame(CGRect::new(
@@ -477,6 +497,7 @@ impl CapoPinView {
         let this = mtm.alloc::<Self>().set_ivars(PinViewIvars {
             state: RefCell::new(state),
             image,
+            _surface: surface,
             image_host_view,
             image_layer,
             hud_label,
@@ -806,6 +827,7 @@ impl CapoPinView {
     }
 
     fn prepare_to_close(&self) {
+        self.ivars().image_layer.setDelegate(None);
         self.ivars().ocr_text.take();
         if let Some(old) = self.ivars().hud_timer.borrow_mut().take() {
             old.invalidate();

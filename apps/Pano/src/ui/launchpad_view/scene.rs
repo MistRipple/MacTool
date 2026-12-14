@@ -234,7 +234,7 @@ impl PanoLaunchpadView {
             drag_hint_layer: None,
             grid_pages: Default::default(),
             search_tiles: Vec::new(),
-            folder_tiles: Vec::new(),
+            folder_tiles: Default::default(),
             dot_layers: Vec::new(),
         });
     }

@@ -28,7 +28,7 @@ pub fn fetch_and_verify_audited_script(script: &AuditedScriptSpec) -> Result<Str
     if !script.raw_url.starts_with(REGISTRY_AUDITED_SCRIPT_PREFIX) {
         return Err("安全拦截：脚本来源不在受信任的 misthub-registry 审核目录内".to_string());
     }
-    let bytes = fetch_url_bytes_blocking(&script.raw_url, 15.0)
+    let bytes = fetch_url_bytes_blocking(&script.raw_url, 15.0, MAX_AUDITED_SCRIPT_BYTES)
         .map_err(|e| format!("拉取已审核脚本失败：{e}"))?;
     if bytes.is_empty() || bytes.len() > MAX_AUDITED_SCRIPT_BYTES {
         return Err("安全拦截：脚本体积超出 32 KB 安全上限".to_string());

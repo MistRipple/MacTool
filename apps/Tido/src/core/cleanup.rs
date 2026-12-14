@@ -35,7 +35,7 @@ pub fn eligible(row: &Row, scope: &scan::Scope, prog: &Progress) -> bool {
         return false;
     }
     if row.kind == Kind::Copy {
-        let Some((other, s)) = &row.keeper else {
+        let Some((other, s)) = row.keeper.as_deref() else {
             return false;
         };
         return duplicates::identical(p, stamp, other, s, prog).unwrap_or(false)

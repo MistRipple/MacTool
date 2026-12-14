@@ -1,13 +1,7 @@
-use std::path::Path;
-
-use objc2_core_foundation::{
-    CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType, CFURL,
-};
+use objc2_core_foundation::{CFData, CFDictionary, CFMutableData, CFNumber, CFString};
 use objc2_core_graphics::CGImage;
 use objc2_image_io::{
     CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality,
-    kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
-    kCGImageSourceShouldCacheImmediately, kCGImageSourceThumbnailMaxPixelSize,
 };
 
 pub const THUMBNAIL_MAX_PX: i32 = 320;
@@ -56,7 +50,7 @@ pub fn normalize_clipboard_image(
         (png, "png".to_string())
     };
 
-    let thumb_jpeg = create_thumbnail_cg_image(&source, primary_idx, THUMBNAIL_MAX_PX)
+    let thumb_jpeg = mistkit::thumbnail::from_source(&source, primary_idx, THUMBNAIL_MAX_PX)
         .and_then(|thumb| encode_cg_image(&thumb, "public.jpeg", Some(0.82)).ok());
 
     Ok(NormalizedImage {
@@ -66,52 +60,6 @@ pub fn normalize_clipboard_image(
         width,
         height,
     })
-}
-
-/// Decodes an image file on disk as a `CGImage`, optionally downsampled to `max_px`
-/// (used by the background Vision OCR worker to cap memory on 5K screenshots).
-pub fn decode_file_cg_image(
-    path: &Path,
-    max_px: Option<i32>,
-) -> Result<CFRetained<CGImage>, String> {
-    let url =
-        CFURL::from_file_path(path).ok_or_else(|| format!("无效图像路径: {}", path.display()))?;
-    let source = unsafe { CGImageSource::with_url(&url, None) }
-        .ok_or_else(|| format!("ImageIO 无法打开图像: {}", path.display()))?;
-    if unsafe { source.count() } == 0 {
-        return Err("图像文件无有效帧".to_string());
-    }
-    let idx = unsafe { source.primary_image_index() };
-    if let Some(limit) = max_px {
-        if limit <= 0 {
-            return Err("图像尺寸上限无效".into());
-        }
-        return create_thumbnail_cg_image(&source, idx, limit)
-            .ok_or_else(|| "ImageIO 无法生成指定尺寸的图像".to_string());
-    }
-    unsafe { source.image_at_index(idx, None) }.ok_or_else(|| "ImageIO 解码图像失败".to_string())
-}
-
-fn create_thumbnail_cg_image(
-    source: &CGImageSource,
-    index: usize,
-    max_px: i32,
-) -> Option<CFRetained<CGImage>> {
-    unsafe {
-        let yes = CFBoolean::new(true);
-        let max_num = CFNumber::new_i32(max_px);
-        let keys = [
-            kCGImageSourceCreateThumbnailFromImageAlways,
-            kCGImageSourceCreateThumbnailWithTransform,
-            kCGImageSourceShouldCacheImmediately,
-            kCGImageSourceThumbnailMaxPixelSize,
-        ];
-        let v_yes: &CFType = yes.as_ref();
-        let v_num: &CFType = max_num.as_ref();
-        let vals = [v_yes, v_yes, v_yes, v_num];
-        let opts = CFDictionary::from_slices(&keys, &vals);
-        source.thumbnail_at_index(index, Some(opts.as_opaque()))
-    }
 }
 
 /// Encodes a `CGImage` to a given UTI (`public.png`, `public.jpeg`, etc.).

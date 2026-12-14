@@ -156,7 +156,7 @@ pub fn list_tar_or_single(
 
     let reader = open_decompressed_reader(path, fmt)?;
     let mut archive = tar::Archive::new(reader);
-    let mut entries = Vec::new();
+    let mut entries = super::Directory::new(0)?;
 
     for (idx, item) in archive
         .entries()
@@ -187,14 +187,14 @@ pub fn list_tar_or_single(
             encrypted: false,
             method: fmt.display_name().to_string(),
             raw_index: idx,
-        });
+        })?;
     }
 
     Ok(ArchiveListing {
         archive_path: path.to_path_buf(),
         format: fmt,
         archive_file_size,
-        entries,
+        entries: entries.items,
         has_encrypted_entries: false,
         headers_encrypted: false,
     })

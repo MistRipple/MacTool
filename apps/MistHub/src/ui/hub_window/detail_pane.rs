@@ -1,46 +1,6 @@
 use super::*;
 
 impl HubWindowController {
-    pub(super) fn prefetch_detail_screenshots_async(&self, spec: &ManagedAppSpec) {
-        if spec.screenshots.is_empty() {
-            return;
-        }
-        let app_id = spec.id.clone();
-        if !self
-            .ivars()
-            .loading_screenshots
-            .borrow_mut()
-            .insert(app_id.clone())
-        {
-            return;
-        }
-        let urls: Vec<String> = spec.screenshots.iter().take(5).cloned().collect();
-        std::thread::spawn(move || {
-            let mut any_new = false;
-            for (idx, url) in urls.iter().enumerate() {
-                if fetch_screenshot_to_cache(&app_id, idx, url).is_some() {
-                    any_new = true;
-                }
-            }
-            DispatchQueue::main().exec_async(move || {
-                ACTIVE_CONTROLLER.with(|cell| {
-                    if let Some(ref ctrl) = *cell.borrow() {
-                        ctrl.ivars()
-                            .loading_screenshots
-                            .borrow_mut()
-                            .remove(&app_id);
-                        if any_new
-                            && ctrl.ivars().selected_detail_app_id.borrow().as_deref()
-                                == Some(app_id.as_str())
-                        {
-                            ctrl.rebuild_ui();
-                        }
-                    }
-                });
-            });
-        });
-    }
-
     pub(super) fn animate_carousel_by(&self, dir: f64) {
         let Some(scroll) = self.ivars().detail_carousel_scroll.borrow().clone() else {
             return;
@@ -77,7 +37,7 @@ impl HubWindowController {
             .borrow()
             .iter()
             .find(|s| s.id == app_id)
-            .map(|s| s.screenshots.len().min(5))
+            .map(|s| s.screenshots.len().min(screenshots::MAX_SHOTS))
             .unwrap_or(0);
         if total <= 1 {
             return;
@@ -141,7 +101,7 @@ impl HubWindowController {
         let is_busy = self.ivars().busy_quick_actions.borrow().contains(&spec.id);
         let status = evaluate_app_status(local.as_ref(), remote.as_ref());
 
-        let shots: Vec<&String> = spec.screenshots.iter().take(5).collect();
+        let shots = &spec.screenshots[..spec.screenshots.len().min(screenshots::MAX_SHOTS)];
         if shots.is_empty() {
             *self.ivars().lightbox_screenshot.borrow_mut() = None;
             return;
@@ -255,65 +215,16 @@ impl HubWindowController {
             mtm,
         );
 
-        let is_loading = self.ivars().loading_screenshots.borrow().contains(&spec.id);
-        for (idx, shot_url) in shots.iter().enumerate() {
+        self.request_screenshots(spec, slide_w.max(stage_h), Some(active_idx), mtm);
+        for idx in 0..shots.len() {
             let sx = edge_pad + (idx as f64) * step;
-            if let Some(img) = cached_screenshot_image(&spec.id, idx, shot_url) {
-                let isz = img.size();
-                let ratio = if isz.width > 1.0 && isz.height > 1.0 {
-                    isz.width / isz.height
-                } else {
-                    16.0 / 10.0
-                };
-                let (fit_w, fit_h) = if slide_w / stage_h > ratio {
-                    (stage_h * ratio, stage_h)
-                } else {
-                    (slide_w, slide_w / ratio)
-                };
-                // Tight edge-to-edge frame around the exact screenshot aspect ratio (zero dead bars)
-                let slide = MistCardView::new(
-                    CGRect::new(
-                        CGPoint::new(sx + (slide_w - fit_w) * 0.5, (stage_h - fit_h) * 0.5),
-                        CGSize::new(fit_w, fit_h),
-                    ),
-                    SurfaceStyle::ScreenshotFrame,
-                    true,
-                    mtm,
-                );
-                let iv = NSImageView::initWithFrame(
-                    NSImageView::alloc(mtm),
-                    CGRect::new(CGPoint::ZERO, CGSize::new(fit_w, fit_h)),
-                );
-                iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-                iv.setImage(Some(&img));
-                slide.addSubview(&iv);
-                g_doc.addSubview(&slide);
-            } else {
-                let slide = MistCardView::new(
-                    CGRect::new(CGPoint::new(sx, 0.0), CGSize::new(slide_w, stage_h)),
-                    SurfaceStyle::ScreenshotFrame,
-                    true,
-                    mtm,
-                );
-                let loading_lbl = make_colored_label(
-                    if is_loading {
-                        lang.pick("正在加载高清原图…", "Loading screenshot…")
-                    } else {
-                        lang.pick("图片加载中", "Screenshot")
-                    },
-                    13.0,
-                    false,
-                    &NSColor::secondaryLabelColor(),
-                    mtm,
-                );
-                loading_lbl.setAlignment(NSTextAlignment::Center);
-                loading_lbl.setFrame(CGRect::new(
-                    CGPoint::new(20.0, stage_h * 0.5 - 10.0),
-                    CGSize::new(slide_w - 40.0, 20.0),
-                ));
-                slide.addSubview(&loading_lbl);
-                g_doc.addSubview(&slide);
-            }
+            let slide = self.screenshot_card(
+                idx,
+                CGRect::new(CGPoint::new(sx, 0.), CGSize::new(slide_w, stage_h)),
+                true,
+                mtm,
+            );
+            g_doc.addSubview(&slide);
         }
 
         g_scroll.setDocumentView(Some(&g_doc));
@@ -326,6 +237,7 @@ impl HubWindowController {
         g_scroll.reflectScrolledClipView(&g_scroll.contentView());
 
         *self.ivars().detail_carousel_scroll.borrow_mut() = Some(g_scroll.clone());
+        self.observe_gallery(&g_scroll);
         host.addSubview(&g_scroll);
 
         // Clean frosted vertical ‹ / › buttons overlaid on left & right edges (exact Mac App Store!)
@@ -745,8 +657,10 @@ impl HubWindowController {
         // -------------------------------------------------------------------
         // 3. Edge-to-Edge Mac App Store Horizontal Screenshot Carousel (max 5)
         // -------------------------------------------------------------------
-        let shots: Vec<&String> = spec.screenshots.iter().take(5).collect();
-        if !shots.is_empty() {
+        let shots = &spec.screenshots[..spec.screenshots.len().min(screenshots::MAX_SHOTS)];
+        if shots.is_empty() {
+            self.ivars().screenshots.borrow_mut().clear();
+        } else {
             let tile_w = ((card_w - 20.0) * 0.56).clamp(340.0, 440.0).round();
             let tile_h = (tile_w * 0.625).round();
             let gap = 14.0;
@@ -776,44 +690,15 @@ impl HubWindowController {
                 mtm,
             );
 
-            let is_loading = self.ivars().loading_screenshots.borrow().contains(&spec.id);
-            for (idx, shot_url) in shots.iter().enumerate() {
+            self.request_screenshots(&spec, tile_w, None, mtm);
+            for idx in 0..shots.len() {
                 let tx = (idx as f64) * (tile_w + gap);
-                // Edge-to-edge 10pt rounded screenshot frame — zero white padding!
-                let tile = MistCardView::new(
-                    CGRect::new(CGPoint::new(tx, 0.0), CGSize::new(tile_w, tile_h)),
-                    SurfaceStyle::ScreenshotFrame,
-                    true,
+                let tile = self.screenshot_card(
+                    idx,
+                    CGRect::new(CGPoint::new(tx, 0.), CGSize::new(tile_w, tile_h)),
+                    false,
                     mtm,
                 );
-                if let Some(img) = cached_screenshot_image(&spec.id, idx, shot_url) {
-                    let iv = NSImageView::initWithFrame(
-                        NSImageView::alloc(mtm),
-                        CGRect::new(CGPoint::ZERO, CGSize::new(tile_w, tile_h)),
-                    );
-                    iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-                    iv.setImage(Some(&img));
-                    tile.addSubview(&iv);
-                } else {
-                    let ph = make_colored_label(
-                        if is_loading {
-                            lang.pick("正在加载预览图…", "Loading screenshot…")
-                        } else {
-                            lang.pick("点击查看大图", "Click to view")
-                        },
-                        12.0,
-                        false,
-                        &NSColor::tertiaryLabelColor(),
-                        mtm,
-                    );
-                    ph.setAlignment(NSTextAlignment::Center);
-                    ph.setFrame(CGRect::new(
-                        CGPoint::new(12.0, tile_h * 0.5 - 9.0),
-                        CGSize::new(tile_w - 24.0, 18.0),
-                    ));
-                    tile.addSubview(&ph);
-                }
-
                 let shot_tag = (tag << 16) | (idx as isize);
                 let hit = make_transparent_hit_button(
                     CGRect::new(CGPoint::ZERO, CGSize::new(tile_w, tile_h)),

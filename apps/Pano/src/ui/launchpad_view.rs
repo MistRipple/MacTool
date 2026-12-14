@@ -236,7 +236,7 @@ struct SceneLayers {
 
     grid_pages: std::collections::BTreeMap<usize, tiles::GridPage>,
     search_tiles: Vec<TileNode>,
-    folder_tiles: Vec<TileNode>,
+    folder_tiles: std::collections::BTreeMap<usize, TileNode>,
     dot_layers: Vec<Retained<CALayer>>,
 }
 

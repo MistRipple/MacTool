@@ -266,12 +266,11 @@ impl PanoLaunchpadView {
                 if st.jiggle_mode
                     && let Some(ref layers) = *self.ivars().layers.borrow()
                 {
-                    for (idx, path) in folder.apps.iter().enumerate() {
-                        if let Some(badge_local) = layers
-                            .folder_tiles
-                            .get(idx)
-                            .and_then(|n| n.delete_badge_rect)
-                        {
+                    for (&idx, node) in &layers.folder_tiles {
+                        let Some(path) = folder.apps.get(idx) else {
+                            continue;
+                        };
+                        if let Some(badge_local) = node.delete_badge_rect {
                             let col = idx % fm.cols;
                             let row = idx / fm.cols;
                             let bx = fm.grid_rect.origin.x

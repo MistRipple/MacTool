@@ -2,9 +2,11 @@ mod app_commands;
 mod health_commands;
 mod submission_commands;
 
+mod catalog_view;
 mod detail_pane;
 mod dev_hub_pane;
 mod install_queue;
+mod screenshots;
 mod settings_pane;
 mod store_panes;
 mod tasks;
@@ -75,8 +77,8 @@ use crate::ui::widgets::{
     make_wrapped_label, popup_menu_inside_window, sf_symbol, show_alert, three_way_alert,
 };
 use crate::ui::{
-    cached_github_avatar_image, cached_screenshot_image, clear_app_icon_cache,
-    evict_screenshots_except, invalidate_github_avatar_cache, resolve_app_icon,
+    cached_github_avatar_image, clear_app_icon_cache, invalidate_github_avatar_cache,
+    resolve_app_icon,
 };
 
 const DEFAULT_WIN_W: f64 = 960.0;
@@ -201,7 +203,8 @@ pub struct HubWindowIvars {
     lightbox_screenshot: RefCell<Option<(String, usize)>>,
     detail_carousel_scroll: RefCell<Option<Retained<NSScrollView>>>,
     detail_carousel_step: Cell<f64>,
-    loading_screenshots: RefCell<HashSet<String>>,
+    screenshots: RefCell<screenshots::Screenshots>,
+    catalog_view: RefCell<Option<catalog_view::CatalogView>>,
     active_scroll_view: RefCell<Option<Retained<NSScrollView>>>,
     active_scroll_key: RefCell<String>,
     pending_scroll_y: Cell<Option<f64>>,
@@ -271,6 +274,16 @@ define_class!(
     unsafe impl NSSearchFieldDelegate for HubWindowController {}
 
     impl HubWindowController {
+        #[unsafe(method(hubGalleryScrolled:))]
+        fn gallery_scrolled(&self, _note: &NSNotification) {
+            self.update_gallery(MainThreadMarker::from(self));
+        }
+
+        #[unsafe(method(hubCatalogScrolled:))]
+        fn catalog_scrolled(&self,_note:&NSNotification){
+            self.update_cards(MainThreadMarker::from(self));
+        }
+
         #[unsafe(method(hubSearchChanged:))]
         fn act_search_changed(&self, _sender: Option<&AnyObject>) {
             self.on_search_changed();
@@ -400,8 +413,6 @@ define_class!(
             };
             *self.ivars().lightbox_screenshot.borrow_mut() = None;
             *self.ivars().selected_detail_app_id.borrow_mut() = Some(spec.id.clone());
-            evict_screenshots_except(Some(&spec.id));
-            self.prefetch_detail_screenshots_async(&spec);
             self.rebuild_ui();
         }
 
@@ -409,7 +420,6 @@ define_class!(
         fn act_close_app_detail(&self, _sender: Option<&AnyObject>) {
             *self.ivars().lightbox_screenshot.borrow_mut() = None;
             *self.ivars().selected_detail_app_id.borrow_mut() = None;
-            evict_screenshots_except(None);
             self.rebuild_ui();
         }
 
@@ -425,7 +435,6 @@ define_class!(
                 return;
             }
             *self.ivars().lightbox_screenshot.borrow_mut() = Some((spec.id.clone(), shot_idx));
-            self.prefetch_detail_screenshots_async(&spec);
             self.rebuild_ui();
         }
 
@@ -1038,7 +1047,8 @@ impl HubWindowController {
             lightbox_screenshot: RefCell::new(None),
             detail_carousel_scroll: RefCell::new(None),
             detail_carousel_step: Cell::new(400.0),
-            loading_screenshots: RefCell::new(HashSet::new()),
+            screenshots: RefCell::default(),
+            catalog_view: RefCell::default(),
             active_scroll_view: RefCell::new(None),
             active_scroll_key: RefCell::new(String::new()),
             pending_scroll_y: Cell::new(None),
@@ -1097,7 +1107,6 @@ impl HubWindowController {
         }
         *self.ivars().lightbox_screenshot.borrow_mut() = None;
         *self.ivars().selected_detail_app_id.borrow_mut() = None;
-        evict_screenshots_except(None);
         self.ivars().active_tab.set(tab);
         self.rebuild_ui();
         if tab == NavTab::Settings && self.ivars().health_reports.borrow().is_empty() {

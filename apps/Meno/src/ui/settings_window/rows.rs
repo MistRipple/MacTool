@@ -66,11 +66,10 @@ impl MenoSettingsController {
         clear_active_hover_row();
         let prev_scroll = self.ivars().list_scroll.contentView().bounds().origin;
         let doc = &self.ivars().list_doc_view;
-        let existing_subviews = doc.subviews();
-        for sub in existing_subviews.iter() {
-            sub.removeFromSuperview();
+        let mut rows = self.ivars().file_rows.borrow_mut();
+        if let Some(empty) = rows.empty.take() {
+            empty.removeFromSuperview();
         }
-
         let cfg = self.ivars().config.borrow();
         let filter = self.ivars().type_filter.get();
         let query = self.ivars().search_query.borrow().clone();
@@ -102,7 +101,7 @@ impl MenoSettingsController {
             .map(|(i, _)| i)
             .collect();
 
-        let row_h = 46.0;
+        let row_h = HEIGHT;
         let doc_w = self.ivars().list_scroll.contentSize().width;
         let content_h = self.ivars().list_scroll.contentSize().height;
         let total_h = ((visible_indices.len() as f64) * row_h).max(content_h);
@@ -129,151 +128,223 @@ impl MenoSettingsController {
                 CGSize::new(doc_w - 40.0, 18.0),
             ));
             doc.addSubview(&empty_lbl);
+            rows.empty = Some(empty_lbl);
+            rows.indices.clear();
+            for item in &rows.pool {
+                item.row.removeFromSuperview();
+            }
             doc.scrollPoint(CGPoint::ZERO);
             return;
         }
 
-        let target: &AnyObject = self;
-        let reorder_enabled =
-            query.is_empty() && matches!(filter, TypeFilter::All | TypeFilter::Enabled);
-        let visible_count = visible_indices.len();
-
-        for (visual_pos, &idx) in visible_indices.iter().enumerate() {
-            let entry = &cfg.file_types[idx];
-            let y = (visual_pos as f64) * row_h;
-
-            let row = MenoHoverRowView::new(
-                CGRect::new(CGPoint::new(0.0, y), CGSize::new(doc_w, row_h)),
-                mtm,
-            );
-
-            if visual_pos + 1 < visible_count {
-                row.addSubview(&make_inset_separator(row_h - 0.5, doc_w, mtm));
-            }
-
-            let icon = icon_for_extension(&entry.extension, 24.0);
-            let icon_view = NSImageView::imageViewWithImage(&icon, mtm);
-            icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            icon_view.setFrame(CGRect::new(
-                CGPoint::new(14.0, 11.0),
-                CGSize::new(24.0, 24.0),
-            ));
-            row.addSubview(&icon_view);
-
-            let display = localized_type_name(entry, lang);
-            let name_lbl = make_file_type_title_label(display.as_ref(), &entry.extension, mtm);
-            row.addSubview(&name_lbl);
-
-            let subtitle = format_entry_subtitle(entry, lang);
-            let sub_lbl = make_label(&subtitle, 11.0, false, true, mtm);
-            row.addSubview(&sub_lbl);
-
-            let toggle = NSSwitch::initWithFrame(
-                NSSwitch::alloc(mtm),
-                CGRect::new(CGPoint::ZERO, CGSize::new(38.0, 22.0)),
-            );
-            toggle.setControlSize(NSControlSize::Small);
-            toggle.sizeToFit();
-            let sw_sz = toggle.frame().size;
-            let toggle_x = doc_w - sw_sz.width - 16.0;
-            toggle.setFrame(CGRect::new(
-                CGPoint::new(toggle_x, (row_h - sw_sz.height) * 0.5),
-                sw_sz,
-            ));
-            toggle.setState(if entry.enabled {
-                NSControlStateValueOn
-            } else {
-                NSControlStateValueOff
-            });
-            toggle.setTag(idx as isize);
-            unsafe {
-                toggle.setTarget(Some(target));
-                toggle.setAction(Some(objc2::sel!(menoToggleTypeSwitch:)));
-            }
-            row.addSubview(&toggle);
-
-            let mut action_w = 0.0;
-            if reorder_enabled {
-                action_w += 46.0;
-            }
-            if entry.source == EntrySource::Custom {
-                action_w += 24.0;
-            }
-
-            let mut text_right_edge = toggle_x - 10.0;
-            if action_w > 0.0 {
-                let actions_x = toggle_x - 8.0 - action_w;
-                text_right_edge = actions_x - 8.0;
-                let action_box = MenoFlippedView::new(
-                    CGRect::new(CGPoint::new(actions_x, 12.0), CGSize::new(action_w, 22.0)),
-                    mtm,
-                );
-
-                let mut cursor = action_w;
-                if reorder_enabled {
-                    cursor -= 23.0;
-                    let down_btn = make_symbol_icon_button(
-                        "chevron.down",
-                        lang.pick("下移顺序", "Move Down"),
-                        CGRect::new(CGPoint::new(cursor, 0.0), CGSize::new(21.0, 22.0)),
-                        idx as isize,
-                        target,
-                        objc2::sel!(menoMoveDown:),
-                        mtm,
-                    );
-                    down_btn.setEnabled(visual_pos + 1 < visible_count);
-                    action_box.addSubview(&down_btn);
-
-                    cursor -= 23.0;
-                    let up_btn = make_symbol_icon_button(
-                        "chevron.up",
-                        lang.pick("上移顺序", "Move Up"),
-                        CGRect::new(CGPoint::new(cursor, 0.0), CGSize::new(21.0, 22.0)),
-                        idx as isize,
-                        target,
-                        objc2::sel!(menoMoveUp:),
-                        mtm,
-                    );
-                    up_btn.setEnabled(visual_pos > 0);
-                    action_box.addSubview(&up_btn);
-                }
-
-                if entry.source == EntrySource::Custom {
-                    cursor -= 24.0;
-                    let del_btn = make_symbol_icon_button(
-                        "trash",
-                        lang.pick("删除自定义类型", "Delete Custom Type"),
-                        CGRect::new(CGPoint::new(cursor, 0.0), CGSize::new(21.0, 22.0)),
-                        idx as isize,
-                        target,
-                        objc2::sel!(menoDeleteCustom:),
-                        mtm,
-                    );
-                    action_box.addSubview(&del_btn);
-                }
-
-                row.addSubview(&action_box);
-                row.set_hover_reveal_view(action_box.into_super());
-            }
-
-            let text_max_w = (text_right_edge - 46.0).max(140.0);
-            name_lbl.setFrame(CGRect::new(
-                CGPoint::new(46.0, 6.0),
-                CGSize::new(text_max_w, 17.0),
-            ));
-            sub_lbl.setFrame(CGRect::new(
-                CGPoint::new(46.0, 24.5),
-                CGSize::new(text_max_w, 15.0),
-            ));
-
-            doc.addSubview(&row);
+        rows.reorder = query.is_empty() && matches!(filter, TypeFilter::All | TypeFilter::Enabled);
+        rows.indices = visible_indices;
+        for item in &mut rows.pool {
+            item.position = None;
         }
-
+        drop(cfg);
         if reset_scroll {
             doc.scrollPoint(CGPoint::ZERO);
         } else {
             let max_y = (total_h - content_h).max(0.0);
             doc.scrollPoint(CGPoint::new(0.0, prev_scroll.y.clamp(0.0, max_y)));
         }
+
+        drop(rows);
+        self.mount_file_rows();
     }
+
+    pub(super) fn mount_file_rows(&self) {
+        let iv = self.ivars();
+        // A document resize synchronously sends a bounds change during a filter update.
+        let Ok(mut rows) = iv.file_rows.try_borrow_mut() else {
+            return;
+        };
+        let FileRows {
+            indices,
+            pool,
+            reorder,
+            ..
+        } = &mut *rows;
+        if indices.is_empty() {
+            return;
+        }
+        let bounds = iv.list_scroll.contentView().bounds();
+        let range = viewport(bounds.origin.y, bounds.size.height, indices.len());
+        let count = range.len();
+        let cfg = iv.config.borrow();
+        let w = iv.list_doc_view.frame().size.width;
+        let mtm = self.mtm();
+        let lang = current_lang();
+        while pool.len() < count {
+            pool.push(TypeRow::new(self, mtm));
+        }
+        for item in &mut pool[count..] {
+            item.row.removeFromSuperview();
+            item.position = None;
+        }
+        for pos in range {
+            let idx = indices[pos];
+            let item = &mut pool[pos % count];
+            if item.position == Some(pos) {
+                continue;
+            }
+            let entry = &cfg.file_types[idx];
+            if unsafe { item.row.superview() }.is_none() {
+                iv.list_doc_view.addSubview(&item.row);
+            }
+            item.position = Some(pos);
+            item.row.setFrame(rect(0., pos as f64 * HEIGHT, w, HEIGHT));
+            item.line.setFrame(rect(14., HEIGHT - 0.5, w - 28., 0.5));
+            item.line.setHidden(pos + 1 == indices.len());
+            item.icon
+                .setImage(Some(&icon_for_extension(&entry.extension, 24.)));
+            set_file_type_title(
+                &item.title,
+                localized_type_name(entry, lang).as_ref(),
+                &entry.extension,
+            );
+            item.subtitle
+                .setStringValue(&NSString::from_str(&format_entry_subtitle(entry, lang)));
+            let sz = item.toggle.frame().size;
+            let x = w - sz.width - 16.;
+            item.toggle
+                .setFrame(rect(x, (HEIGHT - sz.height) / 2., sz.width, sz.height));
+            item.toggle.setState(if entry.enabled {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            item.toggle.setTag(idx as isize);
+            let custom = entry.source == EntrySource::Custom;
+            let actions = if *reorder { 46. } else { 0. } + if custom { 24. } else { 0. };
+            item.actions
+                .setFrame(rect(x - 8. - actions, 12., actions, 22.));
+            for (btn, show, left, tip) in [
+                (
+                    &item.down,
+                    *reorder,
+                    actions - 23.,
+                    lang.pick("下移顺序", "Move Down"),
+                ),
+                (
+                    &item.up,
+                    *reorder,
+                    actions - 46.,
+                    lang.pick("上移顺序", "Move Up"),
+                ),
+                (
+                    &item.delete,
+                    custom,
+                    0.,
+                    lang.pick("删除自定义类型", "Delete Custom Type"),
+                ),
+            ] {
+                btn.setHidden(!show);
+                btn.setTag(idx as isize);
+                btn.setFrame(rect(left, 0., 21., 22.));
+                btn.setToolTip(Some(&NSString::from_str(tip)));
+            }
+            item.up.setEnabled(pos > 0);
+            item.down.setEnabled(pos + 1 < indices.len());
+            let tw = (x - actions - 62.).max(140.);
+            item.title.setFrame(rect(46., 6., tw, 17.));
+            item.subtitle.setFrame(rect(46., 24.5, tw, 15.));
+        }
+    }
+}
+
+const HEIGHT: f64 = 46.;
+fn viewport(y: f64, h: f64, len: usize) -> std::ops::Range<usize> {
+    let start = ((y / HEIGHT).floor() as usize).saturating_sub(1).min(len);
+    let end = (((y + h) / HEIGHT).ceil() as usize)
+        .saturating_add(1)
+        .min(len);
+    start..end
+}
+fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+    CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+}
+#[derive(Default)]
+pub(super) struct FileRows {
+    indices: Vec<usize>,
+    pool: Vec<TypeRow>,
+    reorder: bool,
+    empty: Option<Retained<NSTextField>>,
+}
+
+struct TypeRow {
+    position: Option<usize>,
+    row: Retained<MenoHoverRowView>,
+    line: Retained<crate::ui::widgets::MenoCardView>,
+    icon: Retained<NSImageView>,
+    title: Retained<NSTextField>,
+    subtitle: Retained<NSTextField>,
+    toggle: Retained<NSSwitch>,
+    actions: Retained<MenoFlippedView>,
+    down: Retained<NSButton>,
+    up: Retained<NSButton>,
+    delete: Retained<NSButton>,
+}
+impl TypeRow {
+    fn new(owner: &MenoSettingsController, mtm: MainThreadMarker) -> Self {
+        let row = MenoHoverRowView::new(rect(0., 0., 480., HEIGHT), mtm);
+        let line = make_inset_separator(HEIGHT - 0.5, 480., mtm);
+        row.addSubview(&line);
+        let icon = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(14., 11., 24., 24.));
+        icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        row.addSubview(&icon);
+        let title = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        let subtitle = make_label("", 11., false, true, mtm);
+        row.addSubview(&title);
+        row.addSubview(&subtitle);
+        let toggle = NSSwitch::initWithFrame(NSSwitch::alloc(mtm), rect(0., 0., 38., 22.));
+        toggle.setControlSize(NSControlSize::Small);
+        toggle.sizeToFit();
+        unsafe {
+            toggle.setTarget(Some(owner));
+            toggle.setAction(Some(objc2::sel!(menoToggleTypeSwitch:)));
+        }
+        row.addSubview(&toggle);
+        let actions = MenoFlippedView::new(rect(0., 12., 70., 22.), mtm);
+        let button = |symbol, selector| {
+            let btn = make_symbol_icon_button(
+                symbol,
+                "",
+                rect(0., 0., 21., 22.),
+                0,
+                owner,
+                selector,
+                mtm,
+            );
+            actions.addSubview(&btn);
+            btn
+        };
+        let down = button("chevron.down", objc2::sel!(menoMoveDown:));
+        let up = button("chevron.up", objc2::sel!(menoMoveUp:));
+        let delete = button("trash", objc2::sel!(menoDeleteCustom:));
+        row.addSubview(&actions);
+        row.set_hover_reveal_view(actions.clone().into_super());
+        Self {
+            position: None,
+            row,
+            line,
+            icon,
+            title,
+            subtitle,
+            toggle,
+            actions,
+            up,
+            down,
+            delete,
+        }
+    }
+}
+
+#[test]
+fn only_visible_rows_and_buffer_are_mounted() {
+    assert_eq!(viewport(0., 460., 600), 0..11);
+    assert_eq!(viewport(46. * 590., 460., 600), 589..600);
+    assert_eq!(viewport(46. * 5.1, 460., 600), 4..17);
+    assert!(viewport(0., 460., 0).is_empty());
 }
