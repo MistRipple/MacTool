@@ -1,21 +1,28 @@
 //! Per-display borderless fullscreen capture overlay window sitting above MenuBar, Dock,
 //! floating panels, and fullscreen Spaces (`level = 1000`, `CanJoinAllSpaces | FullScreenAuxiliary`).
 
-use std::cell::Cell;
+use super::overlay_view::CapoOverlayView;
+use std::cell::{Cell, RefCell};
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags, NSTextView, NSWindow,
+    NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags, NSTextView, NSView, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::NSObjectProtocol;
 
+#[derive(Default)]
+pub struct OverlayWindowIvars {
+    blocked: Cell<bool>,
+    editor: RefCell<Option<Weak<CapoOverlayView>>>,
+}
+
 define_class!(
     #[unsafe(super(NSWindow))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Cell<bool>]
+    #[ivars = OverlayWindowIvars]
     pub struct CapoOverlayWindow;
 
     unsafe impl NSObjectProtocol for CapoOverlayWindow {}
@@ -23,19 +30,19 @@ define_class!(
     impl CapoOverlayWindow {
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
-            !self.ivars().get()
+            !self.ivars().blocked.get()
         }
 
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
-            if !self.ivars().get() {
+            if !self.ivars().blocked.get() {
                 let _: () = unsafe { msg_send![super(self), sendEvent: event] };
             }
         }
 
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-            !self.ivars().get()
+            !self.ivars().blocked.get()
                 && (self.handle_editor_shortcut(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] })
         }
 
@@ -49,11 +56,22 @@ define_class!(
 impl CapoOverlayWindow {
     /// A discard confirmation on another display applies to the whole capture session.
     pub fn set_input_blocked(&self, blocked: bool) {
-        self.ivars().set(blocked);
+        self.ivars().blocked.set(blocked);
     }
 
-    pub fn overlay_view(&self) -> Option<Retained<super::overlay_view::CapoOverlayView>> {
-        self.contentView()?.downcast().ok()
+    /// The document may be inside a scroll view. The content hierarchy owns it.
+    pub(super) fn install_editor(&self, root: &NSView, editor: &CapoOverlayView) {
+        self.ivars().editor.replace(Some(Weak::new(editor)));
+        self.setContentView(Some(root));
+    }
+
+    pub fn overlay_view(&self) -> Option<Retained<CapoOverlayView>> {
+        self.ivars()
+            .editor
+            .borrow()
+            .as_ref()?
+            .load()
+            .filter(|v| v.window().is_some())
     }
 
     fn handle_editor_shortcut(&self, event: &NSEvent) -> bool {
@@ -89,7 +107,7 @@ impl CapoOverlayWindow {
     }
 
     pub fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(Cell::new(false));
+        let this = mtm.alloc::<Self>().set_ivars(OverlayWindowIvars::default());
         let window: Retained<Self> = unsafe {
             msg_send![
                 super(this),

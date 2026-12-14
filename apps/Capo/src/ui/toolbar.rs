@@ -291,9 +291,17 @@ impl CapoToolbarView {
     pub fn new<F: Fn(ToolbarEvent) + 'static>(
         on_event: F,
         available_width: f64,
+        allow_live_capture: bool,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
-        let width = available_width.clamp(1.0, TOOLBAR_WIDTH);
+        let btn_w = 32.0;
+        let gap = 2.0;
+        let primary_width = if allow_live_capture {
+            TOOLBAR_WIDTH
+        } else {
+            TOOLBAR_WIDTH - 2. * (btn_w + gap)
+        };
+        let width = available_width.clamp(1., primary_width);
         let total_h = TOOLBAR_PRIMARY_HEIGHT + TOOLBAR_GAP + TOOLBAR_ATTR_HEIGHT;
         let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, total_h));
         let this = mtm.alloc::<Self>().set_ivars(ToolbarIvars {
@@ -329,7 +337,7 @@ impl CapoToolbarView {
 
         let primary_rect = CGRect::new(
             CGPoint::new(0.0, 0.0),
-            CGSize::new(TOOLBAR_WIDTH, TOOLBAR_PRIMARY_HEIGHT),
+            CGSize::new(primary_width, TOOLBAR_PRIMARY_HEIGHT),
         );
         let primary_bg = create_floating_capsule_backdrop(primary_rect, 13.0, mtm);
         let primary_content = FlippedCapsuleContent::new(primary_rect.size, mtm);
@@ -342,9 +350,7 @@ impl CapoToolbarView {
 
         let mut x = 8.0;
         let btn_y = 6.0;
-        let btn_w = 32.0;
         let btn_h = 30.0;
-        let gap = 2.0;
 
         // Group 1: 9 Uniform Annotation, Redaction & Spotlight Tools
         let tool_specs = [
@@ -474,34 +480,35 @@ impl CapoToolbarView {
         *view.ivars().ocr_button.borrow_mut() = Some(ocr_btn);
         x += btn_w + gap;
 
-        for (icon, tip, tag, style) in [
-            (
-                CapoIcon::ScrollCapture,
-                lang.pick("滚动长截图", "Scrolling Capture"),
-                TAG_SCROLL,
-                IconButtonStyle::Normal,
-            ),
-            (
-                CapoIcon::Record,
-                lang.pick("录制视频 / GIF", "Record Video / GIF"),
-                TAG_RECORD,
-                IconButtonStyle::DestructiveTint,
-            ),
-        ] {
-            let btn = CapoIconButton::new(
-                icon,
-                tip,
-                CGRect::new(CGPoint::new(x, btn_y), CGSize::new(btn_w, btn_h)),
-                tag,
-                style,
-                target,
-                action,
-                mtm,
-            );
-            primary_content.addSubview(&btn);
-            x += btn_w + gap;
+        if allow_live_capture {
+            for (icon, tip, tag, style) in [
+                (
+                    CapoIcon::ScrollCapture,
+                    lang.pick("滚动长截图", "Scrolling Capture"),
+                    TAG_SCROLL,
+                    IconButtonStyle::Normal,
+                ),
+                (
+                    CapoIcon::Record,
+                    lang.pick("录制视频 / GIF", "Record Video / GIF"),
+                    TAG_RECORD,
+                    IconButtonStyle::DestructiveTint,
+                ),
+            ] {
+                let btn = CapoIconButton::new(
+                    icon,
+                    tip,
+                    CGRect::new(CGPoint::new(x, btn_y), CGSize::new(btn_w, btn_h)),
+                    tag,
+                    style,
+                    target,
+                    action,
+                    mtm,
+                );
+                primary_content.addSubview(&btn);
+                x += btn_w + gap;
+            }
         }
-
         x += 4.0;
         primary_content.addSubview(&make_hairline_divider(x, 11.0, 20.0, mtm));
         x += 7.0;
@@ -976,14 +983,20 @@ impl CapoToolbarView {
         }
     }
 
-    pub fn size_for_current_state(&self) -> Size {
-        let height = self
-            .subviews()
+    fn palette_height(&self, include_hidden: bool) -> f64 {
+        self.subviews()
             .iter()
-            .filter(|bar| !bar.isHidden())
+            .filter(|bar| include_hidden || !bar.isHidden())
             .map(|bar| bar.frame().max().y)
-            .fold(0.0, f64::max);
-        Size::new(self.frame().size.width, height)
+            .fold(0.0, f64::max)
+    }
+
+    pub(super) fn maximum_height(&self) -> f64 {
+        self.palette_height(true)
+    }
+
+    pub fn size_for_current_state(&self) -> Size {
+        Size::new(self.frame().size.width, self.palette_height(false))
     }
 
     fn refresh_highlights(&self) {

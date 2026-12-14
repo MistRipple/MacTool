@@ -108,7 +108,7 @@ checksum = "f83482f5c3ff0d4979d5801bbd3f3a0e93b82fe0394a111888647e659d31d70f"
 
 [[package]]
 name = "capo"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "block2",
  "dispatch2",

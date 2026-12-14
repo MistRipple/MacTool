@@ -113,6 +113,7 @@ fn filters_cover_prior_text_and_strokes_across_preview_ocr_and_reediting() {
             let live = render_live_redact_preview(
                 &state.source_image,
                 canvas(),
+                canvas(),
                 1.0,
                 state.doc.items(),
                 style,
@@ -120,7 +121,8 @@ fn filters_cover_prior_text_and_strokes_across_preview_ocr_and_reediting() {
             )
             .unwrap();
             let live_expected =
-                render_live_redact_preview(&before, canvas(), 1.0, &[], style, 10).unwrap();
+                render_live_redact_preview(&before, canvas(), canvas(), 1.0, &[], style, 10)
+                    .unwrap();
             assert_eq!(
                 cgimage_to_rgba(&live).unwrap().data,
                 cgimage_to_rgba(&live_expected).unwrap().data
@@ -373,4 +375,38 @@ fn sdr_headroom_extended_capture_exports_as_bright_8bit_p3_not_dimmed_pq() {
         px.r >= 253 && px.g >= 253 && px.b >= 253,
         "SDR white must remain full brightness 255, got {px:?}"
     );
+}
+
+#[test]
+fn scroll_preview_matches_full_export_across_redaction_boundaries() {
+    let data = (0..W * H)
+        .flat_map(|i| [(i * 11) as u8, (i * 37) as u8, (i / 7) as u8, 255])
+        .collect();
+    let input = RgbaBuffer::from_rgba(W as u32, H as u32, data).unwrap();
+    for style in [RedactStyle::Mosaic, RedactStyle::Blur] {
+        for brush in [true, false] {
+            let mut state = state_with_image(rgba_to_cgimage(&input, None).unwrap());
+            state.doc.push(stroke(20., RgbaColor::RED));
+            state.doc.push(filter(style, brush));
+            state.doc.push(stroke(42., RgbaColor::WHITE));
+            let exported = cgimage_to_rgba(&state.render_crop(canvas()).unwrap()).unwrap();
+            for y in [0, 16, 32] {
+                let slice = Rect::new(0., y as f64, W as f64, 16.);
+                state.review = Some(Review {
+                    pin_rect: canvas(),
+                    native_scale: 1.,
+                    slice,
+                });
+                let shown = preview(&mut state);
+                let (rect, image) = state.cached_annotated_preview.as_ref().unwrap();
+                assert_eq!(rect, &slice);
+                assert_eq!(CGImage::height(Some(image)), 16);
+                let rows = 4 * W * y..4 * W * (y + 16);
+                assert!(
+                    shown.data[rows.clone()] == exported.data[rows],
+                    "preview mismatch at y={y}, {style:?}, brush={brush}"
+                );
+            }
+        }
+    }
 }

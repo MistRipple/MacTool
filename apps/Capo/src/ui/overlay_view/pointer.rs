@@ -92,7 +92,8 @@ impl CapoOverlayView {
                 let rel = Point::new(pt.x - sel.x, pt.y - sel.y);
 
                 // 1. Check resize handles first (when not mid-drawing)
-                if st.active_tool == AnnotationTool::Select
+                if st.review.is_none()
+                    && st.active_tool == AnnotationTool::Select
                     && let Some(handle) = hit_test_resize_handle(sel, pt, 8.0)
                 {
                     st.drag = DragOperation::ResizingSelection {
@@ -119,11 +120,13 @@ impl CapoOverlayView {
                                 }
                             } else {
                                 st.doc.selected_id = None;
-                                st.drag = DragOperation::MovingSelection {
-                                    start_cursor: pt,
-                                    initial_rect: sel,
-                                };
-                                self.hide_toolbar();
+                                if st.review.is_none() {
+                                    st.drag = DragOperation::MovingSelection {
+                                        start_cursor: pt,
+                                        initial_rect: sel,
+                                    };
+                                    self.hide_toolbar();
+                                }
                             }
                         }
                         AnnotationTool::StepCounter => {
@@ -176,15 +179,17 @@ impl CapoOverlayView {
                                     RedactStyle::Mosaic
                                 };
                                 let (_, intensity) = st.redact_params(tool);
+                                let visible = st.preview_rect(sel);
                                 st.draft_filtered_preview = render_live_redact_preview(
                                     &st.source_image,
                                     sel,
+                                    visible,
                                     st.backing_scale,
                                     st.doc.items(),
                                     style,
                                     intensity,
                                 )
-                                .map(|img| (sel, img));
+                                .map(|img| (visible, img));
                             } else {
                                 st.draft_filtered_preview = None;
                             }
@@ -198,7 +203,7 @@ impl CapoOverlayView {
                         }
                     }
                 } else if st.active_tool == AnnotationTool::Select {
-                    if st.doc.is_empty() {
+                    if st.review.is_none() && st.doc.is_empty() {
                         // Clicking outside selection starts a brand-new window click or drag selection
                         st.selection = None;
                         st.snap_cycle_index = 0;
@@ -457,6 +462,13 @@ impl CapoOverlayView {
             return;
         }
         let pt = self.local_point_from_event(event);
+        if self.is_review() {
+            self.handle_toolbar_event(ToolbarEvent::SelectTool(AnnotationTool::Select));
+            if let Some(tb) = self.ivars().toolbar_view.get() {
+                tb.set_active_tool(AnnotationTool::Select)
+            }
+            return;
+        }
         let had_selection = {
             let mut st = self.ivars().state.borrow_mut();
             if st.selection.is_some() {

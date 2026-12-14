@@ -2,7 +2,7 @@
 //! - Click-through green border outline around the scrolling region (`ignoresMouseEvents = true`)
 //! - Floating Liquid Glass control bar + live stitched vertical preview thumbnail
 //! - Zero-Accessibility manual scroll mode (default) + optional gentle auto-scroll via CGEvent
-//! - Seamless handoff of the finished long `CGImage` to Copy / Save / Pin / Annotate
+//! - Seamless handoff of the finished long `CGImage` to Review / Save / Pin
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -15,8 +15,8 @@ use objc2::{
     DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSBackingStoreType, NSColor, NSFont, NSPanel,
-    NSScreen, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSFont, NSPanel, NSScreen, NSTextField, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGDirectDisplayID, CGImage, CGRectContainsPoint};
@@ -35,7 +35,7 @@ use crate::ui::glass::{create_floating_capsule_backdrop, is_dark_effective};
 use crate::ui::icons::{CapoIcon, CapoIconButton, IconButtonStyle, hide_tooltip};
 
 pub enum ScrollFinishAction {
-    Copy(CFRetained<CGImage>),
+    Review(ScrollImage),
     Save(CFRetained<CGImage>),
     Pin(CFRetained<CGImage>, f64),
     Cancel,
@@ -43,16 +43,31 @@ pub enum ScrollFinishAction {
 
 #[derive(Clone, Copy)]
 enum ScrollExport {
-    Copy,
+    Review,
     Save,
     Pin,
+}
+
+/// Frozen pixels and their capture status travel together, including on retries.
+#[derive(Clone)]
+pub struct ScrollImage {
+    pub image: CFRetained<CGImage>,
+    pub partial: bool,
+}
+
+impl ScrollImage {
+    fn finish(stitcher: &mut ScrollStitcher, interrupted: bool) -> Option<Self> {
+        let partial = interrupted || stitcher.alignment_lost();
+        let image = stitcher.with_image(|buf| rgba_to_cgimage(buf, None))?;
+        Some(Self { image, partial })
+    }
 }
 
 type ScrollFinishCallback = RefCell<Option<Box<dyn Fn(ScrollFinishAction) -> bool>>>;
 
 pub struct ScrollHudIvars {
     stitcher: RefCell<Option<Arc<Mutex<ScrollStitcher>>>>,
-    retry_image: RefCell<Option<CFRetained<CGImage>>>,
+    retry_image: RefCell<Option<ScrollImage>>,
     stream: RefCell<Option<RegionStreamSession>>,
     border_window: Retained<NSWindow>,
     control_panel: Retained<NSPanel>,
@@ -74,19 +89,19 @@ define_class!(
     unsafe impl NSObjectProtocol for ScrollingCaptureController {}
 
     impl ScrollingCaptureController {
-        #[unsafe(method(finishCopy:))]
-        fn finish_copy(&self, _sender: Option<&AnyObject>) {
-            self.finish_with(ScrollExport::Copy, false);
+        #[unsafe(method(finishReview:))]
+        fn finish_review(&self, _sender: Option<&AnyObject>) {
+            self.finish_with(ScrollExport::Review);
         }
 
         #[unsafe(method(finishSave:))]
         fn finish_save(&self, _sender: Option<&AnyObject>) {
-            self.finish_with(ScrollExport::Save, false);
+            self.finish_with(ScrollExport::Save);
         }
 
         #[unsafe(method(finishPin:))]
         fn finish_pin(&self, _sender: Option<&AnyObject>) {
-            self.finish_with(ScrollExport::Pin, false);
+            self.finish_with(ScrollExport::Pin);
         }
 
         #[unsafe(method(cancelScroll:))]
@@ -368,9 +383,9 @@ impl ScrollingCaptureController {
             ),
             (
                 CapoIcon::Done,
-                lang.pick("复制长图并完成", "Copy & Done"),
+                lang.pick("完成并预览标注", "Finish and Annotate"),
                 CGRect::new(CGPoint::new(164.0, 14.0), CGSize::new(52.0, 32.0)),
-                sel!(finishCopy:),
+                sel!(finishReview:),
                 IconButtonStyle::PrimaryAccent,
             ),
         ] {
@@ -435,9 +450,10 @@ impl ScrollingCaptureController {
             } else if lost {
                 this.ivars()
                     .status_label
-                    .setStringValue(&NSString::from_str(
-                        lang.pick("拼接中断，请滚回预览末尾", "Lost overlap. Scroll back."),
-                    ));
+                    .setStringValue(&NSString::from_str(lang.pick(
+                        "拼接暂停，可回滚继续或完成",
+                        "Scroll back to resume or finish.",
+                    )));
             } else if hit {
                 let s = format!("{}: {h} px", lang.pick("已达上限", "Max height"));
                 this.ivars()
@@ -493,39 +509,21 @@ impl ScrollingCaptureController {
         true
     }
 
-    fn snapshot_for_export(
-        &self,
-        export: ScrollExport,
-        allow_partial: bool,
-    ) -> Option<CFRetained<CGImage>> {
+    fn snapshot(&self) -> Option<ScrollImage> {
         let stitcher = self.ivars().stitcher.borrow().clone()?;
         let interrupted = self
             .ivars()
             .stream
             .borrow()
             .as_ref()
-            .and_then(|stream| stream.interruption());
-        // Check alignment and take the export snapshot under the same lock.
-        let snapshot = match stitcher.lock() {
-            Ok(st)
-                if st.total_height() > 0
-                    && (st.alignment_lost() || interrupted.is_some())
-                    && !allow_partial =>
-            {
-                let height = st.total_height();
-                drop(st);
-                self.confirm_partial_export(export, height, interrupted.as_deref());
-                return None;
-            }
-            Ok(mut st) => {
-                let image = st.with_image(|buf| rgba_to_cgimage(buf, None));
-                if image.is_some() {
-                    self.update_preview(&st);
-                }
-                image
-            }
-            Err(_) => None,
-        };
+            .is_some_and(|stream| stream.interruption().is_some());
+        // Freeze the last continuous portion even if the final scroll lost overlap.
+        // An empty/failed conversion keeps the live session available for retry.
+        let snapshot = stitcher.lock().ok().and_then(|mut st| {
+            let result = ScrollImage::finish(&mut st, interrupted)?;
+            self.update_preview(&st);
+            Some(result)
+        });
         if snapshot.is_some() {
             self.stop_capture();
         } else {
@@ -539,29 +537,26 @@ impl ScrollingCaptureController {
         snapshot
     }
 
-    fn finish_with(&self, export: ScrollExport, allow_partial: bool) {
-        let Some(image) = self
-            .ivars()
-            .retry_image
-            .take()
-            .or_else(|| self.snapshot_for_export(export, allow_partial))
-        else {
+    fn finish_with(&self, export: ScrollExport) {
+        let Some(snapshot) = self.ivars().retry_image.take().or_else(|| self.snapshot()) else {
             return;
         };
         let Some(deliver) = self.ivars().on_finish.take() else {
             return;
         };
         let action = match export {
-            ScrollExport::Copy => ScrollFinishAction::Copy(image.clone()),
-            ScrollExport::Save => ScrollFinishAction::Save(image.clone()),
-            ScrollExport::Pin => ScrollFinishAction::Pin(image.clone(), self.ivars().backing_scale),
+            ScrollExport::Review => ScrollFinishAction::Review(snapshot.clone()),
+            ScrollExport::Save => ScrollFinishAction::Save(snapshot.image.clone()),
+            ScrollExport::Pin => {
+                ScrollFinishAction::Pin(snapshot.image.clone(), self.ivars().backing_scale)
+            }
         };
         // Successful delivery releases the app delegate's strong reference to this controller.
         let controller = self.retain();
         if deliver(action) {
             controller.teardown();
         } else {
-            controller.ivars().retry_image.replace(Some(image));
+            controller.ivars().retry_image.replace(Some(snapshot));
             controller.ivars().on_finish.replace(Some(deliver));
             controller
                 .ivars()
@@ -573,55 +568,8 @@ impl ScrollingCaptureController {
         }
     }
 
-    fn confirm_partial_export(
-        &self,
-        export: ScrollExport,
-        height: u32,
-        interruption: Option<&str>,
-    ) {
-        let panel = &self.ivars().control_panel;
-        if panel.attachedSheet().is_some() {
-            return;
-        }
-        let lang = current_lang();
-        let alert = NSAlert::new(self.mtm());
-        alert.setAlertStyle(NSAlertStyle::Warning);
-        alert.setMessageText(&NSString::from_str(
-            lang.pick("长截图拼接已中断", "The screenshot has a gap"),
-        ));
-        let instruction = interruption.unwrap_or_else(|| {
-            lang.pick(
-            "请滚回预览图末尾继续拼接，或仅导出已拼接部分。",
-            "Scroll back to the end of the preview to continue, or export the stitched portion.",
-        )
-        });
-        let text = format!(
-            "{}: {height} px\n{instruction}",
-            lang.pick("已拼接", "Stitched")
-        );
-        alert.setInformativeText(&NSString::from_str(&text));
-        let back = if interruption.is_some() {
-            lang.pick("返回", "Back")
-        } else {
-            lang.pick("继续拼接", "Keep Capturing")
-        };
-        alert.addButtonWithTitle(&NSString::from_str(back));
-        let title = match export {
-            ScrollExport::Copy => lang.pick("仅复制已拼接部分", "Copy Stitched Portion"),
-            ScrollExport::Save => lang.pick("仅保存已拼接部分", "Save Stitched Portion"),
-            ScrollExport::Pin => lang.pick("仅贴出已拼接部分", "Pin Stitched Portion"),
-        };
-        alert.addButtonWithTitle(&NSString::from_str(title));
-        let controller = self.retain();
-        let handler = RcBlock::new(move |response| {
-            if response == NSAlertSecondButtonReturn {
-                controller.finish_with(export, true);
-            }
-        });
-        alert.beginSheetModalForWindow_completionHandler(panel, Some(&handler));
-    }
-
     fn stop_capture(&self) {
+        self.ivars().auto_scroll.store(false, Ordering::Relaxed);
         self.ivars().stitcher.take();
         if let Some(t) = self.ivars().poll_timer.borrow_mut().take() {
             t.invalidate();
@@ -636,9 +584,6 @@ impl ScrollingCaptureController {
         hide_tooltip();
         self.stop_capture();
         self.ivars().retry_image.take();
-        if let Some(sheet) = self.ivars().control_panel.attachedSheet() {
-            self.ivars().control_panel.endSheet(&sheet);
-        }
         self.ivars().control_panel.orderOut(None);
     }
 }
@@ -709,4 +654,25 @@ fn send_gentle_scroll_down((cx, cy): (f64, f64)) {
             Some(&scroll_ev),
         );
     }
+}
+
+#[test]
+fn finishing_after_a_gap_keeps_only_the_last_contiguous_pixels() {
+    use crate::core::pixel_ops::RgbaBuffer;
+    let mut stitch = ScrollStitcher::new();
+    assert!(ScrollImage::finish(&mut stitch, false).is_none());
+    let frame = |v| RgbaBuffer::from_rgba(96, 64, [v, 10, 15, 255].repeat(96 * 64)).unwrap();
+    assert_eq!(stitch.push_frame(frame(32)), StitchOutcome::Initialized);
+    assert!(!ScrollImage::finish(&mut stitch, false).unwrap().partial);
+    assert!(ScrollImage::finish(&mut stitch, true).unwrap().partial);
+    assert_eq!(stitch.push_frame(frame(240)), StitchOutcome::AlignmentLost);
+    let result = ScrollImage::finish(&mut stitch, false).unwrap();
+    assert!(result.partial);
+    assert_eq!(CGImage::height(Some(&result.image)), 64);
+    assert_eq!(
+        crate::platform::pasteboard::cgimage_to_rgba(&result.image)
+            .unwrap()
+            .data,
+        frame(32).data
+    );
 }

@@ -120,13 +120,7 @@ impl CapoAppDelegate {
         let mtm = self.ivars().mtm;
         let screens = NSScreen::screens(mtm);
         let dc_copies = self.ivars().settings.borrow().double_click_selection_copies;
-        let owner = Weak::new(self);
-        let shared_cb: crate::ui::overlay_view::OverlayActionCallback =
-            Rc::new(RefCell::new(Some(Box::new(move |action| {
-                if let Some(this) = owner.load() {
-                    this.handle_overlay_action(action);
-                }
-            }))));
+        let shared_cb = self.overlay_callback();
         let mut windows = Vec::with_capacity(captures.len());
         for cap in &captures {
             let Some(screen) = screens
@@ -149,7 +143,7 @@ impl CapoAppDelegate {
                 Rc::clone(&shared_cb),
                 mtm,
             );
-            win.setContentView(Some(&view));
+            win.install_editor(&view, &view);
             catalog.targets.push(DisplayTarget {
                 bounds: cap.cg_bounds,
                 dock,
@@ -164,10 +158,6 @@ impl CapoAppDelegate {
             ));
             return false;
         }
-        self.dismiss_overlays();
-        let app = NSApplication::sharedApplication(mtm);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
         let mouse = NSEvent::mouseLocation();
         let point = Point::new(mouse.x, mouse.y);
         let mut focus = 0;
@@ -179,6 +169,23 @@ impl CapoAppDelegate {
                 focus = idx;
             }
         }
+        self.show_editors(windows, focus);
+        true
+    }
+
+    pub(super) fn overlay_callback(&self) -> crate::ui::overlay_view::OverlayActionCallback {
+        let owner = Weak::new(self);
+        Rc::new(RefCell::new(Some(Box::new(move |action| {
+            if let Some(this) = owner.load() {
+                this.handle_overlay_action(action);
+            }
+        }))))
+    }
+
+    pub(super) fn show_editors(&self, windows: Vec<Retained<CapoOverlayWindow>>, focus: usize) {
+        self.dismiss_overlays();
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(self.ivars().mtm).activateIgnoringOtherApps(true);
         // Install the whole session before any order-front tracking notifications reach the delegate.
         *self.ivars().overlay_windows.borrow_mut() = windows.clone();
         for (idx, window) in windows.iter().enumerate() {
@@ -188,10 +195,9 @@ impl CapoAppDelegate {
         }
         let key = &windows[focus];
         key.makeKeyAndOrderFront(None);
-        if let Some(view) = key.contentView() {
+        if let Some(view) = key.overlay_view() {
             key.makeFirstResponder(Some(&view));
         }
-        true
     }
 }
 

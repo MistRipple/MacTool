@@ -196,6 +196,8 @@ fn main() {
             image: rgba_to_cgimage(&pixels, None).unwrap(),
         };
         check_first_copy(mtm, &capture);
+        check_scroll_editor(mtm);
+        check_fitted_preview(mtm, &capture);
         for mode in [
             OverlayInitialMode::Snapshot,
             OverlayInitialMode::ScrollPick,
@@ -204,4 +206,250 @@ fn main() {
             check_mode(mtm, &capture, mode);
         }
     });
+}
+
+fn check_scroll_editor(mtm: MainThreadMarker) {
+    use capo::platform::pasteboard::sample_cgimage_pixel;
+    use objc2_app_kit::{NSScrollView, NSTextField};
+    use objc2_quartz_core::CATransaction;
+    let (w, h) = (480usize, 12000usize);
+    let mut data = [14, 29, 180, 255].repeat(w * h);
+    for px in data[4 * w * (h - 512)..].chunks_exact_mut(4) {
+        px.copy_from_slice(&[15, 185, 54, 255]);
+    }
+    let pixels = RgbaBuffer::from_rgba(w as u32, h as u32, data).unwrap();
+    let capture = DisplayCapture {
+        display_id: 7,
+        cg_bounds: Rect::new(0., 0., 240., 300.),
+        pixel_width: w,
+        pixel_height: h,
+        backing_scale: 2.,
+        image: rgba_to_cgimage(&pixels, None).unwrap(),
+    };
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let sink = events.clone();
+    let frame = CGRect::new(CGPoint::new(-800., 0.), CGSize::new(800., 600.));
+    let pin = Rect::new(-720., 40., 20., 500.);
+    let window = CapoOverlayWindow::scroll_editor(
+        frame,
+        &capture,
+        pin,
+        true,
+        true,
+        Rc::new(RefCell::new(Some(Box::new(move |action| {
+            if !matches!(action, OverlayAction::HoverDisplay(_)) {
+                sink.borrow_mut().push(action)
+            }
+        })))),
+        mtm,
+    )
+    .expect("the last continuous image is editable");
+    window.setAlphaValue(0.);
+    window.setIgnoresMouseEvents(true);
+    window.display();
+    let editor = window.overlay_view().unwrap();
+    let root = window.contentView().unwrap();
+    let scroll = root
+        .subviews()
+        .iter()
+        .find_map(|v| v.downcast::<NSScrollView>().ok())
+        .unwrap();
+    let bar = root
+        .subviews()
+        .iter()
+        .find_map(|v| v.downcast::<CapoToolbarView>().ok())
+        .unwrap();
+    let title = root
+        .subviews()
+        .iter()
+        .find_map(|v| v.downcast::<NSTextField>().ok())
+        .unwrap()
+        .stringValue()
+        .to_string();
+    assert!(
+        title.contains("480 × 12000") && (title.contains("已拼接") || title.contains("Stitched"))
+    );
+    assert!(window.attachedSheet().is_none());
+    assert!(
+        events.borrow().is_empty(),
+        "preview must not export on arrival"
+    );
+    assert!(bar.viewWithTag(204).is_none() && bar.viewWithTag(205).is_none());
+    let button = |tag| {
+        let b = bar
+            .viewWithTag(tag)
+            .unwrap()
+            .downcast::<NSButton>()
+            .unwrap();
+        assert!(b.isEnabled());
+        unsafe { b.sendAction_to(b.action(), b.target().as_deref()) };
+    };
+    let placement = bar.frame();
+    assert_eq!(editor.bounds().size.height, 6000.);
+    assert_eq!(scroll.documentVisibleRect().origin.y, 0.);
+    let chrome = editor.subviews().objectAtIndex(1);
+    assert!(chrome.frame().size.height < 1000.);
+    editor.scrollPoint(CGPoint::new(0., 6000.));
+    CATransaction::flush();
+    let visible = scroll.documentVisibleRect();
+    assert!(visible.origin.y > 5500. && visible.max().y >= 5999.);
+    assert!(chrome.frame().origin.y > 5000. && chrome.frame().size.height < 1000.);
+    assert_eq!(placement, bar.frame());
+    let backdrop = editor.subviews().objectAtIndex(0);
+    assert_eq!(
+        backdrop.layer().unwrap().frame(),
+        chrome.layer().unwrap().frame(),
+        "the hosted image must scroll to the same document offset as the annotations"
+    );
+    let event =
+        |kind, x, y| mouse_event(kind, editor.convertPoint_toView(CGPoint::new(x, y), None));
+    button(101);
+    editor.mouseDown(&event(NSEventType::LeftMouseDown, 30., 5900.));
+    editor.mouseDragged(&event(NSEventType::LeftMouseDragged, 180., 5960.));
+    editor.mouseUp(&event(NSEventType::LeftMouseUp, 180., 5960.));
+    editor.rightMouseDown(&event(NSEventType::RightMouseDown, 30., 5900.));
+    assert!(!bar.isHidden());
+    assert!(events.borrow().is_empty());
+    let exported = |marked| {
+        let actions = events.take();
+        let [action] = actions.as_slice() else {
+            panic!("expected exactly one explicit export")
+        };
+        let image = match action {
+            OverlayAction::Copy(img) | OverlayAction::Save(img) => img,
+            OverlayAction::Pin {
+                image,
+                global_appkit_rect,
+                backing_scale,
+            } => {
+                assert_eq!((*global_appkit_rect, *backing_scale), (pin, 2.));
+                image
+            }
+            _ => panic!("unexpected action"),
+        };
+        assert_eq!(
+            (CGImage::width(Some(image)), CGImage::height(Some(image))),
+            (w, h)
+        );
+        assert!(sample_cgimage_pixel(image, 15, 15).unwrap().b > 140);
+        assert!(sample_cgimage_pixel(image, 15, 11985).unwrap().g > 140);
+        assert_eq!(
+            sample_cgimage_pixel(image, 150, 11800).unwrap().r > 145,
+            marked
+        );
+    };
+    // Exercise AppKit's actual layer composition, independently of the export renderer.
+    window.display();
+    CATransaction::flush();
+    let rendered = render_view(&root);
+    let at = |x, y| {
+        let pt = editor.convertPoint_toView(CGPoint::new(x, y), Some(&root));
+        sample_cgimage_pixel(
+            &rendered,
+            pt.x as i32,
+            (root.bounds().size.height - pt.y) as i32,
+        )
+        .unwrap()
+    };
+    assert!(at(75., 5700.).b > 140);
+    assert!(at(75., 5930.).g > 140);
+    assert!(at(75., 5900.).r > 145);
+    button(207);
+    exported(true);
+    button(201);
+    button(206);
+    exported(false);
+    button(202);
+    button(209);
+    exported(true);
+    editor.keyDown(&key_event("\u{1b}", 53, NSEventModifierFlags::empty()));
+    assert!(matches!(events.take().as_slice(), [OverlayAction::Cancel]));
+    window.orderOut(None);
+    window.setContentView(None);
+    assert!(window.overlay_view().is_none());
+    println!(
+        "PASS scrolling preview, bottom annotation, undo, redo, full-resolution exports and cancel"
+    );
+}
+
+fn render_view(view: &objc2_app_kit::NSView) -> objc2_core_foundation::CFRetained<CGImage> {
+    use capo::platform::pasteboard::display_p3_colorspace;
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    };
+    let size = view.bounds().size;
+    let width = size.width as usize;
+    let ctx = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width,
+            size.height as usize,
+            8,
+            width * 4,
+            Some(&display_p3_colorspace()),
+            CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+        )
+    }
+    .unwrap();
+    view.layer().unwrap().renderInContext(&ctx);
+    CGBitmapContextCreateImage(Some(&ctx)).unwrap()
+}
+
+fn check_fitted_preview(mtm: MainThreadMarker, capture: &DisplayCapture) {
+    use objc2_app_kit::NSTextField;
+    let copied = Rc::new(Cell::new(None));
+    let sink = copied.clone();
+    let frame = CGRect::new(CGPoint::ZERO, CGSize::new(517., 650.));
+    let window = CapoOverlayWindow::scroll_editor(
+        frame,
+        capture,
+        capture.cg_bounds,
+        false,
+        false,
+        Rc::new(RefCell::new(Some(Box::new(move |action| match action {
+            OverlayAction::Copy(image) => sink.set(Some((
+                CGImage::width(Some(&image)),
+                CGImage::height(Some(&image)),
+            ))),
+            OverlayAction::HoverDisplay(_) => (),
+            _ => panic!("unexpected action during review"),
+        })))),
+        mtm,
+    )
+    .unwrap();
+    window.setAlphaValue(0.);
+    window.setIgnoresMouseEvents(true);
+    window.display();
+    let view = window.overlay_view().unwrap();
+    let root = window.contentView().unwrap();
+    let scroll = view.enclosingScrollView().unwrap();
+    let bar = root
+        .subviews()
+        .iter()
+        .find_map(|v| v.downcast::<CapoToolbarView>().ok())
+        .unwrap();
+    let title = root
+        .subviews()
+        .iter()
+        .find_map(|v| v.downcast::<NSTextField>().ok())
+        .unwrap()
+        .stringValue()
+        .to_string();
+    assert!(
+        title.contains("1600 × 900") && !title.contains("已拼接") && !title.contains("Stitched")
+    );
+    assert!(view.bounds().size.width < capture.cg_bounds.width);
+    let width = scroll.documentVisibleRect().size.width;
+    scroll.setMagnification(2.);
+    assert!(scroll.documentVisibleRect().size.width < width);
+    view.keyDown(&key_event("1", 18, NSEventModifierFlags::empty()));
+    assert!(bar.frame().max().y < scroll.frame().origin.y);
+    assert!(copied.get().is_none() && window.attachedSheet().is_none());
+    view.keyDown(&key_event("\r", 36, NSEventModifierFlags::empty()));
+    assert_eq!(
+        copied.get(),
+        Some((capture.pixel_width, capture.pixel_height))
+    );
+    window.setContentView(None);
+    println!("PASS fitted preview, magnification, compact toolbar and full-size copy on Return");
 }

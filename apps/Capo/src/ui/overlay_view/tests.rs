@@ -414,7 +414,7 @@ fn extended_colorspace_and_all_tools_render_real_pixels() {
 
     // 1. Live redact preview must succeed on ExtendedDisplayP3 for both Mosaic and Blur
     for style in [RedactStyle::Mosaic, RedactStyle::Blur] {
-        let live = render_live_redact_preview(&state.source_image, sel, 2.0, &[], style, 10)
+        let live = render_live_redact_preview(&state.source_image, sel, sel, 2.0, &[], style, 10)
             .expect("live redact preview must succeed on ExtendedDisplayP3");
         let live_rgba = cgimage_to_rgba(&live).unwrap();
         assert_ne!(

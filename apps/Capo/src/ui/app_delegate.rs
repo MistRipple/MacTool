@@ -615,7 +615,14 @@ impl CapoAppDelegate {
                 }
             }
             OverlayAction::Save(img) => {
-                if self.save_image_with_settings(&img, "Capo") {
+                let review = self
+                    .ivars()
+                    .overlay_windows
+                    .borrow()
+                    .iter()
+                    .any(|w| w.overlay_view().is_some_and(|v| v.is_review()));
+                if self.save_image_with_settings(&img, if review { "Capo_Scroll" } else { "Capo" })
+                {
                     self.dismiss_overlays();
                 }
             }
@@ -814,6 +821,14 @@ impl CapoAppDelegate {
         self.spawn_pin(img, rect, bs);
     }
 
+    fn scroll_screen(&self, display_id: CGDirectDisplayID) -> Option<Retained<NSScreen>> {
+        let mtm = self.ivars().mtm;
+        NSScreen::screens(mtm)
+            .iter()
+            .find(|s| screen_display_id(s) == Some(display_id))
+            .or_else(|| NSScreen::mainScreen(mtm))
+    }
+
     fn start_scrolling_capture(
         &self,
         display_id: CGDirectDisplayID,
@@ -822,7 +837,7 @@ impl CapoAppDelegate {
         backing_scale: f64,
     ) -> Result<(), String> {
         let auto_scroll = self.ivars().settings.borrow().auto_scroll_capture;
-        let self_ptr: *const Self = self;
+        let owner = objc2::rc::Weak::new(self);
         let ctrl = ScrollingCaptureController::start(
             display_id,
             local_rect,
@@ -830,49 +845,53 @@ impl CapoAppDelegate {
             backing_scale,
             auto_scroll,
             move |action| {
-                let this = unsafe { &*self_ptr };
+                let Some(this) = owner.load() else {
+                    return true;
+                };
                 let finished = match action {
-                    ScrollFinishAction::Copy(cg) => {
-                        let copied = copy_cgimage_to_pasteboard(&cg);
-                        this.show_toast(if copied {
-                            current_lang().pick(
-                                "长截图已复制到剪贴板",
-                                "Copied long screenshot to clipboard",
-                            )
-                        } else {
-                            current_lang()
-                                .pick("复制长截图失败", "Could not copy the scrolling capture")
-                        });
-                        copied
+                    ScrollFinishAction::Review(snapshot) => {
+                        let Some(screen) = this.scroll_screen(display_id) else {
+                            return false;
+                        };
+                        let pin_rect = scroll_pin_rect(
+                            &snapshot.image,
+                            backing_scale,
+                            global_appkit_rect,
+                            screen.visibleFrame(),
+                        );
+                        let capture = crate::platform::capture::DisplayCapture {
+                            display_id,
+                            cg_bounds: local_rect,
+                            backing_scale,
+                            pixel_width: CGImage::width(Some(&snapshot.image)),
+                            pixel_height: CGImage::height(Some(&snapshot.image)),
+                            image: snapshot.image,
+                        };
+                        let dc_copies =
+                            this.ivars().settings.borrow().double_click_selection_copies;
+                        let Some(win) = CapoOverlayWindow::scroll_editor(
+                            screen.frame(),
+                            &capture,
+                            pin_rect,
+                            snapshot.partial,
+                            dc_copies,
+                            this.overlay_callback(),
+                            this.ivars().mtm,
+                        ) else {
+                            return false;
+                        };
+                        this.show_editors(vec![win], 0);
+                        true
                     }
                     ScrollFinishAction::Save(cg) => {
                         this.save_image_with_settings(&cg, "Capo_Scroll")
                     }
                     ScrollFinishAction::Pin(cg, bs) => {
-                        let mtm = this.ivars().mtm;
-                        let screen = NSScreen::screens(mtm)
-                            .iter()
-                            .find(|s| screen_display_id(s) == Some(display_id))
-                            .or_else(|| NSScreen::mainScreen(mtm));
-                        let Some(screen) = screen else {
-                            this.show_toast(current_lang().pick(
-                                "没有可用于贴图的显示器",
-                                "No display available for the pin",
-                            ));
+                        let Some(screen) = this.scroll_screen(display_id) else {
                             return false;
                         };
-                        let vf = screen.visibleFrame();
-                        let visible =
-                            Rect::new(vf.origin.x, vf.origin.y, vf.size.width, vf.size.height);
-                        let (w, h) = fitted_pin_size(
-                            &cg,
-                            bs,
-                            visible.width.min(620.0),
-                            visible.height.min(760.0),
-                        );
                         let rect =
-                            Rect::new(global_appkit_rect.x, global_appkit_rect.max_y() - h, w, h)
-                                .clamp_within(visible);
+                            scroll_pin_rect(&cg, bs, global_appkit_rect, screen.visibleFrame());
                         this.spawn_pin(cg, rect, bs);
                         true
                     }
@@ -1110,6 +1129,17 @@ fn recording_menubar_icon() -> Option<Retained<NSImage>> {
     img.addRepresentation(&rep);
     img.setTemplate(false);
     Some(img)
+}
+
+fn scroll_pin_rect(image: &CGImage, scale: f64, anchor: Rect, vf: CGRect) -> Rect {
+    let visible = Rect::new(vf.origin.x, vf.origin.y, vf.size.width, vf.size.height);
+    let (w, h) = fitted_pin_size(
+        image,
+        scale,
+        visible.width.min(620.),
+        visible.height.min(760.),
+    );
+    Rect::new(anchor.x, anchor.max_y() - h, w, h).clamp_within(visible)
 }
 
 fn fitted_pin_size(

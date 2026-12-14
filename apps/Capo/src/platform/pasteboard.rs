@@ -385,12 +385,22 @@ pub fn render_annotated_crop(
     backing_scale: f64,
     annotations: &[AnnotationItem],
 ) -> Option<CFRetained<CGImage>> {
-    render_crop_with_draft(source, local_rect, backing_scale, annotations, None)
+    render_crop_with_draft(
+        source,
+        local_rect,
+        local_rect,
+        backing_scale,
+        annotations,
+        None,
+    )
 }
 
+/// Annotations are relative to the selection. The output can also be a
+/// bounded slice of that selection for a native scrolling document.
 pub(crate) fn render_crop_with_draft(
     source: &CGImage,
     local_rect: Rect,
+    visible: Rect,
     backing_scale: f64,
     annotations: &[AnnotationItem],
     draft: Option<&AnnotationItem>,
@@ -403,10 +413,10 @@ pub(crate) fn render_crop_with_draft(
         return None;
     }
 
-    let px_x = (local_rect.x * scale).round().clamp(0.0, src_w - 1.0);
-    let px_y = (local_rect.y * scale).round().clamp(0.0, src_h - 1.0);
-    let px_w = (local_rect.width * scale).round().clamp(1.0, src_w - px_x) as usize;
-    let px_h = (local_rect.height * scale).round().clamp(1.0, src_h - px_y) as usize;
+    let px_x = (visible.x * scale).round().clamp(0.0, src_w - 1.0);
+    let px_y = (visible.y * scale).round().clamp(0.0, src_h - 1.0);
+    let px_w = (visible.width * scale).round().clamp(1.0, src_w - px_x) as usize;
+    let px_h = (visible.height * scale).round().clamp(1.0, src_h - px_y) as usize;
 
     let output = Rect::new(px_x, px_y, px_w as f64, px_h as f64);
     let mut work = output;
@@ -581,6 +591,7 @@ fn redact_pixels<T: PixelChannel>(
 pub fn render_live_redact_preview(
     source: &CGImage,
     local_rect: Rect,
+    visible: Rect,
     backing_scale: f64,
     committed_items: &[AnnotationItem],
     style: RedactStyle,
@@ -593,7 +604,12 @@ pub fn render_live_redact_preview(
         kind: AnnotationKind::Redact {
             style,
             points: Vec::new(),
-            bounds: Rect::new(0.0, 0.0, local_rect.width, local_rect.height),
+            bounds: Rect::new(
+                visible.x - local_rect.x,
+                visible.y - local_rect.y,
+                visible.width,
+                visible.height,
+            ),
             brush_radius: 0.0,
             intensity,
         },
@@ -601,6 +617,7 @@ pub fn render_live_redact_preview(
     render_crop_with_draft(
         source,
         local_rect,
+        visible,
         backing_scale,
         committed_items,
         Some(&filter),

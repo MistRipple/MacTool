@@ -8,6 +8,8 @@
 
 mod keyboard;
 mod pointer;
+mod review;
+use review::Review;
 mod toolbar;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -147,6 +149,7 @@ struct SharedOverlayState {
     backing_scale: f64,
     mode: OverlayInitialMode,
     double_click_copies: bool,
+    review: Option<Review>,
 
     source_image: CFRetained<CGImage>,
     source_is_hdr: bool,
@@ -209,6 +212,7 @@ impl SharedOverlayState {
             backing_scale: capture.backing_scale,
             mode,
             double_click_copies,
+            review: None,
             source_image: capture.image.clone(),
             source_is_hdr: crate::platform::pasteboard::is_hdr_image(&capture.image),
             snap_candidates,
@@ -356,7 +360,7 @@ impl SharedOverlayState {
     }
 
     fn needs_discard_confirmation(&self, replacing_picker: bool) -> bool {
-        (replacing_picker && self.selection.is_some())
+        (replacing_picker && self.review.is_none() && self.selection.is_some())
             || self.active_text_origin_rel.is_some()
             || !self.doc.is_empty()
             || self.doc.can_undo()
@@ -402,11 +406,11 @@ impl SharedOverlayState {
                 } else {
                     image
                 },
-                global_appkit_rect: display_flipped_rect_to_global_appkit(
-                    rect,
-                    self.screen_appkit_frame,
+                global_appkit_rect: self.review.map_or_else(
+                    || display_flipped_rect_to_global_appkit(rect, self.screen_appkit_frame),
+                    |r| r.pin_rect,
                 ),
-                backing_scale: self.backing_scale,
+                backing_scale: self.review.map_or(self.backing_scale, |r| r.native_scale),
             },
         }
     }
@@ -452,6 +456,10 @@ impl SharedOverlayState {
                     .any(|item| matches!(item.kind, AnnotationKind::Redact { .. })))
     }
 
+    fn preview_rect(&self, selection: Rect) -> Rect {
+        self.review.map_or(selection, |r| r.slice)
+    }
+
     fn refresh_preview_if_needed(&mut self) {
         let Some(sel) = self.selection else {
             self.cached_annotated_preview = None;
@@ -463,15 +471,24 @@ impl SharedOverlayState {
             self.preview_dirty = false;
             return;
         }
+        let visible = self.preview_rect(sel);
         if !self.preview_dirty
             && self
                 .cached_annotated_preview
                 .as_ref()
-                .is_some_and(|(r, _)| *r == sel)
+                .is_some_and(|(r, _)| *r == visible)
         {
             return;
         }
-        self.cached_annotated_preview = self.render_crop(sel).map(|img| (sel, img));
+        self.cached_annotated_preview = render_crop_with_draft(
+            &self.source_image,
+            sel,
+            visible,
+            self.backing_scale,
+            self.doc.items(),
+            None,
+        )
+        .map(|img| (visible, img));
         self.preview_dirty = false;
     }
 
@@ -797,9 +814,17 @@ define_class!(
         #[unsafe(method(viewDidMoveToWindow))]
         fn view_did_move_to_window(&self) {
             let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
+            if self.is_review() {
+                self.observe_review_viewport();
+            }
             if self.window().is_none() {
                 self.cancel_ocr_timer();
             }
+        }
+
+        #[unsafe(method(reviewViewportChanged:))]
+        fn review_viewport_changed(&self,_notification:&NSNotification) {
+            self.sync_review_viewport();
         }
 
         #[unsafe(method(updateTrackingAreas))]
@@ -934,33 +959,6 @@ impl CapoOverlayView {
         on_action: OverlayActionCallback,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
-        let frame = CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(screen_appkit_frame.width, screen_appkit_frame.height),
-        );
-
-        // 1. Strict Velo Layer-Hosting Separation for frozen screen image
-        let backdrop_host_view = BackdropHostView::new(frame, mtm);
-        let backdrop_layer = CALayer::layer();
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        backdrop_layer.setFrame(frame);
-        backdrop_layer.setContentsScale(capture.backing_scale);
-        let hdr = crate::platform::pasteboard::is_hdr_image(&capture.image);
-        if hdr {
-            configure_hdr_preview_layer(&backdrop_layer);
-        }
-        backdrop_layer.setContentsGravity(unsafe { kCAGravityResize });
-        let any_img: &AnyObject =
-            unsafe { &*((&*capture.image) as *const CGImage as *const AnyObject) };
-        unsafe {
-            backdrop_layer.setContents(Some(any_img));
-        }
-        CATransaction::commit();
-        // Set layer BEFORE setWantsLayer(true) (Velo invariant)
-        backdrop_host_view.setLayer(Some(&backdrop_layer));
-        backdrop_host_view.setWantsLayer(true);
-
         let state = SharedOverlayState::new(
             capture,
             screen_appkit_frame,
@@ -968,11 +966,46 @@ impl CapoOverlayView {
             mode,
             double_click_copies,
         );
+        Self::from_state(state, on_action, mtm)
+    }
+
+    fn from_state(
+        state: SharedOverlayState,
+        on_action: OverlayActionCallback,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let bounds = state.display_local_bounds;
+        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(bounds.width, bounds.height));
+        let surface = if state.review.is_some() {
+            CGRect::ZERO
+        } else {
+            frame
+        };
+        // 1. Strict Velo Layer-Hosting Separation for frozen screen image
+        let backdrop_host_view = BackdropHostView::new(surface, mtm);
+        let backdrop_layer = CALayer::layer();
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        backdrop_layer.setFrame(surface);
+        backdrop_layer.setContentsScale(state.backing_scale);
+        let hdr = state.source_is_hdr;
+        if hdr {
+            configure_hdr_preview_layer(&backdrop_layer);
+        }
+        backdrop_layer.setContentsGravity(unsafe { kCAGravityResize });
+        if state.review.is_none() {
+            Self::set_backdrop(&backdrop_layer, &state.source_image);
+        }
+        CATransaction::commit();
+        // Set layer BEFORE setWantsLayer(true) (Velo invariant)
+        backdrop_host_view.setLayer(Some(&backdrop_layer));
+        backdrop_host_view.setWantsLayer(true);
+
         let shared = Rc::new(RefCell::new(state));
 
         // Both siblings must participate in the same layer tree. Otherwise the hosted
         // frozen image can cover drawing performed directly into the SDR window backing.
-        let chrome_view = ChromeCanvasView::new(frame, Rc::clone(&shared), mtm);
+        let chrome_view = ChromeCanvasView::new(surface, Rc::clone(&shared), mtm);
         chrome_view.setWantsLayer(true);
         if hdr && let Some(layer) = chrome_view.layer() {
             configure_hdr_preview_layer(&layer);
@@ -999,19 +1032,16 @@ impl CapoOverlayView {
         view
     }
 
-    /// Pre-loads an already-stitched scrolling screenshot image directly into selection+annotation mode!
+    fn set_backdrop(layer: &CALayer, image: &CGImage) {
+        // SAFETY: CALayer retains its immutable CGImage contents.
+        unsafe { layer.setContents(Some(&*(image as *const CGImage as *const AnyObject))) };
+    }
+
+    /// Select the complete source without trimming or resampling it.
     pub fn set_initial_full_selection(&self) {
         {
             let mut st = self.ivars().state.borrow_mut();
-            let b = st.display_local_bounds;
-            let margin_x = (b.width * 0.08).min(80.0);
-            let margin_y = (b.height * 0.08).min(60.0);
-            st.selection = Some(Rect::new(
-                margin_x,
-                margin_y,
-                (b.width - margin_x * 2.0).max(40.0),
-                (b.height - margin_y * 2.0).max(40.0),
-            ));
+            st.selection = Some(st.display_local_bounds);
         }
         self.layout_toolbar();
         self.redraw_chrome();
@@ -1104,10 +1134,16 @@ impl CapoOverlayView {
             if st.active_tool != AnnotationTool::Select && sel.contains(pt) {
                 return CursorKind::Crosshair;
             }
-            if hit_test_resize_handle(sel, pt, 8.0).is_some() {
+            if st.review.is_none() && hit_test_resize_handle(sel, pt, 8.0).is_some() {
                 return CursorKind::Crosshair;
             }
-            if sel.contains(pt) {
+            if sel.contains(pt)
+                && (st.review.is_none()
+                    || st
+                        .doc
+                        .hit_test_topmost(Point::new(pt.x - sel.x, pt.y - sel.y))
+                        .is_some())
+            {
                 return CursorKind::OpenHand;
             }
             return CursorKind::Arrow;

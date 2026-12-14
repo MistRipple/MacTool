@@ -112,7 +112,7 @@ impl CapoOverlayView {
                 self.redraw_chrome();
             }
             // Arrow keys -> 1px / 10px selection nudge
-            123..=126 => {
+            123..=126 if !self.is_review() => {
                 let step = if shift { 10.0 } else { 1.0 };
                 let (dx, dy) = match code {
                     123 => (-step, 0.0),

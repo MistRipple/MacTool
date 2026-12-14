@@ -89,3 +89,17 @@ fn replacing_a_picker_and_starting_a_live_crop_protect_document_state() {
     assert!(state.needs_discard_confirmation(false));
     assert!(state.doc.redo());
 }
+
+#[test]
+fn retaking_an_unedited_scroll_does_not_prompt_but_annotations_are_protected() {
+    let mut state = display(1, 0., [0, 0, 0, 255]);
+    state.selection = Some(state.display_local_bounds);
+    state.review = Some(Review {
+        pin_rect: state.display_local_bounds,
+        native_scale: 1.,
+        slice: state.display_local_bounds,
+    });
+    assert!(!state.needs_discard_confirmation(true));
+    state.active_text_origin_rel = Some(Point::new(3., 4.));
+    assert!(state.needs_discard_confirmation(true));
+}

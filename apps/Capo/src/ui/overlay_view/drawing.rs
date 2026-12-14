@@ -48,7 +48,7 @@ pub(super) fn draw_overlay_chrome(ctx: &CGContext, st: &mut SharedOverlayState) 
                 ),
             );
             if let Some((filt_rect, ref filt_img)) = st.draft_filtered_preview
-                && filt_rect == sel
+                && filt_rect == st.preview_rect(sel)
             {
                 CGContext::save_g_state(Some(ctx));
                 if points.is_empty() {
@@ -82,11 +82,14 @@ pub(super) fn draw_overlay_chrome(ctx: &CGContext, st: &mut SharedOverlayState) 
                     CGContext::replace_path_with_stroked_path(Some(ctx));
                     CGContext::clip(Some(ctx));
                 }
-                CGContext::translate_ctm(Some(ctx), sel.x, sel.y + sel.height);
+                CGContext::translate_ctm(Some(ctx), filt_rect.x, filt_rect.max_y());
                 CGContext::scale_ctm(Some(ctx), 1.0, -1.0);
                 CGContext::draw_image(
                     Some(ctx),
-                    CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(sel.width, sel.height)),
+                    CGRect::new(
+                        CGPoint::ZERO,
+                        CGSize::new(filt_rect.width, filt_rect.height),
+                    ),
                     Some(filt_img),
                 );
                 CGContext::restore_g_state(Some(ctx));
@@ -287,6 +290,9 @@ pub(super) fn draw_overlay_chrome(ctx: &CGContext, st: &mut SharedOverlayState) 
         }
     }
 
+    if st.review.is_some() {
+        return;
+    }
     // 3. Draw crisp border, 8 handles, and top dimension badge
     if let Some((r, border)) = target {
         let accent = match st.mode {
@@ -425,6 +431,7 @@ pub(super) fn draw_selection_annotations(
     CGContext::clip_to_rect(Some(ctx), canvas);
     let composited = st.needs_composited_preview();
     if composited {
+        let visible = st.preview_rect(sel);
         // A draft spotlight changes the common veil underneath all other marks.
         let composing_spotlight =
             draft.is_some_and(|d| matches!(d.kind, AnnotationKind::Spotlight { .. }));
@@ -433,6 +440,7 @@ pub(super) fn draw_selection_annotations(
             live_spotlight = render_crop_with_draft(
                 &st.source_image,
                 sel,
+                visible,
                 st.backing_scale,
                 st.doc.items(),
                 draft,
@@ -441,14 +449,18 @@ pub(super) fn draw_selection_annotations(
         } else {
             st.cached_annotated_preview
                 .as_ref()
-                .filter(|(r, _)| *r == sel)
+                .filter(|(r, _)| *r == visible)
                 .map(|(_, img)| &**img)
         };
         if let Some(image) = image {
             CGContext::save_g_state(Some(ctx));
-            CGContext::translate_ctm(Some(ctx), 0.0, sel.height);
+            CGContext::translate_ctm(Some(ctx), visible.x - sel.x, visible.max_y() - sel.y);
             CGContext::scale_ctm(Some(ctx), 1.0, -1.0);
-            CGContext::draw_image(Some(ctx), canvas, Some(image));
+            CGContext::draw_image(
+                Some(ctx),
+                CGRect::new(CGPoint::ZERO, CGSize::new(visible.width, visible.height)),
+                Some(image),
+            );
             CGContext::restore_g_state(Some(ctx));
         } else {
             // Keep the captured pixels covered if the redaction bitmap cannot be rendered.

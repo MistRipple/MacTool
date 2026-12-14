@@ -1,6 +1,6 @@
 [package]
 name = "capo"
-version = "0.1.9"
+version = "0.1.10"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -76,6 +76,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSButton",
     "NSButtonCell",
     "NSCell",
+    "NSClipView",
     "NSColor",
     "NSColorSpace",
     "NSControl",
@@ -106,6 +107,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSSavePanel",
     "NSScreen",
     "NSScrollView",
+    "NSScroller",
     "NSSegmentedControl",
     "NSShadow",
     "NSSlider",

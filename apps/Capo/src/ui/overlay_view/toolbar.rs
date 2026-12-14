@@ -169,6 +169,14 @@ impl CapoOverlayView {
             }
             return;
         };
+        let review = self.is_review();
+        let host = if review {
+            self.window().and_then(|w| w.contentView())
+        } else {
+            None
+        };
+        let parent: &NSView = host.as_deref().unwrap_or(self);
+        let width = parent.bounds().size.width;
         let tb = self.ivars().toolbar_view.get_or_init(|| {
             let owner = Weak::new(self);
             let tb = CapoToolbarView::new(
@@ -177,7 +185,8 @@ impl CapoOverlayView {
                         view.handle_toolbar_event(event);
                     }
                 },
-                bounds.width - 20.0,
+                width - 20.0,
+                !review,
                 self.ivars().mtm,
             );
             // Keyboard shortcuts can select a tool or enter OCR before the first mouse-up.
@@ -192,10 +201,20 @@ impl CapoOverlayView {
             );
             tb.set_undo_redo_enabled(st.doc.can_undo(), st.doc.can_redo());
             drop(st);
-            self.addSubview(&tb);
+            parent.addSubview(&tb);
             tb
         });
-        let placed = place_toolbar_rect(sel, tb.size_for_current_state(), bounds, 10.0);
+        let size = tb.size_for_current_state();
+        let placed = if review {
+            Rect::new(
+                ((width - size.width) * 0.5).round(),
+                16.,
+                size.width,
+                size.height,
+            )
+        } else {
+            place_toolbar_rect(sel, size, bounds, 10.)
+        };
         tb.setFrame(CGRect::new(
             CGPoint::new(placed.x, placed.y),
             CGSize::new(placed.width, placed.height),
@@ -220,6 +239,9 @@ impl CapoOverlayView {
     }
 
     pub(super) fn trigger_mode_handoff(&self, is_scroll: bool) {
+        if self.is_review() {
+            return;
+        }
         let action = self.ivars().state.borrow().mode_handoff(is_scroll);
         self.emit_action(action);
     }
