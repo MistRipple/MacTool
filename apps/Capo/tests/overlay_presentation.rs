@@ -198,6 +198,7 @@ fn main() {
         check_first_copy(mtm, &capture);
         check_scroll_editor(mtm);
         check_fitted_preview(mtm, &capture);
+        check_pin_resolution(mtm);
         for mode in [
             OverlayInitialMode::Snapshot,
             OverlayInitialMode::ScrollPick,
@@ -440,8 +441,32 @@ fn check_fitted_preview(mtm: MainThreadMarker, capture: &DisplayCapture) {
     );
     assert!(view.bounds().size.width < capture.cg_bounds.width);
     let width = scroll.documentVisibleRect().size.width;
+    let zoom_buttons: Vec<_> = root
+        .subviews()
+        .iter()
+        .filter_map(|v| v.downcast::<NSButton>().ok())
+        .collect();
+    assert_eq!(zoom_buttons.len(), 2);
+    let click = |actual: bool| {
+        let button = zoom_buttons
+            .iter()
+            .find(|button| (button.title().to_string() == "100%") == actual)
+            .unwrap();
+        assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) });
+    };
+    let check_native = || {
+        let physical_width =
+            view.bounds().size.width * scroll.magnification() * window.backingScaleFactor();
+        assert!((physical_width - capture.pixel_width as f64).abs() < 0.01);
+    };
+    click(true);
+    check_native();
+    click(false);
+    assert_eq!(scroll.magnification(), 1.);
     scroll.setMagnification(2.);
     assert!(scroll.documentVisibleRect().size.width < width);
+    view.keyDown(&key_event("0", 29, NSEventModifierFlags::Command));
+    check_native();
     view.keyDown(&key_event("1", 18, NSEventModifierFlags::empty()));
     assert!(bar.frame().max().y < scroll.frame().origin.y);
     assert!(copied.get().is_none() && window.attachedSheet().is_none());
@@ -452,4 +477,122 @@ fn check_fitted_preview(mtm: MainThreadMarker, capture: &DisplayCapture) {
     );
     window.setContentView(None);
     println!("PASS fitted preview, magnification, compact toolbar and full-size copy on Return");
+}
+
+fn check_pin_resolution(mtm: MainThreadMarker) {
+    use capo::core::pin_state::PinState;
+    use capo::platform::pasteboard::{cgimage_to_rgba, display_p3_colorspace};
+    use capo::ui::pin_window::{CapoPinPanel, CapoPinView};
+    use objc2_app_kit::NSScreen;
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGContext, CGImageAlphaInfo,
+        CGImageByteOrderInfo,
+    };
+    use objc2_quartz_core::CATransaction;
+    let screens = NSScreen::screens(mtm);
+    let bs = screens.objectAtIndex(0).backingScaleFactor();
+    let desktop_height = screens
+        .iter()
+        .map(|s| s.frame().max().y)
+        .reduce(f64::max)
+        .unwrap()
+        - screens
+            .iter()
+            .map(|s| s.frame().origin.y)
+            .reduce(f64::min)
+            .unwrap();
+    for (width, height) in [(880, 6080), (881, 241)] {
+        // A 1px pattern vanishes when the original 25% raster is stretched back to 100%.
+        let mut bytes = vec![255u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let c = if x < width / 2 { x % 2 } else { y % 2 };
+                bytes[(y * width + x) * 4..][..3].fill((c * 255) as u8);
+            }
+        }
+        let source = RgbaBuffer::from_rgba(width as u32, height as u32, bytes).unwrap();
+        let mut state = PinState::new(1, width as f64, height as f64, bs);
+        let (w, h) = state.fit_into(width as f64 / (4. * bs), height as f64 / (4. * bs));
+        let frame = CGRect::new(CGPoint::new(64., 46.), CGSize::new(w, h));
+        let win = CapoPinPanel::new(frame, mtm);
+        win.setAlphaValue(0.);
+        win.setIgnoresMouseEvents(true);
+        let view = CapoPinView::new(
+            state,
+            rgba_to_cgimage(&source, None).unwrap(),
+            frame.size,
+            true,
+            |_| {},
+            |_| {},
+            mtm,
+        );
+        win.setContentView(Some(&view));
+        win.display();
+        CATransaction::flush();
+        let host = view.subviews().objectAtIndex(0).layer().unwrap();
+        let surface = unsafe { host.sublayers() }.unwrap().objectAtIndex(0);
+        surface.displayIfNeeded();
+        view.keyDown(&key_event("0", 29, NSEventModifierFlags::empty()));
+        let check = || {
+            win.display();
+            CATransaction::flush();
+            surface.displayIfNeeded();
+            let f = surface.frame();
+            let full = host.bounds().size;
+            assert_eq!(
+                (full.width * bs, full.height * bs),
+                (width as f64, height as f64)
+            );
+            assert!(f.size.height <= desktop_height + 384.);
+            let w = (f.size.width * bs).round() as usize;
+            let h = (f.size.height * bs).round() as usize;
+            assert!(w > 64 && h > 64);
+            let ctx = unsafe {
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    Some(&display_p3_colorspace()),
+                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }
+            .unwrap();
+            CGContext::scale_ctm(Some(&ctx), bs, bs);
+            surface.renderInContext(&ctx);
+            let buf = cgimage_to_rgba(&CGBitmapContextCreateImage(Some(&ctx)).unwrap()).unwrap();
+            let x0 = (f.origin.x * bs).round() as usize;
+            let y0 = height - (f.max().y * bs).round() as usize;
+            for y in [8, h / 2, h - 9] {
+                for x in 8..w - 8 {
+                    assert_eq!(
+                        buf.data[4 * (y * w + x)],
+                        source.data[4 * ((y + y0) * width + x + x0)],
+                        "pin {width}x{height} on {bs}x at {x},{y}, layer {f:?}"
+                    );
+                }
+            }
+            f
+        };
+        let initial = check();
+        if height > 1000 {
+            win.setFrameOrigin(CGPoint::new(12., 10.));
+            let moved = check();
+            assert!(moved.origin.y < initial.origin.y);
+        }
+        // Even with the top-left corner offscreen, the thumbnail must be
+        // reachable, and expanding it should restore the exact source region.
+        let toggle = || {
+            let _: () = unsafe { objc2::msg_send![&*view, menuToggleCollapse: &*win] };
+        };
+        let before = win.frame();
+        toggle();
+        assert_eq!(surface.frame().size, CGSize::new(72., 72.));
+        toggle();
+        assert_eq!(win.frame(), before);
+        check();
+        win.setContentView(None);
+    }
+    println!("PASS pixel-accurate pin zoom, odd dimensions and bounded redraw on move");
 }

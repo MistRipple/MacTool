@@ -28,7 +28,7 @@ use objc2_screen_capture_kit::SCStreamOutputType;
 
 use crate::core::geometry::Rect;
 use crate::core::settings::current_lang;
-use crate::core::stitch::{ScrollStitcher, StitchOutcome, max_stitched_height};
+use crate::core::stitch::{MIN_FRAME_SIDE, ScrollStitcher, StitchOutcome, max_stitched_height};
 use crate::platform::capture::{RegionStreamConfig, RegionStreamSession, sample_buffer_to_rgba};
 use crate::platform::pasteboard::rgba_to_cgimage;
 use crate::ui::glass::{create_floating_capsule_backdrop, is_dark_effective};
@@ -151,10 +151,16 @@ impl ScrollingCaptureController {
         let alignment_lost = Arc::new(AtomicBool::new(false));
         let auto_scroll = Arc::new(AtomicBool::new(auto_scroll));
 
-        let px_w = (local_rect.width * backing_scale).round().max(16.0) as usize;
-        let px_h = (local_rect.height * backing_scale).round().max(16.0) as usize;
-
-        if px_h > max_stitched_height(px_w as u32) as usize {
+        let (_, _, px_w, px_h) = local_rect.to_pixel_rect(backing_scale);
+        if px_w < MIN_FRAME_SIDE || px_h < MIN_FRAME_SIDE {
+            return Err(current_lang()
+                .pick(
+                    "长截图选区宽高至少为 16 像素",
+                    "Select at least 16 × 16 pixels for scrolling capture",
+                )
+                .into());
+        }
+        if px_h > max_stitched_height(px_w) {
             return Err(current_lang()
                 .pick(
                     "选区太大，请缩小后重试",
@@ -165,8 +171,8 @@ impl ScrollingCaptureController {
         let cfg = RegionStreamConfig {
             display_id,
             source_rect_points: local_rect,
-            output_px_width: px_w,
-            output_px_height: px_h,
+            output_px_width: px_w as usize,
+            output_px_height: px_h as usize,
             fps: 12,
             video_yuv: false,
             shows_cursor: false,

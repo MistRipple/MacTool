@@ -4,7 +4,8 @@ use super::*;
 use crate::ui::overlay_window::CapoOverlayWindow;
 use objc2::sel;
 use objc2_app_kit::{
-    NSScrollView, NSScrollerStyle, NSTextAlignment, NSTextField, NSViewBoundsDidChangeNotification,
+    NSBezelStyle, NSButton, NSScrollView, NSScrollerStyle, NSTextAlignment, NSTextField,
+    NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::NSNotificationCenter;
 
@@ -30,7 +31,8 @@ impl CapoOverlayWindow {
         let size = screen.size;
         let root = NSView::initWithFrame(mtm.alloc(), CGRect::new(CGPoint::ZERO, size));
         let native_scale = capture.backing_scale.max(1.);
-        let scale = native_scale.max(capture.pixel_width as f64 / (size.width - 48.).max(1.));
+        let display_scale = win.backingScaleFactor().max(1.);
+        let scale = display_scale.max(capture.pixel_width as f64 / (size.width - 48.).max(1.));
         let width = capture.pixel_width as f64 / scale;
         let height = capture.pixel_height as f64 / scale;
         let bounds = Rect::new(0., 0., width, height);
@@ -57,7 +59,7 @@ impl CapoOverlayWindow {
         scroll.setDocumentView(Some(&editor));
         scroll.setAllowsMagnification(true);
         scroll.setMinMagnification(1.);
-        scroll.setMaxMagnification(4.);
+        scroll.setMaxMagnification(4.0_f64.max(scale / display_scale));
         root.addSubview(&scroll);
         win.install_editor(&root, &editor);
         editor.set_initial_full_selection();
@@ -86,21 +88,58 @@ impl CapoOverlayWindow {
         } else {
             lang.pick("可直接标注", "Ready to annotate")
         };
-        let text = format!(
-            "{title}   ·   {} × {} px   ·   {hint}",
-            capture.pixel_width, capture.pixel_height
-        );
+        let dimensions = format!("{} × {} px", capture.pixel_width, capture.pixel_height);
+        let text = if size.width < 620. {
+            format!("{dimensions}  ·  {hint}")
+        } else {
+            format!("{title}   ·   {dimensions}   ·   {hint}")
+        };
         let label = NSTextField::labelWithString(&NSString::from_str(&text), mtm);
         label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
             13., 0.23,
         )));
         label.setTextColor(Some(&NSColor::labelColor()));
+        let center_y = size.height - safe_top - 24.;
+        let inset = if size.width >= 780. { 168. } else { 18. };
         label.setAlignment(NSTextAlignment::Center);
         label.setFrame(CGRect::new(
-            CGPoint::new(8., size.height - safe_top - 34.),
-            CGSize::new(size.width - 16., 20.),
+            CGPoint::new(inset, center_y - 10.),
+            CGSize::new((size.width - inset - 168.).max(1.), 20.),
         ));
         root.addSubview(&label);
+        for (name, tip, action, x, width) in [
+            (
+                lang.pick("适宽", "Fit"),
+                lang.pick("适应宽度", "Fit Width"),
+                sel!(fitReview:),
+                160.,
+                68.,
+            ),
+            (
+                "100%",
+                lang.pick("原始像素 (⌘0)", "Actual Pixels (⌘0)"),
+                sel!(actualPixels:),
+                88.,
+                72.,
+            ),
+        ] {
+            // SAFETY: both actions take a single sender and target the document in this window.
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(name),
+                    Some(&editor),
+                    Some(action),
+                    mtm,
+                )
+            };
+            button.setBezelStyle(NSBezelStyle::Push);
+            button.setToolTip(Some(&NSString::from_str(tip)));
+            button.setFrame(CGRect::new(
+                CGPoint::new(size.width - x, center_y - 14.),
+                CGSize::new(width, 28.),
+            ));
+            root.addSubview(&button);
+        }
         editor.sync_review_viewport();
         let ready = editor.ivars().state.borrow().review?.slice.height > 0.;
         ready.then_some(win)
@@ -110,6 +149,35 @@ impl CapoOverlayWindow {
 impl CapoOverlayView {
     pub(crate) fn is_review(&self) -> bool {
         self.ivars().state.borrow().review.is_some()
+    }
+
+    /// Magnification 1 is the initial fitted document. Actual size instead maps
+    /// each source pixel to one physical pixel of the current display.
+    pub(super) fn zoom_review(&self, actual: bool) {
+        let (Some(scroll), Some(window)) = (self.enclosingScrollView(), self.window()) else {
+            return;
+        };
+        let scale = self.ivars().state.borrow().backing_scale;
+        let zoom = if actual {
+            scale / window.backingScaleFactor().max(1.)
+        } else {
+            1.
+        };
+        let rect = self.visibleRect();
+        let center = CGPoint::new(
+            rect.origin.x + rect.size.width / 2.,
+            rect.origin.y + rect.size.height / 2.,
+        );
+        scroll.setMagnification_centeredAtPoint(zoom, center);
+        if actual {
+            let p = self.visibleRect().origin;
+            self.scrollPoint(CGPoint::new(
+                (p.x * scale).round() / scale,
+                (p.y * scale).round() / scale,
+            ));
+        }
+        self.sync_review_viewport();
+        self.focus_for_input();
     }
 
     pub(super) fn observe_review_viewport(&self) {

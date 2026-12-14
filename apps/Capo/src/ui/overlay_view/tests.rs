@@ -793,3 +793,38 @@ fn tab_cycling_resets_when_moving_to_a_different_window() {
     assert_eq!(state.capture_rect(), side);
     assert_eq!(state.snap_cycle_index, 0);
 }
+
+#[test]
+fn scrolling_handoff_aligns_both_edges_before_converting_to_desktop_coordinates() {
+    for scale in [1, 2] {
+        let mut state = overlay(scale);
+        state.selection = Some(Rect::new(3.29, 5.28, 22.38, 17.43));
+        let OverlayAction::StartScrollCapture {
+            local_rect,
+            global_appkit_rect,
+            backing_scale,
+            ..
+        } = state.mode_handoff(true)
+        else {
+            panic!()
+        };
+        let expected = if scale == 1 {
+            Rect::new(3., 5., 23., 18.)
+        } else {
+            Rect::new(3.5, 5.5, 22., 17.)
+        };
+        assert_eq!(local_rect, expected);
+        assert_eq!(
+            global_appkit_rect,
+            display_flipped_rect_to_global_appkit(expected, state.screen_appkit_frame)
+        );
+        for edge in [
+            local_rect.x,
+            local_rect.y,
+            local_rect.max_x(),
+            local_rect.max_y(),
+        ] {
+            assert_eq!((edge * backing_scale).fract(), 0.);
+        }
+    }
+}

@@ -9,6 +9,7 @@
 
 use crate::core::pixel_ops::RgbaBuffer;
 
+pub const MIN_FRAME_SIDE: u32 = 16;
 pub const MAX_STITCHED_HEIGHT: u32 = 32_768;
 // The capture frame and exported CGImage need additional memory beside the stitched canvas.
 const MAX_CANVAS_BYTES: usize = 128 * 1024 * 1024;
@@ -81,7 +82,7 @@ impl ScrollStitcher {
     /// Feeds a new captured viewport frame (RGBA8, fixed dimensions) into the stitcher.
     pub fn push_frame(&mut self, frame: RgbaBuffer) -> StitchOutcome {
         let Some(prev) = self.last_frame.as_ref() else {
-            if frame.width < 16 || frame.height < 16 {
+            if frame.width < MIN_FRAME_SIDE || frame.height < MIN_FRAME_SIDE {
                 return StitchOutcome::NoMovement;
             }
             if frame.height > max_stitched_height(frame.width) {

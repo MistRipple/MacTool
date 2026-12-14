@@ -417,6 +417,12 @@ impl SharedOverlayState {
 
     fn mode_handoff(&self, is_scroll: bool) -> OverlayAction {
         let local_rect = self.capture_rect();
+        // Match the outline exactly. A fractional physical origin would filter every frame.
+        let local_rect = if is_scroll {
+            local_rect.rounded_to_pixel_grid(self.backing_scale)
+        } else {
+            local_rect
+        };
         let global_appkit_rect =
             display_flipped_rect_to_global_appkit(local_rect, self.screen_appkit_frame);
         let display_id = self.display_id;
@@ -820,6 +826,16 @@ define_class!(
             if self.window().is_none() {
                 self.cancel_ocr_timer();
             }
+        }
+
+        #[unsafe(method(actualPixels:))]
+        fn show_actual_pixels(&self, _sender: &AnyObject) {
+            self.zoom_review(true);
+        }
+
+        #[unsafe(method(fitReview:))]
+        fn fit_review(&self, _sender: &AnyObject) {
+            self.zoom_review(false);
         }
 
         #[unsafe(method(reviewViewportChanged:))]

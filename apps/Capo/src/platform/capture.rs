@@ -785,7 +785,7 @@ pub struct RegionStreamConfig {
     pub display_id: CGDirectDisplayID,
     /// Source crop rect in display-local flipped logical points (origin top-left of that display).
     pub source_rect_points: Rect,
-    /// Target output pixel width/height (rounded to even integers for hardware video encoders).
+    /// Exact output pixels. Only the recorder owns encoder size constraints.
     pub output_px_width: usize,
     pub output_px_height: usize,
     /// Request video-range bi-planar YUV with BT.709 colorimetry for the MP4 encoder.
@@ -794,6 +794,56 @@ pub struct RegionStreamConfig {
     pub shows_cursor: bool,
     pub capture_system_audio: bool,
     pub capture_microphone: bool,
+}
+
+impl RegionStreamConfig {
+    fn stream_configuration(&self) -> Result<Retained<SCStreamConfiguration>, String> {
+        let sc_cfg = unsafe { SCStreamConfiguration::new() };
+        let fps = self.fps.clamp(5, 60) as i32;
+
+        unsafe {
+            sc_cfg.setWidth(self.output_px_width);
+            sc_cfg.setHeight(self.output_px_height);
+            sc_cfg.setSourceRect(CGRect::new(
+                CGPoint::new(self.source_rect_points.x, self.source_rect_points.y),
+                CGSize::new(
+                    self.source_rect_points.width,
+                    self.source_rect_points.height,
+                ),
+            ));
+            if self.video_yuv {
+                sc_cfg.setPixelFormat(
+                    objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                );
+                sc_cfg.setColorSpaceName(objc2_core_graphics::kCGColorSpaceITUR_709);
+                #[allow(deprecated)]
+                sc_cfg.setColorMatrix(objc2_core_graphics::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+                // Allow the writer to hold one surface briefly, with headroom for new frames.
+                sc_cfg.setQueueDepth(5);
+            } else {
+                sc_cfg.setPixelFormat(PIXEL_FORMAT_BGRA32);
+                sc_cfg.setColorSpaceName(kCGColorSpaceDisplayP3);
+            }
+            sc_cfg.setShowsCursor(self.shows_cursor);
+            sc_cfg.setMinimumFrameInterval(CMTime::new(1, fps));
+            sc_cfg.setCapturesAudio(self.capture_system_audio);
+
+            if self.capture_microphone {
+                let sel_mic = objc2::sel!(setCaptureMicrophone:);
+                let has_mic: bool = msg_send![&*sc_cfg, respondsToSelector: sel_mic];
+                if !has_mic {
+                    return Err(crate::core::settings::current_lang()
+                        .pick(
+                            "麦克风录制需要 macOS 15 或更高版本",
+                            "Microphone recording requires macOS 15 or later",
+                        )
+                        .into());
+                }
+                let _: () = msg_send![&*sc_cfg, setCaptureMicrophone: true];
+            }
+        }
+        Ok(sc_cfg)
+    }
 }
 
 /// Active continuous `SCStream` handle. Dropping or calling `stop()` cleanly halts capture and frees buffers.
@@ -872,52 +922,7 @@ impl RegionStreamSession {
         })?;
         let filter = display_filter(&target_display, Some(&owner));
 
-        let sc_cfg = unsafe { SCStreamConfiguration::new() };
-        let out_w = (config.output_px_width & !1).max(2);
-        let out_h = (config.output_px_height & !1).max(2);
-        let fps = config.fps.clamp(5, 60) as i32;
-
-        unsafe {
-            sc_cfg.setWidth(out_w);
-            sc_cfg.setHeight(out_h);
-            sc_cfg.setSourceRect(CGRect::new(
-                CGPoint::new(config.source_rect_points.x, config.source_rect_points.y),
-                CGSize::new(
-                    config.source_rect_points.width.max(2.0),
-                    config.source_rect_points.height.max(2.0),
-                ),
-            ));
-            if config.video_yuv {
-                sc_cfg.setPixelFormat(
-                    objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                );
-                sc_cfg.setColorSpaceName(objc2_core_graphics::kCGColorSpaceITUR_709);
-                #[allow(deprecated)]
-                sc_cfg.setColorMatrix(objc2_core_graphics::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
-                // Allow the writer to hold one surface briefly, with headroom for new frames.
-                sc_cfg.setQueueDepth(5);
-            } else {
-                sc_cfg.setPixelFormat(PIXEL_FORMAT_BGRA32);
-                sc_cfg.setColorSpaceName(kCGColorSpaceDisplayP3);
-            }
-            sc_cfg.setShowsCursor(config.shows_cursor);
-            sc_cfg.setMinimumFrameInterval(CMTime::new(1, fps));
-            sc_cfg.setCapturesAudio(config.capture_system_audio);
-
-            if config.capture_microphone {
-                let sel_mic = objc2::sel!(setCaptureMicrophone:);
-                let has_mic: bool = msg_send![&*sc_cfg, respondsToSelector: sel_mic];
-                if !has_mic {
-                    return Err(crate::core::settings::current_lang()
-                        .pick(
-                            "麦克风录制需要 macOS 15 或更高版本",
-                            "Microphone recording requires macOS 15 or later",
-                        )
-                        .into());
-                }
-                let _: () = msg_send![&*sc_cfg, setCaptureMicrophone: true];
-            }
-        }
+        let sc_cfg = config.stream_configuration()?;
 
         let accepting_samples = Arc::new(AtomicBool::new(true));
         let accepting = Arc::clone(&accepting_samples);
@@ -1076,6 +1081,39 @@ impl Drop for RegionStreamSession {
 #[cfg(test)]
 mod screenshot_configuration_tests {
     use super::*;
+
+    #[test]
+    fn region_stream_preserves_exact_pixels_including_odd_edges() {
+        for (scale, w, h) in [
+            (1., 881, 241),
+            (2., 881, 240),
+            (2., 880, 241),
+            (2., 881, 241),
+            (2., 880, 240),
+        ] {
+            let source = Rect::new(3. / scale, 7. / scale, w as f64 / scale, h as f64 / scale);
+            let cfg = RegionStreamConfig {
+                display_id: 1,
+                source_rect_points: source,
+                output_px_width: w,
+                output_px_height: h,
+                fps: 12,
+                video_yuv: false,
+                shows_cursor: false,
+                capture_system_audio: false,
+                capture_microphone: false,
+            }
+            .stream_configuration()
+            .unwrap();
+            unsafe {
+                assert_eq!((cfg.width(), cfg.height()), (w, h));
+                let r = cfg.sourceRect();
+                assert_eq!(r.origin, CGPoint::new(source.x, source.y));
+                assert_eq!(r.size, CGSize::new(source.width, source.height));
+                assert_eq!(cfg.pixelFormat(), PIXEL_FORMAT_BGRA32);
+            }
+        }
+    }
 
     #[test]
     fn hdr_screenshot_keeps_the_system_presets_pixel_format_and_color_space() {

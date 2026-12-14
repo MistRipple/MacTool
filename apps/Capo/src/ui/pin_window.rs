@@ -5,9 +5,11 @@
 //! - Option+Drag native `NSFilePromiseProvider` PNG export to Finder / chat / Figma
 //! - Local Apple Neural Engine Vision OCR with selectable native result panel
 
+mod surface;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc;
+use surface::PinSurface;
 
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
@@ -19,7 +21,7 @@ use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSDragOperation,
     NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags,
     NSFilePromiseProvider, NSFilePromiseProviderDelegate, NSFont, NSMenu, NSMenuItem, NSPanel,
-    NSPasteboard, NSSavePanel, NSScreen, NSScrollView, NSTextField, NSTextView, NSView,
+    NSPasteboard, NSSavePanel, NSScreen, NSScrollView, NSTextField, NSTextView, NSView, NSWindow,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -28,9 +30,7 @@ use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSLocalizedDescriptionKey, NSNotification, NSObject,
     NSObjectProtocol, NSString, NSTimer, NSURL,
 };
-use objc2_quartz_core::{
-    CALayer, CALayerDelegate, CATransaction, kCAGravityResize, kCAGravityResizeAspectFill,
-};
+use objc2_quartz_core::{CALayer, CATransaction};
 
 use crate::core::geometry::{Point, Rect};
 use crate::core::pin_state::PinState;
@@ -133,8 +133,18 @@ define_class!(
     }
 );
 
+// AppKit rounds panel sizes to whole points. Reserve the whole outer frame
+// but keep the precise physical extent in the image host (e.g. 440.5 pt at 2x).
+fn panel_frame(frame: CGRect) -> CGRect {
+    CGRect::new(
+        CGPoint::new(frame.origin.x.round(), frame.origin.y.round()),
+        CGSize::new(frame.size.width.ceil(), frame.size.height.ceil()),
+    )
+}
+
 impl CapoPinPanel {
-    fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+    pub fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let frame = panel_frame(frame);
         let this = mtm.alloc::<Self>().set_ivars(());
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         let panel: Retained<Self> = unsafe {
@@ -168,25 +178,8 @@ impl CapoPinPanel {
 type PinCloseCallback = RefCell<Option<Box<dyn Fn(u64)>>>;
 type PinToastCallback = RefCell<Option<Box<dyn Fn(&str)>>>;
 
-// Paint once into the display layer's own backing store. A CGImage supplied
-// as layer contents otherwise leaves decoded crops in the compositor cache.
-// Keep the original capture independently for full resolution copy, OCR and drag.
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[ivars = CFRetained<CGImage>]
-    struct PinSurface;
-
-    unsafe impl NSObjectProtocol for PinSurface {}
-    unsafe impl CALayerDelegate for PinSurface {
-        #[unsafe(method(drawLayer:inContext:))]
-        fn draw(&self,layer:&CALayer,ctx:&CGContext){
-            CGContext::draw_image(Some(ctx),layer.bounds(),Some(self.ivars()));
-        }
-    }
-);
-
 pub struct PinViewIvars {
-    _surface: Retained<PinSurface>,
+    surface: Retained<PinSurface>,
     state: RefCell<PinState>,
     image: CFRetained<CGImage>,
     image_host_view: Retained<NSView>,
@@ -222,6 +215,21 @@ define_class!(
         }
     }
 
+    unsafe impl NSWindowDelegate for CapoPinView {
+        #[unsafe(method(windowDidMove:))]
+        fn window_did_move(&self, _: &NSNotification) {
+            self.sync_surface();
+        }
+        #[unsafe(method(windowDidChangeScreen:))]
+        fn window_did_change_screen(&self, _: &NSNotification) {
+            self.sync_surface();
+        }
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn window_did_change_backing_properties(&self, _: &NSNotification) {
+            self.sync_surface();
+        }
+    }
+
     impl CapoPinView {
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
@@ -233,19 +241,13 @@ define_class!(
             true
         }
 
-        #[unsafe(method(setFrameSize:))]
-        fn set_frame_size(&self, new_size: CGSize) {
-            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
-            let bounds = self.bounds();
-            self.ivars().image_host_view.setFrame(bounds);
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            self.ivars().image_layer.setFrame(bounds);
-            CATransaction::commit();
-            self.ivars().hud_label.setFrame(CGRect::new(
-                CGPoint::new(8.0, bounds.size.height - 28.0),
-                CGSize::new(110.0, 20.0),
-            ));
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn view_did_move_to_window(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
+            if let Some(win) = self.window() {
+                win.setDelegate(Some(ProtocolObject::from_ref(self)));
+                self.sync_surface();
+            }
         }
 
         #[unsafe(method(mouseDown:))]
@@ -437,12 +439,10 @@ define_class!(
 );
 
 impl CapoPinView {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub fn new(
         state: PinState,
         image: CFRetained<CGImage>,
         frame_size: CGSize,
-        backing_scale: f64,
         double_click_collapses: bool,
         on_close: impl Fn(u64) + 'static,
         on_toast: impl Fn(&str) + 'static,
@@ -456,23 +456,19 @@ impl CapoPinView {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         image_layer.setFrame(bounds);
-        image_layer.setContentsScale(backing_scale);
+        image_layer.setContentsScale(state.source_backing_scale);
         if crate::platform::pasteboard::is_hdr_image(&image) {
             super::configure_hdr_preview_layer(&image_layer);
         }
-        image_layer.setContentsGravity(unsafe { kCAGravityResize });
         image_layer.setBorderWidth(0.75);
         let border = CGColor::new_srgb(1.0, 1.0, 1.0, 0.28);
         image_layer.setBorderColor(Some(&border));
         image_layer.setCornerRadius(4.0);
         image_layer.setMasksToBounds(true);
-        let surface: Retained<PinSurface> =
-            unsafe { msg_send![super(PinSurface::alloc().set_ivars(image.clone())), init] };
-        image_layer.setDelegate(Some(ProtocolObject::from_ref(&*surface)));
+        let surface = PinSurface::new(&image_layer, image.clone(), mtm);
         CATransaction::commit();
         image_host_view.setLayer(Some(&image_layer));
         image_host_view.setWantsLayer(true);
-        image_layer.setNeedsDisplay();
 
         let hud_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         hud_label.setFrame(CGRect::new(
@@ -497,7 +493,7 @@ impl CapoPinView {
         let this = mtm.alloc::<Self>().set_ivars(PinViewIvars {
             state: RefCell::new(state),
             image,
-            _surface: surface,
+            surface,
             image_host_view,
             image_layer,
             hud_label,
@@ -514,6 +510,38 @@ impl CapoPinView {
         view.addSubview(&view.ivars().image_host_view);
         view.addSubview(&view.ivars().hud_label);
         view
+    }
+
+    fn image_frame(&self, win: &NSWindow) -> Rect {
+        let origin = win.frame().origin;
+        let size = self.ivars().image_host_view.frame().size;
+        Rect::new(origin.x, origin.y, size.width, size.height)
+    }
+
+    fn set_image_frame(&self, win: &NSWindow, next: Rect) {
+        let size = CGSize::new(next.width, next.height);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.ivars().image_host_view.setFrameSize(size);
+        self.ivars()
+            .hud_label
+            .setFrameOrigin(CGPoint::new(8., (size.height - 28.).max(4.)));
+        win.setFrame_display(
+            panel_frame(CGRect::new(CGPoint::new(next.x, next.y), size)),
+            true,
+        );
+        self.sync_surface();
+        CATransaction::commit();
+    }
+
+    fn sync_surface(&self) {
+        let Some(win) = self.window() else { return };
+        self.ivars().surface.sync(
+            &self.ivars().state.borrow(),
+            self.image_frame(&win),
+            win.backingScaleFactor(),
+            self.ivars().mtm,
+        );
     }
 
     pub fn pin_id(&self) -> u64 {
@@ -554,22 +582,15 @@ impl CapoPinView {
         let Some(win) = self.window() else {
             return;
         };
-        let bs = win.screen().map(|s| s.backingScaleFactor()).unwrap_or(2.0);
-        let cur = win.frame();
-        let cur_rect = Rect::new(cur.origin.x, cur.origin.y, cur.size.width, cur.size.height);
+        let bs = win.backingScaleFactor();
+        let cur_rect = self.image_frame(&win);
         let mouse = NSEvent::mouseLocation();
         let (next_rect, pct) = {
             let mut st = self.ivars().state.borrow_mut();
             let r = st.zoom_frame(cur_rect, factor, Point::new(mouse.x, mouse.y), bs);
             (r, (st.scale * 100.0).round() as i32)
         };
-        win.setFrame_display(
-            CGRect::new(
-                CGPoint::new(next_rect.x, next_rect.y),
-                CGSize::new(next_rect.width, next_rect.height),
-            ),
-            true,
-        );
+        self.set_image_frame(&win, next_rect);
         self.show_hud(&format!("{pct}%"));
     }
 
@@ -577,23 +598,10 @@ impl CapoPinView {
         let Some(win) = self.window() else {
             return;
         };
-        let bs = win.screen().map(|s| s.backingScaleFactor()).unwrap_or(2.0);
-        let cur = win.frame();
-        let cur_rect = Rect::new(cur.origin.x, cur.origin.y, cur.size.width, cur.size.height);
+        let bs = win.backingScaleFactor();
+        let cur_rect = self.image_frame(&win);
         let next = self.ivars().state.borrow_mut().reset_zoom(cur_rect, bs);
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        self.ivars()
-            .image_layer
-            .setContentsGravity(unsafe { kCAGravityResize });
-        CATransaction::commit();
-        win.setFrame_display(
-            CGRect::new(
-                CGPoint::new(next.x, next.y),
-                CGSize::new(next.width, next.height),
-            ),
-            true,
-        );
+        self.set_image_frame(&win, next);
         self.show_hud("100%");
     }
 
@@ -601,30 +609,21 @@ impl CapoPinView {
         let Some(win) = self.window() else {
             return;
         };
-        let cur = win.frame();
-        let cur_rect = Rect::new(cur.origin.x, cur.origin.y, cur.size.width, cur.size.height);
-        let (next, collapsed) = {
-            let mut st = self.ivars().state.borrow_mut();
-            let r = st.toggle_collapse(cur_rect);
-            (r, st.collapsed)
+        let cur_rect = self.image_frame(&win);
+        let Some(screen) = win
+            .screen()
+            .or_else(|| NSScreen::mainScreen(self.ivars().mtm))
+        else {
+            return;
         };
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        self.ivars().image_layer.setContentsGravity(unsafe {
-            if collapsed {
-                kCAGravityResizeAspectFill
-            } else {
-                kCAGravityResize
-            }
-        });
-        CATransaction::commit();
-        win.setFrame_display(
-            CGRect::new(
-                CGPoint::new(next.x, next.y),
-                CGSize::new(next.width, next.height),
-            ),
-            true,
-        );
+        let r = screen.visibleFrame();
+        let visible = Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height);
+        let next = self
+            .ivars()
+            .state
+            .borrow_mut()
+            .toggle_collapse(cur_rect, visible);
+        self.set_image_frame(&win, next);
     }
 
     fn start_png_file_drag(&self, event: &NSEvent) {
@@ -719,8 +718,7 @@ impl CapoPinView {
             return;
         };
         let mouse = NSEvent::mouseLocation();
-        let wf = win.frame();
-        let rect = Rect::new(wf.origin.x, wf.origin.y, wf.size.width, wf.size.height);
+        let rect = self.image_frame(&win);
         let Some((px, py)) = self
             .ivars()
             .state
@@ -827,7 +825,10 @@ impl CapoPinView {
     }
 
     fn prepare_to_close(&self) {
-        self.ivars().image_layer.setDelegate(None);
+        if let Some(window) = self.window() {
+            window.setDelegate(None);
+        }
+        self.ivars().surface.detach();
         self.ivars().ocr_text.take();
         if let Some(old) = self.ivars().hud_timer.borrow_mut().take() {
             old.invalidate();
@@ -1124,7 +1125,6 @@ impl PinManager {
             state,
             image,
             frame.size,
-            backing_scale,
             double_click_collapses,
             move |close_id| {
                 let Some(entries) = entries_ref.upgrade() else {
