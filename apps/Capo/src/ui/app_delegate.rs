@@ -870,7 +870,7 @@ impl CapoAppDelegate {
                         let dc_copies =
                             this.ivars().settings.borrow().double_click_selection_copies;
                         let Some(win) = CapoOverlayWindow::scroll_editor(
-                            screen.frame(),
+                            screen.visibleFrame(),
                             &capture,
                             pin_rect,
                             snapshot.partial,

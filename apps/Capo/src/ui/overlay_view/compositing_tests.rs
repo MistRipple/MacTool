@@ -394,7 +394,6 @@ fn scroll_preview_matches_full_export_across_redaction_boundaries() {
                 let slice = Rect::new(0., y as f64, W as f64, 16.);
                 state.review = Some(Review {
                     pin_rect: canvas(),
-                    native_scale: 1.,
                     slice,
                 });
                 let shown = preview(&mut state);

@@ -410,7 +410,7 @@ impl SharedOverlayState {
                     || display_flipped_rect_to_global_appkit(rect, self.screen_appkit_frame),
                     |r| r.pin_rect,
                 ),
-                backing_scale: self.review.map_or(self.backing_scale, |r| r.native_scale),
+                backing_scale: self.backing_scale,
             },
         }
     }
@@ -820,27 +820,9 @@ define_class!(
         #[unsafe(method(viewDidMoveToWindow))]
         fn view_did_move_to_window(&self) {
             let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
-            if self.is_review() {
-                self.observe_review_viewport();
-            }
             if self.window().is_none() {
                 self.cancel_ocr_timer();
             }
-        }
-
-        #[unsafe(method(actualPixels:))]
-        fn show_actual_pixels(&self, _sender: &AnyObject) {
-            self.zoom_review(true);
-        }
-
-        #[unsafe(method(fitReview:))]
-        fn fit_review(&self, _sender: &AnyObject) {
-            self.zoom_review(false);
-        }
-
-        #[unsafe(method(reviewViewportChanged:))]
-        fn review_viewport_changed(&self,_notification:&NSNotification) {
-            self.sync_review_viewport();
         }
 
         #[unsafe(method(updateTrackingAreas))]
@@ -866,7 +848,13 @@ define_class!(
         }
 
         #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _event: &NSEvent) {
+        fn mouse_entered(&self, event: &NSEvent) {
+            // A movable document follows the clip view's coordinate transform.
+            // Hover only transfers keyboard focus between display pickers.
+            if self.is_review() {
+                self.mouseMoved(event);
+                return;
+            }
             // AppKit may queue tracking events while the per-display windows change order.
             let global = NSEvent::mouseLocation();
             if self.sync_pointer(Point::new(global.x, global.y)) {
@@ -876,6 +864,11 @@ define_class!(
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
+            if self.is_review() {
+                self.ivars().state.borrow_mut().mouse_inside = false;
+                self.redraw_chrome();
+                return;
+            }
             let global = NSEvent::mouseLocation();
             self.sync_pointer(Point::new(global.x, global.y));
         }
@@ -887,7 +880,7 @@ define_class!(
                 let mut st = self.ivars().state.borrow_mut();
                 let was_inside = st.mouse_inside;
                 let inside = st.update_pointer(pt);
-                (inside.then(|| self.desired_cursor_kind(&st, pt)), inside && !was_inside)
+                (inside.then(|| self.desired_cursor_kind(&st, pt)), inside && !was_inside && st.review.is_none())
             };
             if let Some(kind) = cursor_kind { apply_cursor(kind); }
             if entered { self.emit_action(OverlayAction::HoverDisplay(self.display_id())); }

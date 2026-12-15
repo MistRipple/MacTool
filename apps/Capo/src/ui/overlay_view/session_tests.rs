@@ -96,7 +96,6 @@ fn retaking_an_unedited_scroll_does_not_prompt_but_annotations_are_protected() {
     state.selection = Some(state.display_local_bounds);
     state.review = Some(Review {
         pin_rect: state.display_local_bounds,
-        native_scale: 1.,
         slice: state.display_local_bounds,
     });
     assert!(!state.needs_discard_confirmation(true));

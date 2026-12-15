@@ -14,7 +14,7 @@ impl CapoOverlayView {
         }
 
         match code {
-            29 if cmd && self.is_review() => self.zoom_review(true),
+            29 if cmd && self.is_review() => self.show_actual_pixels(),
             // Escape -> cancel text / exit OCR mode / exit capture
             53 => {
                 if self.ivars().text_view.borrow().is_some() {

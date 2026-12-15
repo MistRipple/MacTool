@@ -1,5 +1,5 @@
-//! Per-display borderless fullscreen capture overlay window sitting above MenuBar, Dock,
-//! floating panels, and fullscreen Spaces (`level = 1000`, `CanJoinAllSpaces | FullScreenAuxiliary`).
+//! The capture picker and the floating scroll editor share keyboard routing and session
+//! ownership. Only the picker needs a borderless window above the menu bar and Dock.
 
 use super::overlay_view::CapoOverlayView;
 use std::cell::{Cell, RefCell};
@@ -7,8 +7,8 @@ use std::cell::{Cell, RefCell};
 use objc2::rc::{Retained, Weak};
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags, NSTextView, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSTextView,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::NSObjectProtocol;
@@ -85,17 +85,22 @@ impl CapoOverlayWindow {
         if event.modifierFlags() & modifiers != NSEventModifierFlags::Command {
             return false;
         }
+        let Some(key) = event.charactersIgnoringModifiers() else {
+            return false;
+        };
+        let key = key.to_string().to_ascii_lowercase();
+        if key == "w" && self.styleMask().contains(NSWindowStyleMask::Closable) {
+            self.performClose(None);
+            return true;
+        }
         let Some(editor) = self
             .firstResponder()
             .and_then(|r| r.downcast::<NSTextView>().ok())
         else {
             return false;
         };
-        let Some(key) = event.charactersIgnoringModifiers() else {
-            return false;
-        };
         unsafe {
-            match key.to_string().to_ascii_lowercase().as_str() {
+            match key.as_str() {
                 "a" => editor.selectAll(None),
                 "c" => editor.copy(None),
                 "x" => editor.cut(None),
@@ -106,27 +111,48 @@ impl CapoOverlayWindow {
         true
     }
 
-    pub fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+    fn create(content: CGRect, style: NSWindowStyleMask, mtm: MainThreadMarker) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(OverlayWindowIvars::default());
         let window: Retained<Self> = unsafe {
             msg_send![
                 super(this),
-                initWithContentRect: frame,
-                styleMask: NSWindowStyleMask::Borderless,
+                initWithContentRect: content,
+                styleMask: style,
                 backing: NSBackingStoreType::Buffered,
                 defer: false
             ]
         };
 
+        window.setAcceptsMouseMovedEvents(true);
+        unsafe {
+            window.setReleasedWhenClosed(false);
+        }
+        window
+    }
+
+    pub(super) fn review_window(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let style =
+            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable;
+        let content = NSWindow::contentRectForFrameRect_styleMask(frame, style, mtm);
+        let window = Self::create(content, style, mtm);
+        window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+        window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+        window.setHasShadow(true);
+        window.setLevel(NSFloatingWindowLevel);
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::MoveToActiveSpace
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        window
+    }
+
+    pub fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let window = Self::create(frame, NSWindowStyleMask::Borderless, mtm);
         window.setOpaque(true);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(false);
         // Level 1000 (NSScreenSaverWindowLevel) covers MenuBar (24/25), Dock (20), and floating Pin panels.
         window.setLevel(1000);
-        window.setAcceptsMouseMovedEvents(true);
-        unsafe {
-            window.setReleasedWhenClosed(false);
-        }
         window.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary

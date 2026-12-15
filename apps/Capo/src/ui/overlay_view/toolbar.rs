@@ -208,7 +208,7 @@ impl CapoOverlayView {
         let placed = if review {
             Rect::new(
                 ((width - size.width) * 0.5).round(),
-                16.,
+                review::toolbar_y(tb.maximum_height(), size.height),
                 size.width,
                 size.height,
             )

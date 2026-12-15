@@ -198,6 +198,7 @@ fn main() {
         check_first_copy(mtm, &capture);
         check_scroll_editor(mtm);
         check_fitted_preview(mtm, &capture);
+        check_odd_review(mtm);
         check_pin_resolution(mtm);
         for mode in [
             OverlayInitialMode::Snapshot,
@@ -209,13 +210,75 @@ fn main() {
     });
 }
 
+fn review_modes(window: &CapoOverlayWindow) -> Retained<objc2_app_kit::NSSegmentedControl> {
+    window
+        .contentView()
+        .unwrap()
+        .subviews()
+        .iter()
+        .find_map(|view| view.downcast::<objc2_app_kit::NSSegmentedControl>().ok())
+        .unwrap()
+}
+
+fn select_mode(window: &CapoOverlayWindow, mode: isize) {
+    let control = review_modes(window);
+    control.setSelectedSegment(mode);
+    assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
+    assert_eq!(control.selectedSegment(), mode);
+}
+
+fn check_floating(window: &CapoOverlayWindow, screen: CGRect) {
+    use objc2_app_kit::{NSFloatingWindowLevel, NSWindowStyleMask};
+    let frame = window.frame();
+    assert!(frame.size.width < screen.size.width && frame.size.height < screen.size.height);
+    for (origin, extent, outer, available) in [
+        (
+            frame.origin.x,
+            frame.size.width,
+            screen.origin.x,
+            screen.size.width,
+        ),
+        (
+            frame.origin.y,
+            frame.size.height,
+            screen.origin.y,
+            screen.size.height,
+        ),
+    ] {
+        assert!(
+            (origin + extent * 0.5 - outer - available * 0.5).abs() <= 1.,
+            "{frame:?} outside {screen:?}"
+        );
+    }
+    assert_eq!(window.level(), NSFloatingWindowLevel);
+    assert!(window.styleMask().contains(
+        NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable
+    ));
+    assert!(window.hasShadow() && window.isMovable());
+    assert_eq!(review_modes(window).selectedSegment(), 0);
+    check_width(window);
+}
+
+fn check_width(window: &CapoOverlayWindow) {
+    let editor = window.overlay_view().unwrap();
+    let scroll = editor.enclosingScrollView().unwrap();
+    let shown = editor.bounds().size.width * scroll.magnification();
+    assert!(
+        (shown - scroll.contentSize().width).abs() < 0.01,
+        "shown={shown} canvas={:?}, mag={}",
+        scroll.contentSize(),
+        scroll.magnification()
+    );
+    assert!(editor.visibleRect().origin.x.abs() < 0.01);
+}
+
 fn check_scroll_editor(mtm: MainThreadMarker) {
     use capo::platform::pasteboard::sample_cgimage_pixel;
     use objc2_app_kit::{NSScrollView, NSTextField};
     use objc2_quartz_core::CATransaction;
     let (w, h) = (480usize, 12000usize);
     let mut data = [14, 29, 180, 255].repeat(w * h);
-    for px in data[4 * w * (h - 512)..].chunks_exact_mut(4) {
+    for px in data[4 * w * (h - 256)..].chunks_exact_mut(4) {
         px.copy_from_slice(&[15, 185, 54, 255]);
     }
     let pixels = RgbaBuffer::from_rgba(w as u32, h as u32, data).unwrap();
@@ -238,9 +301,7 @@ fn check_scroll_editor(mtm: MainThreadMarker) {
         true,
         true,
         Rc::new(RefCell::new(Some(Box::new(move |action| {
-            if !matches!(action, OverlayAction::HoverDisplay(_)) {
-                sink.borrow_mut().push(action)
-            }
+            sink.borrow_mut().push(action);
         })))),
         mtm,
     )
@@ -285,6 +346,30 @@ fn check_scroll_editor(mtm: MainThreadMarker) {
         assert!(b.isEnabled());
         unsafe { b.sendAction_to(b.action(), b.target().as_deref()) };
     };
+    check_floating(&window, frame);
+    select_mode(&window, 1);
+    let mid = editor.convertPoint_toView(CGPoint::new(120., 0.), Some(&root));
+    assert!(
+        (mid.x - root.bounds().size.width / 2.).abs() < 1.,
+        "narrow image not centered: {mid:?}"
+    );
+    select_mode(&window, 0);
+    assert!(
+        editor.visibleRect().origin.y.abs() < 0.5,
+        "zoom moved the top offscreen"
+    );
+    editor.scrollPoint(CGPoint::new(0., 2400.));
+    let center_y = || {
+        let rect = editor.visibleRect();
+        rect.origin.y + rect.size.height / 2.
+    };
+    let middle = center_y();
+    select_mode(&window, 1);
+    assert!(
+        (middle - center_y()).abs() < 1.,
+        "zoom lost the middle of the viewport"
+    );
+    editor.scrollPoint(CGPoint::ZERO);
     let placement = bar.frame();
     assert_eq!(editor.bounds().size.height, 6000.);
     assert_eq!(scroll.documentVisibleRect().origin.y, 0.);
@@ -292,6 +377,12 @@ fn check_scroll_editor(mtm: MainThreadMarker) {
     assert!(chrome.frame().size.height < 1000.);
     editor.scrollPoint(CGPoint::new(0., 6000.));
     CATransaction::flush();
+    select_mode(&window, 0);
+    assert!(
+        editor.visibleRect().max().y >= 5999.,
+        "zoom moved the bottom offscreen"
+    );
+    select_mode(&window, 1);
     let visible = scroll.documentVisibleRect();
     assert!(visible.origin.y > 5500. && visible.max().y >= 5999.);
     assert!(chrome.frame().origin.y > 5000. && chrome.frame().size.height < 1000.);
@@ -304,6 +395,12 @@ fn check_scroll_editor(mtm: MainThreadMarker) {
     );
     let event =
         |kind, x, y| mouse_event(kind, editor.convertPoint_toView(CGPoint::new(x, y), None));
+    editor.mouseExited(&event(NSEventType::MouseMoved, 5., 5.));
+    editor.mouseMoved(&event(NSEventType::MouseMoved, 40., 5900.));
+    assert!(
+        events.borrow().is_empty(),
+        "hover cannot redirect focus in a floating review"
+    );
     button(101);
     editor.mouseDown(&event(NSEventType::LeftMouseDown, 30., 5900.));
     editor.mouseDragged(&event(NSEventType::LeftMouseDragged, 180., 5960.));
@@ -352,9 +449,25 @@ fn check_scroll_editor(mtm: MainThreadMarker) {
         )
         .unwrap()
     };
-    assert!(at(75., 5700.).b > 140);
+    assert!(at(75., 5860.).b > 140);
     assert!(at(75., 5930.).g > 140);
     assert!(at(75., 5900.).r > 145);
+    // The same annotation must also line up on the resampled, fitted canvas.
+    select_mode(&window, 0);
+    check_width(&window);
+    window.display();
+    CATransaction::flush();
+    let fitted = render_view(&root);
+    let pt = editor.convertPoint_toView(CGPoint::new(75., 5900.), Some(&root));
+    assert!(
+        sample_cgimage_pixel(
+            &fitted,
+            pt.x as i32,
+            (root.bounds().size.height - pt.y) as i32
+        )
+        .unwrap()
+        .r > 145
+    );
     button(207);
     exported(true);
     button(201);
@@ -400,6 +513,8 @@ fn check_fitted_preview(mtm: MainThreadMarker, capture: &DisplayCapture) {
     use objc2_app_kit::NSTextField;
     let copied = Rc::new(Cell::new(None));
     let sink = copied.clone();
+    let closed = Rc::new(Cell::new(0));
+    let cancel = closed.clone();
     let frame = CGRect::new(CGPoint::ZERO, CGSize::new(517., 650.));
     let window = CapoOverlayWindow::scroll_editor(
         frame,
@@ -413,6 +528,7 @@ fn check_fitted_preview(mtm: MainThreadMarker, capture: &DisplayCapture) {
                 CGImage::height(Some(&image)),
             ))),
             OverlayAction::HoverDisplay(_) => (),
+            OverlayAction::Cancel => cancel.set(cancel.get() + 1),
             _ => panic!("unexpected action during review"),
         })))),
         mtm,
@@ -439,34 +555,41 @@ fn check_fitted_preview(mtm: MainThreadMarker, capture: &DisplayCapture) {
     assert!(
         title.contains("1600 × 900") && !title.contains("已拼接") && !title.contains("Stitched")
     );
-    assert!(view.bounds().size.width < capture.cg_bounds.width);
+    check_floating(&window, frame);
+    assert_eq!(view.bounds().size.width, capture.cg_bounds.width);
     let width = scroll.documentVisibleRect().size.width;
-    let zoom_buttons: Vec<_> = root
-        .subviews()
-        .iter()
-        .filter_map(|v| v.downcast::<NSButton>().ok())
-        .collect();
-    assert_eq!(zoom_buttons.len(), 2);
-    let click = |actual: bool| {
-        let button = zoom_buttons
-            .iter()
-            .find(|button| (button.title().to_string() == "100%") == actual)
-            .unwrap();
-        assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) });
-    };
     let check_native = || {
         let physical_width =
             view.bounds().size.width * scroll.magnification() * window.backingScaleFactor();
         assert!((physical_width - capture.pixel_width as f64).abs() < 0.01);
     };
-    click(true);
+    select_mode(&window, 1);
     check_native();
-    click(false);
-    assert_eq!(scroll.magnification(), 1.);
+    select_mode(&window, 0);
+    check_width(&window);
+    let initial_mag = scroll.magnification();
+    let mut larger = window.frame();
+    larger.size.width += 120.;
+    window.setFrame_display(larger, true);
+    check_width(&window);
+    assert!(scroll.magnification() > initial_mag);
+    let after_resize = scroll.magnification();
     scroll.setMagnification(2.);
     assert!(scroll.documentVisibleRect().size.width < width);
+    assert_eq!(review_modes(&window).selectedSegment(), -1);
+    select_mode(&window, 0);
+    assert!((scroll.magnification() - after_resize).abs() < 0.001);
     view.keyDown(&key_event("0", 29, NSEventModifierFlags::Command));
     check_native();
+    larger.size.width += 70.;
+    window.setFrame_display(larger, true);
+    check_native();
+    assert_eq!(review_modes(&window).selectedSegment(), 1);
+    select_mode(&window, 0);
+    check_width(&window);
+    assert!(
+        (bar.frame().origin.x * 2. + bar.frame().size.width - root.bounds().size.width).abs() < 2.
+    );
     view.keyDown(&key_event("1", 18, NSEventModifierFlags::empty()));
     assert!(bar.frame().max().y < scroll.frame().origin.y);
     assert!(copied.get().is_none() && window.attachedSheet().is_none());
@@ -475,8 +598,85 @@ fn check_fitted_preview(mtm: MainThreadMarker, capture: &DisplayCapture) {
         copied.get(),
         Some((capture.pixel_width, capture.pixel_height))
     );
+    assert_eq!(closed.get(), 0);
+    window.performClose(None);
+    assert_eq!(closed.get(), 1);
     window.setContentView(None);
-    println!("PASS fitted preview, magnification, compact toolbar and full-size copy on Return");
+    println!(
+        "PASS floating preview, fit on resize, actual pixels, native close, magnification, compact toolbar and full-size copy on Return"
+    );
+}
+
+fn check_odd_review(mtm: MainThreadMarker) {
+    use capo::core::settings::{Lang, current_lang, set_current_lang};
+    let lang = current_lang();
+    set_current_lang(Lang::En);
+    let visible = CGRect::new(CGPoint::new(58., 42.), CGSize::new(1440., 900.));
+    let (width, height) = (881, 241);
+    let pixels = RgbaBuffer::from_rgba(
+        width as u32,
+        height as u32,
+        [36, 45, 75, 255].repeat(width * height),
+    )
+    .unwrap();
+    for scale in [1., 2.] {
+        let capture = DisplayCapture {
+            display_id: 7,
+            cg_bounds: Rect::new(0., 0., width as f64 / scale, height as f64 / scale),
+            pixel_width: width,
+            pixel_height: height,
+            backing_scale: scale,
+            image: rgba_to_cgimage(&pixels, None).unwrap(),
+        };
+        let closed = Rc::new(Cell::new(0));
+        let cancel = closed.clone();
+        let window = CapoOverlayWindow::scroll_editor(
+            visible,
+            &capture,
+            capture.cg_bounds,
+            false,
+            true,
+            Rc::new(RefCell::new(Some(Box::new(move |action| match action {
+                OverlayAction::Cancel => cancel.set(cancel.get() + 1),
+                OverlayAction::HoverDisplay(_) => (),
+                _ => panic!("unexpected export while zooming"),
+            })))),
+            mtm,
+        )
+        .unwrap();
+        window.setAlphaValue(0.);
+        window.setIgnoresMouseEvents(true);
+        window.display();
+        check_floating(&window, visible);
+        let view = window.overlay_view().unwrap();
+        select_mode(&window, 1);
+        let mut frame = window.frame();
+        frame.size.width += 45.;
+        frame.size.height += 230.;
+        window.setFrame_display(frame, true);
+        let p = view.convertPoint_toView(CGPoint::ZERO, None);
+        let q = view.convertPoint_toView(
+            CGPoint::new(view.bounds().size.width, view.bounds().size.height),
+            None,
+        );
+        let bs = window.backingScaleFactor();
+        assert!(((q.x - p.x) * bs - width as f64).abs() < 0.01);
+        assert!(((p.y - q.y) * bs - height as f64).abs() < 0.01);
+        for pt in [p.x, p.y] {
+            assert!(
+                (pt * bs - (pt * bs).round()).abs() < 0.01,
+                "fractional pixel at {p:?} at {bs}x, source {scale}x"
+            );
+        }
+        select_mode(&window, 0);
+        check_width(&window);
+        assert_eq!(closed.get(), 0);
+        assert!(window.performKeyEquivalent(&key_event("w", 13, NSEventModifierFlags::Command)));
+        assert_eq!(closed.get(), 1);
+        window.setContentView(None);
+    }
+    set_current_lang(lang);
+    println!("PASS centered 1x/2x odd captures, actual pixel grid and Command-W");
 }
 
 fn check_pin_resolution(mtm: MainThreadMarker) {
