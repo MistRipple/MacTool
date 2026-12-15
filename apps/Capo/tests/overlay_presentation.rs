@@ -47,6 +47,11 @@ fn check_mode(mtm: MainThreadMarker, capture: &DisplayCapture, mode: OverlayInit
         Rc::new(RefCell::new(Some(Box::new(move |action| {
             let mode = match action {
                 OverlayAction::Cancel => OverlayInitialMode::Snapshot,
+                OverlayAction::RecognizeText(image) => {
+                    assert_eq!(CGImage::width(Some(&image)), 600);
+                    assert_eq!(CGImage::height(Some(&image)), 320);
+                    OverlayInitialMode::OcrPick
+                }
                 OverlayAction::StartScrollCapture { .. } => OverlayInitialMode::ScrollPick,
                 OverlayAction::StartRecording { .. } => OverlayInitialMode::RecordPick,
                 _ => return,
@@ -200,8 +205,20 @@ fn main() {
         check_fitted_preview(mtm, &capture);
         check_odd_review(mtm);
         check_pin_resolution(mtm);
+        let main_vf = objc2_app_kit::NSScreen::mainScreen(mtm)
+            .map(|s| s.visibleFrame())
+            .unwrap_or_else(|| CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1200.0, 800.0)));
+        let offset_target = CGRect::new(
+            CGPoint::new(main_vf.origin.x + 120.0, main_vf.origin.y + 40.0),
+            CGSize::new(
+                (main_vf.size.width - 140.0).max(520.0),
+                (main_vf.size.height - 60.0).max(400.0),
+            ),
+        );
+        capo::ui::pin_window::verify_ocr_panel_behavior(offset_target, mtm);
         for mode in [
             OverlayInitialMode::Snapshot,
+            OverlayInitialMode::OcrPick,
             OverlayInitialMode::ScrollPick,
             OverlayInitialMode::RecordPick,
         ] {

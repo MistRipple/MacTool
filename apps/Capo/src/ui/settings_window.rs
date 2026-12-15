@@ -33,6 +33,7 @@ const TAG_REC_CAPTURE: isize = 10;
 const TAG_REC_PIN: isize = 11;
 const TAG_REC_SCROLL: isize = 12;
 const TAG_REC_RECORD: isize = 13;
+const TAG_REC_OCR: isize = 14;
 const ORIGINAL_FRAME_RATES: [u32; 3] = [60, 30, 15];
 
 type HotkeyRecordedCallback = RefCell<Option<Box<dyn Fn(Option<HotkeySpec>)>>>;
@@ -102,6 +103,7 @@ struct SettingsControls {
     theme_seg: Retained<NSSegmentedControl>,
     perm_label: Retained<NSTextField>,
     hk_capture_btn: Retained<NSButton>,
+    hk_ocr_btn: Retained<NSButton>,
     hk_pin_btn: Retained<NSButton>,
     hk_scroll_btn: Retained<NSButton>,
     hk_record_btn: Retained<NSButton>,
@@ -215,6 +217,7 @@ define_class!(
             {
                 let mut s = self.ivars().settings.borrow_mut();
                 s.hotkey_capture = def.hotkey_capture;
+                s.hotkey_ocr = def.hotkey_ocr;
                 s.hotkey_pin_clipboard = def.hotkey_pin_clipboard;
                 s.hotkey_scroll_capture = def.hotkey_scroll_capture;
                 s.hotkey_record = def.hotkey_record;
@@ -335,7 +338,7 @@ impl SettingsWindowController {
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
         let w = 540.0;
-        let h = 656.0;
+        let h = 688.0;
         let screen = NSScreen::mainScreen(mtm)
             .map(|s| s.visibleFrame())
             .unwrap_or_else(|| CGRect::new(CGPoint::new(120.0, 120.0), CGSize::new(1200.0, 800.0)));
@@ -391,6 +394,7 @@ impl SettingsWindowController {
                     let mut s = this.ivars().settings.borrow_mut();
                     match tag {
                         TAG_REC_CAPTURE => s.hotkey_capture = spec,
+                        TAG_REC_OCR => s.hotkey_ocr = spec,
                         TAG_REC_PIN => s.hotkey_pin_clipboard = spec,
                         TAG_REC_SCROLL => s.hotkey_scroll_capture = spec,
                         TAG_REC_RECORD => s.hotkey_record = spec,
@@ -423,7 +427,7 @@ impl SettingsWindowController {
         let lang = current_lang();
         let s = self.ivars().settings.borrow().clone();
         let w = 540.0;
-        let h = 656.0;
+        let h = 688.0;
 
         self.ivars().window.setTitle(&NSString::from_str(
             lang.pick("Capo 偏好设置", "Capo Settings"),
@@ -647,11 +651,22 @@ impl SettingsWindowController {
         let hk_record_btn = make_hk_btn(s.hotkey_record, 354.0, y, TAG_REC_RECORD);
         root.addSubview(&hk_record_btn);
 
+        y -= 32.0;
+        root.addSubview(&make_label(
+            lang.pick("截图识字：", "Capture Text:"),
+            22.0,
+            y,
+            92.0,
+            false,
+        ));
+        let hk_ocr_btn = make_hk_btn(s.hotkey_ocr, 114.0, y, TAG_REC_OCR);
+        root.addSubview(&hk_ocr_btn);
+
         let reset_hk_btn = NSButton::initWithFrame(
             mtm.alloc::<NSButton>(),
-            CGRect::new(CGPoint::new(468.0, y - 3.0), CGSize::new(50.0, 26.0)),
+            CGRect::new(CGPoint::new(438.0, y - 3.0), CGSize::new(80.0, 26.0)),
         );
-        reset_hk_btn.setTitle(&NSString::from_str(lang.pick("重置", "Reset")));
+        reset_hk_btn.setTitle(&NSString::from_str(lang.pick("重置默认", "Reset")));
         reset_hk_btn.setBezelStyle(NSBezelStyle::Push);
         root.addSubview(&reset_hk_btn);
 
@@ -951,7 +966,13 @@ impl SettingsWindowController {
             choose_dir_btn.setTarget(Some(self));
             choose_dir_btn.setAction(Some(sel!(chooseSaveDir:)));
 
-            for b in [&hk_capture_btn, &hk_pin_btn, &hk_scroll_btn, &hk_record_btn] {
+            for b in [
+                &hk_capture_btn,
+                &hk_ocr_btn,
+                &hk_pin_btn,
+                &hk_scroll_btn,
+                &hk_record_btn,
+            ] {
                 b.setTarget(Some(self));
                 b.setAction(Some(sel!(beginRecordHotkey:)));
             }
@@ -985,6 +1006,7 @@ impl SettingsWindowController {
             theme_seg,
             perm_label,
             hk_capture_btn,
+            hk_ocr_btn,
             hk_pin_btn,
             hk_scroll_btn,
             hk_record_btn,
@@ -1042,6 +1064,7 @@ impl SettingsWindowController {
             btn.setTitle(&NSString::from_str(&label));
         };
         set_btn(&c.hk_capture_btn, TAG_REC_CAPTURE, s.hotkey_capture);
+        set_btn(&c.hk_ocr_btn, TAG_REC_OCR, s.hotkey_ocr);
         set_btn(&c.hk_pin_btn, TAG_REC_PIN, s.hotkey_pin_clipboard);
         set_btn(&c.hk_scroll_btn, TAG_REC_SCROLL, s.hotkey_scroll_capture);
         set_btn(&c.hk_record_btn, TAG_REC_RECORD, s.hotkey_record);

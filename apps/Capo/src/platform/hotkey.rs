@@ -73,6 +73,7 @@ pub enum HotkeyAction {
     PinClipboard = 2,
     ScrollCapture = 3,
     Record = 4,
+    Ocr = 5,
 }
 
 impl HotkeyAction {
@@ -82,6 +83,7 @@ impl HotkeyAction {
             2 => Some(Self::PinClipboard),
             3 => Some(Self::ScrollCapture),
             4 => Some(Self::Record),
+            5 => Some(Self::Ocr),
             _ => None,
         }
     }

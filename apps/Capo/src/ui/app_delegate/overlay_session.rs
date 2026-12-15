@@ -71,6 +71,11 @@ impl CapoAppDelegate {
                 lang.pick("新截图将替换当前选区和标注，并显示原始屏幕内容，包括已打码的区域。", "The new screenshot replaces your selections and annotations and shows the original screen content, including redacted areas."),
                 lang.pick("重新截图", "Start New Screenshot"),
             ),
+            OverlayInitialMode::OcrPick => (
+                lang.pick("开始新的截图识字？", "Start text recognition?"),
+                lang.pick("切换到截图识字将关闭当前截图编辑并丢弃未保存标注，并显示原始屏幕内容，包括已打码的区域。", "Switching to text recognition closes the screenshot editor, discards unsaved annotations, and shows the original screen content, including redacted areas."),
+                lang.pick("开始截图识字", "Capture Text"),
+            ),
             OverlayInitialMode::ScrollPick | OverlayInitialMode::RecordPick => (
                 lang.pick("切换到实时采集？", "Switch to live capture?"),
                 lang.pick("切换后将结束当前截图编辑。实时采集会显示原始屏幕内容，包括已打码的区域。", "Switching closes the screenshot editor and discards its annotations. Live capture shows the original screen content, including redacted areas."),

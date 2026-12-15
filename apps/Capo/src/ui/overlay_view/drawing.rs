@@ -299,6 +299,9 @@ pub(super) fn draw_overlay_chrome(ctx: &CGContext, st: &mut SharedOverlayState) 
             OverlayInitialMode::Snapshot => {
                 objc2_core_graphics::CGColor::new_srgb(0.18, 0.68, 1.0, 0.96)
             }
+            OverlayInitialMode::OcrPick => {
+                objc2_core_graphics::CGColor::new_srgb(1.0, 0.72, 0.16, 0.96)
+            }
             OverlayInitialMode::ScrollPick => {
                 objc2_core_graphics::CGColor::new_srgb(0.22, 0.86, 0.52, 0.96)
             }
@@ -384,6 +387,10 @@ pub(super) fn draw_overlay_chrome(ctx: &CGContext, st: &mut SharedOverlayState) 
                     )
                 }
             }
+            OverlayInitialMode::OcrPick => lang.pick(
+                "截图识字：单击窗口或拖动框选文字区域 · 松手即复制 · Esc 取消",
+                "Capture Text (OCR): Click a window or drag a text area · Release to copy · Esc to cancel",
+            ),
             OverlayInitialMode::ScrollPick => lang.pick(
                 "滚动长截图：单击窗口或拖动框选可滚动区域 · Esc 取消",
                 "Scrolling Capture: Click a window or drag a scrollable area · Esc to cancel",

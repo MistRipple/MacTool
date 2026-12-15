@@ -94,6 +94,8 @@ pub struct AppDelegateIvars {
 
     toast_panel: RefCell<Option<Retained<NSPanel>>>,
     toast_timer: RefCell<Option<Retained<NSTimer>>>,
+    quick_ocr_timer: RefCell<Option<Retained<NSTimer>>>,
+    quick_ocr_seq: Cell<u64>,
     _pressure: mistkit::memory::PressureWatch,
     menu_record_item: RefCell<Option<Retained<NSMenuItem>>>,
     menu_record_controls: RefCell<Option<Retained<NSMenuItem>>>,
@@ -165,6 +167,7 @@ define_class!(
                 && self.ivars().active_recording.borrow().is_none()
                 && self.ivars().active_scroll.borrow().is_none()
             {
+                self.cancel_quick_ocr();
                 NSApplicationTerminateReply::TerminateNow
             } else {
                 NSApplicationTerminateReply::TerminateCancel
@@ -181,6 +184,11 @@ define_class!(
         #[unsafe(method(menuCapture:))]
         fn menu_capture(&self, _sender: Option<&AnyObject>) {
             self.begin_capture_flow(OverlayInitialMode::Snapshot);
+        }
+
+        #[unsafe(method(menuCaptureOcr:))]
+        fn menu_capture_ocr(&self, _sender: Option<&AnyObject>) {
+            self.begin_capture_flow(OverlayInitialMode::OcrPick);
         }
 
         #[unsafe(method(menuPinClipboard:))]
@@ -266,9 +274,10 @@ define_class!(
 );
 
 impl CapoSettings {
-    fn hotkey_bindings(&self) -> [(HotkeyAction, crate::core::settings::HotkeySpec); 4] {
+    fn hotkey_bindings(&self) -> [(HotkeyAction, crate::core::settings::HotkeySpec); 5] {
         [
             (HotkeyAction::Capture, self.hotkey_capture),
+            (HotkeyAction::Ocr, self.hotkey_ocr),
             (HotkeyAction::PinClipboard, self.hotkey_pin_clipboard),
             (HotkeyAction::ScrollCapture, self.hotkey_scroll_capture),
             (HotkeyAction::Record, self.hotkey_record),
@@ -296,6 +305,8 @@ impl CapoAppDelegate {
             settings_ctrl: RefCell::new(None),
             toast_panel: RefCell::new(None),
             toast_timer: RefCell::new(None),
+            quick_ocr_timer: RefCell::new(None),
+            quick_ocr_seq: Cell::new(0),
             _pressure: mistkit::memory::PressureWatch::new(
                 mtm,
                 crate::ui::icons::release_idle_images,
@@ -368,6 +379,14 @@ impl CapoAppDelegate {
         add_item(
             &format!(
                 "{} ({})",
+                lang.pick("截图文字识别 (OCR)", "Capture Text (OCR)"),
+                s.hotkey_ocr.display_string()
+            ),
+            sel!(menuCaptureOcr:),
+        );
+        add_item(
+            &format!(
+                "{} ({})",
                 lang.pick("剪贴板直接贴图", "Pin from Clipboard"),
                 s.hotkey_pin_clipboard.display_string()
             ),
@@ -433,6 +452,7 @@ impl CapoAppDelegate {
             let this = unsafe { &*self_ptr };
             match action {
                 HotkeyAction::Capture => this.begin_capture_flow(OverlayInitialMode::Snapshot),
+                HotkeyAction::Ocr => this.begin_capture_flow(OverlayInitialMode::OcrPick),
                 HotkeyAction::PinClipboard => this.pin_from_clipboard(),
                 HotkeyAction::ScrollCapture => {
                     this.begin_capture_flow(OverlayInitialMode::ScrollPick)
@@ -626,6 +646,10 @@ impl CapoAppDelegate {
                     self.dismiss_overlays();
                 }
             }
+            OverlayAction::RecognizeText(img) => {
+                self.dismiss_overlays();
+                self.run_quick_ocr(img);
+            }
             OverlayAction::CopyText(text) => {
                 if copy_string_to_pasteboard(&text) {
                     self.dismiss_overlays();
@@ -703,6 +727,73 @@ impl CapoAppDelegate {
             )),
             OverlayAction::Cancel => self.dismiss_overlays(),
         }
+    }
+
+    fn cancel_quick_ocr(&self) {
+        self.ivars()
+            .quick_ocr_seq
+            .set(self.ivars().quick_ocr_seq.get().wrapping_add(1));
+        if let Some(timer) = self.ivars().quick_ocr_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+    }
+
+    fn run_quick_ocr(&self, img: CFRetained<CGImage>) {
+        self.cancel_quick_ocr();
+        let seq = self.ivars().quick_ocr_seq.get();
+        let lang = current_lang();
+        self.show_toast(lang.pick("正在识别文字…", "Recognizing text…"));
+        let task = crate::platform::ocr::start_ocr(img);
+        let owner = objc2::rc::Weak::new(self);
+        let block = RcBlock::new(move |timer: std::ptr::NonNull<NSTimer>| {
+            let Some(this) = owner.load() else {
+                unsafe { timer.as_ref().invalidate() };
+                return;
+            };
+            if this.ivars().quick_ocr_seq.get() != seq {
+                unsafe { timer.as_ref().invalidate() };
+                return;
+            }
+            let outcome = match task.try_recv() {
+                Ok(res) => res,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(current_lang()
+                    .pick(
+                        "文字识别任务异常中断",
+                        "Text recognition stopped unexpectedly",
+                    )
+                    .to_owned()),
+            };
+            unsafe { timer.as_ref().invalidate() };
+            if this.ivars().quick_ocr_seq.get() != seq {
+                return;
+            }
+            this.ivars().quick_ocr_timer.borrow_mut().take();
+            let lang = current_lang();
+            match outcome {
+                Ok(ocr) if !ocr.full_text.trim().is_empty() => {
+                    if copy_string_to_pasteboard(&ocr.full_text) {
+                        let count = ocr.full_text.chars().count();
+                        this.show_toast(&format!(
+                            "{} ({count} {})",
+                            lang.pick("已复制识别文字", "Copied recognized text"),
+                            lang.pick("字", "chars")
+                        ));
+                    } else {
+                        this.show_toast(lang.pick("复制文字失败", "Failed to copy text"));
+                    }
+                }
+                Ok(_) => {
+                    this.show_toast(
+                        lang.pick("选区内未识别到文字", "No text recognized in selection"),
+                    );
+                }
+                Err(err) => this.show_toast(&err),
+            }
+        });
+        let timer =
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.04, true, &block) };
+        *self.ivars().quick_ocr_timer.borrow_mut() = Some(timer);
     }
 
     fn handoff_to_live_capture(

@@ -64,6 +64,7 @@ use crate::ui::toolbar::{CapoToolbarView, ToolbarEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayInitialMode {
     Snapshot,
+    OcrPick,
     ScrollPick,
     RecordPick,
 }
@@ -79,6 +80,7 @@ pub(super) enum OverlayFocus {
 pub enum OverlayAction {
     Copy(CFRetained<CGImage>),
     Save(CFRetained<CGImage>),
+    RecognizeText(CFRetained<CGImage>),
     CopyText(String),
     OpenOcrPanel(OcrResult),
     Pin {

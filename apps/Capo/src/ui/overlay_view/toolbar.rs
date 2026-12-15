@@ -246,6 +246,18 @@ impl CapoOverlayView {
         self.emit_action(action);
     }
 
+    pub(super) fn trigger_ocr_pick_handoff(&self) {
+        let action = {
+            let st = self.ivars().state.borrow();
+            let rect = st.capture_rect();
+            match st.render_crop(rect) {
+                Some(img) => OverlayAction::RecognizeText(img),
+                None => OverlayAction::ExportFailed,
+            }
+        };
+        self.emit_action(action);
+    }
+
     pub(super) fn emit_action(&self, action: OverlayAction) {
         let callbacks = Rc::clone(&self.ivars().on_action);
         if let Some(ref cb) = *callbacks.borrow() {

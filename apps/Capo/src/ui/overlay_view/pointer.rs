@@ -369,7 +369,9 @@ impl CapoOverlayView {
                     if st.selection.is_some()
                         && matches!(
                             st.mode,
-                            OverlayInitialMode::ScrollPick | OverlayInitialMode::RecordPick
+                            OverlayInitialMode::OcrPick
+                                | OverlayInitialMode::ScrollPick
+                                | OverlayInitialMode::RecordPick
                         )
                     {
                         auto_launch = Some(st.mode);
@@ -437,6 +439,7 @@ impl CapoOverlayView {
         }
         if let Some(mode) = auto_launch {
             match mode {
+                OverlayInitialMode::OcrPick => self.trigger_ocr_pick_handoff(),
                 OverlayInitialMode::ScrollPick => self.trigger_mode_handoff(true),
                 OverlayInitialMode::RecordPick => self.trigger_mode_handoff(false),
                 OverlayInitialMode::Snapshot => {}

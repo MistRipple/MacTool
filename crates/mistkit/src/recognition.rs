@@ -168,8 +168,10 @@ mod vision {
         // Both the request and image outlive the synchronous performRequests: call.
         unsafe {
             let request: Retained<AnyObject> = msg_send![request_class, new];
-            // VNRecognizeTextRequestRevision2 (NSUInteger), Accurate (NSInteger).
-            let _: () = msg_send![&*request, setRevision: 2usize];
+            // VNRecognizeTextRequestRevision3 (NSUInteger, macOS 13+), Accurate (NSInteger).
+            // Keep automaticallyDetectsLanguage off: enabling it forces multi-language ANE
+            // recompilation on every disposable worker launch (>100s stalls).
+            let _: () = msg_send![&*request, setRevision: 3usize];
             let _: () = msg_send![&*request, setRecognitionLevel: 0isize];
             let _: () = msg_send![&*request, setUsesLanguageCorrection: true];
             let _: () = msg_send![&*request, setRecognitionLanguages: &*languages];

@@ -799,7 +799,11 @@ impl CapoPinView {
             self.show_hud(lang.pick("未识别到文字", "No text found"));
         } else {
             self.show_hud(lang.pick("识别完成", "OCR Done"));
-            show_ocr_text_panel(text, self.ivars().mtm);
+            let preferred = self
+                .window()
+                .and_then(|w| w.screen())
+                .map(|s| s.visibleFrame());
+            show_ocr_text_panel(text, preferred, self.ivars().mtm);
         }
     }
 
@@ -861,14 +865,67 @@ define_class!(
     }
 );
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OcrPanelShortcut {
+    Escape,
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    Undo,
+    Redo,
+}
+
+fn classify_ocr_panel_shortcut(
+    key_code: u16,
+    lower_key: Option<&str>,
+    mods: NSEventModifierFlags,
+) -> Option<OcrPanelShortcut> {
+    let relevant = NSEventModifierFlags::Command
+        | NSEventModifierFlags::Option
+        | NSEventModifierFlags::Control
+        | NSEventModifierFlags::Shift
+        | NSEventModifierFlags::Function;
+    let mods = mods & relevant;
+    if mods.is_empty() && key_code == 53 {
+        return Some(OcrPanelShortcut::Escape);
+    }
+    let key = lower_key?;
+    if mods == (NSEventModifierFlags::Command | NSEventModifierFlags::Shift) && key == "z" {
+        return Some(OcrPanelShortcut::Redo);
+    }
+    if mods != NSEventModifierFlags::Command {
+        return None;
+    }
+    match key {
+        "a" => Some(OcrPanelShortcut::SelectAll),
+        "c" => Some(OcrPanelShortcut::Copy),
+        "x" => Some(OcrPanelShortcut::Cut),
+        "v" => Some(OcrPanelShortcut::Paste),
+        "z" => Some(OcrPanelShortcut::Undo),
+        _ => None,
+    }
+}
+
 impl OcrResultPanel {
     fn handle_text_shortcut(&self, event: &NSEvent) -> bool {
-        let modifiers = NSEventModifierFlags::Command
-            | NSEventModifierFlags::Option
-            | NSEventModifierFlags::Control
-            | NSEventModifierFlags::Shift
-            | NSEventModifierFlags::Function;
-        if event.modifierFlags() & modifiers != NSEventModifierFlags::Command {
+        let lower = event
+            .charactersIgnoringModifiers()
+            .map(|k| k.to_string().to_ascii_lowercase());
+        let Some(action) =
+            classify_ocr_panel_shortcut(event.keyCode(), lower.as_deref(), event.modifierFlags())
+        else {
+            return false;
+        };
+        if action == OcrPanelShortcut::Escape {
+            let composing = self
+                .firstResponder()
+                .and_then(|r| r.downcast::<NSTextView>().ok())
+                .is_some_and(|tv| unsafe { msg_send![&*tv, hasMarkedText] });
+            if !composing {
+                self.close();
+                return true;
+            }
             return false;
         }
         let Some(text) = self
@@ -877,12 +934,10 @@ impl OcrResultPanel {
         else {
             return false;
         };
-        let Some(key) = event.charactersIgnoringModifiers() else {
-            return false;
-        };
-        match key.to_string().to_ascii_lowercase().as_str() {
-            "a" => unsafe { text.selectAll(None) },
-            "c" => {
+        match action {
+            OcrPanelShortcut::Escape => unreachable!(),
+            OcrPanelShortcut::SelectAll => unsafe { text.selectAll(None) },
+            OcrPanelShortcut::Copy => {
                 if text.selectedRange().length > 0 {
                     let board = NSPasteboard::generalPasteboard();
                     let copied = text
@@ -890,7 +945,22 @@ impl OcrResultPanel {
                     self.setTitle(&ocr_panel_title(!copied));
                 }
             }
-            _ => return false,
+            OcrPanelShortcut::Cut => unsafe { text.cut(None) },
+            OcrPanelShortcut::Paste => unsafe { text.paste(None) },
+            OcrPanelShortcut::Undo => {
+                let manager: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*text, undoManager] };
+                if let Some(um) = manager {
+                    let _: () = unsafe { msg_send![&*um, undo] };
+                }
+            }
+            OcrPanelShortcut::Redo => {
+                let manager: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*text, undoManager] };
+                if let Some(um) = manager {
+                    let _: () = unsafe { msg_send![&*um, redo] };
+                }
+            }
         }
         true
     }
@@ -957,23 +1027,46 @@ fn ocr_panel_title(copy_failed: bool) -> Retained<NSString> {
     })
 }
 
-pub fn show_ocr_result_panel(ocr: &OcrResult, mtm: MainThreadMarker) {
-    show_ocr_text_panel(&NSString::from_str(&ocr.full_text), mtm);
+fn ocr_panel_visible_frame(preferred: Option<CGRect>, mtm: MainThreadMarker) -> CGRect {
+    if let Some(vf) = preferred {
+        return vf;
+    }
+    let mouse = NSEvent::mouseLocation();
+    NSScreen::screens(mtm)
+        .iter()
+        .find(|s| {
+            let f = s.frame();
+            mouse.x >= f.origin.x
+                && mouse.x < f.origin.x + f.size.width
+                && mouse.y >= f.origin.y
+                && mouse.y < f.origin.y + f.size.height
+        })
+        .or_else(|| NSScreen::mainScreen(mtm))
+        .map(|s| s.visibleFrame())
+        .unwrap_or_else(|| CGRect::new(CGPoint::new(100.0, 100.0), CGSize::new(1200.0, 800.0)))
 }
 
-fn show_ocr_text_panel(text: &NSString, mtm: MainThreadMarker) {
+pub fn show_ocr_result_panel(ocr: &OcrResult, mtm: MainThreadMarker) {
+    show_ocr_text_panel(&NSString::from_str(&ocr.full_text), None, mtm);
+}
+
+fn centered_panel_origin(screen_frame: CGRect, size: CGSize) -> CGPoint {
+    CGPoint::new(
+        (screen_frame.origin.x + (screen_frame.size.width - size.width) * 0.5).round(),
+        (screen_frame.origin.y + (screen_frame.size.height - size.height) * 0.5).round(),
+    )
+}
+
+fn build_ocr_text_panel(
+    text: &NSString,
+    preferred_screen: Option<CGRect>,
+    mtm: MainThreadMarker,
+) -> (Retained<OcrResultPanel>, Retained<OcrPanelController>) {
     let w = 460.0;
     let h = 320.0;
-    let screen_frame = NSScreen::mainScreen(mtm)
-        .map(|s| s.visibleFrame())
-        .unwrap_or_else(|| CGRect::new(CGPoint::new(100.0, 100.0), CGSize::new(1200.0, 800.0)));
-    let frame = CGRect::new(
-        CGPoint::new(
-            screen_frame.origin.x + (screen_frame.size.width - w) * 0.5,
-            screen_frame.origin.y + (screen_frame.size.height - h) * 0.5,
-        ),
-        CGSize::new(w, h),
-    );
+    let screen_frame = ocr_panel_visible_frame(preferred_screen, mtm);
+    let content_origin = centered_panel_origin(screen_frame, CGSize::new(w, h));
+    let frame = CGRect::new(content_origin, CGSize::new(w, h));
 
     let allocated = mtm.alloc::<OcrResultPanel>().set_ivars(());
     let panel: Retained<OcrResultPanel> = unsafe {
@@ -988,6 +1081,8 @@ fn show_ocr_text_panel(text: &NSString, mtm: MainThreadMarker) {
             defer: false
         ]
     };
+    let outer = panel.frame();
+    panel.setFrameOrigin(centered_panel_origin(screen_frame, outer.size));
     let lang = current_lang();
     panel.setTitle(&ocr_panel_title(false));
     panel.setLevel(5);
@@ -1015,6 +1110,7 @@ fn show_ocr_text_panel(text: &NSString, mtm: MainThreadMarker) {
     tv.setEditable(true);
     tv.setSelectable(true);
     tv.setRichText(false);
+    tv.setAllowsUndo(true);
     tv.setFont(Some(&NSFont::systemFontOfSize(13.5)));
     tv.setString(text);
     scroll.setDocumentView(Some(&tv));
@@ -1057,6 +1153,11 @@ fn show_ocr_text_panel(text: &NSString, mtm: MainThreadMarker) {
 
     panel.setContentView(Some(&content));
     panel.makeFirstResponder(Some(&ctrl.ivars().text_view));
+    (panel, ctrl)
+}
+
+fn show_ocr_text_panel(text: &NSString, preferred_screen: Option<CGRect>, mtm: MainThreadMarker) {
+    let (panel, ctrl) = build_ocr_text_panel(text, preferred_screen, mtm);
     let app = NSApplication::sharedApplication(mtm);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
@@ -1065,6 +1166,62 @@ fn show_ocr_text_panel(text: &NSString, mtm: MainThreadMarker) {
     ACTIVE_OCR_CONTROLLERS.with(|list| {
         list.borrow_mut().push(ctrl);
     });
+}
+
+#[doc(hidden)]
+pub fn verify_ocr_panel_behavior(preferred_screen: CGRect, mtm: MainThreadMarker) {
+    let (panel, ctrl) = build_ocr_text_panel(
+        &NSString::from_str("hello world"),
+        Some(preferred_screen),
+        mtm,
+    );
+    panel.setAlphaValue(0.0);
+    panel.setIgnoresMouseEvents(true);
+    let frame = panel.frame();
+    assert!(
+        (frame.origin.x + frame.size.width * 0.5
+            - (preferred_screen.origin.x + preferred_screen.size.width * 0.5))
+            .abs()
+            <= 1.0,
+        "OCR panel did not center on preferred screen: {frame:?} vs {preferred_screen:?}"
+    );
+    let tv = &ctrl.ivars().text_view;
+    assert!(tv.allowsUndo());
+    let key = |ch: &str, code: u16, mods: NSEventModifierFlags| {
+        let s = NSString::from_str(ch);
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            objc2_app_kit::NSEventType::KeyDown,
+            CGPoint::ZERO,
+            mods,
+            0.0,
+            0,
+            None,
+            &s,
+            &s,
+            false,
+            code,
+        )
+        .unwrap()
+    };
+    assert!(panel.performKeyEquivalent(&key("a", 0, NSEventModifierFlags::Command)));
+    assert_eq!(tv.selectedRange().length, "hello world".len());
+    // Mutate via native NSTextView editing (without touching the system pasteboard) to verify undo/redo.
+    let range = tv.selectedRange();
+    if tv.shouldChangeTextInRange_replacementString(range, Some(&NSString::from_str("edited"))) {
+        tv.replaceCharactersInRange_withString(range, &NSString::from_str("edited"));
+        tv.didChangeText();
+    }
+    assert_eq!(tv.string().to_string(), "edited");
+    assert!(panel.performKeyEquivalent(&key("z", 6, NSEventModifierFlags::Command)));
+    assert_eq!(tv.string().to_string(), "hello world");
+    assert!(panel.performKeyEquivalent(&key(
+        "z",
+        6,
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift
+    )));
+    assert_eq!(tv.string().to_string(), "edited");
+    assert!(panel.performKeyEquivalent(&key("\x1b", 53, NSEventModifierFlags::empty())));
+    panel.setDelegate(None);
 }
 
 struct PinEntry {
@@ -1196,5 +1353,56 @@ impl PinEntry {
         self.panel.orderOut(None);
         self.panel.setContentView(None);
         mistkit::memory::release_unused_pages();
+    }
+}
+
+#[cfg(test)]
+mod ocr_panel_tests {
+    use super::*;
+
+    #[test]
+    fn ocr_panel_shortcuts_cover_edit_undo_redo_and_escape() {
+        let cmd = NSEventModifierFlags::Command;
+        let shift = NSEventModifierFlags::Shift;
+        let opt = NSEventModifierFlags::Option;
+        assert_eq!(
+            classify_ocr_panel_shortcut(53, Some("\x1b"), NSEventModifierFlags::empty()),
+            Some(OcrPanelShortcut::Escape)
+        );
+        assert_eq!(classify_ocr_panel_shortcut(53, Some("\x1b"), cmd), None);
+        assert_eq!(
+            classify_ocr_panel_shortcut(0, Some("a"), cmd),
+            Some(OcrPanelShortcut::SelectAll)
+        );
+        assert_eq!(
+            classify_ocr_panel_shortcut(8, Some("c"), cmd),
+            Some(OcrPanelShortcut::Copy)
+        );
+        assert_eq!(
+            classify_ocr_panel_shortcut(7, Some("x"), cmd),
+            Some(OcrPanelShortcut::Cut)
+        );
+        assert_eq!(
+            classify_ocr_panel_shortcut(9, Some("v"), cmd),
+            Some(OcrPanelShortcut::Paste)
+        );
+        assert_eq!(
+            classify_ocr_panel_shortcut(6, Some("z"), cmd),
+            Some(OcrPanelShortcut::Undo)
+        );
+        assert_eq!(
+            classify_ocr_panel_shortcut(6, Some("z"), cmd | shift),
+            Some(OcrPanelShortcut::Redo)
+        );
+        assert_eq!(classify_ocr_panel_shortcut(8, Some("c"), cmd | opt), None);
+        assert_eq!(classify_ocr_panel_shortcut(8, Some("c"), cmd | shift), None);
+    }
+
+    #[test]
+    fn ocr_panel_centers_on_secondary_display_coordinates() {
+        let secondary = CGRect::new(CGPoint::new(-1280.0, 40.0), CGSize::new(1280.0, 800.0));
+        let origin = centered_panel_origin(secondary, CGSize::new(460.0, 344.0));
+        assert_eq!(origin.x, -870.0);
+        assert_eq!(origin.y, 268.0);
     }
 }

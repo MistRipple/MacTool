@@ -108,7 +108,7 @@ checksum = "f83482f5c3ff0d4979d5801bbd3f3a0e93b82fe0394a111888647e659d31d70f"
 
 [[package]]
 name = "capo"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "block2",
  "dispatch2",
@@ -968,7 +968,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reko"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "block2",
  "dispatch2",

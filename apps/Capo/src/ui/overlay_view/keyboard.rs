@@ -34,6 +34,7 @@ impl CapoOverlayView {
                 let mode = self.ivars().state.borrow().mode;
                 match mode {
                     OverlayInitialMode::Snapshot => self.trigger_export_action(ExportVerb::Copy),
+                    OverlayInitialMode::OcrPick => self.trigger_ocr_pick_handoff(),
                     OverlayInitialMode::ScrollPick => self.trigger_mode_handoff(true),
                     OverlayInitialMode::RecordPick => self.trigger_mode_handoff(false),
                 }
@@ -59,8 +60,14 @@ impl CapoOverlayView {
             // C -> copy pixel color under cursor (when no Cmd) or Cmd+C copy OCR text / cropped image
             8 => {
                 if cmd {
-                    if self.ivars().state.borrow().ocr_active {
+                    let (ocr_active, mode) = {
+                        let st = self.ivars().state.borrow();
+                        (st.ocr_active, st.mode)
+                    };
+                    if ocr_active {
                         self.copy_ocr_selection_and_finish();
+                    } else if mode == OverlayInitialMode::OcrPick {
+                        self.trigger_ocr_pick_handoff();
                     } else {
                         self.trigger_export_action(ExportVerb::Copy);
                     }
@@ -84,10 +91,14 @@ impl CapoOverlayView {
             35 if cmd => {
                 self.trigger_export_action(ExportVerb::Pin);
             }
-            // Cmd+O -> Toggle in-screenshot Live-Text Vision OCR
+            // Cmd+O -> Toggle in-screenshot Live-Text Vision OCR (or run immediate OCR in OcrPick mode)
             31 if cmd => {
-                self.commit_active_text_editor();
-                self.toggle_ocr_mode();
+                if self.ivars().state.borrow().mode == OverlayInitialMode::OcrPick {
+                    self.trigger_ocr_pick_handoff();
+                } else {
+                    self.commit_active_text_editor();
+                    self.toggle_ocr_mode();
+                }
             }
             // Cmd+Z / Shift+Cmd+Z -> Undo / Redo
             6 if cmd => {

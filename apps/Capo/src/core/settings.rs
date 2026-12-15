@@ -421,6 +421,7 @@ pub struct CapoSettings {
     pub theme: ThemePref,
 
     pub hotkey_capture: HotkeySpec,
+    pub hotkey_ocr: HotkeySpec,
     pub hotkey_pin_clipboard: HotkeySpec,
     pub hotkey_scroll_capture: HotkeySpec,
     pub hotkey_record: HotkeySpec,
@@ -453,8 +454,9 @@ impl Default for CapoSettings {
             language: LanguagePref::Auto,
             theme: ThemePref::Auto,
 
-            // Option+A, Option+S, Option+L, Option+R
+            // Option+A, Option+O, Option+S, Option+L, Option+R
             hotkey_capture: HotkeySpec::new(0, false, true, false, false),
+            hotkey_ocr: HotkeySpec::new(31, false, true, false, false),
             hotkey_pin_clipboard: HotkeySpec::new(1, false, true, false, false),
             hotkey_scroll_capture: HotkeySpec::new(37, false, true, false, false),
             hotkey_record: HotkeySpec::new(15, false, true, false, false),
@@ -502,6 +504,7 @@ impl CapoSettings {
             "language": self.language.as_str(),
             "theme": self.theme.as_str(),
             "hotkey_capture": self.hotkey_capture.to_json(),
+            "hotkey_ocr": self.hotkey_ocr.to_json(),
             "hotkey_pin_clipboard": self.hotkey_pin_clipboard.to_json(),
             "hotkey_scroll_capture": self.hotkey_scroll_capture.to_json(),
             "hotkey_record": self.hotkey_record.to_json(),
@@ -539,6 +542,10 @@ impl CapoSettings {
         if let Some(hk) = obj.get("hotkey_capture").and_then(HotkeySpec::from_json) {
             s.hotkey_capture = hk;
         }
+        let explicit_ocr_hotkey = obj.get("hotkey_ocr").and_then(HotkeySpec::from_json);
+        if let Some(hk) = explicit_ocr_hotkey {
+            s.hotkey_ocr = hk;
+        }
         if let Some(hk) = obj
             .get("hotkey_pin_clipboard")
             .and_then(HotkeySpec::from_json)
@@ -553,6 +560,27 @@ impl CapoSettings {
         }
         if let Some(hk) = obj.get("hotkey_record").and_then(HotkeySpec::from_json) {
             s.hotkey_record = hk;
+        }
+        // Upgrading from a pre-OCR-hotkey config must not collide if the user already bound ⌥O.
+        if explicit_ocr_hotkey.is_none() {
+            let occupied = [
+                s.hotkey_capture,
+                s.hotkey_pin_clipboard,
+                s.hotkey_scroll_capture,
+                s.hotkey_record,
+            ];
+            if occupied.contains(&s.hotkey_ocr) {
+                let fallbacks = [
+                    HotkeySpec::new(31, false, true, false, true),  // ⌥⇧O
+                    HotkeySpec::new(31, false, true, true, false),  // ⌃⌥O
+                    HotkeySpec::new(17, false, true, false, false), // ⌥T
+                    HotkeySpec::new(17, false, true, false, true),  // ⌥⇧T
+                    HotkeySpec::new(31, true, true, false, true),   // ⌥⇧⌘O
+                ];
+                if let Some(&alt) = fallbacks.iter().find(|cand| !occupied.contains(cand)) {
+                    s.hotkey_ocr = alt;
+                }
+            }
         }
         if let Some(v) = obj.get("show_menu_bar_icon").and_then(Value::as_bool) {
             s.show_menu_bar_icon = v;
@@ -740,5 +768,26 @@ mod tests {
             );
             assert!(!s.recording_use_hevc);
         }
+    }
+
+    #[test]
+    fn legacy_settings_avoid_colliding_with_an_existing_option_o_hotkey() {
+        let default_ocr = HotkeySpec::new(31, false, true, false, false);
+        assert_eq!(CapoSettings::from_json_str("{}").hotkey_ocr, default_ocr);
+
+        let migrated = CapoSettings::from_json_str(
+            r#"{"hotkey_capture":{"key_code":31,"option":true,"command":false,"control":false,"shift":false}}"#,
+        );
+        assert_eq!(migrated.hotkey_capture, default_ocr);
+        assert_ne!(migrated.hotkey_ocr, default_ocr);
+
+        // An explicit hotkey_ocr value is preserved even on load.
+        let explicit = CapoSettings::from_json_str(
+            r#"{"hotkey_ocr":{"key_code":17,"option":true,"command":false,"control":false,"shift":false}}"#,
+        );
+        assert_eq!(
+            explicit.hotkey_ocr,
+            HotkeySpec::new(17, false, true, false, false)
+        );
     }
 }
