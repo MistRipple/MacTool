@@ -1,0 +1,13 @@
+# Sifto — MistRipple macOS instant file search utility
+
+- Keep app logic in Rust 2024, using `objc2` for AppKit, Foundation, CoreFoundation and QuartzCore. Keep the bundle identifier `dev.sifto.app`. No WebView, Electron, Swift runtime, kernel extension or elevated helper.
+- Index storage uses aligned SoA read-only `.sidx` snapshots stored strictly under `~/Library/Application Support/Sifto/volumes/` and replaced only via `mistkit::filesystem` atomic `Stage` commits (never modified in-place while mapped). Live `FSEvents` mutations use 256-record COW pages in a bounded delta overlay. Idle persistence atomically publishes a base-bound .sdelta checkpoint. Full compaction is reserved for the edit/byte budget. Keep the stream live across rescans with unchanged roots and exclusions, and subscribe before enumeration when replacing it. Retired payloads live only as long as the bounded query history or an active immutable reader. Forgetting an offline volume commits by unlinking its base, then removes the overlay. Import reclaims orphan overlays.
+- Never traverse symlinks, never double-scan APFS `/System/Volumes/Data` firmlinks, never trigger iCloud/dataless placeholder downloads (`SF_DATALESS`), and never disguise permission-denied roots as empty results. Verify `(dev, ino)` identity before moving files to Trash via `NSFileManager`.
+- Release heavy window views, tracking areas and thumbnail caches on window close while preserving the lightweight menu bar item, Carbon hotkey and mapped index. Respond to `mistkit::memory::PressureWatch`.
+- Disconnect the old search field delegate and scroll observer before replacing a pane or tearing down a window. Drop Rust view borrows before calling AppKit. Verify repeated reopen and close with the search field focused, keeping the same process alive.
+- Keep visible strings bilingual with `Lang`, system semantic colors, MistRipple family Liquid Glass icon and SF Symbols. Never block AppKit's main thread with disk scans, snapshot I/O, or search execution.
+- Source lives under `apps/Sifto/` in the private `MistRipple/MacTool` workspace. Public releases belong to `MistRipple/sifto-releases`. Note: before the first official release, initialize the offline Ed25519 signing key via `cargo xtask keygen ~/.config/sifto/update_signing.key` and write its public key hex into `assets/update-public-key.hex` with user authorization.
+
+## Workspace operations
+
+Use [MacTool](../../AGENTS.md) and the [distribution guide](../../docs/distribution.md) from the repository root. The member is `apps/Sifto`. Run `cargo xtask build sifto` to generate a development bundle and `cargo xtask verify sifto` to validate this member. The input icon is `assets/AppIcon.png`.

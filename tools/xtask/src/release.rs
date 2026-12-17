@@ -4,8 +4,9 @@ use crate::{
     process::Run,
     workspace::{Product, SOURCE, Workspace},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::Value;
 use std::{fs, process::Command};
 
 fn correct_origin(url: &str) -> bool {
@@ -20,6 +21,46 @@ fn correct_origin(url: &str) -> bool {
 fn git(args: &[&str]) -> Result<String> {
     Command::new("git").args(args).read()
 }
+fn parse_cask_revision(casks_json: &str, filename: &str) -> Result<Option<String>> {
+    let entries: Value = serde_json::from_str(casks_json).context("invalid tap Casks listing")?;
+    let items = entries.as_array().context("expected array for tap Casks")?;
+    for item in items {
+        if item["name"].as_str() == Some(filename) {
+            ensure!(
+                item["type"].as_str() == Some("file"),
+                "unexpected tap entry type for {filename}"
+            );
+            let sha = item["sha"]
+                .as_str()
+                .context("missing tap entry sha")?
+                .to_owned();
+            ensure!(
+                sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "unexpected tap revision"
+            );
+            return Ok(Some(sha));
+        }
+    }
+    Ok(None)
+}
+
+fn cask_put_args<'a>(
+    tap: &'a str,
+    previous: Option<&'a str>,
+    title: &'a str,
+    content: &'a str,
+) -> Vec<(String, String)> {
+    let mut args = vec![
+        ("message".to_owned(), format!("message={title}")),
+        ("content".to_owned(), format!("content={content}")),
+    ];
+    if let Some(sha) = previous {
+        args.insert(0, ("sha".to_owned(), format!("sha={sha}")));
+    }
+    let _ = tap;
+    args
+}
+
 fn release_absent(repo: &str, tag: &str) -> Result<()> {
     let existing = Command::new("gh")
         .args([
@@ -101,14 +142,10 @@ pub fn publish(ws: &Workspace, app: &Product, version: &str) -> Result<()> {
         release_absent(repo, tag)?;
     }
     let rb = format!("{}.rb", app.slug);
-    let tap = format!("repos/MistRipple/homebrew-tap/contents/Casks/{rb}");
-    let previous = Command::new("gh")
-        .args(["api", &tap, "--jq", ".sha"])
-        .read()?;
-    ensure!(
-        previous.len() == 40 && previous.bytes().all(|b| b.is_ascii_hexdigit()),
-        "unexpected tap revision"
-    );
+    let casks_dir = "repos/MistRipple/homebrew-tap/contents/Casks";
+    let casks_listing = Command::new("gh").args(["api", casks_dir]).read()?;
+    let previous = parse_cask_revision(&casks_listing, &rb)?;
+    let tap = format!("{casks_dir}/{rb}");
     let assets = package::assets(app);
     let title = format!("{} {tag}", app.name);
     Command::new("git")
@@ -136,21 +173,18 @@ pub fn publish(ws: &Workspace, app: &Product, version: &str) -> Result<()> {
         }
     }
     let content = STANDARD.encode(fs::read(dir.join(&rb))?);
-    Command::new("gh")
-        .args([
-            "api",
-            "--silent",
-            "--method",
-            "PUT",
-            &tap,
-            "-f",
-            &format!("sha={previous}"),
-            "-f",
-            &format!("message={title}"),
-            "-f",
-            &format!("content={content}"),
-        ])
-        .run()
+    let mut put = Command::new("gh");
+    put.args(["api", "--silent", "--method", "PUT", &tap]);
+    for (_, field) in cask_put_args(&tap, previous.as_deref(), &title, &content) {
+        put.args(["-f", &field]);
+    }
+    if let Err(err) = put.run() {
+        if previous.is_none() {
+            bail!("creating new tap cask {tap} failed (possible concurrent creation): {err}");
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -169,5 +203,49 @@ mod tests {
         assert!(!correct_origin(
             "https://github.com.evil/MistRipple/MacTool"
         ));
+    }
+
+    #[test]
+    fn tap_cask_revision_handles_existing_missing_and_invalid_entries() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let listing = serde_json::json!([
+            {"name": "tido.rb", "type": "file", "sha": sha}
+        ])
+        .to_string();
+        assert_eq!(
+            parse_cask_revision(&listing, "tido.rb").unwrap().as_deref(),
+            Some(sha)
+        );
+        assert_eq!(parse_cask_revision(&listing, "sifto.rb").unwrap(), None);
+
+        let dir_conflict = serde_json::json!([
+            {"name": "sifto.rb", "type": "dir", "sha": sha}
+        ])
+        .to_string();
+        assert!(parse_cask_revision(&dir_conflict, "sifto.rb").is_err());
+
+        let bad_sha = serde_json::json!([
+            {"name": "sifto.rb", "type": "file", "sha": "short"}
+        ])
+        .to_string();
+        assert!(parse_cask_revision(&bad_sha, "sifto.rb").is_err());
+    }
+
+    #[test]
+    fn cask_put_omits_sha_only_for_new_casks() {
+        let created = cask_put_args(
+            "repos/MistRipple/homebrew-tap/contents/Casks/sifto.rb",
+            None,
+            "Sifto v0.1.0",
+            "YWJj",
+        );
+        assert!(created.iter().all(|(k, _)| k != "sha"));
+        let updated = cask_put_args(
+            "repos/MistRipple/homebrew-tap/contents/Casks/sifto.rb",
+            Some("0123456789abcdef0123456789abcdef01234567"),
+            "Sifto v0.1.1",
+            "YWJj",
+        );
+        assert_eq!(updated[0].0, "sha");
     }
 }

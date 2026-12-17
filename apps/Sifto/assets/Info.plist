@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>Sifto</string>
+	<key>CFBundleExecutable</key>
+	<string>sifto</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.sifto.app</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Sifto</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Sifto 仅在本地索引文件名与元数据以提供毫秒级搜索。 Sifto indexes file names and metadata locally for instant search.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Sifto 仅在本地索引文件名与元数据以提供毫秒级搜索。 Sifto indexes file names and metadata locally for instant search.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Sifto 仅在本地索引文件名与元数据以提供毫秒级搜索。 Sifto indexes file names and metadata locally for instant search.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Sifto 支持为外接存储卷建立本地索引与离线快照。 Sifto indexes removable volumes and keeps local offline snapshots.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 MistRipple. All rights reserved.</string>
+	<key>NSRequiresAquaSystemAppearance</key>
+	<false/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+</dict>
+</plist>

@@ -1,0 +1,153 @@
+[package]
+name = "sifto"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+default-run = "sifto"
+description = "Sifto — Native macOS instant file search engine in pure Rust"
+
+[lib]
+name = "sifto"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sifto"
+path = "src/main.rs"
+
+# AppKit controls must be exercised on the process main thread.
+[[test]]
+name = "hover_interactions"
+harness = false
+
+[dependencies]
+mistkit = { workspace = true, features = ["update-ui", "controls", "thumbnail"] }
+
+crc32fast = "1"
+libc.workspace = true
+lz4_flex = { version = "0.13.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+memchr = "2"
+memmap2 = "0.9"
+regex = "1"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+sha2.workspace = true
+
+objc2.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSAttributedString",
+    "NSBundle",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSFileManager",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSRange",
+    "NSString",
+    "NSTimer",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSUserDefaults",
+    "NSValue",
+] }
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "libc",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSAlert",
+    "NSAnimation",
+    "NSAnimationContext",
+    "NSAppearance",
+    "NSApplication",
+    "NSAttributedString",
+    "NSBezierPath",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSDragging",
+    "NSDraggingItem",
+    "NSDraggingSession",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSImage",
+    "NSImageCell",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSSavePanel",
+    "NSSwitch",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSScrollView",
+    "NSScroller",
+    "NSSearchField",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSText",
+    "NSTextField",
+    "NSTextView",
+    "NSTrackingArea",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "CFArray",
+    "CFCGTypes",
+    "CFBase",
+    "CFString",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "CGColor",
+    "CGGeometry",
+    "CGImage",
+] }
+
+[dev-dependencies]
+objc2-app-kit = { workspace = true, features = ["NSGraphicsContext"] }
+ed25519-dalek = { workspace = true, features = ["fast"] }
+tempfile = "3"
+
+[package.metadata.distribution]
+description = "Native macOS instant file search utility in pure Rust"
+launch_agent = false
+trash = [
+    "~/Library/Application Support/Sifto",
+    "~/Library/Caches/dev.sifto.app",
+    "~/Library/Preferences/dev.sifto.app.plist",
+]

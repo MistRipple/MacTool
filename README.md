@@ -1,6 +1,6 @@
 # MistRipple MacTool
 
-一个私有 Cargo 工作区维护 8 款独立的 macOS 应用。业务代码用 Rust 2024 编写，通过 objc2 调用 AppKit。Meno 和 Zipo 的 Finder 扩展使用 Objective-C 桥接，Zipo 通过 UnRAR 读取 RAR。系统基线为 macOS 13.0，每个正式应用及其扩展均包含 Apple Silicon 和 Intel 两个架构。
+一个私有 Cargo 工作区维护 9 款独立的 macOS 应用。业务代码用 Rust 2024 编写，通过 objc2 调用 AppKit。Meno 和 Zipo 的 Finder 扩展使用 Objective-C 桥接，Zipo 通过 UnRAR 读取 RAR。系统基线为 macOS 13.0，每个正式应用及其扩展均包含 Apple Silicon 和 Intel 两个架构。
 
 | 应用 | 用途 | Cargo 包名 |
 | --- | --- | --- |
@@ -9,6 +9,7 @@
 | [MistHub](apps/MistHub/) | 工具商店、安装与管理 | `misthub` |
 | [Pano](apps/Pano/) | 应用启动器 | `pano` |
 | [Reko](apps/Reko/) | 剪贴板历史和离线 OCR | `reko` |
+| [Sifto](apps/Sifto/) | 全盘极速文件搜索 | `sifto` |
 | [Tido](apps/Tido/) | 磁盘分析与清理 | `tido` |
 | [Velo](apps/Velo/) | 图片与视频查看器 | `velo` |
 | [Zipo](apps/Zipo/) | 压缩、预览和解压 | `zipo` |
