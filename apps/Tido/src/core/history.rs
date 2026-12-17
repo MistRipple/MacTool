@@ -15,8 +15,20 @@ pub struct Snapshot {
     pub minimum: u64,
     pub ignored: Vec<PathBuf>,
 }
+pub(crate) fn normalized_ignored(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = paths.to_vec();
+    out.sort();
+    out.dedup();
+    out
+}
+fn frame_ignored(value: &Value) -> Vec<PathBuf> {
+    normalized_ignored(&serde_json::from_value::<Vec<PathBuf>>(value.clone()).unwrap_or_default())
+}
 fn path(s: &Scope) -> PathBuf {
-    s.home.join("Library/Application Support/Tido/usage.json")
+    resolve_or_raw(
+        &s.home,
+        Path::new("Library/Application Support/Tido/usage.json"),
+    )
 }
 fn read(s: &Scope) -> io::Result<Vec<Value>> {
     let p = path(s);
@@ -28,16 +40,26 @@ fn read(s: &Scope) -> io::Result<Vec<Value>> {
     }
     Ok(serde_json::from_slice(&fs::read(p)?)?)
 }
-pub fn record(s: &Scope, mode: Mode, r: &Report) -> io::Result<()> {
-    if r.truncated || r.inventory_incomplete || r.skipped > 0 || r.rows.len() > 10_000 {
-        return Err(io::ErrorKind::InvalidData.into());
+pub fn record(s: &Scope, mode: Mode, r: &Report) -> Result<(), SnapshotNotice> {
+    if r.truncated {
+        return Err(SnapshotNotice::LimitReached);
     }
+    if r.inventory_incomplete || r.skipped > 0 {
+        return Err(SnapshotNotice::SkippedEntries);
+    }
+    if r.rows.len() > 10_000 {
+        return Err(SnapshotNotice::TooManyRows);
+    }
+    write_record(s, mode, r).map_err(|_| SnapshotNotice::StoreError)
+}
+fn write_record(s: &Scope, mode: Mode, r: &Report) -> io::Result<()> {
     let _guard = WRITER
         .lock()
         .map_err(|_| io::Error::other("snapshot writer"))?;
     let mut frames = read(s)?;
     let root = s.root.to_string_lossy();
     let key = mode.title(Lang::En);
+    let ignored = normalized_ignored(&s.ignored);
     let mut entries = BTreeMap::<String, u64>::new();
     for row in &r.rows {
         if row.kind != Kind::Original {
@@ -46,12 +68,12 @@ pub fn record(s: &Scope, mode: Mode, r: &Report) -> io::Result<()> {
                 .or_default() += row.bytes
         }
     }
-    let mut frame = json!({"key":key,"root":root,"min":s.minimum,"time":now(),"entries":entries,"ignore":s.ignored});
+    let mut frame = json!({"key":key,"root":root,"min":s.minimum,"time":now(),"entries":entries,"ignore":ignored});
     if let Some(i) = frames.iter().position(|x| {
         x["key"] == frame["key"]
             && x["root"] == frame["root"]
             && x["min"] == frame["min"]
-            && x["ignore"] == frame["ignore"]
+            && frame_ignored(&x["ignore"]) == ignored
     }) {
         let old = frames.remove(i);
         frame["previous"] = old["entries"].clone();
@@ -78,7 +100,10 @@ pub fn record(s: &Scope, mode: Mode, r: &Report) -> io::Result<()> {
     if !exact(dir) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let tmp = dir.join(format!(".usage-{}-{}", std::process::id(), now()));
+    // Stage inside a private directory on the same volume so write/sync errors
+    // automatically clean up the temporary file on drop.
+    let stage = mistkit::filesystem::Stage::new(dir)?;
+    let tmp = stage.path().join("usage.json");
     let mut f = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -86,6 +111,7 @@ pub fn record(s: &Scope, mode: Mode, r: &Report) -> io::Result<()> {
         .open(&tmp)?;
     f.write_all(&data)?;
     f.sync_all()?;
+    drop(f);
     fs::rename(tmp, file)
 }
 
@@ -106,7 +132,7 @@ pub fn clear(s: &Scope) -> io::Result<()> {
 pub fn changes(s: &Scope) -> Report {
     let mut report = Report::default();
     let Ok(frames) = read(s) else {
-        report.warning = true;
+        report.notice = SnapshotNotice::StoreError;
         return report;
     };
     for frame in frames {
@@ -128,7 +154,7 @@ pub fn changes(s: &Scope) -> Report {
         let snapshot = std::sync::Arc::new(Snapshot {
             root: summary.path.clone(),
             minimum: frame["min"].as_u64().unwrap_or(s.minimum),
-            ignored: serde_json::from_value(frame["ignore"].clone()).unwrap_or_default(),
+            ignored: frame_ignored(&frame["ignore"]),
         });
         summary.snapshot = Some(snapshot.clone());
         summary.group = *m as usize;
@@ -144,7 +170,9 @@ pub fn changes(s: &Scope) -> Report {
                 *n = n.saturating_sub(v.as_i64().unwrap_or(0))
             }
             summary.delta = diff.values().copied().fold(0, i64::saturating_add);
-            summary.note = frame["since"].to_string();
+            if let Some(since) = frame["since"].as_i64().filter(|&ts| ts > 0) {
+                summary.note = since.to_string();
+            }
         } else {
             report.baseline = true;
             diff.clear()

@@ -27,6 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 mod render;
+use actions::*;
+
 fn ns(s: &str) -> Retained<NSString> {
     NSString::from_str(s)
 }
@@ -79,11 +81,14 @@ fn save_ignore(paths: &[PathBuf]) {
     }
 }
 fn now_date(secs: i64) -> String {
+    if secs <= 0 {
+        return "—".into();
+    }
     let mut t = std::mem::MaybeUninit::uninit();
     // SAFETY: localtime_r writes to t on success.
     unsafe {
         if libc::localtime_r(&secs, t.as_mut_ptr()).is_null() {
-            return String::new();
+            return "—".into();
         }
         let t = t.assume_init();
         format!(
@@ -173,12 +178,43 @@ enum ChangeFilter {
     Shrunk,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LargeFilter {
+    All,
+    Video,
+    PackageArchive,
+    Other,
+}
+
+fn large_category(path: &Path) -> LargeFilter {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "flv" | "wmv" | "ts" | "m2ts"
+        | "prores" | "r3d" => LargeFilter::Video,
+        "dmg" | "pkg" | "mpkg" | "xip" | "iso" | "img" | "cdr" | "zip" | "tar" | "gz" | "tgz"
+        | "bz2" | "xz" | "7z" | "rar" | "zst" | "ipa" | "apk" => LargeFilter::PackageArchive,
+        _ => LargeFilter::Other,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathProbe {
+    Missing,
+    File,
+    Dir,
+}
+
 struct State {
     mode: Mode,
     scope: Scope,
     report: Option<Report>,
     retained: usize,
     last_visit: Instant,
+    unviewed: bool,
     released_path: Option<PathBuf>,
     selected: BTreeSet<usize>,
     sort: sort::Sort,
@@ -186,6 +222,7 @@ struct State {
     review_y: f64,
     query: String,
     kind_filter: Option<Kind>,
+    large_filter: LargeFilter,
     change_filter: ChangeFilter,
     review: bool,
     message: String,
@@ -202,6 +239,7 @@ impl State {
             report: None,
             retained: 0,
             last_visit: Instant::now(),
+            unviewed: false,
             released_path: None,
             selected: BTreeSet::new(),
             sort: sort::Sort::initial(mode),
@@ -209,6 +247,7 @@ impl State {
             review_y: 0.,
             query: String::new(),
             kind_filter: None,
+            large_filter: LargeFilter::All,
             change_filter: ChangeFilter::All,
             review: false,
             message: String::new(),
@@ -220,9 +259,17 @@ impl State {
         self.report
             .as_ref()
             .and_then(Report::space_path)
+            .or(self.released_path.as_deref())
             .unwrap_or(&self.scope.root)
     }
-    fn navigate(&mut self, index: Option<usize>) {
+    fn can_go_back(&self) -> bool {
+        self.report.as_ref().is_some_and(Report::can_go_back)
+            || (self.mode == Mode::Space
+                && self.report.is_some()
+                && self.path() != self.scope.root
+                && self.path().starts_with(&self.scope.root))
+    }
+    fn navigate(&mut self, index: Option<usize>) -> bool {
         if let Some(r) = self.report.as_mut()
             && match index {
                 Some(i) => r.enter(i),
@@ -230,20 +277,52 @@ impl State {
             }
         {
             self.retained = r.retained_bytes();
-            self.reset()
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
+    fn navigate_chain(&mut self, chain: &[u32]) -> bool {
+        if let Some(r) = self.report.as_mut()
+            && r.enter_chain(chain)
+        {
+            self.retained = r.retained_bytes();
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
+    fn navigate_to_depth(&mut self, depth: usize) -> bool {
+        if let Some(r) = self.report.as_mut()
+            && r.go_to_depth(depth)
+        {
+            self.retained = r.retained_bytes();
+            self.reset();
+            true
+        } else {
+            false
         }
     }
 
     fn reset(&mut self) {
+        self.unviewed = false;
         self.released_path = None;
         self.scroll_y = 0.;
         self.review_y = 0.;
         self.selected.clear();
         self.query.clear();
         self.kind_filter = None;
+        self.large_filter = LargeFilter::All;
         self.change_filter = ChangeFilter::All;
         self.review = false;
         self.message.clear()
+    }
+    fn clear_report(&mut self) {
+        self.reset();
+        self.retained = 0;
+        self.report = None;
     }
     fn offset(&mut self) -> &mut f64 {
         if self.review {
@@ -251,6 +330,12 @@ impl State {
         } else {
             &mut self.scroll_y
         }
+    }
+    fn matches_query(r: &Row, q_lower: &str, lang: Lang) -> bool {
+        q_lower.is_empty()
+            || r.path.to_string_lossy().to_lowercase().contains(q_lower)
+            || r.id.to_lowercase().contains(q_lower)
+            || r.kind.label(lang).to_lowercase().contains(q_lower)
     }
     fn visible(&self, lang: Lang) -> Vec<usize> {
         let Some(report) = &self.report else {
@@ -261,8 +346,10 @@ impl State {
         }
         let q = self.query.to_lowercase();
         let kind_filter = self.kind_filter;
+        let large_filter = self.large_filter;
         let change_filter = self.change_filter;
         let is_changes = self.mode == Mode::Changes;
+        let is_large = self.mode == Mode::Large;
         report
             .rows
             .iter()
@@ -274,12 +361,13 @@ impl State {
                         ChangeFilter::Grown => r.id != "summary" && r.delta > 0,
                         ChangeFilter::Shrunk => r.id != "summary" && r.delta < 0,
                     };
+                let large_ok = !is_large
+                    || large_filter == LargeFilter::All
+                    || large_category(&r.path) == large_filter;
                 change_ok
+                    && large_ok
                     && kind_filter.is_none_or(|k| r.kind == k)
-                    && (q.is_empty()
-                        || r.path.to_string_lossy().to_lowercase().contains(&q)
-                        || r.id.to_lowercase().contains(&q)
-                        || r.kind.label(lang).to_lowercase().contains(&q))
+                    && Self::matches_query(r, &q, lang)
             })
             .map(|(i, _)| i)
             .collect()
@@ -310,6 +398,40 @@ impl State {
         }
         any
     }
+    /// Toggle all visible selectable rows, cascading hidden `Kind::Related` rows
+    /// whenever their parent `Kind::App` is deselected under a search filter.
+    fn toggle_visible_selection(&mut self, indices: &[usize]) {
+        let all_sel = self.all_visible_selectable_selected(indices);
+        let Some(report) = &self.report else {
+            return;
+        };
+        if all_sel {
+            let mut removed_groups = BTreeSet::new();
+            for &i in indices {
+                let row = &report.rows[i];
+                if row.selectable() {
+                    self.selected.remove(&i);
+                    if row.kind == Kind::App {
+                        removed_groups.insert(row.group);
+                    }
+                }
+            }
+            if !removed_groups.is_empty() {
+                self.selected
+                    .retain(|&i| !removed_groups.contains(&report.rows[i].group));
+            }
+            if self.selected.is_empty() {
+                self.review = false;
+            }
+        } else {
+            for &i in indices {
+                let row = &report.rows[i];
+                if row.selectable() && row.kind != Kind::Related {
+                    self.selected.insert(i);
+                }
+            }
+        }
+    }
 }
 struct Panels {
     current: State,
@@ -327,38 +449,80 @@ impl Panels {
         if let Some(path) = root {
             panel.scope.root = path;
         }
-        let changed = snapshot.is_some_and(|snap| snap.ignored != panel.scope.ignored);
+        let changed = snapshot.is_some_and(|snap| {
+            history::normalized_ignored(&snap.ignored)
+                != history::normalized_ignored(&panel.scope.ignored)
+        });
         if let Some(snap) = snapshot {
             panel.scope.minimum = snap.minimum;
         }
-        panel.reset();
-        panel.report = None;
+        panel.clear_report();
         changed
     }
 
     fn switch(&mut self, mode: Mode) {
         if self.current.mode == mode {
+            self.current.unviewed = false;
             return;
         }
-        let next = self.parked.remove(&mode).unwrap_or_else(|| {
+        let mut next = self.parked.remove(&mode).unwrap_or_else(|| {
             State::new(
                 self.current.scope.home.clone(),
                 mode,
                 self.current.scope.ignored.clone(),
             )
         });
+        next.unviewed = false;
         self.current.last_visit = Instant::now();
         let old = std::mem::replace(&mut self.current, next);
         self.parked.insert(old.mode, old);
     }
-    fn trim(&mut self, jobs: &Jobs, budget: usize, lang: Lang) -> Vec<(Mode, Report)> {
-        let mut total = self
+    fn trim(&mut self, jobs: &Jobs, budget: usize, lang: Lang) -> Vec<ReleasedReport> {
+        let mut parked_total = self
             .parked
             .values()
-            .chain(std::iter::once(&self.current))
             .filter(|s| s.report.is_some())
             .map(|s| s.retained)
             .sum::<usize>();
+        if budget != 0 && parked_total <= budget {
+            return Vec::new();
+        }
+        let mut released = Vec::new();
+        // Pass 1 (positive budget): compact-release heavy space::Tree indices in parked
+        // panels while keeping their visible current-folder rows, totals, and path intact.
+        if budget != 0 {
+            let mut index_candidates = self
+                .parked
+                .values_mut()
+                .filter(|s| {
+                    s.report.as_ref().is_some_and(Report::has_space_index)
+                        && !jobs.0.contains_key(&s.mode)
+                })
+                .collect::<Vec<_>>();
+            index_candidates.sort_by_key(|s| s.last_visit);
+            for s in index_candidates {
+                if parked_total <= budget {
+                    break;
+                }
+                let current_path = s.path().to_owned();
+                if let Some(report) = s.report.as_mut()
+                    && let Some(index) = report.release_space_index()
+                {
+                    let after = report.retained_bytes();
+                    parked_total = parked_total.saturating_sub(s.retained.saturating_sub(after));
+                    s.retained = after;
+                    s.released_path = Some(current_path);
+                    released.push(ReleasedReport::SpaceIndex(index));
+                }
+            }
+            if parked_total <= budget {
+                return released;
+            }
+        }
+        // Pass 2: evict full parked reports only if parked memory still exceeds budget
+        // (or on an explicit 0 drain). Reclaim heavy reports (>= 4 MiB) oldest-first before
+        // touching lightweight tabs; protect active, selected, review, running, and unviewed
+        // background panels under a positive budget.
         let mut candidates = self
             .parked
             .values_mut()
@@ -367,22 +531,23 @@ impl Panels {
                     && s.selected.is_empty()
                     && !s.review
                     && !jobs.0.contains_key(&s.mode)
+                    && (budget == 0 || !s.unviewed)
             })
             .collect::<Vec<_>>();
-        candidates.sort_by_key(|s| s.last_visit);
-        let mut released = Vec::new();
+        candidates.sort_by_key(|s| (s.retained < HEAVY_REPORT_BYTES, s.last_visit));
         for s in candidates {
-            if total <= budget && budget != 0 {
+            if budget != 0 && parked_total <= budget {
                 break;
             }
-            total = total.saturating_sub(s.retained);
+            parked_total = parked_total.saturating_sub(s.retained);
             s.retained = 0;
+            s.unviewed = false;
             s.released_path = Some(s.path().to_owned());
-            released.push((s.mode, s.report.take().unwrap()));
+            released.push(ReleasedReport::Full(s.mode, s.report.take().unwrap()));
             s.message = lang
                 .t(
-                    "已回收后台结果，重新扫描可恢复浏览位置。",
-                    "Background results released. Scan again to restore the location.",
+                    "因内存紧张已释放后台结果，点击「重新扫描」可恢复浏览位置。",
+                    "Background results released under memory pressure. Click Scan Again to restore.",
                 )
                 .into();
         }
@@ -395,7 +560,8 @@ impl Panels {
             self.parked.get_mut(&mode)
         }
     }
-    fn invalidate(&mut self, paths: &[PathBuf]) {
+    fn invalidate(&mut self, paths: &[PathBuf]) -> Vec<Report> {
+        let mut dropped = Vec::new();
         for panel in self
             .parked
             .values_mut()
@@ -403,8 +569,12 @@ impl Panels {
         {
             panel.scope.ignored = paths.to_vec();
             panel.reset();
-            panel.report = None;
+            panel.retained = 0;
+            if let Some(report) = panel.report.take() {
+                dropped.push(report);
+            }
         }
+        dropped
     }
 }
 struct Job {
@@ -418,11 +588,11 @@ impl Jobs {
     fn running(&self, mode: Mode) -> bool {
         self.0.contains_key(&mode)
     }
+    fn removing(&self) -> bool {
+        self.0.values().any(|j| j.removing)
+    }
     fn start(&mut self, mode: Mode, job: Job) -> bool {
-        if self.running(mode)
-            || self.0.values().any(|j| j.removing)
-            || job.removing && !self.0.is_empty()
-        {
+        if self.running(mode) || self.removing() || job.removing && !self.0.is_empty() {
             return false;
         }
         self.0.insert(mode, job);
@@ -450,30 +620,81 @@ fn fmt_count(n: u64) -> String {
 }
 
 struct Controls {
-    scan_btn: Retained<MistCapsuleButton>,
-    spinner: Retained<NSProgressIndicator>,
     status: Retained<NSTextField>,
     bar: Retained<NSProgressIndicator>,
-    cancel: Retained<MistCapsuleButton>,
+    last_status: RefCell<String>,
+    last_bar_step: Cell<i32>,
 }
-// Soft budget for completed results. Active scans, review and explicit selections
-// are protected until their owner releases them.
-const REPORT_BUDGET: usize = 48 * 1024 * 1024;
+struct NavRow {
+    mode: Mode,
+    surface: Retained<TidoInteractiveRow>,
+    icon: Retained<NSImageView>,
+    label: Retained<NSTextField>,
+    indicator: Retained<InlineFeedbackSlot>,
+}
+struct Shell {
+    root: Retained<MistFlippedView>,
+    sidebar_host: Retained<MistFlippedView>,
+    divider: Retained<MistCardView>,
+    body_host: Retained<MistFlippedView>,
+    toast_host: Retained<MistFlippedView>,
+    storage_host: Retained<MistFlippedView>,
+    nav_rows: Vec<NavRow>,
+}
+struct HeaderSelect {
+    checkbox: Retained<NSButton>,
+    label: Retained<NSTextField>,
+    selectable_indices: Vec<usize>,
+}
+/// View references owned by the currently rendered body pane; dropped together on body rebuild.
+#[derive(Default)]
+struct BodyViews {
+    controls: Option<Controls>,
+    update_slot: Option<Retained<InlineFeedbackSlot>>,
+    search_field: Option<Retained<NSSearchField>>,
+    sort_host: Option<Retained<MistFlippedView>>,
+    scope_host: Option<Retained<MistFlippedView>>,
+    results_host: Option<Retained<MistFlippedView>>,
+    dock_host: Option<Retained<MistFlippedView>>,
+    header_select: Option<HeaderSelect>,
+    sunburst: Option<render::SunburstSync>,
+    settings_clip: Option<Retained<NSClipView>>,
+}
+enum ReleasedReport {
+    SpaceIndex(#[allow(dead_code)] space::ReleasedIndex),
+    Full(Mode, #[allow(dead_code)] Report),
+}
+
+// Soft budget for parked background tab reports. Large enough to hold a full Home Space
+// tree plus all other tabs concurrently; active, selected, review, running and unviewed
+// panels stay protected.
+const REPORT_BUDGET: usize = 160 * 1024 * 1024;
+// Under macOS memory pressure (WARN/CRITICAL), release icon cache and heavy directory-tree
+// indices while keeping lightweight tab results intact.
+const PRESSURE_REPORT_BUDGET: usize = 8 * 1024 * 1024;
+const HEAVY_REPORT_BYTES: usize = 4 * 1024 * 1024;
+const ICON_CACHE_BUDGET: usize = 8 * 1024 * 1024;
+
 struct Vars {
     pressure: RefCell<Option<mistkit::memory::PressureWatch>>,
     window: Retained<NSWindow>,
+    shell: RefCell<Option<Shell>>,
     panels: RefCell<Panels>,
     jobs: RefCell<Jobs>,
-    indicators: RefCell<HashMap<Mode, Retained<InlineFeedbackSlot>>>,
-    controls: RefCell<Option<Controls>>,
+    indicator_states: RefCell<HashMap<Mode, InlineFeedbackState>>,
+    body: RefCell<BodyViews>,
     list: RefCell<Option<render::ScrollList>>,
+    settings_scroll_y: Cell<f64>,
+    disk_space: RefCell<Option<platform::DiskSpace>>,
+    icon_cache: RefCell<mistkit::memory::ImageCache<Retained<NSImage>>>,
+    protected_probes: RefCell<HashMap<PathBuf, PathProbe>>,
+    probe_seq: Cell<u64>,
     seq: Cell<u64>,
     resize: Cell<u64>,
-    update_slot: RefCell<Option<Retained<InlineFeedbackSlot>>>,
+    quit_pending: Cell<bool>,
     update_seq: Cell<u64>,
     toast: RefCell<Option<(String, ToastTone)>>,
     toast_seq: Cell<u64>,
-    toast_host: RefCell<Option<Retained<MistFlippedView>>>,
 }
 define_class!(
  #[unsafe(super(NSObject))]
@@ -483,7 +704,7 @@ define_class!(
  unsafe impl NSObjectProtocol for Controller{}
  unsafe impl NSWindowDelegate for Controller{
  #[unsafe(method(windowDidResize:))]
- fn resize(&self,_:&NSNotification){let v=self.ivars();let n=v.resize.get()+1;v.resize.set(n);later(40,move|c|if c.ivars().resize.get()==n{c.render()});}
+ fn resize(&self,_:&NSNotification){let v=self.ivars();let n=v.resize.get()+1;v.resize.set(n);later(40,move|c|if c.ivars().resize.get()==n{c.render_full()});}
  }
  unsafe impl NSApplicationDelegate for Controller{
  #[unsafe(method(applicationDidFinishLaunching:))]
@@ -498,16 +719,15 @@ define_class!(
      }
      if let Some(root) = opts.root.and_then(|p| p.canonicalize().ok()).filter(|p| p.is_dir()) {
          let mut s = self.state();
-         if s.mode.folder() {
+         if s.mode.folder() && scan::folder_supported(&s.scope, s.mode, &root) {
              s.scope.root = root;
-             s.reset();
-             s.report = None;
+             s.clear_report();
          }
      }
  }
  let w=&self.ivars().window;
  w.setDelegate(Some(ProtocolObject::from_ref(self)));
- self.appearance();self.menu();self.render();w.center();w.makeKeyAndOrderFront(None);super::activate_tido_app(self.mtm());
+ self.appearance();self.menu();self.render_full();self.refresh_disk_space();w.center();w.makeKeyAndOrderFront(None);super::activate_tido_app(self.mtm());
  updater_ui::maybe_schedule_daily_auto_check();
  if (opts.auto_scan || self.state().mode == Mode::Changes) && !self.current_busy() {
      self.launch(vec![]);
@@ -517,6 +737,42 @@ define_class!(
  fn close(&self,_:&NSApplication)->bool{
  if updater_ui::busy(){later(500,wait_for_close);false}else{!self.busy()}
  }
+ #[unsafe(method(applicationShouldTerminate:))]
+ fn should_terminate(&self,_:&NSApplication)->NSApplicationTerminateReply{
+ let v = self.ivars();
+ if v.jobs.borrow().removing() {
+     let l = language();
+     if confirm_alert(
+         l.t("正在将文件移至废纸篓", "Moving Files to Trash"),
+         l.t(
+             "当前仍有清理任务正在执行。建议等待完成；若选择取消剩余项目，Tido 会在当前文件安全结束后自动退出。",
+             "A Trash operation is still in progress. Waiting is recommended; cancelling stops remaining items safely before quitting.",
+         ),
+         l.t("等待完成", "Keep Running"),
+         l.t("取消剩余并退出", "Cancel Remaining & Quit"),
+         NSAlertStyle::Warning,
+         self.mtm(),
+     ) {
+         return NSApplicationTerminateReply::TerminateCancel;
+     }
+     for job in v.jobs.borrow().0.values() {
+         job.progress.cancel();
+     }
+     v.quit_pending.set(true);
+     self.show_toast(
+         l.t(
+             "正在安全停止剩余移动，完成后将自动退出",
+             "Stopping remaining moves safely before quitting…",
+         ),
+         ToastTone::Info,
+     );
+     return NSApplicationTerminateReply::TerminateCancel;
+ }
+ for job in v.jobs.borrow().0.values() {
+     job.progress.cancel();
+ }
+ NSApplicationTerminateReply::TerminateNow
+ }
  #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
  fn reopen(&self,_:&NSApplication,_visible:bool)->bool{self.ivars().window.makeKeyAndOrderFront(None);true}
  }
@@ -524,31 +780,50 @@ define_class!(
  #[unsafe(method(tidoClick:))]
  fn click(&self,sender:&AnyObject){let tag:isize=unsafe{msg_send![sender,tag]};self.act(tag)}
  #[unsafe(method(tidoLang:))]
- fn lang_action(&self,sender:&NSButton){self.act(60+sender.tag())}
+ fn lang_action(&self,sender:&NSButton){self.act(TAG_LANG_BASE+sender.tag())}
  #[unsafe(method(tidoTheme:))]
- fn theme_action(&self,sender:&NSButton){self.act(63+sender.tag())}
+ fn theme_action(&self,sender:&NSButton){self.act(TAG_THEME_BASE+sender.tag())}
  #[unsafe(method(tidoSort:))]
- fn sort_action(&self,sender:&NSButton){self.act(36+sender.tag())}
+ fn sort_action(&self,sender:&NSButton){self.act(TAG_SORT_BASE+sender.tag())}
  #[unsafe(method(tidoLargeMin:))]
- fn large_min_action(&self,sender:&NSButton){self.act(70+sender.tag())}
+ fn large_min_action(&self,sender:&NSButton){self.act(TAG_LARGE_MIN_BASE+sender.tag())}
  #[unsafe(method(tidoViewMode:))]
- fn view_mode_action(&self,sender:&NSButton){self.act(73+sender.tag())}
+ fn view_mode_action(&self,sender:&NSButton){self.act(TAG_VIEW_MODE_BASE+sender.tag())}
  #[unsafe(method(tidoAutoUpdate:))]
- fn auto_update_action(&self,sender:&NSButton){self.act(75+sender.tag())}
+ fn auto_update_action(&self,sender:&NSButton){self.act(TAG_AUTO_UPDATE_BASE+sender.tag())}
  #[unsafe(method(tidoSmartFilter:))]
- fn smart_filter_action(&self,sender:&NSButton){self.act(77+sender.tag())}
+ fn smart_filter_action(&self,sender:&NSButton){self.act(TAG_SMART_FILTER_BASE+sender.tag())}
+ #[unsafe(method(tidoDevFilter:))]
+ fn dev_filter_action(&self,sender:&NSButton){self.act(TAG_DEV_FILTER_BASE+sender.tag())}
+ #[unsafe(method(tidoLargeFilter:))]
+ fn large_filter_action(&self,sender:&NSButton){self.act(TAG_LARGE_FILTER_BASE+sender.tag())}
  #[unsafe(method(tidoChangeFilter:))]
- fn change_filter_action(&self,sender:&NSButton){self.act(81+sender.tag())}
+ fn change_filter_action(&self,sender:&NSButton){self.act(TAG_CHANGE_FILTER_BASE+sender.tag())}
  #[unsafe(method(tidoAddProtected:))]
  fn add_protected_action(&self,_:&AnyObject){self.add_protected_paths()}
  #[unsafe(method(tidoRemoveProtected:))]
  fn remove_protected_action(&self,sender:&AnyObject){let idx:isize=unsafe{msg_send![sender,tag]};if idx>=0{self.remove_protected_path(idx as usize)}}
  #[unsafe(method(tidoRevealProtected:))]
  fn reveal_protected_action(&self,sender:&AnyObject){let idx:isize=unsafe{msg_send![sender,tag]};if idx>=0{self.reveal_protected_path(idx as usize)}}
+ #[unsafe(method(tidoBreadcrumb:))]
+ fn breadcrumb_action(&self,sender:&AnyObject){let depth:isize=unsafe{msg_send![sender,tag]};if depth>=0{self.jump_breadcrumb(depth as usize)}}
  #[unsafe(method(tidoScrolled:))]
  fn scrolled(&self,_:&NSNotification){self.refresh_rows()}
  #[unsafe(method(tidoSearch:))]
- fn search(&self,sender:&NSSearchField){if !self.current_busy() {let mut s=self.state();s.query=sender.stringValue().to_string();s.scroll_y=0.;drop(s);self.render()}}
+ fn search(&self,sender:&NSSearchField){
+     if self.current_busy() {
+         return;
+     }
+     let query = sender.stringValue().to_string();
+     let mut s = self.state();
+     if s.query == query {
+         return;
+     }
+     s.query = query;
+     s.scroll_y = 0.;
+     drop(s);
+     self.render_results_only();
+ }
  }
 );
 pub fn run() {
@@ -612,18 +887,23 @@ pub fn run() {
     let obj = mtm.alloc::<Controller>().set_ivars(Vars {
         pressure: RefCell::new(None),
         window,
+        shell: RefCell::new(None),
         panels: RefCell::new(panels),
         jobs: RefCell::new(Jobs::default()),
-        indicators: RefCell::new(HashMap::new()),
-        controls: RefCell::new(None),
+        indicator_states: RefCell::new(HashMap::new()),
+        body: RefCell::new(BodyViews::default()),
         list: RefCell::new(None),
+        settings_scroll_y: Cell::new(0.),
+        disk_space: RefCell::new(None),
+        icon_cache: RefCell::new(mistkit::memory::ImageCache::new(ICON_CACHE_BUDGET)),
+        protected_probes: RefCell::new(HashMap::new()),
+        probe_seq: Cell::new(0),
         seq: Cell::new(0),
         resize: Cell::new(0),
+        quit_pending: Cell::new(false),
         update_seq: Cell::new(0),
-        update_slot: RefCell::new(None),
         toast: RefCell::new(None),
         toast_seq: Cell::new(0),
-        toast_host: RefCell::new(None),
     });
     let ctrl: Retained<Controller> = unsafe { msg_send![super(obj), init] };
     let weak = objc2::rc::Weak::new(&*ctrl);
@@ -631,7 +911,8 @@ pub fn run() {
         .pressure
         .replace(Some(mistkit::memory::PressureWatch::new(mtm, move || {
             if let Some(ctrl) = weak.load() {
-                ctrl.limit_reports(0);
+                ctrl.ivars().icon_cache.borrow_mut().clear();
+                ctrl.limit_reports(PRESSURE_REPORT_BUDGET);
             }
         })));
     ACTIVE.with(|c| c.replace(Some(ctrl.clone())));
@@ -639,6 +920,75 @@ pub fn run() {
     app.run();
 }
 impl Controller {
+    fn drop_off_main<T: Send + 'static>(&self, value: T) {
+        mistkit::app::background(
+            self.mtm(),
+            move || drop(value),
+            |(), _| mistkit::memory::release_unused_pages(),
+        );
+    }
+    fn invalidate_panels(&self, paths: &[PathBuf]) {
+        let dropped = self.ivars().panels.borrow_mut().invalidate(paths);
+        let jobs = self.ivars().jobs.borrow();
+        for mode in MODES {
+            if !jobs.running(mode) {
+                self.indicate(mode, InlineFeedbackState::Idle);
+            }
+        }
+        drop(jobs);
+        if !dropped.is_empty() {
+            self.drop_off_main(dropped);
+        }
+    }
+    fn refresh_disk_space(&self) {
+        let home = self.ivars().panels.borrow().current.scope.home.clone();
+        let weak = objc2::rc::Weak::new(self);
+        mistkit::app::background(
+            self.mtm(),
+            move || platform::disk(&home),
+            move |space, _| {
+                if let Some(ctrl) = weak.load() {
+                    ctrl.ivars().disk_space.replace(space);
+                    ctrl.render_storage_well();
+                }
+            },
+        );
+    }
+    fn probe_protected_paths(&self, paths: Vec<PathBuf>) {
+        let v = self.ivars();
+        let seq = v.probe_seq.get().wrapping_add(1);
+        v.probe_seq.set(seq);
+        let weak = objc2::rc::Weak::new(self);
+        mistkit::app::background(
+            self.mtm(),
+            move || {
+                paths
+                    .into_iter()
+                    .map(|p| {
+                        let status = match p.symlink_metadata() {
+                            Ok(m) if m.is_dir() => PathProbe::Dir,
+                            Ok(_) => PathProbe::File,
+                            Err(_) => PathProbe::Missing,
+                        };
+                        (p, status)
+                    })
+                    .collect::<HashMap<_, _>>()
+            },
+            move |results, _| {
+                if let Some(ctrl) = weak.load()
+                    && ctrl.ivars().probe_seq.get() == seq
+                {
+                    let mut cache = ctrl.ivars().protected_probes.borrow_mut();
+                    let changed = *cache != results;
+                    *cache = results;
+                    drop(cache);
+                    if changed && ctrl.ivars().panels.borrow().current.mode == Mode::Settings {
+                        ctrl.render_body();
+                    }
+                }
+            },
+        );
+    }
     fn limit_reports(&self, budget: usize) {
         let v = self.ivars();
         let released = v
@@ -646,14 +996,19 @@ impl Controller {
             .borrow_mut()
             .trim(&v.jobs.borrow(), budget, language());
         if !released.is_empty() {
-            for (mode, _) in &released {
-                self.indicate(*mode, InlineFeedbackState::Idle);
+            for item in &released {
+                if let ReleasedReport::Full(mode, _) = item {
+                    self.indicate(*mode, InlineFeedbackState::Idle);
+                }
             }
-            mistkit::app::background(
-                self.mtm(),
-                move || drop(released),
-                |(), _| mistkit::memory::release_unused_pages(),
-            );
+            self.drop_off_main(released);
+        }
+    }
+    fn save_settings_scroll(&self) {
+        if let Some(clip) = self.ivars().body.borrow().settings_clip.as_ref() {
+            self.ivars()
+                .settings_scroll_y
+                .set(clip.bounds().origin.y.max(0.));
         }
     }
     fn add_protected_paths(&self) {
@@ -701,8 +1056,9 @@ impl Controller {
             return;
         }
         save_ignore(&paths);
-        self.ivars().panels.borrow_mut().invalidate(&paths);
-        self.render();
+        self.invalidate_panels(&paths);
+        self.probe_protected_paths(paths);
+        self.render_body();
         self.show_toast(
             format!(
                 "{} {added} {}",
@@ -736,44 +1092,70 @@ impl Controller {
             .to_string_lossy()
             .into_owned();
         save_ignore(&paths);
-        self.ivars().panels.borrow_mut().invalidate(&paths);
-        self.render();
+        self.ivars().protected_probes.borrow_mut().remove(&removed);
+        self.invalidate_panels(&paths);
+        self.render_body();
         self.show_toast(
             format!("{} · {name}", l.t("已移除保护", "Unprotected")),
             ToastTone::Success,
         );
     }
 
+    fn reveal_path(&self, path: PathBuf, missing_msg: &'static str, mark_protected_missing: bool) {
+        let weak = objc2::rc::Weak::new(self);
+        mistkit::app::background(
+            self.mtm(),
+            move || (path.exists(), path),
+            move |(exists, path), _| {
+                let Some(ctrl) = weak.load() else {
+                    return;
+                };
+                if !exists {
+                    if mark_protected_missing {
+                        ctrl.ivars()
+                            .protected_probes
+                            .borrow_mut()
+                            .insert(path, PathProbe::Missing);
+                        if ctrl.ivars().panels.borrow().current.mode == Mode::Settings {
+                            ctrl.render_body();
+                        }
+                    }
+                    ctrl.show_toast(missing_msg, ToastTone::Warning);
+                    return;
+                }
+                let url = NSURL::fileURLWithPath(&ns(&path.to_string_lossy()));
+                NSWorkspace::sharedWorkspace()
+                    .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+            },
+        );
+    }
+
     fn reveal_protected_path(&self, idx: usize) {
         let l = language();
-        let paths = ignored();
-        let Some(path) = paths.get(idx) else {
+        let Some(path) = ignored().get(idx).cloned() else {
             return;
         };
-        if !path.exists() {
-            self.show_toast(
-                l.t(
-                    "该路径当前已不存在（可点击右侧 × 移除保护）",
-                    "Path no longer exists (click × to remove)",
-                ),
-                ToastTone::Warning,
-            );
-            return;
-        }
-        let url = NSURL::fileURLWithPath(&ns(&path.to_string_lossy()));
-        NSWorkspace::sharedWorkspace()
-            .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+        self.reveal_path(
+            path,
+            l.t(
+                "该路径当前已不存在（可点击右侧 × 移除保护）",
+                "Path no longer exists (click × to remove)",
+            ),
+            true,
+        );
     }
 
     fn render_toast(&self) {
         let v = self.ivars();
-        let Some(host) = v.toast_host.borrow().clone() else {
+        let host = v
+            .shell
+            .borrow()
+            .as_ref()
+            .map(|shell| shell.toast_host.clone());
+        let Some(host) = host else {
             return;
         };
-        let subviews = host.subviews();
-        for i in (0..subviews.count()).rev() {
-            subviews.objectAtIndex(i).removeFromSuperview();
-        }
+        render::clear_subviews(&host);
         let Some((msg, tone)) = v.toast.borrow().clone() else {
             host.setHidden(true);
             return;
@@ -823,7 +1205,7 @@ impl Controller {
                         l.t("检查更新…", "Check for Updates…"),
                         sel!(tidoClick:),
                         "",
-                        67,
+                        TAG_CHECK_UPDATES,
                     ),
                     (
                         l.t("关闭窗口", "Close Window"),
@@ -842,6 +1224,23 @@ impl Controller {
                     (l.t("复制", "Copy"), sel!(copy:), "c", -1),
                     (l.t("粘贴", "Paste"), sel!(paste:), "v", -1),
                     (l.t("全选", "Select All"), sel!(selectAll:), "a", -1),
+                ],
+            ),
+            (
+                l.t("操作", "Actions"),
+                vec![
+                    (
+                        l.t("开始 / 重新扫描", "Scan / Rescan"),
+                        sel!(tidoClick:),
+                        "r",
+                        TAG_SCAN,
+                    ),
+                    (
+                        l.t("搜索列表", "Find in Results"),
+                        sel!(tidoClick:),
+                        "f",
+                        TAG_FOCUS_SEARCH,
+                    ),
                 ],
             ),
         ] {
@@ -880,9 +1279,18 @@ impl Controller {
             .running(self.ivars().panels.borrow().current.mode)
     }
     fn indicate(&self, mode: Mode, state: InlineFeedbackState) {
-        if let Some(indicator) = self.ivars().indicators.borrow().get(&mode) {
-            indicator.setHidden(matches!(state, InlineFeedbackState::Idle));
-            indicator.apply_state(&state);
+        let v = self.ivars();
+        if matches!(state, InlineFeedbackState::Idle) {
+            v.indicator_states.borrow_mut().remove(&mode);
+        } else {
+            v.indicator_states.borrow_mut().insert(mode, state.clone());
+        }
+        if let Some(shell) = v.shell.borrow().as_ref()
+            && let Some(row) = shell.nav_rows.iter().find(|r| r.mode == mode)
+        {
+            row.indicator
+                .setHidden(matches!(state, InlineFeedbackState::Idle));
+            row.indicator.apply_state(&state);
         }
     }
     fn progress(&self, mode: Mode, seq: u64) {
@@ -892,33 +1300,29 @@ impl Controller {
         if job.seq != seq {
             return;
         }
-        if v.panels.borrow().current.mode == mode {
+        if v.panels.borrow().current.mode == mode
+            && v.window.isVisible()
+            && !v.window.isMiniaturized()
+        {
             self.show_progress(job)
         }
-        later(110, move |c| c.progress(mode, seq))
+        later(200, move |c| c.progress(mode, seq))
     }
     fn show_progress(&self, job: &Job) {
         let v = self.ivars();
         let p = &job.progress;
-        if let Some(ctrl) = &*v.controls.borrow() {
+        if let Some(ctrl) = &v.body.borrow().controls {
             let l = language();
-            ctrl.scan_btn.setHidden(true);
-            ctrl.cancel.setHidden(false);
-            unsafe { ctrl.spinner.startAnimation(None) };
             let total = p.total.load(Relaxed);
             let n = p.checked.load(Relaxed);
+            let mut next_step = -1i32;
             let status = if p.stop() {
                 l.t("正在取消…", "Cancelling…").into()
             } else if p.waiting.load(Relaxed) {
-                ctrl.bar.setHidden(true);
                 l.t("等待其他扫描完成…", "Waiting for a scan slot…").into()
             } else if total > 0 {
-                ctrl.bar.setHidden(false);
-                let percent = (100. * n as f64 / total as f64).min(100.);
-                unsafe {
-                    let animator: Retained<AnyObject> = msg_send![&*ctrl.bar, animator];
-                    let _: () = msg_send![&*animator,setDoubleValue:percent];
-                }
+                let percent = (100. * n as f64 / total as f64).clamp(0., 100.);
+                next_step = (percent * 2.0).round() as i32;
                 format!(
                     "{} {} / {}",
                     if job.removing {
@@ -930,7 +1334,6 @@ impl Controller {
                     fmt_count(total),
                 )
             } else {
-                ctrl.bar.setHidden(true);
                 format!(
                     "{} {}  ·  {}",
                     l.t("已检查", "Checked"),
@@ -938,7 +1341,20 @@ impl Controller {
                     l.t("正在扫描…", "Scanning…")
                 )
             };
-            ctrl.status.setStringValue(&ns(&status));
+            if next_step != ctrl.last_bar_step.get() {
+                ctrl.last_bar_step.set(next_step);
+                if next_step < 0 {
+                    ctrl.bar.setHidden(true);
+                } else {
+                    ctrl.bar.setHidden(false);
+                    ctrl.bar.setDoubleValue(f64::from(next_step) * 0.5);
+                }
+            }
+            let mut last = ctrl.last_status.borrow_mut();
+            if *last != status {
+                ctrl.status.setStringValue(&ns(&status));
+                *last = status;
+            }
         }
     }
 }
@@ -962,7 +1378,7 @@ pub(super) fn checking(state: InlineFeedbackState) {
         let v = c.ivars();
         let seq = v.update_seq.get() + 1;
         v.update_seq.set(seq);
-        if let Some(slot) = &*v.update_slot.borrow() {
+        if let Some(slot) = &v.body.borrow().update_slot {
             slot.apply_state(&state)
         }
         if matches!(state, InlineFeedbackState::Confirmed { .. }) {

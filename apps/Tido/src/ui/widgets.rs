@@ -114,6 +114,11 @@ impl TidoInteractiveRow {
         view
     }
 
+    pub fn set_selected(&self, selected: bool) {
+        self.ivars().selected.set(selected);
+        self.apply_row_style();
+    }
+
     fn apply_row_style(&self) {
         let Some(layer) = self.layer() else {
             return;
@@ -288,6 +293,9 @@ pub fn make_apple_scope_tabs(
             idx as isize,
             mtm,
         );
+        if *muted_empty && !active {
+            hit.setEnabled(false);
+        }
         unsafe {
             hit.setTitle(&NSString::from_str(text));
             hit.setTarget(Some(target));

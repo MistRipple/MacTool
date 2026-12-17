@@ -2,25 +2,19 @@ mod results;
 mod settings;
 
 use super::*;
-mod hero;
+mod chrome;
 mod scroll;
+mod sunburst;
 pub(super) use scroll::ScrollList;
+pub(super) use sunburst::SunburstSync;
 
 const SIDE: f64 = 220.;
-const HEADER_H: f64 = 64.;
-const HERO_TOP: f64 = HEADER_H + 16.;
-const HERO_HEIGHT: f64 = 112.;
-const CAPTION_Y: f64 = HERO_TOP + HERO_HEIGHT + 18.;
-const CONTENT_Y: f64 = CAPTION_Y + 34.;
-const OPTION_HEIGHT: f64 = 64.;
-const INTRO_FOOTER_H: f64 = 40.;
+const HEADER_H: f64 = 56.;
+const INLINE_PROGRESS_H: f64 = 38.;
 const RESULTS_FOOTER: f64 = 68.;
 
-fn card_height(available: f64, option_count: Option<usize>) -> f64 {
-    match option_count {
-        Some(count) => OPTION_HEIGHT * count as f64 + INTRO_FOOTER_H,
-        None => (available - RESULTS_FOOTER).max(160.),
-    }
+fn card_height(available: f64) -> f64 {
+    (available - RESULTS_FOOTER).max(160.)
 }
 
 fn snap_rect(f: CGRect) -> CGRect {
@@ -28,6 +22,13 @@ fn snap_rect(f: CGRect) -> CGRect {
         CGPoint::new(f.origin.x.round(), f.origin.y.round()),
         CGSize::new(f.size.width.round(), f.size.height.round()),
     )
+}
+
+pub(super) fn clear_subviews(v: &NSView) {
+    let subviews = v.subviews();
+    for i in (0..subviews.count()).rev() {
+        subviews.objectAtIndex(i).removeFromSuperview();
+    }
 }
 
 fn text(v: &NSView, s: &str, f: CGRect, sz: f64, bold: bool, muted: bool) -> Retained<NSTextField> {
@@ -73,7 +74,7 @@ fn symbol_in(
     point_size: f64,
     semibold: bool,
     tint: &NSColor,
-) {
+) -> Retained<NSImageView> {
     let view = NSImageView::initWithFrame(NSImageView::alloc(v.mtm()), frame);
     view.setImageScaling(NSImageScaling::ScaleNone);
     if let Some(img) = sf_symbol(name, point_size, semibold) {
@@ -81,6 +82,7 @@ fn symbol_in(
     }
     view.setContentTintColor(Some(tint));
     v.addSubview(&view);
+    view
 }
 
 fn symbol(v: &NSView, s: &str, x: f64, y: f64, n: f64, active: bool) {
@@ -231,8 +233,8 @@ fn intro(mode: Mode, l: Lang) -> Vec<(&'static str, &'static str, &'static str, 
                 "square.stack.3d.up",
                 l.t("应用缓存", "App Caches"),
                 l.t(
-                    "检查用户资源库中可识别的第三方应用缓存",
-                    "Check recognized third-party caches in your Library",
+                    "检查用户资源库中的第三方与主流浏览器缓存（自动保护系统目录）",
+                    "Check third-party and browser caches in Library while protecting system data",
                 ),
                 l.t("可重建", "Rebuildable"),
             ),
@@ -240,8 +242,8 @@ fn intro(mode: Mode, l: Lang) -> Vec<(&'static str, &'static str, &'static str, 
                 "doc.text",
                 l.t("旧日志与崩溃报告", "Old Logs & Crash Reports"),
                 l.t(
-                    "仅筛选超过 7 天的日志与诊断记录",
-                    "Review diagnostic files last changed over 7 days ago",
+                    "筛选超过 7 天的日志、轮转归档与诊断崩溃记录",
+                    "Review logs, rotated archives and diagnostics older than 7 days",
                 ),
                 l.t("> 7 天", "> 7 Days"),
             ),
@@ -249,17 +251,17 @@ fn intro(mode: Mode, l: Lang) -> Vec<(&'static str, &'static str, &'static str, 
                 "shippingbox",
                 l.t("安装包", "Installers"),
                 l.t(
-                    "查找下载目录里的 DMG 和 PKG 文件",
-                    "Locate DMG and PKG files in Downloads",
+                    "查找下载目录里的 DMG、PKG 与 XIP，自动锁定已挂载映像",
+                    "Locate DMG, PKG and XIP files in Downloads; mounted images stay locked",
                 ),
-                "DMG · PKG",
+                "DMG · PKG · XIP",
             ),
         ],
         Mode::Dev => vec![
             (
                 "hammer",
                 l.t("历史项目构建", "Project Builds"),
-                "Rust · Node.js · Python · Gradle · Next.js",
+                "Rust · SwiftPM · Node.js · Python · Gradle · Next.js",
                 l.t("源码保护", "Source Protection"),
             ),
             (
@@ -398,12 +400,13 @@ impl Controller {
         b
     }
 
-    fn icon(&self, v: &NSView, name: &str, tip: &str, f: CGRect, tag: isize) {
+    fn icon(&self, v: &NSView, name: &str, tip: &str, f: CGRect, tag: isize) -> Retained<NSButton> {
         let b = make_symbol_button(name, tip, f, tag, None, self, sel!(tidoClick:), self.mtm());
-        v.addSubview(&b)
+        v.addSubview(&b);
+        b
     }
 
-    fn icon_chevron(&self, v: &NSView, tip: &str, f: CGRect, tag: isize) {
+    fn icon_chevron(&self, v: &NSView, tip: &str, f: CGRect, tag: isize) -> Retained<NSButton> {
         let tint = NSColor::tertiaryLabelColor();
         let b = make_symbol_button_sized(
             "chevron.right",
@@ -417,23 +420,31 @@ impl Controller {
             sel!(tidoClick:),
             self.mtm(),
         );
-        v.addSubview(&b)
+        v.addSubview(&b);
+        b
     }
 
-    fn side(&self, root: &NSView, h: f64, l: Lang, active: Mode, home: &Path) {
+    fn build_sidebar(
+        &self,
+        sidebar_host: &NSView,
+        h: f64,
+        l: Lang,
+        active: Mode,
+    ) -> (Vec<NavRow>, Retained<MistFlippedView>) {
+        clear_subviews(sidebar_host);
         let mtm = self.mtm();
         let f = rect(0., 0., SIDE, h);
         let bg = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), f);
         bg.setMaterial(NSVisualEffectMaterial::Sidebar);
         bg.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         bg.setState(NSVisualEffectState::FollowsWindowActiveState);
-        root.addSubview(&bg);
-        let v = &MistFlippedView::new(f, mtm);
-        bg.addSubview(v);
+        sidebar_host.addSubview(&bg);
+        let v = MistFlippedView::new(f, mtm);
+        bg.addSubview(&v);
 
         // Compact MistRipple brand mark below traffic lights (no visual clash with Hero icon)
         picture(
-            v,
+            &v,
             NSApplication::sharedApplication(mtm).applicationIconImage(),
             rect(16., 40., 28., 28.),
             None,
@@ -461,8 +472,9 @@ impl Controller {
             v.addSubview(&sec);
         }
 
-        let mut indicators = self.ivars().indicators.borrow_mut();
-        indicators.clear();
+        let vars = self.ivars();
+        let saved_states = vars.indicator_states.borrow();
+        let mut nav_rows = Vec::with_capacity(MODES.len());
         for (idx, mode) in MODES.into_iter().enumerate() {
             let y = match idx {
                 0..=3 => 102. + idx as f64 * 33.,
@@ -478,7 +490,7 @@ impl Controller {
             } else {
                 NSColor::secondaryLabelColor()
             };
-            symbol_in(
+            let icon = symbol_in(
                 &row,
                 mode.symbol(),
                 rect(8., 0., 24., 31.),
@@ -498,11 +510,13 @@ impl Controller {
             );
             label.setTextColor(Some(&NSColor::labelColor()));
 
-            let running = self.ivars().jobs.borrow().running(mode);
-            let status = if running {
+            let status = if mode != active && vars.jobs.borrow().running(mode) {
                 InlineFeedbackState::Loading
             } else {
-                InlineFeedbackState::Idle
+                saved_states
+                    .get(&mode)
+                    .cloned()
+                    .unwrap_or(InlineFeedbackState::Idle)
             };
             let indicator = InlineFeedbackSlot::new_status_dot(
                 rect(SIDE - 46., 8., 15., 15.),
@@ -510,576 +524,736 @@ impl Controller {
                 &status,
                 mtm,
             );
-            indicator.setHidden(!running);
+            indicator.setHidden(matches!(status, InlineFeedbackState::Idle));
             row.addSubview(&indicator);
-            indicators.insert(mode, indicator);
-            self.hit(&row, row.bounds(), idx as isize, title)
+            self.hit(&row, row.bounds(), idx as isize, title);
+            nav_rows.push(NavRow {
+                mode,
+                surface: row,
+                icon,
+                label,
+                indicator,
+            });
         }
 
-        // Semantic macOS disk capacity well above Settings
-        if let Some((total, free)) = platform::disk(home) {
-            let used_ratio = 1. - free as f64 / total.max(1) as f64;
-            let well = panel(
-                v,
-                rect(12., h - 116., SIDE - 24., 54.),
-                SurfaceStyle::StorageWell,
-            );
-            digit_text(
-                &well,
-                &format!("{} {}", size(free), l.t("可用", "free")),
-                rect(12., 10., 116., 16.),
-                12.,
-                true,
-                false,
-            );
-            let total_lbl = make_mono_digit_label(&size(total), 10.5, false, true, mtm);
-            total_lbl.setTextColor(Some(&NSColor::tertiaryLabelColor()));
-            total_lbl.setAlignment(NSTextAlignment::Right);
-            total_lbl.setFrame(rect(116., 11., well.bounds().size.width - 128., 15.));
-            well.addSubview(&total_lbl);
-
-            storage_meter(
-                &well,
-                rect(12., 34., well.bounds().size.width - 24., 6.),
-                used_ratio,
-            );
-        }
-        line(v, 14., h - 52., SIDE - 28.);
+        let storage_host = MistFlippedView::new(rect(12., h - 116., SIDE - 24., 54.), mtm);
+        v.addSubview(&storage_host);
+        line(&v, 14., h - 52., SIDE - 28.);
+        (nav_rows, storage_host)
     }
 
-    pub(super) fn render(&self) {
+    pub(super) fn update_sidebar_selection(&self, active: Mode) {
+        let Some(shell) = self.ivars().shell.borrow().as_ref().map(|s| {
+            s.nav_rows
+                .iter()
+                .map(|r| (r.mode, r.surface.clone(), r.icon.clone(), r.label.clone()))
+                .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
+        for (mode, surface, icon, label) in shell {
+            let selected = mode == active;
+            surface.set_selected(selected);
+            let tint = if selected {
+                NSColor::controlAccentColor()
+            } else {
+                NSColor::secondaryLabelColor()
+            };
+            if let Some(img) = sf_symbol(mode.symbol(), 14., selected) {
+                icon.setImage(Some(&img));
+            }
+            icon.setContentTintColor(Some(&tint));
+            let weight = unsafe {
+                if selected {
+                    NSFontWeightSemibold
+                } else {
+                    NSFontWeightRegular
+                }
+            };
+            label.setFont(Some(&NSFont::systemFontOfSize_weight(13., weight)));
+        }
+    }
+
+    pub(super) fn render_storage_well(&self) {
+        let vars = self.ivars();
+        let host = vars.shell.borrow().as_ref().map(|s| s.storage_host.clone());
+        let Some(host) = host else {
+            return;
+        };
+        clear_subviews(&host);
+        let Some(disk) = *vars.disk_space.borrow() else {
+            return;
+        };
+        let l = language();
+        let mtm = self.mtm();
+        let used_ratio = 1. - disk.available as f64 / disk.total.max(1) as f64;
+        let well = panel(&host, host.bounds(), SurfaceStyle::StorageWell);
+        let tip = if disk.available > disk.immediate {
+            format!(
+                "{} {} · {} {} · {} {}",
+                l.t("可用（含系统可清除）", "Available (incl. purgeable)"),
+                size(disk.available),
+                l.t("立即可用", "Immediately free"),
+                size(disk.immediate),
+                l.t("总容量", "Total"),
+                size(disk.total),
+            )
+        } else {
+            format!(
+                "{} {} · {} {}",
+                l.t("可用空间", "Available"),
+                size(disk.available),
+                l.t("总容量", "Total"),
+                size(disk.total),
+            )
+        };
+        well.setToolTip(Some(&ns(&tip)));
+        digit_text(
+            &well,
+            &format!("{} {}", size(disk.available), l.t("可用", "free")),
+            rect(12., 10., 116., 16.),
+            12.,
+            true,
+            false,
+        );
+        let total_lbl = make_mono_digit_label(&size(disk.total), 10.5, false, true, mtm);
+        total_lbl.setTextColor(Some(&NSColor::tertiaryLabelColor()));
+        total_lbl.setAlignment(NSTextAlignment::Right);
+        total_lbl.setFrame(rect(116., 11., well.bounds().size.width - 128., 15.));
+        well.addSubview(&total_lbl);
+
+        storage_meter(
+            &well,
+            rect(12., 34., well.bounds().size.width - 24., 6.),
+            used_ratio,
+        );
+    }
+
+    pub(super) fn render_full(&self) {
         let m = self.mtm();
         let l = language();
         let v = self.ivars();
-        self.detach_list();
+        if v.panels.borrow().current.mode == Mode::Settings {
+            self.save_settings_scroll();
+        }
         let window = &v.window;
         let f = window.frame().size;
-        let h = f.height.max(620.).round();
-        let w = (f.width.max(940.) - SIDE).round();
-        let root = MistFlippedView::new(rect(0., 0., w + SIDE, h), m);
+        let h = f.height.max(640.).round();
+        let w = (f.width.max(960.) - SIDE).round();
+        let mode = v.panels.borrow().current.mode;
+
+        let mut shell_slot = v.shell.borrow_mut();
+        let shell = shell_slot.get_or_insert_with(|| {
+            let root = MistFlippedView::new(rect(0., 0., w + SIDE, h), m);
+            let sidebar_host = MistFlippedView::new(rect(0., 0., SIDE, h), m);
+            let body_host = MistFlippedView::new(rect(SIDE, 0., w, h), m);
+            root.addSubview(&sidebar_host);
+            root.addSubview(&body_host);
+            let divider = panel(&root, rect(SIDE, 0., 0.5, h), SurfaceStyle::Hairline);
+            let toast_host = MistFlippedView::new(rect(SIDE, h - 108., w, 46.), m);
+            toast_host.setHidden(true);
+            root.addSubview(&toast_host);
+            window.setContentView(Some(&root));
+            Shell {
+                root,
+                sidebar_host,
+                divider,
+                body_host,
+                toast_host,
+                storage_host: MistFlippedView::new(rect(0., 0., 0., 0.), m),
+                nav_rows: Vec::new(),
+            }
+        });
+        shell.root.setFrame(rect(0., 0., w + SIDE, h));
+        shell.sidebar_host.setFrame(rect(0., 0., SIDE, h));
+        shell.divider.setFrame(rect(SIDE, 0., 0.5, h));
+        shell.body_host.setFrame(rect(SIDE, 0., w, h));
+        shell.toast_host.setFrame(rect(SIDE, h - 108., w, 46.));
+        let sidebar = shell.sidebar_host.clone();
+        let (nav_rows, storage_host) = self.build_sidebar(&sidebar, h, l, mode);
+        shell.nav_rows = nav_rows;
+        shell.storage_host = storage_host;
+        drop(shell_slot);
+        self.render_storage_well();
+        self.render_body();
+        self.render_toast();
+    }
+
+    pub(super) fn render_body(&self) {
+        let m = self.mtm();
+        let l = language();
+        let v = self.ivars();
+        if v.panels.borrow().current.mode == Mode::Settings {
+            self.save_settings_scroll();
+        }
+        self.detach_list();
+        v.body.replace(BodyViews::default());
+
+        let Some(body_host) = v.shell.borrow().as_ref().map(|s| s.body_host.clone()) else {
+            return;
+        };
+        clear_subviews(&body_host);
+        let bounds = body_host.bounds().size;
+        let w = bounds.width;
+        let h = bounds.height;
+        let busy = self.current_busy();
+
+        let body = panel(&body_host, rect(0., 0., w, h), SurfaceStyle::ContentCanvas);
         let s = self.state();
         let mode = s.mode;
-        self.side(&root, h, l, mode, &s.scope.home);
-
-        // Place body on exact integer x = SIDE so every subview & glyph stays pixel-aligned,
-        // and overlay the 0.5pt hairline divider cleanly on top of the seam.
-        let body = panel(&root, rect(SIDE, 0., w, h), SurfaceStyle::ContentCanvas);
-        panel(&root, rect(SIDE, 0., 0.5, h), SurfaceStyle::Hairline);
 
         // -------------------------------------------------------------------
-        // Unified 64pt Apple Page Header Bar + 0.5pt Hairline
+        // Unified 56pt Apple Toolbar + Adaptive Content Canvas
         // -------------------------------------------------------------------
-        let title = if s.review {
-            l.t("核对所选项目", "Review Selection")
-        } else {
-            mode.title(l)
-        };
-        let title_lbl = make_bold_title(title, 22., m);
-        title_lbl.setFrame(rect(28., 19., (w - 390.).max(180.), 28.));
-        body.addSubview(&title_lbl);
-
-        // Header trailing contextual controls
-        if mode.folder() {
-            let mut rx = w - 28.;
-            let folder_w = if l == Lang::Zh { 118. } else { 132. };
-            rx -= folder_w;
-            self.action_toned(
-                &body,
-                l.t("选择文件夹…", "Choose Folder…"),
-                rect(rx, 19., folder_w, 28.),
-                22,
-                CapsuleTone::SoftNeutral,
-            );
-
-            if mode == Mode::Space && s.report.is_some() {
-                let seg_w = if l == Lang::Zh { 124. } else { 138. };
-                rx -= seg_w + 10.;
-                let seg = make_apple_segmented_tabs(
-                    &[l.t("树图", "Treemap"), l.t("列表", "List")],
-                    usize::from(!s.map),
-                    rect(rx, 19., seg_w, 28.),
-                    self,
-                    sel!(tidoViewMode:),
-                    m,
-                );
-                body.addSubview(&seg);
-            }
-
-            if mode == Mode::Large {
-                let seg_w = 198.;
-                rx -= seg_w + 10.;
-                let sel_idx = match s.scope.minimum {
-                    100_000_000 => 0,
-                    500_000_000 => 1,
-                    _ => 2,
-                };
-                let seg = make_apple_segmented_tabs(
-                    &["100 MB", "500 MB", "1 GB"],
-                    sel_idx,
-                    rect(rx, 19., seg_w, 28.),
-                    self,
-                    sel!(tidoLargeMin:),
-                    m,
-                );
-                seg.setToolTip(Some(&ns(
-                    l.t("设置最小文件体积门槛", "Set minimum file size threshold")
-                )));
-                body.addSubview(&seg);
-            }
-
-            if s.report.as_ref().is_some_and(Report::can_go_back) {
-                rx -= 36.;
-                self.icon(
-                    &body,
-                    "arrow.left.circle",
-                    l.t("返回上一级", "Back to Parent"),
-                    rect(rx, 19., 30., 28.),
-                    23,
-                );
-            }
-        } else if mode == Mode::Changes && s.report.as_ref().is_some_and(|r| !r.rows.is_empty()) {
-            let clear_w = if l == Lang::Zh { 104. } else { 126. };
-            self.action_toned(
-                &body,
-                l.t("清空快照", "Clear Snapshots"),
-                rect(w - 28. - clear_w, 19., clear_w, 28.),
-                84,
-                CapsuleTone::SoftNeutral,
-            );
-        } else if s.review {
-            let sub = make_label(
-                l.t(
-                    "取消勾选即可从清单中移除，确认后移至废纸篓",
-                    "Uncheck items to keep; Trash requires confirmation",
-                ),
-                12.,
-                false,
-                true,
-                m,
-            );
-            sub.setAlignment(NSTextAlignment::Right);
-            sub.setFrame(rect(w - 360., 25., 332., 18.));
-            body.addSubview(&sub);
-        } else {
-            let sub = make_label(hint(mode, l), 12., false, true, m);
-            sub.setAlignment(NSTextAlignment::Right);
-            sub.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-            let sub_w = (w - 220.).min(420.);
-            sub.setFrame(rect(w - 28. - sub_w, 25., sub_w, 18.));
-            sub.setToolTip(Some(&ns(hint(mode, l))));
-            body.addSubview(&sub);
+        self.render_toolbar(&body, &s, l, busy);
+        if mode == Mode::Settings {
+            drop(s);
+            self.settings(&body, w, h, l);
+            return;
         }
 
-        line(&body, 0., HEADER_H, w);
-
-        // -------------------------------------------------------------------
-        // Hero Banner & Pane Content
-        // -------------------------------------------------------------------
-        self.hero(&body, &s, l);
-        if mode == Mode::Settings {
-            self.settings(&body, w, h, l)
-        } else {
-            let scanned = s.report.is_some();
-            let y = CAPTION_Y;
-            let indices = s.visible(l);
-            let treemap = s.mode == Mode::Space
-                && s.map
-                && s.report
-                    .as_ref()
-                    .is_some_and(|r| indices.iter().any(|&i| r.rows[i].bytes > 0));
-            let sortable = !treemap && s.report.as_ref().is_some_and(|r| !r.rows.is_empty());
-
-            let search_x = w - 222.;
-            let mut right = if scanned && !s.review {
-                search_x
-            } else {
-                w - 28.
-            };
-            if sortable {
-                let width = if l == Lang::Zh { 134. } else { 158. };
-                right -= width + 10.;
-                self.sort_controls(&body, &s, l, rect(right, y - 1., width, 25.));
+        let scanned = s.report.is_some();
+        let show_empty = !scanned
+            || (mode == Mode::Changes && s.report.as_ref().is_some_and(|r| r.rows.is_empty()));
+        if show_empty {
+            self.render_empty_or_scanning(&body, w, h, &s, l, busy);
+            if busy && let Some(job) = v.jobs.borrow().0.get(&mode) {
+                self.show_progress(job);
             }
+            drop(s);
+            return;
+        }
 
-            let caption = if !s.message.is_empty() {
-                s.message.clone()
-            } else if s.report.as_ref().is_some_and(|r| r.inventory_incomplete) {
+        // Active Workspace (scanned): optional 38pt inline progress bar when rescanning/removing
+        let mut top_y = HEADER_H;
+        if busy {
+            self.render_inline_progress(&body, w, l);
+            if let Some(job) = v.jobs.borrow().0.get(&mode) {
+                self.show_progress(job);
+            }
+            top_y += INLINE_PROGRESS_H;
+        }
+
+        let y = top_y + 12.;
+        let content_y = y + 34.;
+        let search_x = w - 222.;
+        let sort_w = if l == Lang::Zh { 134. } else { 158. };
+        let sort_x = if !s.review {
+            search_x - sort_w - 10.
+        } else {
+            w - 28. - sort_w
+        };
+        let has_sort_slot = !(mode == Mode::Space && s.map);
+        let caption_right = if has_sort_slot {
+            sort_x - 10.
+        } else if !s.review {
+            search_x - 10.
+        } else {
+            w - 28.
+        };
+
+        let sort_host = MistFlippedView::new(rect(sort_x, y - 1., sort_w, 25.), m);
+        body.addSubview(&sort_host);
+        v.body.borrow_mut().sort_host = Some(sort_host);
+
+        // Keep Space folder path visible even when skipped entries prevent saving a snapshot.
+        let mut notice_pill: Option<(String, String)> = None;
+        let (caption, is_warning) = if !s.message.is_empty() {
+            (s.message.clone(), false)
+        } else if s.report.as_ref().is_some_and(|r| r.inventory_incomplete) {
+            (
                 l.t(
                     "部分应用身份未知，已锁定关联数据和残留",
                     "Unknown app identities. Data and leftovers locked.",
                 )
-                .into()
-            } else if let Some(r) = &s.report
-                && r.warning
+                .into(),
+                true,
+            )
+        } else if mode == Mode::Space {
+            if let Some(r) = &s.report
+                && r.notice.active()
             {
-                format!(
-                    "{} {} · {}",
-                    l.t("跳过", "Skipped"),
-                    r.skipped,
-                    if r.truncated {
-                        l.t(
-                            "已达扫描上限，结果不完整",
-                            "Scan limit reached. Partial results.",
-                        )
-                    } else {
-                        l.t(
-                            "未保存快照，请检查权限或范围",
-                            "Snapshot unavailable. Check permissions or scope.",
-                        )
+                let short = match r.notice {
+                    SnapshotNotice::LimitReached => l.t("已达上限", "Partial").to_string(),
+                    SnapshotNotice::SkippedEntries => {
+                        format!("{} {}", l.t("跳过", "Skipped"), r.skipped)
                     }
+                    SnapshotNotice::TooManyRows => l.t("未存快照", "No snapshot").to_string(),
+                    SnapshotNotice::StoreError => l.t("快照异常", "History error").to_string(),
+                    SnapshotNotice::None => String::new(),
+                };
+                notice_pill = Some((short, r.notice.message(r.skipped, l)));
+            }
+            (s.path().display().to_string(), false)
+        } else if let Some(r) = &s.report
+            && r.notice.active()
+        {
+            (r.notice.message(r.skipped, l), true)
+        } else if mode.folder() {
+            (s.path().display().to_string(), false)
+        } else if mode == Mode::Changes {
+            (l.t("最近扫描记录", "Latest Scans").into(), false)
+        } else if s.review {
+            (
+                l.t(
+                    "取消勾选即可保留原件，核对无误后点击底部按钮移至废纸篓",
+                    "Uncheck items to keep; confirm Move to Trash below",
                 )
-            } else if mode.folder() {
-                s.path().display().to_string()
-            } else if mode == Mode::Changes {
-                l.t("最近扫描记录", "Latest Scans").into()
-            } else if s.review {
-                l.t("请逐项确认路径与影响", "Review Paths & Impact").into()
-            } else if scanned {
-                l.t("扫描结果", "Scan Results").into()
-            } else {
-                l.t("扫描范围", "SCAN COVERAGE").into()
-            };
+                .into(),
+                false,
+            )
+        } else {
+            (l.t("扫描结果", "Scan Results").into(), false)
+        };
+
+        let mut cap_w = (caption_right - 30.).max(80.);
+        if let Some((short, full_tip)) = notice_pill {
+            let (pill, pw) = make_pill(
+                &short,
+                SurfaceStyle::Pill {
+                    r: 0.98,
+                    g: 0.58,
+                    b: 0.14,
+                    alpha: 0.16,
+                },
+                &NSColor::systemOrangeColor(),
+                CGPoint::new(caption_right - 10., y + 2.),
+                m,
+            );
+            let px = (caption_right - pw).max(160.);
+            pill.setFrame(rect(px.round(), (y + 2.).round(), pw, 20.));
+            pill.setToolTip(Some(&ns(&full_tip)));
+            body.addSubview(&pill);
+            cap_w = (px - 38.).max(80.);
+        }
+
+        if mode == Mode::Space && s.message.is_empty() {
+            self.render_breadcrumb(&body, &s, l, 28., y, cap_w, busy);
+        } else {
             let cap = text(
                 &body,
                 &caption,
-                rect(30., y + 3., (right - 40.).max(80.), 19.),
+                rect(30., y + 3., cap_w, 19.),
                 12.5,
                 true,
-                !scanned && !s.review && s.message.is_empty(),
+                s.review,
             );
-            if s.report.as_ref().is_some_and(|r| r.warning) {
-                cap.setTextColor(Some(&NSColor::systemOrangeColor()))
+            if is_warning {
+                cap.setTextColor(Some(&NSColor::systemOrangeColor()));
             }
+        }
 
-            if scanned && !s.review {
-                let search = NSSearchField::initWithFrame(
-                    NSSearchField::alloc(m),
-                    rect(search_x, y - 1., 194., 25.),
-                );
-                search
-                    .setPlaceholderString(Some(&ns(l.t("搜索路径或名称", "Filter path or name"))));
-                search.setToolTip(Some(&ns(l.t(
-                    "输入关键词后按回车筛选",
-                    "Type a keyword and press Return to filter",
-                ))));
-                search.setStringValue(&ns(&s.query));
-                search.setSendsWholeSearchString(true);
-                unsafe {
-                    search.setTarget(Some(self));
-                    search.setAction(Some(sel!(tidoSearch:)))
-                }
-                body.addSubview(&search);
+        if !s.review {
+            let search = NSSearchField::initWithFrame(
+                NSSearchField::alloc(m),
+                rect(search_x, y - 1., 194., 25.),
+            );
+            search.setPlaceholderString(Some(&ns(l.t("搜索路径或名称", "Filter path or name"))));
+            search.setToolTip(Some(&ns(l.t(
+                "输入关键词实时筛选（⌘F 快速聚焦）",
+                "Type to filter live (⌘F to focus)",
+            ))));
+            search.setStringValue(&ns(&s.query));
+            // Native AppKit debounced live search (keeps focus intact while filtering).
+            search.setSendsWholeSearchString(false);
+            search.setSendsSearchStringImmediately(false);
+            search.setEnabled(!busy);
+            unsafe {
+                search.setTarget(Some(self));
+                search.setAction(Some(sel!(tidoSearch:)))
             }
+            body.addSubview(&search);
+            v.body.borrow_mut().search_field = Some(search);
+        }
 
-            let mut list_y = CONTENT_Y;
-            if mode == Mode::Smart
-                && !s.review
-                && let Some(r) = &s.report
-                && !r.rows.is_empty()
-            {
-                let mut labels: Vec<(String, bool)> = Vec::with_capacity(4);
-                labels.push((l.t("全部", "All").to_string(), false));
-                for k in [Kind::Cache, Kind::Log, Kind::Installer] {
-                    let amount: u64 = r
-                        .rows
-                        .iter()
-                        .filter(|row| row.kind == k)
-                        .map(|row| row.bytes)
-                        .sum();
-                    let count = r.rows.iter().filter(|row| row.kind == k).count();
-                    labels.push((format!("{} · {}", k.label(l), size(amount)), count == 0));
+        let results_host = MistFlippedView::new(rect(0., content_y, w, h - content_y), m);
+        body.addSubview(&results_host);
+        v.body.borrow_mut().results_host = Some(results_host);
+        drop(s);
+        self.render_results_only();
+    }
+
+    fn attach_scope_bar(
+        &self,
+        host: &NSView,
+        labels: &[(String, bool)],
+        selected: usize,
+        action: objc2::runtime::Sel,
+        busy: bool,
+    ) {
+        let refs: Vec<(&str, bool)> = labels.iter().map(|(s, m)| (s.as_str(), *m)).collect();
+        let (tabs, _) = make_apple_scope_tabs(
+            &refs,
+            selected,
+            CGPoint::new(28., 0.),
+            host.bounds().size.width - 56.,
+            27.,
+            self,
+            action,
+            self.mtm(),
+        );
+        if busy {
+            tabs.setAlphaValue(0.55);
+        }
+        host.addSubview(&tabs);
+    }
+
+    pub(super) fn render_scope_bar(&self, host: &NSView, s: &State, l: Lang, busy: bool) {
+        clear_subviews(host);
+        let Some(r) = &s.report else {
+            return;
+        };
+        if s.review || r.rows.is_empty() {
+            return;
+        }
+        let q = s.query.to_lowercase();
+        let format_size_tab = |label: &str, bytes: u64, sel: usize| -> String {
+            if sel > 0 {
+                format!("{label} ({sel}) · {}", size(bytes))
+            } else {
+                format!("{label} · {}", size(bytes))
+            }
+        };
+        match s.mode {
+            Mode::Smart => {
+                let mut all_bytes = 0u64;
+                let mut all_sel = 0usize;
+                let mut per_kind = [(0usize, 0u64, 0usize); 3];
+                let kinds = [Kind::Cache, Kind::Log, Kind::Installer];
+                for (idx, row) in r.rows.iter().enumerate() {
+                    let is_sel = s.selected.contains(&idx);
+                    if is_sel {
+                        all_sel += 1;
+                    }
+                    if let Some(pos) = kinds.iter().position(|&k| k == row.kind) {
+                        if is_sel {
+                            per_kind[pos].2 += 1;
+                        }
+                        if State::matches_query(row, &q, l) {
+                            all_bytes = all_bytes.saturating_add(row.bytes);
+                            per_kind[pos].0 += 1;
+                            per_kind[pos].1 = per_kind[pos].1.saturating_add(row.bytes);
+                        }
+                    }
                 }
-                let refs: Vec<(&str, bool)> =
-                    labels.iter().map(|(s, m)| (s.as_str(), *m)).collect();
-                let selected_idx = match s.kind_filter {
-                    None => 0,
+                let mut labels = vec![(
+                    format_size_tab(l.t("全部", "All"), all_bytes, all_sel),
+                    false,
+                )];
+                for (pos, k) in kinds.iter().enumerate() {
+                    let (count, bytes, sel) = per_kind[pos];
+                    labels.push((format_size_tab(k.label(l), bytes, sel), count == 0));
+                }
+                let selected = match s.kind_filter {
                     Some(Kind::Cache) => 1,
                     Some(Kind::Log) => 2,
                     Some(Kind::Installer) => 3,
                     _ => 0,
                 };
-                let (scope_tabs, _) = make_apple_scope_tabs(
-                    &refs,
-                    selected_idx,
-                    CGPoint::new(28., list_y),
-                    w - 56.,
-                    27.,
-                    self,
-                    sel!(tidoSmartFilter:),
-                    m,
-                );
-                body.addSubview(&scope_tabs);
-                list_y += 37.;
-            } else if mode == Mode::Changes
-                && !s.review
-                && let Some(r) = &s.report
-                && !r.rows.is_empty()
-            {
-                let grown_bytes: u64 = r
-                    .rows
-                    .iter()
-                    .filter(|row| row.id != "summary" && row.delta > 0)
-                    .map(|row| row.delta as u64)
-                    .sum();
-                let grown_cnt = r
-                    .rows
-                    .iter()
-                    .filter(|row| row.id != "summary" && row.delta > 0)
-                    .count();
-                let shrunk_bytes: u64 = r
-                    .rows
-                    .iter()
-                    .filter(|row| row.id != "summary" && row.delta < 0)
-                    .map(|row| row.delta.unsigned_abs())
-                    .sum();
-                let shrunk_cnt = r
-                    .rows
-                    .iter()
-                    .filter(|row| row.id != "summary" && row.delta < 0)
-                    .count();
-                let labels = [
-                    (l.t("全部快照", "All").to_string(), false),
+                self.attach_scope_bar(host, &labels, selected, sel!(tidoSmartFilter:), busy);
+            }
+            Mode::Dev => {
+                let mut all_bytes = 0u64;
+                let mut all_sel = 0usize;
+                let mut per_kind = [(0usize, 0u64, 0usize); 2];
+                let kinds = [Kind::Build, Kind::Package];
+                for (idx, row) in r.rows.iter().enumerate() {
+                    let is_sel = s.selected.contains(&idx);
+                    if is_sel {
+                        all_sel += 1;
+                    }
+                    if let Some(pos) = kinds.iter().position(|&k| k == row.kind) {
+                        if is_sel {
+                            per_kind[pos].2 += 1;
+                        }
+                        if State::matches_query(row, &q, l) {
+                            all_bytes = all_bytes.saturating_add(row.bytes);
+                            per_kind[pos].0 += 1;
+                            per_kind[pos].1 = per_kind[pos].1.saturating_add(row.bytes);
+                        }
+                    }
+                }
+                let mut labels = vec![(
+                    format_size_tab(l.t("全部", "All"), all_bytes, all_sel),
+                    false,
+                )];
+                for (pos, k) in kinds.iter().enumerate() {
+                    let (count, bytes, sel) = per_kind[pos];
+                    labels.push((format_size_tab(k.label(l), bytes, sel), count == 0));
+                }
+                let selected = match s.kind_filter {
+                    Some(Kind::Build) => 1,
+                    Some(Kind::Package) => 2,
+                    _ => 0,
+                };
+                self.attach_scope_bar(host, &labels, selected, sel!(tidoDevFilter:), busy);
+            }
+            Mode::Large => {
+                let mut all_bytes = 0u64;
+                let mut all_sel = 0usize;
+                let mut per_cat = [(0usize, 0u64, 0usize); 3];
+                let cats = [
+                    (LargeFilter::Video, l.t("视频", "Videos")),
                     (
-                        if grown_cnt > 0 {
-                            format!("{} · +{}", l.t("仅看增长", "Grown"), size(grown_bytes))
-                        } else {
-                            format!("{} · 0", l.t("仅看增长", "Grown"))
-                        },
-                        grown_cnt == 0,
+                        LargeFilter::PackageArchive,
+                        l.t("镜像与压缩包", "Packages & Archives"),
+                    ),
+                    (LargeFilter::Other, l.t("其他", "Other")),
+                ];
+                for (idx, row) in r.rows.iter().enumerate() {
+                    let is_sel = s.selected.contains(&idx);
+                    if is_sel {
+                        all_sel += 1;
+                    }
+                    let cat = large_category(&row.path);
+                    let pos = match cat {
+                        LargeFilter::Video => 0,
+                        LargeFilter::PackageArchive => 1,
+                        _ => 2,
+                    };
+                    if is_sel {
+                        per_cat[pos].2 += 1;
+                    }
+                    if State::matches_query(row, &q, l) {
+                        all_bytes = all_bytes.saturating_add(row.bytes);
+                        per_cat[pos].0 += 1;
+                        per_cat[pos].1 = per_cat[pos].1.saturating_add(row.bytes);
+                    }
+                }
+                let mut labels = vec![(
+                    format_size_tab(l.t("全部", "All"), all_bytes, all_sel),
+                    false,
+                )];
+                for (pos, (_, name)) in cats.iter().enumerate() {
+                    let (count, bytes, sel) = per_cat[pos];
+                    labels.push((format_size_tab(name, bytes, sel), count == 0));
+                }
+                let selected = match s.large_filter {
+                    LargeFilter::Video => 1,
+                    LargeFilter::PackageArchive => 2,
+                    LargeFilter::Other => 3,
+                    LargeFilter::All => 0,
+                };
+                self.attach_scope_bar(host, &labels, selected, sel!(tidoLargeFilter:), busy);
+            }
+            Mode::Changes => {
+                let mut all_cnt = 0usize;
+                let mut grown = 0usize;
+                let mut shrunk = 0usize;
+                for row in &r.rows {
+                    if !State::matches_query(row, &q, l) {
+                        continue;
+                    }
+                    all_cnt += 1;
+                    if row.id != "summary" {
+                        if row.delta > 0 {
+                            grown += 1;
+                        } else if row.delta < 0 {
+                            shrunk += 1;
+                        }
+                    }
+                }
+                let labels = [
+                    (format!("{} · {all_cnt}", l.t("全部快照", "All")), false),
+                    (
+                        format!("{} · {grown}", l.t("仅看增长", "Grown")),
+                        grown == 0,
                     ),
                     (
-                        if shrunk_cnt > 0 {
-                            format!("{} · −{}", l.t("仅看减少", "Shrunk"), size(shrunk_bytes))
-                        } else {
-                            format!("{} · 0", l.t("仅看减少", "Shrunk"))
-                        },
-                        shrunk_cnt == 0,
+                        format!("{} · {shrunk}", l.t("仅看减少", "Shrunk")),
+                        shrunk == 0,
                     ),
                 ];
-                let refs: Vec<(&str, bool)> =
-                    labels.iter().map(|(s, m)| (s.as_str(), *m)).collect();
-                let selected_idx = match s.change_filter {
+                let selected = match s.change_filter {
                     ChangeFilter::All => 0,
                     ChangeFilter::Grown => 1,
                     ChangeFilter::Shrunk => 2,
                 };
-                let (scope_tabs, _) = make_apple_scope_tabs(
-                    &refs,
-                    selected_idx,
-                    CGPoint::new(28., list_y),
-                    w - 56.,
-                    27.,
-                    self,
-                    sel!(tidoChangeFilter:),
-                    m,
-                );
-                body.addSubview(&scope_tabs);
-                list_y += 37.;
+                self.attach_scope_bar(host, &labels, selected, sel!(tidoChangeFilter:), busy);
             }
+            _ => {}
+        }
+    }
 
-            let options = (!scanned
-                || (mode == Mode::Changes && s.report.as_ref().is_some_and(|r| r.rows.is_empty())))
-            .then(|| intro(mode, l));
-            let list_h = card_height(h - list_y, options.as_ref().map(Vec::len));
-            let list = panel(
-                &body,
-                rect(28., list_y, w - 56., list_h),
-                SurfaceStyle::ElevatedCard,
-            );
-            let width = w - 56.;
-            if let Some(items) = options {
-                let step = OPTION_HEIGHT;
-                for (i, (sym, name, desc, badge)) in items.iter().enumerate() {
-                    let row_top = i as f64 * step;
-                    let mid = row_top + step * 0.5;
-                    let icon_box = panel(
-                        &list,
-                        rect(18., mid - 18., 36., 36.),
-                        SurfaceStyle::IconBadge,
-                    );
-                    symbol_in(
-                        &icon_box,
-                        sym,
-                        icon_box.bounds(),
-                        16.,
-                        false,
-                        &NSColor::controlAccentColor(),
-                    );
+    /// Rebuild only the sort pill, optional scope bar, results card/list and bottom dock,
+    /// leaving Sidebar, Header, Hero and the live `NSSearchField` untouched.
+    pub(super) fn render_results_only(&self) {
+        let l = language();
+        let v = self.ivars();
+        self.detach_list();
+        let (host, sort_host) = {
+            let mut bv = v.body.borrow_mut();
+            bv.header_select = None;
+            bv.scope_host = None;
+            bv.dock_host = None;
+            bv.sunburst = None;
+            (bv.results_host.clone(), bv.sort_host.clone())
+        };
+        let Some(host) = host else {
+            self.render_body();
+            return;
+        };
+        clear_subviews(&host);
+        let w = host.bounds().size.width;
+        let host_h = host.bounds().size.height;
+        let busy = self.current_busy();
+        let s = self.state();
+        let mode = s.mode;
+        let indices = s.visible(l);
+        let treemap = s.mode == Mode::Space
+            && s.map
+            && s.report
+                .as_ref()
+                .is_some_and(|r| indices.iter().any(|&i| r.rows[i].bytes > 0));
+        let sortable = !treemap && s.report.as_ref().is_some_and(|r| !r.rows.is_empty());
 
-                    let (pill, pill_w) = make_pill(
-                        badge,
-                        SurfaceStyle::Pill {
-                            r: 0.5,
-                            g: 0.54,
-                            b: 0.60,
-                            alpha: 0.12,
-                        },
-                        &NSColor::secondaryLabelColor(),
-                        CGPoint::new(0., 0.),
-                        m,
-                    );
-                    pill.setFrame(rect(
-                        (width - 18. - pill_w).round(),
-                        (mid - 10.).round(),
-                        pill_w,
-                        20.,
-                    ));
-                    list.addSubview(&pill);
-
-                    let text_w = (width - 68. - pill_w - 28.).max(120.);
-                    text(
-                        &list,
-                        name,
-                        rect(68., mid - 19., text_w, 19.),
-                        14.,
-                        true,
-                        false,
-                    );
-                    text(
-                        &list,
-                        desc,
-                        rect(68., mid + 2., text_w, 18.),
-                        12.,
-                        false,
-                        true,
-                    );
-
-                    if i > 0 {
-                        line(&list, 68., row_top, width - 86.)
-                    }
-                }
-
-                // Integrated MistRipple CardFooterInset safety strip inside the card
-                let footer_y = step * items.len() as f64;
-                let footer = panel(
-                    &list,
-                    rect(10., footer_y + 2., width - 20., INTRO_FOOTER_H - 10.),
-                    SurfaceStyle::CardFooterInset,
-                );
-                symbol_in(
-                    &footer,
-                    "lock.shield",
-                    rect(10., 0., 22., footer.bounds().size.height),
-                    13.,
-                    false,
-                    &NSColor::secondaryLabelColor(),
-                );
-                text(
-                    &footer,
-                    if matches!(mode, Mode::Space | Mode::Changes | Mode::Social) {
-                        l.t(
-                            "仅本地分析  ·  只读统计不会修改或移动任何文件",
-                            "Local analysis only  ·  Read-only, never modifies or moves files",
-                        )
-                    } else {
-                        l.t(
-                            "仅本地处理  ·  零预选，始终由你手动核对后再移至废纸篓",
-                            "Local processing  ·  Zero preselection, manual review before Trash",
-                        )
-                    },
-                    rect(34., 7., width - 66., 16.),
-                    11.5,
-                    false,
-                    true,
-                );
-            } else {
-                self.results(&body, &list, &s, l, indices, treemap)
+        if let Some(sort_host) = sort_host.as_ref() {
+            clear_subviews(sort_host);
+            if sortable {
+                self.sort_controls(sort_host, &s, l, sort_host.bounds(), busy);
             }
         }
 
-        // Dedicated floating Toast overlay host cleanly above the 56pt BottomDock
-        let toast_host = MistFlippedView::new(rect(SIDE, h - 108., w, 46.), m);
-        toast_host.setHidden(true);
-        root.addSubview(&toast_host);
-        v.toast_host.replace(Some(toast_host));
+        let mut local_y = 0.;
+        if !s.review
+            && s.report.as_ref().is_some_and(|r| !r.rows.is_empty())
+            && matches!(mode, Mode::Smart | Mode::Dev | Mode::Large | Mode::Changes)
+        {
+            let scope_host = MistFlippedView::new(rect(0., 0., w, 37.), self.mtm());
+            host.addSubview(&scope_host);
+            self.render_scope_bar(&scope_host, &s, l, busy);
+            v.body.borrow_mut().scope_host = Some(scope_host);
+            local_y = 37.;
+        }
 
+        let list_h = card_height(host_h - local_y);
+        let list = panel(
+            &host,
+            rect(28., local_y, w - 56., list_h),
+            SurfaceStyle::ElevatedCard,
+        );
+        self.results(&host, &list, &s, l, indices, treemap);
         drop(s);
-        window.setContentView(Some(&root));
         self.refresh_rows();
-        self.render_toast();
     }
 }
 
 impl Controller {
-    // Bisect the longer edge at the closest cumulative byte boundary.
-    fn tile(&self, list: &NSView, f: CGRect, parts: &[(usize, u64)], report: &Report, l: Lang) {
-        let w = f.size.width;
-        let h = f.size.height;
-        if parts.is_empty() || w < 5. || h < 5. {
-            return;
-        }
-        if parts.len() > 1 {
-            let sum = parts.iter().map(|p| p.1 as f64).sum::<f64>();
-            let (mut split, mut acc) = (1, parts[0].1 as f64);
-            while split < parts.len() - 1 && (acc + parts[split].1 as f64 * 0.5) < sum * 0.5 {
-                acc += parts[split].1 as f64;
-                split += 1;
-            }
-            let (mut a, mut b) = (f, f);
-            if w >= h {
-                a.size.width = w * acc / sum;
-                b.origin.x += a.size.width;
-                b.size.width -= a.size.width
-            } else {
-                a.size.height = h * acc / sum;
-                b.origin.y += a.size.height;
-                b.size.height -= a.size.height
-            }
-            self.tile(list, a, &parts[..split], report, l);
-            self.tile(list, b, &parts[split..], report, l);
-            return;
-        }
-        let (index, bytes) = parts[0];
-        let (name, tag) = if let Some(row) = report.rows.get(index) {
-            (
-                row.name(),
-                100 + 10 * index as isize + if row.kind == Kind::Folder { 2 } else { 1 },
-            )
+    /// Interactive clickable breadcrumb trail for `Mode::Space` (`Home › Code › MacTool`).
+    #[allow(clippy::too_many_arguments)]
+    fn render_breadcrumb(
+        &self,
+        body: &NSView,
+        s: &State,
+        l: Lang,
+        x0: f64,
+        y: f64,
+        max_w: f64,
+        busy: bool,
+    ) {
+        let m = self.mtm();
+        let root_label = if s.scope.root == s.scope.home {
+            l.t("主目录", "Home").to_string()
         } else {
-            (l.t("其他", "Others").to_owned(), 32)
+            s.scope
+                .root
+                .file_name()
+                .unwrap_or(s.scope.root.as_os_str())
+                .to_string_lossy()
+                .into_owned()
         };
-        let (r, g, b) = [
-            (0.06, 0.54, 0.96),
-            (0.10, 0.72, 0.58),
-            (0.48, 0.42, 0.96),
-            (0.18, 0.68, 0.88),
-            (0.96, 0.58, 0.20),
-            (0.90, 0.40, 0.54),
-        ][index % 6];
-        let cell = panel(
-            list,
-            rect(f.origin.x + 2.5, f.origin.y + 2.5, w - 5., h - 5.),
-            SurfaceStyle::TreemapTile { r, g, b },
-        );
-        if w > 64. && h > 32. {
-            let y = if h > 64. { h / 2. - 22. } else { h / 2. - 11. };
-            text(
-                &cell,
-                &name,
-                rect(8., y, w - 21., 20.),
-                if w > 160. { 14.5 } else { 12. },
-                true,
-                false,
-            )
-            .setAlignment(NSTextAlignment::Center);
-            if h > 64. {
-                digit_text(
-                    &cell,
-                    &size(bytes),
-                    rect(8., y + 22., w - 21., 17.),
-                    11.5,
-                    false,
-                    true,
-                )
-                .setAlignment(NSTextAlignment::Center);
+        let mut segments: Vec<(usize, String, PathBuf)> =
+            vec![(0, root_label, s.scope.root.clone())];
+        if let Ok(rel) = s.path().strip_prefix(&s.scope.root) {
+            let mut acc = s.scope.root.clone();
+            for (idx, comp) in rel.components().enumerate() {
+                acc.push(comp.as_os_str());
+                segments.push((
+                    idx + 1,
+                    comp.as_os_str().to_string_lossy().into_owned(),
+                    acc.clone(),
+                ));
             }
         }
-        self.hit(
-            &cell,
-            cell.bounds(),
-            tag,
-            &format!("{name} · {}", size(bytes)),
-        );
+
+        let measure = |label: &str, bold: bool| -> f64 {
+            let tmp = make_label(label, 12.5, bold, !bold, m);
+            tmp.sizeToFit();
+            (tmp.frame().size.width.ceil() + 8.0).min(180.0)
+        };
+        let sep_w = 14.0;
+        let last_idx = segments.len() - 1;
+        let widths: Vec<f64> = segments
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name, _))| measure(name, i == last_idx))
+            .collect();
+
+        // Keep root and as many trailing segments as fit cleanly within `max_w`.
+        let mut visible: Vec<Option<usize>> = Vec::new();
+        let total_w: f64 = widths.iter().sum::<f64>() + sep_w * last_idx as f64;
+        if total_w <= max_w || segments.len() <= 2 {
+            visible.extend((0..segments.len()).map(Some));
+        } else {
+            let mut used = widths[0] + sep_w + 20.0; // root + "› …"
+            let mut tail = Vec::new();
+            for i in (1..segments.len()).rev() {
+                let need = sep_w + widths[i];
+                if !tail.is_empty() && used + need > max_w {
+                    break;
+                }
+                used += need;
+                tail.push(i);
+            }
+            tail.reverse();
+            visible.push(Some(0));
+            if tail.first().copied().unwrap_or(1) > 1 {
+                visible.push(None); // ellipsis placeholder
+            }
+            visible.extend(tail.into_iter().map(Some));
+        }
+
+        let mut x = x0;
+        for (pos, slot) in visible.into_iter().enumerate() {
+            if pos > 0 {
+                let sep = make_colored_label("›", 12.5, false, &NSColor::tertiaryLabelColor(), m);
+                sep.setAlignment(NSTextAlignment::Center);
+                sep.setFrame(rect(x, y + 3.0, sep_w, 18.0));
+                body.addSubview(&sep);
+                x += sep_w;
+            }
+            let Some(seg_idx) = slot else {
+                let ell = make_colored_label("…", 12.5, false, &NSColor::tertiaryLabelColor(), m);
+                ell.setAlignment(NSTextAlignment::Center);
+                ell.setFrame(rect(x, y + 3.0, 18.0, 18.0));
+                body.addSubview(&ell);
+                x += 18.0;
+                continue;
+            };
+            let (depth, ref label, ref full_path) = segments[seg_idx];
+            let is_last = seg_idx == last_idx;
+            let remaining = (x0 + max_w - x).max(40.0);
+            let w = widths[seg_idx].min(remaining);
+            let lbl = make_label(label, 12.5, is_last, !is_last, m);
+            lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+            lbl.setFrame(rect(x + 3.0, y + 3.0, (w - 6.0).max(20.0), 19.0));
+            lbl.setToolTip(Some(&ns(&full_path.display().to_string())));
+            body.addSubview(&lbl);
+            if !is_last && !busy {
+                let hit = make_transparent_hit_button(rect(x, y, w, 24.0), depth as isize, m);
+                unsafe {
+                    hit.setTarget(Some(self));
+                    hit.setAction(Some(sel!(tidoBreadcrumb:)));
+                }
+                hit.setToolTip(Some(&ns(&format!(
+                    "{} · {}",
+                    l.t("点击跳转到此目录", "Jump to folder"),
+                    full_path.display()
+                ))));
+                body.addSubview(&hit);
+            }
+            x += w;
+        }
     }
 }
 
@@ -1088,24 +1262,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_results_expand_with_window_height() {
+    fn results_card_expands_with_window_height_and_intro_copy_is_distinct() {
         for mode in MODES {
             if mode == Mode::Settings {
                 continue;
             }
             for lang in [Lang::Zh, Lang::En] {
+                let items = intro(mode, lang);
+                assert!((2..=3).contains(&items.len()));
                 assert!(
-                    intro(mode, lang)
+                    items
                         .iter()
                         .all(|(_, _, detail, _)| *detail != hint(mode, lang))
                 );
             }
-            let options = Some(intro(mode, Lang::Zh).len());
-            let available = 620. - CONTENT_Y;
-            let compact = card_height(available, options);
-            assert_eq!(compact, card_height(available + 600., options));
-            assert!(compact + 39. <= available);
         }
-        assert_eq!(card_height(900., None) - card_height(400., None), 500.);
+        assert_eq!(card_height(900.) - card_height(400.), 500.);
+        assert_eq!(card_height(100.), 160.);
     }
 }

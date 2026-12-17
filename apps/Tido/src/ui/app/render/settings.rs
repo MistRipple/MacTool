@@ -3,7 +3,8 @@ use super::*;
 impl Controller {
     pub(super) fn settings(&self, v: &NSView, w: f64, h: f64, l: Lang) {
         let mtm = self.mtm();
-        let scroll_y = CAPTION_Y;
+        let vars = self.ivars();
+        let scroll_y = HEADER_H;
         let scroll_h = (h - scroll_y).max(200.);
         let scroll =
             NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(0., scroll_y, w, scroll_h));
@@ -14,7 +15,9 @@ impl Controller {
         v.addSubview(&scroll);
 
         let paths = ignored();
+        let probes = vars.protected_probes.borrow().clone();
         let boxw = w - 56.;
+        let about_h = 76.;
         let row_h = 60.;
         let gen_h = 3. * row_h;
         let prot_hdr_h = 54.;
@@ -25,13 +28,105 @@ impl Controller {
             prot_row_h * paths.len() as f64
         };
         let prot_h = prot_hdr_h + prot_body_h;
-        let total_doc_h = (28. + gen_h + 26. + 24. + prot_h + 52.).max(scroll_h);
+        let total_doc_h =
+            (18. + about_h + 22. + 22. + gen_h + 22. + 22. + prot_h + 52.).max(scroll_h);
 
         let doc = MistFlippedView::new(rect(0., 0., w, total_doc_h), mtm);
         doc.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         scroll.setDocumentView(Some(&doc));
+        let clip = scroll.contentView();
+        let saved_y = vars
+            .settings_scroll_y
+            .get()
+            .clamp(0., (total_doc_h - scroll_h).max(0.));
+        doc.scrollPoint(CGPoint::new(0., saved_y));
+        vars.body.borrow_mut().settings_clip = Some(clip);
 
-        let mut cur_y = 4.;
+        // -------------------------------------------------------------------
+        // Compact macOS Settings About & Updates Card (same visual language)
+        // -------------------------------------------------------------------
+        let mut cur_y = 18.;
+        let about = panel(
+            &doc,
+            rect(28., cur_y, boxw, about_h),
+            SurfaceStyle::ElevatedCard,
+        );
+        picture(
+            &about,
+            NSApplication::sharedApplication(mtm).applicationIconImage(),
+            rect(16., 16., 44., 44.),
+            None,
+        );
+        let app_title = make_bold_title("Tido", 16., mtm);
+        app_title.sizeToFit();
+        let atw = app_title.frame().size.width.ceil();
+        app_title.setFrame(rect(72., 16., atw + 4., 21.));
+        about.addSubview(&app_title);
+
+        let (ver_pill, _) = make_pill(
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            SurfaceStyle::Pill {
+                r: 0.5,
+                g: 0.54,
+                b: 0.60,
+                alpha: 0.13,
+            },
+            &NSColor::secondaryLabelColor(),
+            CGPoint::new(72. + atw + 10., 17.),
+            mtm,
+        );
+        about.addSubview(&ver_pill);
+
+        let upd_w = if l == Lang::Zh { 104. } else { 118. };
+        let rel_w = if l == Lang::Zh { 84. } else { 88. };
+        let upd_x = boxw - 18. - upd_w;
+        let rel_x = upd_x - 8. - rel_w;
+
+        text(
+            &about,
+            l.t(
+                "纯 Rust + AppKit 原生磁盘分析与清理工具 · 零后台常驻",
+                "Pure-Rust native macOS disk analysis & cleanup · Zero daemon",
+            ),
+            rect(72., 41., (rel_x - 84.).max(180.), 17.),
+            12.,
+            false,
+            true,
+        );
+
+        let rel_btn = MistCapsuleButton::new(
+            l.t("发布页面", "Releases"),
+            rect(rel_x, 23., rel_w, 30.),
+            CapsuleTone::SoftNeutral,
+            12.,
+            TAG_RELEASES,
+            self,
+            sel!(tidoClick:),
+            mtm,
+        );
+        about.addSubview(&rel_btn);
+
+        let feedback = if updater_ui::busy() {
+            InlineFeedbackState::Loading
+        } else {
+            InlineFeedbackState::Idle
+        };
+        let slot = InlineFeedbackSlot::new_capsule(
+            l.t("检查更新", "Check Updates"),
+            rect(upd_x, 23., upd_w, 30.),
+            CapsuleTone::PrimaryAccent,
+            12.,
+            TAG_CHECK_UPDATES,
+            true,
+            &feedback,
+            self,
+            sel!(tidoClick:),
+            mtm,
+        );
+        about.addSubview(&slot);
+        vars.body.borrow_mut().update_slot = Some(slot);
+        cur_y += about_h + 22.;
+
         let sec1 = make_colored_label(
             l.t("常规偏好", "GENERAL"),
             11.,
@@ -225,7 +320,7 @@ impl Controller {
                 &prot_card,
                 l.t("全部清空", "Clear All"),
                 rect(btn_rx, 13., clr_w, 28.),
-                30,
+                TAG_CLEAR_PROTECTED,
                 CapsuleTone::SoftNeutral,
             );
             btn_rx -= 8.;
@@ -273,13 +368,15 @@ impl Controller {
                 if idx > 0 {
                     line(&row, 12., 0., rw - 24.);
                 }
-                let exists = p.exists();
-                let (sym, tint) = if !exists {
-                    ("exclamationmark.triangle", NSColor::systemOrangeColor())
-                } else if p.is_dir() {
-                    ("folder.fill", NSColor::controlAccentColor())
-                } else {
-                    ("doc", NSColor::secondaryLabelColor())
+                let probe = probes.get(p).copied();
+                let missing = probe == Some(PathProbe::Missing);
+                let (sym, tint) = match probe {
+                    Some(PathProbe::Missing) => {
+                        ("exclamationmark.triangle", NSColor::systemOrangeColor())
+                    }
+                    Some(PathProbe::Dir) => ("folder.fill", NSColor::controlAccentColor()),
+                    Some(PathProbe::File) => ("doc", NSColor::secondaryLabelColor()),
+                    None => ("shield", NSColor::secondaryLabelColor()),
                 };
                 symbol_in(&row, sym, rect(12., 14., 24., 24.), 14., false, &tint);
 
@@ -288,10 +385,10 @@ impl Controller {
                     .unwrap_or(p.as_os_str())
                     .to_string_lossy()
                     .into_owned();
-                let title = if exists {
-                    name
-                } else {
+                let title = if missing {
                     format!("{name}  ({})", l.t("路径不存在", "Missing"))
+                } else {
+                    name
                 };
                 text(
                     &row,

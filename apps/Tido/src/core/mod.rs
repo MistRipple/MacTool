@@ -4,7 +4,7 @@ pub mod history;
 pub mod i18n;
 pub mod scan;
 pub(crate) mod sort;
-mod space;
+pub(crate) mod space;
 pub mod updater;
 use i18n::Lang;
 use std::fs;
@@ -170,6 +170,7 @@ pub enum Hold {
     PossibleSource,
     Protected,
     Incomplete,
+    MountedImage,
 }
 impl Hold {
     pub fn reason(self, lang: Lang) -> &'static str {
@@ -187,6 +188,10 @@ impl Hold {
                 "Contains a protected path. Locked.",
             ),
             Self::Incomplete => lang.t("未完整检查，已锁定", "Not fully verified. Locked."),
+            Self::MountedImage => lang.t(
+                "磁盘映像正在挂载，请先推出",
+                "Disk image is mounted. Eject first.",
+            ),
         }
     }
 }
@@ -226,6 +231,9 @@ impl Row {
             snapshot: None,
         }
     }
+    pub fn node_id(&self) -> Option<u32> {
+        self.node
+    }
     pub fn keeper_path(&self) -> Option<&Path> {
         self.keeper.as_deref().map(|(p, _)| p.as_path())
     }
@@ -240,6 +248,53 @@ impl Row {
             .into_owned()
     }
 }
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotNotice {
+    #[default]
+    None,
+    LimitReached,
+    SkippedEntries,
+    TooManyRows,
+    StoreError,
+}
+impl SnapshotNotice {
+    pub fn active(self) -> bool {
+        self != Self::None
+    }
+    pub fn message(self, skipped: usize, lang: Lang) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::LimitReached => format!(
+                "{} {skipped} · {}",
+                lang.t("跳过", "Skipped"),
+                lang.t(
+                    "已达扫描上限，结果不完整，未保存快照",
+                    "Scan limit reached. Partial results; snapshot not saved.",
+                )
+            ),
+            Self::SkippedEntries => format!(
+                "{} {skipped} · {}",
+                lang.t("跳过", "Skipped"),
+                lang.t(
+                    "部分受限或云端项目已跳过，未保存快照",
+                    "Some restricted or cloud items were skipped; snapshot not saved.",
+                )
+            ),
+            Self::TooManyRows => lang
+                .t(
+                    "当前条目超过 10,000 项，未保存历史快照",
+                    "Over 10,000 items; snapshot skipped to keep history compact.",
+                )
+                .into(),
+            Self::StoreError => lang
+                .t(
+                    "历史快照文件无法读写，请检查磁盘空间与权限",
+                    "Could not read or write local snapshot history. Check disk space and permissions.",
+                )
+                .into(),
+        }
+    }
+}
 #[derive(Default, Debug)]
 pub struct Report {
     space: Option<space::Tree>,
@@ -249,7 +304,7 @@ pub struct Report {
     pub truncated: bool,
     exhausted: bool,
     pub inventory_incomplete: bool,
-    pub warning: bool,
+    pub notice: SnapshotNotice,
     pub baseline: bool,
 }
 impl Report {
@@ -326,13 +381,23 @@ impl Report {
             .sum()
     }
 }
-#[derive(Default)]
 pub struct Progress {
-    pub cancelled: AtomicBool,
+    cancelled: std::sync::Arc<AtomicBool>,
     pub waiting: AtomicBool,
     pub visited: AtomicU64,
     pub checked: AtomicU64,
     pub total: AtomicU64,
+}
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            cancelled: std::sync::Arc::new(AtomicBool::new(false)),
+            waiting: AtomicBool::new(false),
+            visited: AtomicU64::new(0),
+            checked: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+        }
+    }
 }
 impl Progress {
     pub fn stop(&self) -> bool {
@@ -340,6 +405,16 @@ impl Progress {
     }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
+    }
+    /// Share cancellation state while giving each per-row verification an isolated visit budget.
+    pub(crate) fn child_budget(&self) -> Self {
+        Self {
+            cancelled: std::sync::Arc::clone(&self.cancelled),
+            waiting: AtomicBool::new(false),
+            visited: AtomicU64::new(0),
+            checked: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+        }
     }
 }
 pub fn size(n: u64) -> String {
@@ -367,4 +442,40 @@ pub fn exact(p: &Path) -> bool {
         && p.to_str().is_some()
         && p.canonicalize()
             .is_ok_and(|x| x.as_os_str() == p.as_os_str())
+}
+/// Resolve a relative subpath under a canonical base without traversing symlinks,
+/// normalizing on-disk casing on case-insensitive macOS APFS volumes.
+pub(crate) fn resolve_under(base: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return None;
+        };
+        cur.push(part);
+        if cur.symlink_metadata().ok()?.is_symlink() {
+            return None;
+        }
+    }
+    let resolved = cur.canonicalize().ok()?;
+    (resolved.starts_with(base) && exact(&resolved)).then_some(resolved)
+}
+pub(crate) fn resolve_or_raw(base: &Path, rel: &Path) -> PathBuf {
+    resolve_under(base, rel).unwrap_or_else(|| base.join(rel))
+}
+/// Allocation-free case-insensitive path-prefix check on component boundaries.
+pub(crate) fn starts_with_ci(path: &Path, prefix: &str) -> bool {
+    let mut lhs = path.components();
+    for rhs in Path::new(prefix).components() {
+        let Some(left) = lhs.next() else {
+            return false;
+        };
+        if !left
+            .as_os_str()
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(rhs.as_os_str().as_encoded_bytes())
+        {
+            return false;
+        }
+    }
+    true
 }

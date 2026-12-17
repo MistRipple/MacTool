@@ -4,14 +4,103 @@ use crate::platform;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
 
-pub fn eligible(row: &Row, scope: &scan::Scope, prog: &Progress) -> bool {
+pub const MAX_BATCH_DELETE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    RunningApp(String),
+    MountedImage,
+    ParentNotMoved,
+    Protected,
+    Changed,
+    KeeperChanged,
+    Reinstalled,
+    InventoryIncomplete,
+    BatchLimitExceeded,
+    TrashError(String),
+}
+impl SkipReason {
+    pub fn describe(&self, lang: Lang) -> String {
+        match self {
+            Self::RunningApp(id) => {
+                let base = lang.t(
+                    "相关应用正在运行，请先退出",
+                    "App is running; quit it first",
+                );
+                if id.is_empty() {
+                    base.into()
+                } else {
+                    format!("{base} ({id})")
+                }
+            }
+            Self::MountedImage => lang
+                .t(
+                    "磁盘映像正在挂载，请先在访达中推出后再清理",
+                    "Disk image is currently mounted; eject it in Finder first",
+                )
+                .into(),
+            Self::ParentNotMoved => lang
+                .t(
+                    "所属应用未移走，已保留关联数据",
+                    "Parent app was not removed; related data kept",
+                )
+                .into(),
+            Self::Protected => lang
+                .t("位于受保护路径，已拦截", "Protected path; skipped")
+                .into(),
+            Self::Changed => lang
+                .t(
+                    "文件或目录在扫描后已变化，请重新扫描",
+                    "Changed since scan; rescan required",
+                )
+                .into(),
+            Self::KeeperChanged => lang
+                .t(
+                    "保留原件已变更或消失，已中止删除副本",
+                    "Kept original changed or missing; copy kept",
+                )
+                .into(),
+            Self::Reinstalled => lang
+                .t(
+                    "检测到对应应用仍已安装或重新安装",
+                    "Matching app is still installed or was reinstalled",
+                )
+                .into(),
+            Self::InventoryIncomplete => lang
+                .t(
+                    "应用盘点不完整，已锁定关联数据与残留",
+                    "Incomplete app inventory; data locked",
+                )
+                .into(),
+            Self::BatchLimitExceeded => lang
+                .t(
+                    "超出单次 100 GiB 安全清理上限，请分批处理",
+                    "Exceeds 100 GiB single-batch safety limit; clean in smaller batches",
+                )
+                .into(),
+            Self::TrashError(err) => err.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub path: PathBuf,
+    pub reason: SkipReason,
+}
+
+pub fn verify_row(row: &Row, scope: &scan::Scope, prog: &Progress) -> Result<(), SkipReason> {
     let Some(stamp) = &row.stamp else {
-        return false;
+        return Err(SkipReason::Changed);
     };
     let p = &row.path;
-    if prog.stop()
-        || scope.blocked(p)
-        || !exact(p)
+    if prog.stop() {
+        return Err(SkipReason::Changed);
+    }
+    if scope.blocked(p) {
+        return Err(SkipReason::Protected);
+    }
+    if !exact(p)
         || !row.selectable()
         || matches!(
             row.kind,
@@ -20,7 +109,7 @@ pub fn eligible(row: &Row, scope: &scan::Scope, prog: &Progress) -> bool {
         || p == &scope.home
         || p.parent().is_none()
     {
-        return false;
+        return Err(SkipReason::Changed);
     }
     let unchanged = |m: &fs::Metadata| {
         !m.is_symlink()
@@ -29,60 +118,91 @@ pub fn eligible(row: &Row, scope: &scan::Scope, prog: &Progress) -> bool {
             && Stamp::new(m) == *stamp
     };
     let Ok(meta) = p.symlink_metadata() else {
-        return false;
+        return Err(SkipReason::Changed);
     };
     if !unchanged(&meta) {
-        return false;
+        return Err(SkipReason::Changed);
     }
     if row.kind == Kind::Copy {
         let Some((other, s)) = row.keeper.as_deref() else {
-            return false;
+            return Err(SkipReason::KeeperChanged);
         };
-        return duplicates::identical(p, stamp, other, s, prog).unwrap_or(false)
-            && !prog.stop()
-            && !scope.blocked(other)
-            && exact(other)
-            && other
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && m.nlink() == 1 && Stamp::new(&m) == *s)
-            && p.symlink_metadata().is_ok_and(|m| unchanged(&m))
-            && exact(p);
+        if scope.blocked(other) {
+            return Err(SkipReason::Protected);
+        }
+        let keeper_ok = || {
+            exact(other)
+                && other
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.nlink() == 1 && Stamp::new(&m) == *s)
+        };
+        if !keeper_ok() {
+            return Err(SkipReason::KeeperChanged);
+        }
+        let check_prog = prog.child_budget();
+        let same = duplicates::identical(p, stamp, other, s, &check_prog).unwrap_or(false);
+        if !same || prog.stop() || !keeper_ok() {
+            return Err(SkipReason::KeeperChanged);
+        }
+        if !p.symlink_metadata().is_ok_and(|m| unchanged(&m)) || !exact(p) {
+            return Err(SkipReason::Changed);
+        }
+        return Ok(());
+    }
+    if row.kind == Kind::Installer
+        && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dmg"))
+        && platform::mounted_disk_images().contains(p)
+    {
+        return Err(SkipReason::MountedImage);
     }
     if row.kind == Kind::App
         && (platform::bundle_id(p).as_ref() != Some(&row.id)
             || !scope.apps.iter().any(|root| p.starts_with(root)))
     {
-        return false;
+        return Err(SkipReason::Changed);
     }
     let mut report = Report::default();
+    let measure_prog = prog.child_budget();
     let Some(measure) =
-        scan::Meter::default().measure(p, &meta, row.kind, scope, prog, &mut report)
+        scan::Meter::default().measure(p, &meta, row.kind, scope, &measure_prog, &mut report)
     else {
-        return false;
+        return Err(SkipReason::Changed);
     };
     if measure.suspicious
         || Some(measure.fingerprint) != row.tree
         || report.skipped != 0
         || report.truncated
     {
-        return false;
+        return Err(SkipReason::Changed);
     }
     // Re-discover ownership for each item, including after a successful app move.
     // Another installation may have appeared while reviewing or processing earlier rows.
-    if matches!(row.kind, Kind::Related | Kind::Orphan)
-        && scan::installed_counts(scope, prog)
-            .is_none_or(|apps| apps.contains_key(&row.id.to_ascii_lowercase()))
-    {
-        return false;
+    if matches!(row.kind, Kind::Related | Kind::Orphan) {
+        let inv_prog = prog.child_budget();
+        let Some(apps) = scan::installed_counts(scope, &inv_prog) else {
+            return Err(SkipReason::InventoryIncomplete);
+        };
+        if apps.contains_key(&row.id.to_ascii_lowercase()) {
+            return Err(SkipReason::Reinstalled);
+        }
     }
-    !prog.stop() && exact(p) && p.symlink_metadata().is_ok_and(|m| unchanged(&m))
+    if !prog.stop() && exact(p) && p.symlink_metadata().is_ok_and(|m| unchanged(&m)) {
+        Ok(())
+    } else {
+        Err(SkipReason::Changed)
+    }
+}
+
+pub fn eligible(row: &Row, scope: &scan::Scope, prog: &Progress) -> bool {
+    verify_row(row, scope, prog).is_ok()
 }
 
 #[derive(Default)]
 pub struct Outcome {
     pub moved: Vec<PathBuf>,
-    pub failed: Vec<PathBuf>,
+    pub failed: Vec<Failure>,
     pub bytes: u64,
+    pub cancelled: bool,
 }
 pub fn apply(rows: &[Row], scope: &scan::Scope, prog: &Progress) -> Outcome {
     execute(rows, scope, prog, platform::trash)
@@ -94,24 +214,68 @@ fn execute(
     mut trash: impl FnMut(&Path) -> Result<(), String>,
 ) -> Outcome {
     let mut result = Outcome::default();
+    let planned_bytes = rows
+        .iter()
+        .fold(0u64, |acc, row| acc.saturating_add(row.bytes));
+    if planned_bytes > MAX_BATCH_DELETE_BYTES {
+        result.failed = rows
+            .iter()
+            .map(|row| Failure {
+                path: row.path.clone(),
+                reason: SkipReason::BatchLimitExceeded,
+            })
+            .collect();
+        return result;
+    }
     let mut apps = HashSet::new();
     prog.total.store(rows.len() as u64, Relaxed);
     for row in rows {
         if prog.stop() {
+            result.cancelled = true;
             break;
         }
-        let valid = (row.kind != Kind::Related || apps.contains(&row.id))
-            && eligible(row, scope, prog)
-            && !platform::running(&row.id)
-            && !prog.stop();
-        if valid && trash(&row.path).is_ok() {
-            if row.kind == Kind::App {
-                apps.insert(row.id.clone());
+        if row.kind == Kind::Related && !apps.contains(&row.id) {
+            result.failed.push(Failure {
+                path: row.path.clone(),
+                reason: SkipReason::ParentNotMoved,
+            });
+            prog.checked.fetch_add(1, Relaxed);
+            continue;
+        }
+        if platform::running(&row.id) {
+            result.failed.push(Failure {
+                path: row.path.clone(),
+                reason: SkipReason::RunningApp(row.id.clone()),
+            });
+            prog.checked.fetch_add(1, Relaxed);
+            continue;
+        }
+        match verify_row(row, scope, prog) {
+            Ok(()) if prog.stop() => {
+                result.cancelled = true;
+                break;
             }
-            result.moved.push(row.path.clone());
-            result.bytes += row.bytes;
-        } else {
-            result.failed.push(row.path.clone());
+            Ok(()) => match trash(&row.path) {
+                Ok(()) => {
+                    if row.kind == Kind::App {
+                        apps.insert(row.id.clone());
+                    }
+                    result.moved.push(row.path.clone());
+                    result.bytes = result.bytes.saturating_add(row.bytes);
+                }
+                Err(err) => result.failed.push(Failure {
+                    path: row.path.clone(),
+                    reason: SkipReason::TrashError(err),
+                }),
+            },
+            Err(_) if prog.stop() => {
+                result.cancelled = true;
+                break;
+            }
+            Err(reason) => result.failed.push(Failure {
+                path: row.path.clone(),
+                reason,
+            }),
         }
         prog.checked.fetch_add(1, Relaxed);
     }
@@ -138,6 +302,7 @@ mod tests {
             fs::create_dir(&home).unwrap();
             let mut scope = Scope::local(home.clone(), Mode::Large);
             scope.apps = vec![home.join("Applications")];
+            scope.owners.clear();
             scope.minimum = 2048;
             fs::create_dir(&scope.root).unwrap();
             Self(scope)
@@ -368,7 +533,9 @@ mod tests {
         let result = execute(&rows, &f.0, &Progress::default(), |_| {
             panic!("reinstalled since scan")
         });
-        assert_eq!(result.failed, vec![prefs]);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].path, prefs);
+        assert_eq!(result.failed[0].reason, SkipReason::Reinstalled);
     }
 
     #[test]
@@ -728,7 +895,9 @@ mod tests {
         });
         assert_eq!(outcome.moved, [app]);
         assert!(prefs.exists());
-        assert_eq!(outcome.failed, [prefs]);
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].path, prefs);
+        assert_eq!(outcome.failed[0].reason, SkipReason::Reinstalled);
     }
 
     #[test]
@@ -789,5 +958,366 @@ mod tests {
         f.file("Downloads/team/Cargo.toml", b"[workspace]");
         f.file("Downloads/team/target/notes/client-notes.txt", b"notes");
         assert!(approved_paths(&f, &f.scan(Mode::Dev).rows).is_empty());
+    }
+
+    #[test]
+    fn real_world_cargo_gradle_swiftpm_and_derived_data_are_selectable() {
+        let f = Fixture::new();
+        for name in [
+            // Cargo target with rust-analyzer flycheck, build.rs codegen and cargo package
+            "Downloads/rs/Cargo.toml",
+            "Downloads/rs/target/CACHEDIR.TAG",
+            "Downloads/rs/target/flycheck0/stderr",
+            "Downloads/rs/target/debug/build/demo-123/out/bindings.rs",
+            "Downloads/rs/target/package/demo-0.1.0/Cargo.toml",
+            "Downloads/rs/target/package/demo-0.1.0/src/lib.rs",
+            // Gradle build with generated Kotlin/Java and test reports
+            "Downloads/gr/build.gradle.kts",
+            "Downloads/gr/build/generated/source/BuildConfig.java",
+            "Downloads/gr/build/reports/tests/summary.txt",
+            // SwiftPM .build with checkouts git metadata
+            "Downloads/sw/Package.swift",
+            "Downloads/sw/.build/checkouts/dep/.git/HEAD",
+            "Downloads/sw/.build/debug/Demo",
+            // Xcode DerivedData with SwiftPM SourcePackages git checkouts
+            "Library/Developer/Xcode/DerivedData/MyApp/SourcePackages/checkouts/pkg/.git/HEAD",
+            "Library/Developer/Xcode/DerivedData/MyApp/Build/Products/Debug/MyApp.app/Contents/MacOS/MyApp",
+        ] {
+            f.file(name, b"generated");
+        }
+        // Negative cases that MUST stay locked
+        for name in [
+            "Downloads/bad_swift/Package.swift",
+            "Downloads/bad_swift/.build/.git/HEAD",
+            "Downloads/bad_rust/Cargo.toml",
+            "Downloads/bad_rust/target/debug/personal.docx",
+        ] {
+            f.file(name, b"keep");
+        }
+        let report = f.scan(Mode::Dev);
+        let approved = approved_paths(&f, &report.rows);
+        assert!(approved.iter().any(|p| p.ends_with("rs/target")));
+        assert!(approved.iter().any(|p| p.ends_with("gr/build")));
+        assert!(approved.iter().any(|p| p.ends_with("sw/.build")));
+        assert!(approved.iter().any(|p| p.ends_with("Xcode/DerivedData")));
+        let derived = report
+            .rows
+            .iter()
+            .find(|r| r.path.ends_with("Xcode/DerivedData"))
+            .unwrap();
+        assert_eq!(derived.id, "com.apple.dt.Xcode");
+        assert!(!approved.iter().any(|p| p.ends_with("bad_swift/.build")));
+        assert!(!approved.iter().any(|p| p.ends_with("bad_rust/target")));
+    }
+
+    #[test]
+    fn nested_app_extensions_and_input_methods_protect_orphan_data() {
+        let mut f = Fixture::new();
+        f.app("Host", "dev.host.app");
+        f.file(
+            "Applications/Host.app/Contents/PlugIns/Finder.appex/Contents/Info.plist",
+            br#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.host.app.finder</string></dict></plist>"#,
+        );
+        f.file(
+            "Applications/Host.app/Contents/Library/LoginItems/Helper.app/Contents/Info.plist",
+            br#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.host.app.helper</string></dict></plist>"#,
+        );
+        f.file(
+            "Library/Input Methods/DemoIM.app/Contents/Info.plist",
+            br#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.demo.im</string></dict></plist>"#,
+        );
+        f.0.owners = vec![f.0.home.join("Library/Input Methods")];
+        f.file("Library/Preferences/dev.host.app.finder.plist", b"ext");
+        f.file("Library/Caches/dev.host.app.helper/cache.bin", b"helper");
+        f.file("Library/Preferences/dev.demo.im.plist", b"im");
+        let orphan = f.file("Library/Preferences/dev.removed.orphan.plist", b"gone");
+
+        let report = f.scan(Mode::Orphans);
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].path, orphan);
+    }
+
+    #[test]
+    fn case_insensitive_dev_root_and_cache_normalize_cleanly() {
+        let f = Fixture::new();
+        // Create `Code` (capital C) and lowercase `yarn` cache on APFS.
+        f.file(
+            "Code/demo/Cargo.toml",
+            b"[package]\nname='demo'\nversion='0.1.0'",
+        );
+        f.file("Code/demo/target/debug/out", b"bin");
+        f.file("Library/Caches/yarn/pkg.tgz", b"pkg");
+        let mut scope = Scope::local(f.0.home.clone(), Mode::Dev);
+        scope.apps = vec![f.0.home.join("Applications")];
+        scope.owners.clear();
+        let report = scan::run(Mode::Dev, &scope, &Progress::default());
+        assert_eq!(report.skipped, 0);
+        assert!(report.rows.iter().any(|r| r.path.ends_with("demo/target")));
+        assert!(report.rows.iter().any(|r| {
+            r.path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("library/caches/yarn")
+        }));
+    }
+
+    #[test]
+    fn batch_limit_skip_reasons_and_clean_cancel_are_enforced() {
+        let f = Fixture::new();
+        let app = f.app("Demo", "dev.tidoreview.demo");
+        let prefs = f.file("Library/Preferences/dev.tidoreview.demo.plist", b"pref");
+        let mut report = f.scan(Mode::Apps);
+        assert_eq!(report.rows.len(), 2);
+
+        // Parent failure yields TrashError on app and ParentNotMoved on related data.
+        let fail = execute(&report.rows, &f.0, &Progress::default(), |_| {
+            Err("Operation not permitted".into())
+        });
+        assert_eq!(fail.failed.len(), 2);
+        assert_eq!(
+            fail.failed[0].reason,
+            SkipReason::TrashError("Operation not permitted".into())
+        );
+        assert_eq!(fail.failed[1].path, prefs);
+        assert_eq!(fail.failed[1].reason, SkipReason::ParentNotMoved);
+        assert!(!fail.cancelled);
+
+        // Cancelled cleanup sets `cancelled = true` without misreporting failures.
+        let p = Progress::default();
+        p.cancel();
+        let cancelled = execute(&report.rows, &f.0, &p, |_| panic!("cancelled"));
+        assert!(cancelled.cancelled);
+        assert!(cancelled.failed.is_empty());
+
+        // Single-batch 100 GiB guardrail blocks oversized batches cleanly.
+        report.rows[0].bytes = MAX_BATCH_DELETE_BYTES + 1;
+        let blocked = execute(&report.rows, &f.0, &Progress::default(), |_| {
+            panic!("exceeded guardrail")
+        });
+        assert_eq!(blocked.moved.len(), 0);
+        assert_eq!(blocked.failed.len(), 2);
+        assert_eq!(blocked.failed[0].path, app);
+        assert_eq!(blocked.failed[0].reason, SkipReason::BatchLimitExceeded);
+    }
+
+    #[test]
+    fn duplicates_prefer_non_copy_anchor_and_pnpm_hardlinks_both_count() {
+        let f = Fixture::new();
+        f.file("Downloads/Archives/2026/Hero-Banner-copy.png", &[5; 10_000]);
+        let clean = f.file("Downloads/Design/Hero-Banner.png", &[5; 10_000]);
+        let dup = f.scan(Mode::Duplicates);
+        assert_eq!(dup.rows.len(), 2);
+        assert_eq!(dup.rows[0].kind, Kind::Original);
+        assert_eq!(dup.rows[0].path, clean);
+        assert_eq!(dup.rows[0].group, 1);
+        assert_eq!(dup.rows[1].kind, Kind::Copy);
+        assert_eq!(dup.rows[1].group, 1);
+
+        // Hardlinked pnpm node_modules across two projects should both report non-zero size.
+        let store = f.file("Downloads/store/pkg.js", &[3; 8192]);
+        f.file("Downloads/p1/package.json", b"{}");
+        f.file("Downloads/p2/package.json", b"{}");
+        fs::create_dir_all(f.0.root.join("p1/node_modules/pkg")).unwrap();
+        fs::create_dir_all(f.0.root.join("p2/node_modules/pkg")).unwrap();
+        fs::hard_link(&store, f.0.root.join("p1/node_modules/pkg/index.js")).unwrap();
+        fs::hard_link(&store, f.0.root.join("p2/node_modules/pkg/index.js")).unwrap();
+        let dev = f.scan(Mode::Dev);
+        let nm: Vec<_> = dev
+            .rows
+            .iter()
+            .filter(|r| r.name() == "node_modules")
+            .collect();
+        assert_eq!(nm.len(), 2);
+        assert!(nm.iter().all(|r| r.bytes > 0));
+    }
+
+    #[test]
+    fn history_normalizes_ignored_order_and_folder_guard_and_mpkg_bundle() {
+        let mut f = Fixture::new();
+        f.file("Downloads/item.bin", &[1; 4096]);
+        let a = f.0.home.join("keep-a");
+        let b = f.0.home.join("keep-b");
+        f.0.ignored = vec![a.clone(), b.clone()];
+        history::record(&f.0, Mode::Space, &f.scan(Mode::Space)).unwrap();
+        f.file("Downloads/item2.bin", &[2; 8192]);
+        f.0.ignored = vec![b, a];
+        history::record(&f.0, Mode::Space, &f.scan(Mode::Space)).unwrap();
+        let changes = history::changes(&f.0);
+        assert!(!changes.baseline);
+        assert!(
+            changes
+                .rows
+                .iter()
+                .any(|r| r.name() == "item2.bin" && r.delta > 0)
+        );
+
+        // Folder eligibility blocks ~/Library and /System but allows project Library subdirs.
+        assert!(!scan::folder_supported(
+            &f.0,
+            Mode::Large,
+            &f.0.home.join("Library")
+        ));
+        assert!(!scan::folder_supported(
+            &f.0,
+            Mode::Dev,
+            Path::new("/System")
+        ));
+        let proj_lib = f.0.home.join("code/Game/Library");
+        assert!(scan::folder_supported(&f.0, Mode::Large, &proj_lib));
+
+        // Directory-style .mpkg installer bundle is detected in Smart Clean.
+        f.file("Downloads/Suite.mpkg/Contents/distribution.dist", b"<xml/>");
+        let smart = f.scan(Mode::Smart);
+        assert!(
+            smart
+                .rows
+                .iter()
+                .any(|r| r.kind == Kind::Installer && r.name() == "Suite.mpkg")
+        );
+    }
+
+    #[test]
+    fn depth_limit_truncates_deeply_nested_directories() {
+        let f = Fixture::new();
+        let mut cur = f.0.root.clone();
+        for i in 0..165 {
+            cur.push(format!("d{i}"));
+            fs::create_dir(&cur).unwrap();
+        }
+        fs::write(cur.join("leaf.bin"), b"deep").unwrap();
+        let report = f.scan(Mode::Space);
+        assert!(report.truncated);
+        assert!(report.skipped > 0);
+        assert_eq!(
+            history::record(&f.0, Mode::Space, &report),
+            Err(SnapshotNotice::LimitReached)
+        );
+    }
+
+    #[test]
+    fn smart_covers_installed_apps_browsers_extended_logs_xip_and_protects_system_and_dev_caches() {
+        let f = Fixture::new();
+        f.app("Notion", "notion.id");
+        f.file("Library/Caches/Notion/index.db", b"cache");
+        f.file("Library/Caches/Arc/cache.bin", b"arc");
+        f.file("Library/Caches/Microsoft Edge/Default/data", b"edge");
+        f.file("Library/Caches/Google/Chrome Canary/Cache/obj", b"canary");
+        // System caches without `com.apple.` prefix must stay untouched.
+        f.file("Library/Caches/CloudKit/db", b"sys");
+        f.file("Library/Caches/GeoServices/tiles", b"sys");
+        // Developer caches belong to Mode::Dev, not Mode::Smart.
+        f.file("Library/Caches/cargo-build/target.o", b"dev");
+        f.file("Library/Caches/Homebrew/bottle.tar.gz", b"dev");
+
+        let old_time = SystemTime::now() - Duration::from_secs(9 * 86400);
+        for rel in [
+            "Library/Logs/App/trace.LOG.12.gz",
+            "Library/Logs/DiagnosticReports/app.ips.synced",
+            "Library/Logs/DiagnosticReports/freeze.hang",
+        ] {
+            let p = f.file(rel, b"old-log");
+            fs::File::open(&p).unwrap().set_modified(old_time).unwrap();
+        }
+        f.file("Downloads/Xcode_16.xip", b"installer");
+
+        let smart = f.scan(Mode::Smart);
+        assert!(
+            smart
+                .rows
+                .iter()
+                .any(|r| r.kind == Kind::Cache && r.name() == "Notion" && r.id == "notion.id")
+        );
+        assert!(
+            smart
+                .rows
+                .iter()
+                .any(|r| r.kind == Kind::Cache && r.name() == "Arc")
+        );
+        assert!(smart.rows.iter().any(|r| {
+            r.kind == Kind::Cache && r.name() == "Microsoft Edge" && r.id == "com.microsoft.edgemac"
+        }));
+        assert!(smart.rows.iter().any(|r| {
+            r.kind == Kind::Cache
+                && r.name() == "Chrome Canary"
+                && r.id == "com.google.Chrome.canary"
+        }));
+        assert!(smart.rows.iter().all(|r| !matches!(
+            r.name().as_str(),
+            "CloudKit" | "GeoServices" | "cargo-build" | "Homebrew"
+        )));
+        assert_eq!(smart.rows.iter().filter(|r| r.kind == Kind::Log).count(), 3);
+        assert!(
+            smart
+                .rows
+                .iter()
+                .any(|r| r.kind == Kind::Installer && r.name() == "Xcode_16.xip")
+        );
+
+        let dev = f.scan(Mode::Dev);
+        assert!(
+            dev.rows
+                .iter()
+                .any(|r| r.kind == Kind::Package && r.name() == "cargo-build")
+        );
+        assert!(
+            dev.rows
+                .iter()
+                .any(|r| r.kind == Kind::Package && r.name() == "Homebrew")
+        );
+    }
+
+    #[test]
+    fn orphans_ignore_helper_and_updater_caches_of_installed_apps() {
+        let f = Fixture::new();
+        f.app("Editor", "com.example.editor");
+        f.file("Library/Caches/com.example.editor.ShipIt/update.zip", b"u");
+        f.file("Library/Preferences/com.example.editor.Helper.plist", b"p");
+        let orphans = f.scan(Mode::Orphans);
+        assert!(
+            orphans.rows.is_empty(),
+            "installed app updater/helper data was flagged as orphan: {:?}",
+            orphans.rows
+        );
+    }
+
+    #[test]
+    fn dev_discovers_modern_build_outputs_and_expanded_caches_with_source_protection() {
+        let f = Fixture::new();
+        f.file("Downloads/web/package.json", b"{}");
+        f.file("Downloads/web/.nuxt/dist/server.mjs", b"gen");
+        f.file("Downloads/web/.svelte-kit/output/app.js", b"gen");
+        f.file("Downloads/py/pyproject.toml", b"[project]");
+        f.file("Downloads/py/.ruff_cache/0.8/cache", b"gen");
+        f.file("Downloads/ios/Podfile", b"platform :ios");
+        f.file("Downloads/ios/Pods/AFNetworking/lib.a", b"gen");
+        f.file("Downloads/ios/Pods/secret.pdf", b"user-doc");
+        f.file(".cache/uv/wheels/pkg.whl", b"wheel");
+
+        let report = f.scan(Mode::Dev);
+        assert_eq!(report.rows.len(), 5);
+        let pods = report.rows.iter().find(|r| r.name() == "Pods").unwrap();
+        assert_eq!(pods.hold, Some(Hold::PossibleSource));
+        assert!(!pods.selectable());
+        for name in [".nuxt", ".svelte-kit", ".ruff_cache", "uv"] {
+            let row = report.rows.iter().find(|r| r.name() == name).unwrap();
+            assert!(row.selectable(), "{name} should be selectable");
+        }
+    }
+
+    #[test]
+    fn social_covers_wecom_line_teams_signal_read_only() {
+        let f = Fixture::new();
+        f.file("Library/Containers/com.tencent.WeWorkMac/Data/db", b"1");
+        f.file("Library/Containers/jp.naver.line.mac/Data/db", b"2");
+        f.file("Library/Containers/com.microsoft.teams2/Data/db", b"3");
+        f.file("Library/Application Support/Signal/sql/db.sqlite", b"4");
+        let report = f.scan(Mode::Social);
+        assert_eq!(report.rows.len(), 4);
+        assert!(
+            report
+                .rows
+                .iter()
+                .all(|r| r.kind == Kind::Social && !eligible(r, &f.0, &Progress::default()))
+        );
     }
 }

@@ -27,11 +27,11 @@ pub(super) struct Candidate {
     digest: [u8; 32],
 }
 impl Candidate {
-    pub(super) fn new(path: PathBuf, m: &fs::Metadata) -> Self {
+    pub(super) fn from_bulk(path: PathBuf, stamp: Stamp, alloc_bytes: u64) -> Self {
         Self {
             path,
-            stamp: Stamp::new(m),
-            bytes: m.blocks() * 512,
+            stamp,
+            bytes: alloc_bytes,
             digest: [0; 32],
         }
     }
@@ -44,12 +44,16 @@ impl Candidate {
 }
 
 fn digest(row: &Candidate, limit: u64, prog: &Progress) -> io::Result<[u8; 32]> {
-    let mut f = open(&row.path, &row.stamp)?.take(limit);
+    let raw = open(&row.path, &row.stamp)?;
+    let mut f = (&raw).take(limit);
     let mut h = Sha256::new();
     let mut buf = [0u8; 65536];
     while !prog.stop() {
         let n = f.read(&mut buf)?;
         if n == 0 {
+            if Stamp::new(&raw.metadata()?) != row.stamp {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             return Ok(h.finalize().into());
         }
         h.update(&buf[..n]);
@@ -91,6 +95,38 @@ fn retain_matches(files: &mut Vec<Candidate>) {
     files.retain(|r| !r.path.as_os_str().is_empty());
 }
 
+fn copy_suffix_rank(path: &Path) -> u8 {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let has_copy_marker = [
+        "-copy",
+        "_copy",
+        " copy",
+        "-backup",
+        "_backup",
+        " backup",
+        "-old",
+        "_old",
+        " 副本",
+        "的副本",
+    ]
+    .iter()
+    .any(|suffix| stem.len() > suffix.len() && stem.ends_with(suffix));
+    let has_numbered_dup = stem.ends_with(')')
+        && stem.rfind(" (").is_some_and(|pos| {
+            pos > 0
+                && stem[pos + 2..stem.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                && stem.len() > pos + 3
+        });
+    u8::from(has_copy_marker || has_numbered_dup)
+}
+
 pub(super) fn groups(mut files: Vec<Candidate>, prog: &Progress, out: &mut Report) {
     const PREFIX: u64 = 8192;
     retain_matches(&mut files);
@@ -120,36 +156,67 @@ pub(super) fn groups(mut files: Vec<Candidate>, prog: &Progress, out: &mut Repor
         files.retain(|r| !r.path.as_os_str().is_empty());
         retain_matches(&mut files);
     }
-    prog.total.store(0, Ordering::Relaxed);
+    let verify_pairs: usize = files
+        .chunk_by(|a, b| a.stamp.len == b.stamp.len && a.digest == b.digest)
+        .map(|g| g.len().saturating_sub(1))
+        .sum();
+    prog.checked.store(0, Ordering::Relaxed);
+    prog.total.store(verify_pairs as u64, Ordering::Relaxed);
     out.rows.reserve_exact(files.len());
-    for (i, group) in files
-        .chunk_by_mut(|a, b| a.stamp.len == b.stamp.len && a.digest == b.digest)
-        .enumerate()
-    {
+    let mut group_id = 0usize;
+    for group in files.chunk_by_mut(|a, b| a.stamp.len == b.stamp.len && a.digest == b.digest) {
         if prog.stop() {
             return;
         }
-        group.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let Some((first, rest)) = group.split_first_mut() else {
+        group.sort_unstable_by(|a, b| {
+            (
+                copy_suffix_rank(&a.path),
+                a.path.components().count(),
+                &a.path,
+            )
+                .cmp(&(
+                    copy_suffix_rank(&b.path),
+                    b.path.components().count(),
+                    &b.path,
+                ))
+        });
+        let Some(anchor_idx) = group.iter().position(|c| open(&c.path, &c.stamp).is_ok()) else {
+            out.skipped += group.len();
+            prog.checked
+                .fetch_add(group.len().saturating_sub(1) as u64, Ordering::Relaxed);
+            continue;
+        };
+        if anchor_idx > 0 {
+            out.skipped += anchor_idx;
+            prog.checked.fetch_add(anchor_idx as u64, Ordering::Relaxed);
+        }
+        let Some((first, rest)) = group[anchor_idx..].split_first_mut() else {
             continue;
         };
         let keeper = std::sync::Arc::new((first.path.clone(), first.stamp.clone()));
         let start = out.rows.len();
+        let mut current_group = 0;
         for file in rest {
             if prog.stop() {
                 return;
             }
-            if !identical(&keeper.0, &keeper.1, &file.path, &file.stamp, prog).unwrap_or(false) {
+            let same =
+                identical(&keeper.0, &keeper.1, &file.path, &file.stamp, prog).unwrap_or(false);
+            prog.checked.fetch_add(1, Ordering::Relaxed);
+            if !same {
                 out.skipped += 1;
                 continue;
             }
             if out.rows.len() == start {
-                out.rows.push(first.take_row(Kind::Original, i + 1));
+                group_id += 1;
+                current_group = group_id;
+                out.rows.push(first.take_row(Kind::Original, current_group));
             }
-            let mut row = file.take_row(Kind::Copy, i + 1);
+            let mut row = file.take_row(Kind::Copy, current_group);
             row.stamp = Some(file.stamp.clone());
             row.keeper = Some(keeper.clone());
             out.rows.push(row);
         }
     }
+    prog.total.store(0, Ordering::Relaxed);
 }

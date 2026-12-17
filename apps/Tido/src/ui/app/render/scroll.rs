@@ -3,6 +3,8 @@ use objc2_foundation::NSNotificationCenter;
 
 const ROW_HEIGHT: f64 = 60.;
 const EXTRA_ROWS: usize = 3;
+const ICON_PX: u32 = 68;
+const ICON_COST: usize = (ICON_PX as usize) * (ICON_PX as usize) * 4;
 
 fn visible_range(y: f64, height: f64, count: usize) -> std::ops::Range<usize> {
     let first = (y / ROW_HEIGHT).floor() as usize;
@@ -16,6 +18,10 @@ fn social_app_icon(name: &str) -> Option<Retained<NSImage>> {
             &["com.tencent.xinWeChat", "com.tencent.WeChat"],
             &["/Applications/WeChat.app"],
         ),
+        "WeCom" => (
+            &["com.tencent.WeWorkMac"],
+            &["/Applications/企业微信.app", "/Applications/WeCom.app"],
+        ),
         "QQ" => (
             &["com.tencent.qq", "com.tencent.mqq"],
             &["/Applications/QQ.app"],
@@ -28,7 +34,14 @@ fn social_app_icon(name: &str) -> Option<Retained<NSImage>> {
             ],
         ),
         "Slack" => (&["com.tinyspeck.slackmacgap"], &["/Applications/Slack.app"]),
-        "Discord" => (&["com.hnc.Discord"], &["/Applications/Discord.app"]),
+        "Discord" => (
+            &[
+                "com.hnc.Discord",
+                "com.hnc.DiscordPTB",
+                "com.hnc.DiscordCanary",
+            ],
+            &["/Applications/Discord.app"],
+        ),
         "Feishu" => (
             &[
                 "com.electron.lark",
@@ -42,6 +55,15 @@ fn social_app_icon(name: &str) -> Option<Retained<NSImage>> {
             &["/Applications/DingTalk.app"],
         ),
         "WhatsApp" => (&["net.whatsapp.WhatsApp"], &["/Applications/WhatsApp.app"]),
+        "LINE" => (&["jp.naver.line.mac"], &["/Applications/LINE.app"]),
+        "Teams" => (
+            &["com.microsoft.teams2", "com.microsoft.teams"],
+            &["/Applications/Microsoft Teams.app"],
+        ),
+        "Signal" => (
+            &["org.whispersystems.signal-desktop"],
+            &["/Applications/Signal.app"],
+        ),
         _ => (&[], &[]),
     };
     let ws = NSWorkspace::sharedWorkspace();
@@ -60,18 +82,50 @@ fn social_app_icon(name: &str) -> Option<Retained<NSImage>> {
     None
 }
 
+struct MountedRow {
+    view: Retained<TidoInteractiveRow>,
+    checkbox: Option<Retained<NSButton>>,
+    idx: usize,
+}
+
 pub(in crate::ui::app) struct ScrollList {
     clip: Retained<NSClipView>,
     document: Retained<MistFlippedView>,
     indices: Vec<usize>,
-    mounted: HashMap<usize, Retained<TidoInteractiveRow>>,
-    social_icons: HashMap<String, Option<Retained<NSImage>>>,
+    mounted: HashMap<usize, MountedRow>,
     total: f64,
     lang: Lang,
     width: f64,
+    busy: bool,
 }
 
 impl Controller {
+    fn cached_app_icon(&self, path: &Path) -> Retained<NSImage> {
+        let key = format!("app:{}", path.to_string_lossy());
+        let mut cache = self.ivars().icon_cache.borrow_mut();
+        if let Some(img) = cache.get(&key, ICON_PX) {
+            return img.clone();
+        }
+        let img = NSWorkspace::sharedWorkspace().iconForFile(&ns(&path.to_string_lossy()));
+        cache.insert(&key, ICON_PX, img.clone(), ICON_COST);
+        img
+    }
+
+    fn cached_social_icon(&self, name: &str) -> Option<Retained<NSImage>> {
+        let key = format!("social:{name}");
+        let mut cache = self.ivars().icon_cache.borrow_mut();
+        if let Some(img) = cache.get(&key, ICON_PX) {
+            return Some(img.clone());
+        }
+        drop(cache);
+        let img = social_app_icon(name)?;
+        self.ivars()
+            .icon_cache
+            .borrow_mut()
+            .insert(&key, ICON_PX, img.clone(), ICON_COST);
+        Some(img)
+    }
+
     pub(super) fn detach_list(&self) {
         if let Some(list) = self.ivars().list.take() {
             // Only the active panel observes its own clip view.
@@ -91,6 +145,7 @@ impl Controller {
         state: &State,
         indices: Vec<usize>,
         lang: Lang,
+        busy: bool,
     ) -> f64 {
         let mtm = self.mtm();
         let size = host.bounds().size;
@@ -127,27 +182,31 @@ impl Controller {
             );
         }
         let content_width = viewport.width;
-        let mut social_icons = HashMap::new();
-        if state.mode == Mode::Social
-            && let Some(report) = &state.report
-        {
-            for row in &report.rows {
-                social_icons
-                    .entry(row.id.clone())
-                    .or_insert_with(|| social_app_icon(&row.id));
-            }
-        }
         self.ivars().list.replace(Some(ScrollList {
             clip,
             document: doc,
             indices,
             mounted: HashMap::new(),
-            social_icons,
             total: state.report.as_ref().unwrap().total().max(1) as f64,
             lang,
             width: content_width,
+            busy,
         }));
         content_width
+    }
+
+    pub(in crate::ui::app) fn sync_mounted_selection(&self, selected: &BTreeSet<usize>) {
+        if let Ok(list) = self.ivars().list.try_borrow()
+            && let Some(list) = list.as_ref()
+        {
+            for item in list.mounted.values() {
+                let is_sel = selected.contains(&item.idx);
+                item.view.set_selected(is_sel);
+                if let Some(chk) = &item.checkbox {
+                    chk.setState(if is_sel { 1 } else { 0 });
+                }
+            }
+        }
     }
 
     pub(in crate::ui::app) fn refresh_rows(&self) {
@@ -169,10 +228,10 @@ impl Controller {
         let width = bounds.size.width;
         let resized = width != list.width;
         list.width = width;
-        list.mounted.retain(|pos, view| {
+        list.mounted.retain(|pos, item| {
             let keep = !resized && visible.contains(pos);
             if !keep {
-                view.removeFromSuperview();
+                item.view.removeFromSuperview();
             }
             keep
         });
@@ -194,13 +253,26 @@ impl Controller {
                 false,
                 self.mtm(),
             );
-            self.populate_row(&view, state, list, pos);
+            let checkbox = self.populate_row(&view, state, list, pos);
             list.document.addSubview(&view);
-            list.mounted.insert(pos, view);
+            list.mounted.insert(
+                pos,
+                MountedRow {
+                    view,
+                    checkbox,
+                    idx,
+                },
+            );
         }
     }
 
-    fn populate_row(&self, list: &NSView, s: &State, data: &ScrollList, pos: usize) {
+    fn populate_row(
+        &self,
+        list: &NSView,
+        s: &State,
+        data: &ScrollList,
+        pos: usize,
+    ) -> Option<Retained<NSButton>> {
         let idx = data.indices[pos];
         let row = &s.report.as_ref().unwrap().rows[idx];
         let w = list.bounds().size.width;
@@ -209,7 +281,8 @@ impl Controller {
         let y = 0.;
         let total = data.total;
         let l = data.lang;
-        let tag = 100 + idx as isize * 10;
+        let tag = row_tag(idx, 0);
+        let mut checkbox = None;
         if pos > 0 {
             line(list, 12., y, w - 24.)
         }
@@ -223,18 +296,17 @@ impl Controller {
                     self.mtm(),
                 )
             };
-            b.setTag(tag);
+            b.setTag(tag + ROW_TOGGLE);
             b.setFrame(rect(12., center - 11., 22., 22.));
             b.setState(if selected { 1 } else { 0 });
+            b.setEnabled(!data.busy);
             b.setToolTip(Some(&ns(&row.name())));
             list.addSubview(&b);
+            checkbox = Some(b);
             if row.kind == Kind::App {
                 picture(
                     list,
-                    Some(
-                        NSWorkspace::sharedWorkspace()
-                            .iconForFile(&ns(&row.path.to_string_lossy())),
-                    ),
+                    Some(self.cached_app_icon(&row.path)),
                     rect(40., center - 17., 34., 34.),
                     None,
                 );
@@ -243,13 +315,8 @@ impl Controller {
                 44.
             }
         } else if row.kind == Kind::Social {
-            if let Some(Some(img)) = data.social_icons.get(&row.id) {
-                picture(
-                    list,
-                    Some(img.clone()),
-                    rect(12., center - 17., 34., 34.),
-                    None,
-                );
+            if let Some(img) = self.cached_social_icon(&row.id) {
+                picture(list, Some(img), rect(12., center - 17., 34., 34.), None);
             } else {
                 let badge = panel(
                     list,
@@ -338,9 +405,13 @@ impl Controller {
         };
 
         let summary = row.kind == Kind::Change && row.id == "summary";
+        let recent_installer = row.kind == Kind::Installer
+            && row.hold.is_none()
+            && row.modified > 0
+            && (now() as i64).saturating_sub(row.modified) < 7 * 86400;
         let detail_base_x = x;
 
-        // Semantic status badge for Duplicate keeper & Change snapshot headers
+        // Semantic status badge for Duplicate keeper, recent installers & Change snapshot headers
         if row.kind == Kind::Original {
             let (pill, pw) = make_pill(
                 l.t("保留", "Keep"),
@@ -354,6 +425,25 @@ impl Controller {
                 CGPoint::new(x, center - 19.5),
                 self.mtm(),
             );
+            list.addSubview(&pill);
+            x += pw + 8.;
+        } else if recent_installer {
+            let (pill, pw) = make_pill(
+                l.t("近期", "Recent"),
+                SurfaceStyle::Pill {
+                    r: 0.98,
+                    g: 0.58,
+                    b: 0.14,
+                    alpha: 0.16,
+                },
+                &NSColor::systemOrangeColor(),
+                CGPoint::new(x, center - 19.5),
+                self.mtm(),
+            );
+            pill.setToolTip(Some(&ns(l.t(
+                "近 7 天内下载或修改的安装包，请确认已完成安装",
+                "Downloaded or modified within 7 days; confirm installation before removing",
+            ))));
             list.addSubview(&pill);
             x += pw + 8.;
         } else if summary {
@@ -446,7 +536,10 @@ impl Controller {
                 } else {
                     format!("{src_title}  ·  {}", row.path.display())
                 }
-            } else if row.kind == Kind::Build && !by_time {
+            } else if matches!(row.kind, Kind::Build | Kind::Installer | Kind::Log)
+                && !by_time
+                && row.modified > 0
+            {
                 format!("{}  ·  {}", now_date(row.modified), row.path.display())
             } else {
                 row.path.display().to_string()
@@ -454,7 +547,7 @@ impl Controller {
             (name, detail)
         };
 
-        let two_action_mode = s.mode == Mode::Social;
+        let two_action_mode = s.mode == Mode::Social || s.review;
         let tx = if two_action_mode { w - 224. } else { w - 252. };
         let size_w = 130.;
         let has_meter = matches!(s.mode, Mode::Space | Mode::Social);
@@ -486,7 +579,7 @@ impl Controller {
             )
             .setAlignment(NSTextAlignment::Right);
         }
-        let detail_x = if row.kind == Kind::Original || summary {
+        let detail_x = if row.kind == Kind::Original || summary || recent_installer {
             detail_base_x
         } else {
             x
@@ -552,59 +645,66 @@ impl Controller {
         }
 
         if row.kind == Kind::Folder {
-            self.hit(
-                list,
-                rect(detail_x, y, (tx - detail_x).max(40.), step),
-                tag + 2,
-                l.t("打开目录", "Explore folder"),
-            );
-            self.icon_chevron(
+            if !data.busy {
+                self.hit(
+                    list,
+                    rect(detail_x, y, (tx - detail_x).max(40.), step),
+                    tag + ROW_ENTER,
+                    l.t("打开目录", "Explore folder"),
+                );
+            }
+            let chevron = self.icon_chevron(
                 list,
                 l.t("进入目录", "Explore"),
                 rect(w - 38., center - 13., 24., 26.),
-                tag + 2,
+                tag + ROW_ENTER,
             );
+            chevron.setEnabled(!data.busy);
         } else if row.kind == Kind::App && row.selectable() && !s.review {
-            self.icon(
+            let btn = self.icon(
                 list,
                 "checklist",
                 l.t("核对应用与全部关联数据", "Review app and all related data"),
                 rect(w - 40., center - 13., 28., 26.),
-                tag + 5,
+                tag + ROW_APP_BUNDLE,
             );
+            btn.setEnabled(!data.busy);
         } else if row.kind == Kind::Copy && !s.review {
-            self.icon(
+            let btn = self.icon(
                 list,
                 "pin",
                 l.t("保留此文件", "Keep this file"),
                 rect(w - 40., center - 13., 28., 26.),
-                tag + 6,
+                tag + ROW_KEEP_COPY,
             );
+            btn.setEnabled(!data.busy);
         } else if row.selectable() && !s.review {
-            self.icon(
+            let btn = self.icon(
                 list,
                 "shield",
                 l.t("保护此路径并重新扫描", "Protect path and rescan"),
                 rect(w - 40., center - 13., 28., 26.),
-                tag + 4,
+                tag + ROW_PROTECT,
             );
+            btn.setEnabled(!data.busy);
         }
         if row.kind == Kind::Change {
-            self.icon(
+            let inspect = self.icon(
                 list,
                 "chart.pie",
                 l.t("在空间分析中下钻排查", "Inspect folder in Disk Usage"),
                 rect(w - 102., center - 13., 28., 26.),
-                tag + 7,
+                tag + ROW_INSPECT_SPACE,
             );
+            inspect.setEnabled(!data.busy);
             self.icon(
                 list,
                 "folder",
                 l.t("在访达中显示", "Show in Finder"),
                 rect(w - 71., center - 13., 28., 26.),
-                tag + 1,
+                tag + ROW_REVEAL,
             );
-            self.icon(
+            let recheck = self.icon(
                 list,
                 "arrow.clockwise",
                 if summary {
@@ -613,8 +713,9 @@ impl Controller {
                     l.t("跳转原模块重扫并处理", "Jump to source module to rescan")
                 },
                 rect(w - 40., center - 13., 28., 26.),
-                tag + 8,
+                tag + ROW_RECHECK_SOURCE,
             );
+            recheck.setEnabled(!data.busy);
         } else {
             let (info_x, finder_x) = if two_action_mode {
                 (w - 71., w - 40.)
@@ -626,16 +727,17 @@ impl Controller {
                 "info.circle",
                 l.t("路径与影响", "Path and impact"),
                 rect(info_x, center - 13., 28., 26.),
-                tag + 3,
+                tag + ROW_INFO,
             );
             self.icon(
                 list,
                 "folder",
                 l.t("在访达中显示", "Show in Finder"),
                 rect(finder_x, center - 13., 28., 26.),
-                tag + 1,
+                tag + ROW_REVEAL,
             );
         }
+        checkbox
     }
 }
 

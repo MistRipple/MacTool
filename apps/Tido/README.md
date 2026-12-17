@@ -55,11 +55,11 @@ Tido 是 **MistRipple** 套件下的纯粹 Rust + AppKit 原生 macOS 磁盘空�
 - **零预选（Zero-Preselection）**：扫描完成后不自动勾选任何项目，所有删除动作都必须由你显式勾选并确认，且支持保护路径二次拦截。
 - **默认移入废纸篓**：清理与卸载操作默认使用原生 `NSFileManager trashItemAtURL`，保留 `Put Back` 恢复路径；系统敏感路径与运行中应用残留强制拦截。
 - **确定性规则与真实校验**：
-  - **智能清理**：扫描个人账户允许路径下的应用缓存、旧日志与 `.dmg` / `.pkg` 安装包；支持 Apple Scope Bar 分类筛选、名称/路径过滤与逐项加锁保护。
-  - **空间分析**：只读交互式目录树状图（Treemap）+ 实时下钻与列表联动，不修改任意文件。
-  - **大型文件 & 开发者清理**：大文件体积阈值定位、`node_modules` / `target` / `.build` 等构建产物识别与 Xcode DerivedData 清理。
-  - **应用卸载 & 应用残留**：扫描 `/Applications` 及对应个人目录关联项，识别无宿主应用残留，按活跃进程与保护规则过滤。
-  - **重复文件**：Size -> 部分哈希 -> 流式全量 SHA-256 严格去重，自动保留每组主副本防止整组误删。
+  - **智能清理**：扫描个人账户允许路径下的应用缓存、旧日志与 `.dmg` / `.pkg` / `.mpkg` 安装包；支持 Apple Scope Bar 分类筛选、实时关键词过滤（`⌘F`）与逐项加锁保护。
+  - **空间分析**：只读交互式三层同心旭日图（Sunburst）+ 右侧联动占用排行、可点击面包屑与列表视图，支持实时悬停预览与任意层级下钻，不修改任意文件。
+  - **大型文件 & 开发者清理**：大文件磁盘占用阈值定位、`node_modules` / `target` / `.build`（SwiftPM）/ `.next` / Gradle `build` / `__pycache__` 等构建产物识别与 Xcode DerivedData 清理（清理前检测 Xcode 等活跃宿主）。
+  - **应用卸载 & 应用残留**：扫描 `/Applications` 及对应个人目录关联项，同时盘点应用内嵌套 Helper / LoginItem / AppEx 与输入法/偏好面板归属，按活跃进程与保护规则过滤并逐项报告跳过原因。
+  - **重复文件**：Size -> 部分哈希 -> 流式全量 SHA-256 -> 逐字节复核，智能优先保留非副本原件，同时提示 APFS 克隆共享块语义。
   - **社交软件**：扫描 WeChat / QQ / Telegram / Slack 等容器目录并读取原生应用图标，仅限访达查看定位与只读容量评估，不猜测内部聊天数据库结构。
   - **空间变化**：本机保存历史扫描快照，按「全部 / 增大 / 减小」对比目录体积增减，支持一键跳转原模块复查或清除快照。
   - **偏好设置**：中/英文切换、外观（跟随系统 / 浅色 / 深色）、逐项管理保护路径（支持单条移除保护与访达定位）以及基于 Ed25519 签名验证的应用内自动更新。
@@ -109,12 +109,12 @@ Tido is a pure Rust + native AppKit macOS disk analyzer and conservative cleaner
 
 - **Zero-Preselection by Design**: Scans never auto-check files for deletion. Every removal requires explicit user selection, confirmation, and protected-path validation.
 - **Trash-First Safety**: Cleanup moves items to Trash via `NSFileManager` (`trashItemAtURL`) when recoverable and enforces hard guardrails on system paths, running apps, symlink loops, and maximum batch delete size.
-- **Nine Focused Modules**:
-  - **Smart Clean**: User-scope caches, old logs, and `.dmg` / `.pkg` installers with Scope Bar filtering and per-item protection locks.
-  - **Disk Usage**: Read-only interactive Treemap + synced file table with instant folder drill-down.
-  - **Large Files & Dev Clean**: Large file discovery plus build artifact (`target`, `node_modules`, `.build`) and Xcode DerivedData cleanup.
-  - **Uninstall Apps & App Leftovers**: App bundle + personal container inspection and orphaned leftover detection.
-  - **Duplicates**: Size -> partial hash -> full streaming SHA-256 verification with automatic anchor-copy retention per group.
+- **Ten Focused Views**:
+  - **Smart Clean**: User-scope caches, old logs, and `.dmg` / `.pkg` / `.mpkg` installers with Scope Bar filtering, live search (`⌘F`), and per-item protection locks.
+  - **Disk Usage**: Read-only interactive 3-ring Sunburst + synchronized ranked list, clickable breadcrumbs, live hover inspector, and full list view.
+  - **Large Files & Dev Clean**: Disk-allocated large file discovery plus build artifact (`target`, `node_modules`, `.build`, `.next`, `build`, `__pycache__`) and Xcode DerivedData cleanup.
+  - **Uninstall Apps & App Leftovers**: App bundle + personal Library inspection, nested Helper/AppEx and Input Method ownership tracking, and per-item skip diagnostics.
+  - **Duplicates**: Size -> partial hash -> full streaming SHA-256 -> byte-for-byte verification with copy-aware anchor retention and APFS clone guidance.
   - **Social Media**: Native app-icon read-only capacity breakdown for messaging containers (Finder reveal only; no speculative parsing of private chat DBs).
   - **Changes**: Local directory size snapshots with All / Grown / Shrunk filtering and quick jump-back inspection.
   - **Settings**: Bilingual (Chinese / English), Light / Dark / System appearance, per-item Protected Paths card, and Ed25519-verified in-app updates.

@@ -52,7 +52,9 @@ impl Sort {
             return;
         }
         let compare = |&a: &usize, &b: &usize| self.compare(&rows[a], &rows[b]);
-        if !matches!(mode, Mode::Apps | Mode::Duplicates | Mode::Changes) {
+        if !matches!(mode, Mode::Apps | Mode::Duplicates | Mode::Changes)
+            || (mode == Mode::Changes && !indices.iter().any(|&i| rows[i].id == "summary"))
+        {
             indices.sort_by(compare);
             return;
         }
@@ -197,5 +199,30 @@ mod tests {
         let mut filtered = [1, 3];
         sort.apply(Mode::Changes, &rows, &mut filtered);
         assert_eq!(filtered, [1, 3]);
+    }
+
+    #[test]
+    fn filtered_changes_sort_globally_when_summary_headers_hidden() {
+        let rows = [
+            (true, 510, 10),
+            (false, 500, 10),
+            (false, 10, 10),
+            (true, 300, 20),
+            (false, 200, 20),
+            (false, 100, 20),
+        ]
+        .map(|(header, d, t)| {
+            let mut r = row(Kind::Change, 1, d as u64, t);
+            if header {
+                r.id = "summary".into();
+            }
+            r.delta = d;
+            r
+        });
+        let mut sort = Sort::initial(Mode::Changes);
+        sort.select(Field::Size);
+        let mut grown_only = [1, 2, 4, 5];
+        sort.apply(Mode::Changes, &rows, &mut grown_only);
+        assert_eq!(grown_only, [1, 4, 5, 2]);
     }
 }

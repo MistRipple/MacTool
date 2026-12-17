@@ -16,18 +16,16 @@ name = "tido"
 path = "src/main.rs"
 
 [dependencies]
-mistkit = { workspace = true, features = ["update-ui","controls"] }
+mistkit = { workspace = true, features = ["update-ui", "controls"] }
 
-serde_json = { workspace = true, features = ["arbitrary_precision"] }
+serde_json.workspace = true
 libc.workspace = true
 
 sha2.workspace = true
 objc2.workspace = true
-block2.workspace = true
 dispatch2.workspace = true
 objc2-foundation = { workspace = true, features = [
     "std",
-    "block2",
     "objc2-core-foundation",
     "NSArray",
     "NSBundle",
@@ -37,28 +35,22 @@ objc2-foundation = { workspace = true, features = [
     "NSFileManager",
     "NSNotification",
     "NSObject",
-    "NSOperation","NSProcessInfo","NSTimer","NSDate","NSGeometry",
     "NSPropertyList",
     "NSString",
     "NSURL",
-    "NSURLRequest",
-    "NSURLResponse",
-    "NSURLSession",
     "NSUserDefaults",
     "NSValue",
 ] }
 objc2-app-kit = { workspace = true, features = [
     "std",
     "bitflags",
-    "block2",
     "objc2-core-foundation",
     "objc2-core-graphics",
     "objc2-quartz-core",
     "NSAlert",
-    "NSAnimation",
-    "NSAnimationContext",
     "NSAppearance",
     "NSApplication",
+    "NSBezierPath",
     "NSButton",
     "NSButtonCell",
     "NSCell",
@@ -80,9 +72,8 @@ objc2-app-kit = { workspace = true, features = [
     "NSProgressIndicator",
     "NSResponder",
     "NSRunningApplication",
-    "NSSavePanel","NSScreen","NSBezierPath",
+    "NSSavePanel",
     "NSScrollView",
-    "NSScroller",
     "NSSearchField",
     "NSText",
     "NSTextField",
@@ -96,11 +87,6 @@ objc2-core-foundation = { workspace = true, features = [
     "std",
     "bitflags",
     "CFCGTypes",
-] }
-objc2-core-graphics = { workspace = true, features = [
-    "std",
-    "CGColor",
-    "CGGeometry",
 ] }
 
 [dev-dependencies]
