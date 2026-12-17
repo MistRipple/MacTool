@@ -50,20 +50,21 @@
 
 > **实测环境**：Apple M1 Pro（16 GiB RAM）· macOS 27.3 · Rust 1.91 Release · Darwin `proc_pid_rusage` v4（1 秒采样）。以下数据仅反映本机受控工作负载，实际耗时与占用随文件规模和系统活动而异。
 
-| 测试项目 | 实测结果（中位数） | 说明与对照 |
+| 测试项目 | 实测结果 | 说明 |
 | :--- | ---: | :--- |
+| 首次全盘扫描与建索引 | 峰值 **85.1 MiB**（~27 秒完成） | 正式包冷启动扫描全盘挂载卷（读 961 MiB）并原子落盘 `123.8 MiB` `.sidx` 快照，全生命周期峰值 **85.3 MiB** |
+| 窗口开启空闲常驻 | **0.075% CPU** / **50.74 MiB** | 连续 75 秒自然空闲，物理读 **0.00 MiB**，物理写 **0.00 MiB** |
+| 持续文件变动监控 | **0.066% CPU** / **51.50 MiB** | 8,000 文件监控目录每秒改写 1 次并触发真实 `FSEvents`，物理写 **0.00 MiB** |
+| 变动后回归空闲 | **0.061% CPU** / **52.33 MiB** | 无内存爬升，物理写 **0.00 MiB** |
 | 100 万条索引快照体积 | **60.93 MiB**（63.9 B/节点） | 列式差分编码 + LZ4 分块压缩，冷 `mmap` 打开 **7 ms**，构建提交 **334 ms** |
-| 100 万条增量更新延迟 | **57 µs** | 12 次连续目录变化中位数；相对全量重排（**29.82 ms**）提速 **523×**，前 5,000 项及总数一致 |
-| 100 万条查询响应 | **34 µs** / **2.78 ms** | 收紧输入复用 **34 µs**；拼音首字母+扩展名（`bx fp ext:pdf`）**2.78 ms**；全量条件扫描 **7.05 ms** |
-| 同机 3 轮空闲 CPU / 内存 | **0.161%** / **40.55 MiB** | 每段 75 秒，隔离 HOME（旧版基线：**1.217%** / **51.56 MiB**） |
-| 同机 3 轮持续变更 CPU / 内存 | **0.090%** / **40.88 MiB** | 每秒改写 8,000 文件目录（旧版：**0.581%** / **51.33 MiB**）；进程生命周期峰值 **68.86 MiB**（旧版 **200.05 MiB**），稳态物理写入 **0.00 MiB** |
+| 100 万条查询与增量更新 | **34 µs** / **57 µs** | 收紧输入复用 **34 µs**；12 次连续变更中位增量更新 **57 µs**（对比全量重排 **29.82 ms** 提速 **523×**）；拼音+扩展名（`bx fp ext:pdf`）**2.78 ms** |
 
 <table>
   <tr>
     <td align="center" width="52%">
-      <img src="docs/benchmarks/01-resource-comparison.png" alt="Sifto 同机 3 轮空闲与持续变更资源对照" width="100%" />
+      <img src="docs/benchmarks/01-resource-lifecycle.png" alt="Sifto 从首次建索引到持续文件监控的资源占用" width="100%" />
       <br />
-      <sub><b>同机 3 轮资源曲线对照（1闲/1变/2闲/2变/3闲/3变）</b>：CPU、物理占用、物理读与物理写</sub>
+      <sub><b>连续 285 秒全生命周期监控曲线</b>：首次全盘索引 → 空闲 → 持续文件变动 → 回归空闲</sub>
     </td>
     <td align="center" width="48%">
       <img src="docs/benchmarks/02-million-file-benchmarks.png" alt="Sifto 100 万条文件索引与检索延迟基准" width="100%" />
@@ -178,9 +179,13 @@ Results are globally ordered and expand as you scroll. Press `Return` to open, `
 
 ### Benchmarks (Apple M1 Pro · macOS 27.3 · Release)
 
+- **Continuous 285s lifecycle (`proc_pid_rusage` v4, 1s sampling)**:
+  - **Initial full-volume scan & `.sidx` commit (~27s)**: `85.1 MiB` peak physical footprint (`85.3 MiB` process lifetime peak), `961 MiB` read, `123.8 MiB` snapshot write.
+  - **Idle (window open, 75s)**: `0.075%` CPU, `50.74 MiB` physical footprint, `0.00 MiB` disk writes.
+  - **Live file changes (1 edit/s in 8,000-file directory, 75s)**: `0.066%` CPU, `51.50 MiB` physical footprint, `0.00 MiB` disk writes.
+  - **Post-change idle (75s)**: `0.061%` CPU, `52.33 MiB` physical footprint, `0.00 MiB` disk writes.
 - **1,000,000-node index**: `60.93 MiB` (`63.9 B/node`) `.sidx` snapshot via columnar delta + LZ4 block compression; `334 ms` build+commit, `7 ms` cold `mmap` open.
 - **Query & incremental latency**: `34 µs` narrowed query, `2.78 ms` Pinyin + extension (`bx fp ext:pdf`), `7.05 ms` full substring scan, and `57 µs` median live incremental update across 12 changes vs `29.82 ms` full re-sort (**523×** faster) with identical top-5,000 hits and totals.
-- **3-round × 75s real-process sampling (`proc_pid_rusage` v4)**: `0.161%` idle CPU / `40.55 MiB` memory (baseline `1.217%` / `51.56 MiB`), `0.090%` continuous-change CPU / `40.88 MiB` memory (baseline `0.581%` / `51.33 MiB`), `68.86 MiB` lifetime peak (baseline `200.05 MiB`), `0.00 MiB` steady-state physical writes.
 
 ### Installation
 
