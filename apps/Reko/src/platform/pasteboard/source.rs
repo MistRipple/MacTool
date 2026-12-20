@@ -204,25 +204,28 @@ pub(super) fn types_permitted(pb: &NSPasteboard, settings: &AppSettings) -> bool
             .any(|t| t.eq_ignore_ascii_case("org.nspasteboard.source"))
     {
         let Some(items) = pb.pasteboardItems() else {
-            return false;
+            return true;
         };
-        let mut found = false;
         for item in items.iter() {
-            if item.types().iter().any(|t| {
+            if !item.types().iter().any(|t| {
                 t.to_string()
                     .eq_ignore_ascii_case("org.nspasteboard.source")
             }) {
-                found = true;
-                let Some(id) = item.stringForType(&source_type) else {
-                    return false;
-                };
-                let id = id.to_string();
-                if id.trim().is_empty() || settings.should_ignore_bundle_id(id.trim()) {
-                    return false;
-                }
+                continue;
+            }
+
+            // macOS 27 can publish this flavor as opaque metadata. A missing or
+            // non-string identifier means that the source is unknown, not that
+            // the clipboard item came from a password manager. The authoritative
+            // writer check below still vetoes a known ignored source.
+            let Some(id) = item.stringForType(&source_type) else {
+                continue;
+            };
+            let id = id.to_string();
+            if !id.trim().is_empty() && settings.should_ignore_bundle_id(id.trim()) {
+                return false;
             }
         }
-        return found;
     }
     true
 }

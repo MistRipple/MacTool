@@ -179,8 +179,12 @@ pub(super) fn save_image_dialog(
     Ok(())
 }
 
-pub(super) fn pick_app_bundle_id(lang: Lang, mtm: MainThreadMarker) -> Option<String> {
-    activate_reko_app(mtm);
+pub(super) fn begin_pick_app_bundle_id(
+    parent: &NSWindow,
+    lang: Lang,
+    mtm: MainThreadMarker,
+    on_complete: Rc<dyn Fn(Option<String>)>,
+) {
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setTitle(Some(&NSString::from_str(
         lang.t("选择要忽略的应用程序", "Choose an App to Ignore"),
@@ -191,11 +195,19 @@ pub(super) fn pick_app_bundle_id(lang: Lang, mtm: MainThreadMarker) -> Option<St
     let apps_url = NSURL::fileURLWithPath(&NSString::from_str("/Applications"));
     panel.setDirectoryURL(Some(&apps_url));
 
-    if panel.runModal() != NSModalResponseOK {
-        return None;
-    }
-    let url = panel.URL()?;
-    let path = url.path()?;
-    let bundle = NSBundle::bundleWithPath(&path)?;
-    bundle.bundleIdentifier().map(|s| s.to_string())
+    let panel_for_callback = panel.clone();
+    let handler = RcBlock::new(move |response: isize| {
+        let bundle_id = if response == NSModalResponseOK {
+            panel_for_callback
+                .URL()
+                .and_then(|url| url.path())
+                .and_then(|path| NSBundle::bundleWithPath(&path))
+                .and_then(|bundle| bundle.bundleIdentifier())
+                .map(|id| id.to_string())
+        } else {
+            None
+        };
+        on_complete(bundle_id);
+    });
+    panel.beginSheetModalForWindow_completionHandler(parent, &handler);
 }

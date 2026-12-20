@@ -105,6 +105,21 @@ mod native {
             .unwrap()
             .is_none()
         );
+
+        // macOS 27 may expose the source flavor as opaque metadata without a
+        // string identifier. Unknown source metadata must not suppress a normal
+        // clipboard copy when password-manager filtering is enabled.
+        let opaque_source = NSPasteboardItem::new();
+        assert!(
+            opaque_source.setString_forType(&NSString::from_str("ordinary copy"), unsafe {
+                NSPasteboardTypeString
+            },)
+        );
+        assert!(opaque_source.setData_forType(&NSData::with_bytes(&[]), &source));
+        let obj = ProtocolObject::from_retained(opaque_source);
+        replace_contents(&f.board, &NSArray::from_retained_slice(&[obj])).unwrap();
+        assert!(source::types_permitted(&f.board, &AppSettings::default()));
+
         let item = NSPasteboardItem::new();
         assert!(item.setString_forType(&NSString::from_str("com.apple.TextEdit"), &source));
         assert!(

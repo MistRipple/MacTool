@@ -361,6 +361,10 @@ impl SettingsWindowController {
         self.window.isVisible()
     }
 
+    pub(super) fn window(&self) -> &NSWindow {
+        &self.window
+    }
+
     pub(super) fn set_backup_active(self: &Rc<Self>, active: bool, mtm: MainThreadMarker) {
         self.snapshot.borrow_mut().backing_up = active;
         self.rebuild_all(mtm);

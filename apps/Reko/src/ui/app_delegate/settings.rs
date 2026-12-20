@@ -134,18 +134,36 @@ fn handle_settings_event(st: &Rc<AppState>, ev: SettingsEvent, mtm: MainThreadMa
             refresh_settings_if_open(st, mtm);
         }
         SettingsEvent::PickIgnoredApp => {
-            if let Some(bid) = pick_app_bundle_id(current_lang(st), mtm) {
-                let mut s = st.settings.borrow().clone();
-                if !s
-                    .ignored_bundle_ids
-                    .iter()
-                    .any(|b| b.eq_ignore_ascii_case(&bid))
-                {
-                    s.ignored_bundle_ids.push(bid);
-                    apply_updated_settings(st, s, mtm);
-                }
-                refresh_settings_if_open(st, mtm);
-            }
+            let Some(controller) = st.settings_ctrl.borrow().clone() else {
+                return;
+            };
+            let weak = Rc::downgrade(st);
+            begin_pick_app_bundle_id(
+                controller.window(),
+                current_lang(st),
+                mtm,
+                Rc::new(move |bundle_id| {
+                    let Some(state) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(mtm) = MainThreadMarker::new() else {
+                        return;
+                    };
+                    let Some(bid) = bundle_id else {
+                        return;
+                    };
+                    let mut settings = state.settings.borrow().clone();
+                    if !settings
+                        .ignored_bundle_ids
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&bid))
+                    {
+                        settings.ignored_bundle_ids.push(bid);
+                        apply_updated_settings(&state, settings, mtm);
+                    }
+                    refresh_settings_if_open(&state, mtm);
+                }),
+            );
         }
         SettingsEvent::RemoveIgnoredApp(bid) => {
             let mut s = st.settings.borrow().clone();

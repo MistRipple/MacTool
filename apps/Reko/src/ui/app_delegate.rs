@@ -9,7 +9,7 @@ mod stack;
 use backup::{run_export_backup_flow, run_import_backup_flow};
 use capture::{is_recording_paused, poll_pasteboard_now, schedule_poll_timer};
 use dialogs::{
-    confirm_and_clear_history, pick_app_bundle_id, prompt_and_create_pinboard,
+    begin_pick_app_bundle_id, confirm_and_clear_history, prompt_and_create_pinboard,
     prompt_multiline_editor, prompt_single_line_input, save_image_dialog,
 };
 use history::handle_history_action;
@@ -38,11 +38,11 @@ use objc2_app_kit::{
     NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSEventMask, NSFont,
     NSFontWeightRegular, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSRunningApplication,
     NSSavePanel, NSScrollView, NSStatusBar, NSStatusItem, NSTextField, NSTextView,
-    NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
-    NSWorkspaceDidDeactivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
-    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidWakeNotification,
-    NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
-    NSWorkspaceWillSleepNotification,
+    NSVariableStatusItemLength, NSWindow, NSWorkspace,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidDeactivateApplicationNotification,
+    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidSleepNotification,
+    NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
