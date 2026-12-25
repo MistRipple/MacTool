@@ -59,4 +59,4 @@ cargo xtask registry
 | `dist/media/<Name>/` | 宣传视频与配图 |
 | `target/` | Cargo 构建缓存 |
 
-这些目录均不纳入 Git。公开下载、Homebrew Tap 和 MistHub 注册表各自独立。推送源码不会触发对外发行；历史旧私库归档保留为只读私有存档。
+这些目录均不纳入 Git。公开下载、Homebrew Tap 和 MistHub 注册表各自独立。推送源码不会触发对外发行。
