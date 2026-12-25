@@ -6,7 +6,7 @@
 - Release heavy window views, tracking areas and thumbnail caches on window close while preserving the lightweight menu bar item, Carbon hotkey and mapped index. Respond to `mistkit::memory::PressureWatch`.
 - Disconnect the old search field delegate and scroll observer before replacing a pane or tearing down a window. Drop Rust view borrows before calling AppKit. Verify repeated reopen and close with the search field focused, keeping the same process alive.
 - Keep visible strings bilingual with `Lang`, system semantic colors, MistRipple family Liquid Glass icon and SF Symbols. Never block AppKit's main thread with disk scans, snapshot I/O, or search execution.
-- Source lives under `apps/Sifto/` in the private `MistRipple/MacTool` workspace. Public releases belong to `MistRipple/sifto-releases`. Note: before the first official release, initialize the offline Ed25519 signing key via `cargo xtask keygen ~/.config/sifto/update_signing.key` and write its public key hex into `assets/update-public-key.hex` with user authorization.
+- Source lives under `apps/Sifto/` in the `MistRipple/MacTool` workspace. Public releases belong to `MistRipple/sifto-releases`. Note: offline Ed25519 signing keys belong strictly outside the repository (`~/.config/sifto/update_signing.key`), matching `assets/update-public-key.hex`.
 
 ## Workspace operations
 

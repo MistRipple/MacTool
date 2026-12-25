@@ -3,6 +3,7 @@ name = "misthub"
 version = "0.2.14"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 default-run = "misthub"
 description = "MistHub — Pure-Rust native macOS App Store & manager for pure-Rust utilities"

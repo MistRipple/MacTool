@@ -12,7 +12,7 @@
 
 ## Repositories & Distribution Model
 
-- **Source Repo (Private)**: `MistRipple/MacTool` (directory `apps/Velo/`) — private Rust source code, tooling and CI; keep private unless the user explicitly asks to make it public.
+- **Source Repo**: `MistRipple/MacTool` (directory `apps/Velo/`) — open-source Rust code, tooling, and CI (`MIT OR Apache-2.0`). Keep private signing keys out of the repository.
 - **Public Release & Feedback Repo (Public)**: `MistRipple/velo-releases` (`https://github.com/MistRipple/velo-releases`) — public product homepage (`README.md`), public Issue tracker, and clean `v<version>` binary releases (`.zip`, `.dmg`, `SHA256SUMS.txt`).
 - **Homebrew Tap Repo (Public, Pure Index)**: `MistRipple/homebrew-tap` (`https://github.com/MistRipple/homebrew-tap`) — shared pure Cask/Formula index for all MistRipple macOS apps (`Casks/velo.rb`, `Casks/pano.rb`, etc.). Never upload release binaries into `homebrew-tap`; each app hosts releases in its own `<app>-releases` repo (or its own public repo if open-source).
 - **Bundle Identifier**: `dev.velo.viewer` (keep stable once notarized/released so user preferences and file associations never break).

@@ -27,7 +27,7 @@
 1. 同步成员 Cargo 版本、根锁文件、主程序和扩展的 `CFBundleShortVersionString`。递增 `CFBundleVersion`。用 `RELEASE_NOTES` 设置更新说明。
 2. `cargo xtask package tido` 使用稳定自签身份 `MistRipple Code Signing`。其他独立工具同样使用该身份。勿设置公证配置。MistHub 需要 Developer ID Application、`MIST_NOTARY_PROFILE` 和明确的 Apple 送审授权。多张证书时用 `CODESIGN_IDENTITY` 指定。打包 MistHub 会向 Apple 送审并装订 App 和 DMG。
 3. 正式目录 `dist/releases/<Name>/v<version>/` 只允许新建。工具先在同卷临时目录验证，成功后独占发布到该路径。`SOURCE.sha256` 绑定根配置、Cargo 锁文件、目标应用、MistKit 和 xtask 的构建输入。旧包的原始摘要必须保留。`audit` 可独立复核已交付的字节。源码或 Cask 模板变化后，旧包不具备再发布资格。
-4. 仅在用户明确授权发布时，从干净且已经推送到 `MistRipple/MacTool` 的主分支运行 `cargo xtask release tido <准确版本>`。该命令验证已有包，创建私有 `tido-v<version>` 标签和 Release、公开 `v<version>` Release，回下载对比四件资产后更新 Tap。网络操作途中失败时先核对远端状态，避免重新创建或覆盖已存在的发布。
+4. 仅在用户明确授权发布时，从干净且已经推送到 `MistRipple/MacTool` 的主分支运行 `cargo xtask release tido <准确版本>`。该命令验证已有包，创建源码库 `tido-v<version>` 标签和 Release、公开 `v<version>` Release，回下载对比四件资产后更新 Tap。网络操作途中失败时先核对远端状态，避免重新创建或覆盖已存在的发布。
 5. 实际发行后复查公开 latest.json、Homebrew 下载和 MistHub 注册表。更新说明、注册表和公开页面要按授权分别处理。Cask 不自动解除隔离，第三方应用的本地操作由用户在 MistHub 中确认。
 
 `cargo xtask default-app velo all|images|restore` 与 `cargo xtask default-app zipo all|restore` 修改当前用户的默认打开方式。仅在用户要求时选择其中一个模式。恢复模式分别使用预览、QuickTime Player 和归档实用工具。

@@ -3,6 +3,7 @@ name = "tido"
 version = "1.0.3"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 default-run = "tido"
 description = "Tido — Native Mac disk analysis and cleanup in Rust"

@@ -117,17 +117,9 @@ pub fn publish(ws: &Workspace, app: &Product, version: &str) -> Result<()> {
         );
     }
     let active = Command::new("gh")
-        .args([
-            "api",
-            &format!("repos/{SOURCE}"),
-            "--jq",
-            ".private and (.archived | not)",
-        ])
+        .args(["api", &format!("repos/{SOURCE}"), "--jq", ".archived | not"])
         .read()?;
-    ensure!(
-        active == "true",
-        "expected active private MacTool repository"
-    );
+    ensure!(active == "true", "expected active MacTool repository");
     let head = git(&["rev-parse", "HEAD"])?;
     ensure!(
         git(&["ls-remote", "--refs", "origin", "refs/heads/main"])?
@@ -191,7 +183,7 @@ pub fn publish(ws: &Workspace, app: &Product, version: &str) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn only_the_private_source_repository_is_an_origin() {
+    fn only_the_mactool_repository_is_an_origin() {
         assert!(correct_origin("git@github.com:MistRipple/MacTool.git"));
         assert!(correct_origin("https://github.com/MistRipple/MacTool"));
         assert!(!correct_origin(

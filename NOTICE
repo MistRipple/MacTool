@@ -1,0 +1,28 @@
+MistRipple MacTool
+Copyright (c) 2026 MistRipple
+
+Except as noted below, original source code, documentation, and assets in this
+repository are dual-licensed under the MIT License (LICENSE-MIT) or the Apache
+License, Version 2.0 (LICENSE-APACHE), at your option.
+
+Third-Party Dependencies & License Boundaries:
+
+1. Zipo — UnRAR (`unrar-ng` / `unrar-ng-sys`)
+   `apps/Zipo` depends on `unrar-ng` (wrapping the RARLAB UnRAR C++ source
+   library) for read-only RAR4/RAR5 archive preview and extraction. The UnRAR
+   source code is licensed under the RARLAB UnRAR license (not an OSI-approved
+   license; in particular, the source code may not be used to re-create the RAR
+   compression algorithm). Any redistribution of `Zipo` or binaries linking
+   `unrar-ng` must comply with the RARLAB UnRAR license terms in addition to
+   the licenses of this workspace.
+
+2. Cargo Dependencies
+   Other third-party crates declared in `Cargo.toml` and `Cargo.lock` remain
+   subject to their respective upstream licenses.
+
+3. Signing Identities & App Identifiers
+   Official releases distributed by MistRipple are signed with offline Ed25519
+   update keys and MistRipple code-signing / Apple Developer ID identities held
+   separately outside this repository. Contributors building from source should
+   use their own bundle identifiers and signing identities when distributing
+   custom builds.

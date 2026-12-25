@@ -12,7 +12,7 @@
 
 ## Repositories & Distribution Model
 
-- **Source Repo (Private)**: `MistRipple/MacTool` (directory `apps/Pano/`) — private Rust source code, scripts, `AGENTS.md`, and CI; keep private unless the user explicitly asks to make it public.
+- **Source Repo**: `MistRipple/MacTool` (directory `apps/Pano/`) — open-source Rust code, scripts, `AGENTS.md`, and CI (`MIT OR Apache-2.0`). Keep private signing keys out of the repository.
 - **Public Release & Feedback Repo (Public)**: `MistRipple/pano-releases` (`https://github.com/MistRipple/pano-releases`) — public product homepage (`README.md`), public Issue tracker (`.github/ISSUE_TEMPLATE/`), and clean `v<version>` binary releases (`Pano-v<version>-universal.zip`, `Pano-v<version>-universal.dmg`, `SHA256SUMS.txt`).
 - **Homebrew Tap Repo (Public, Pure Index)**: `MistRipple/homebrew-tap` (`https://github.com/MistRipple/homebrew-tap`) — shared pure Cask/Formula index for all MistRipple macOS apps (`Casks/velo.rb`, `Casks/pano.rb`, etc.). Never upload release binaries into `homebrew-tap`; each app hosts releases in its own `<app>-releases` repo.
 - **Bundle Identifier**: `dev.pano.launcher` (keep stable once released so user LaunchAgents, preferences, and Trash/layout state never break).

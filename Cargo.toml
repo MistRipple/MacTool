@@ -5,6 +5,7 @@ members = ["apps/*", "crates/mistkit", "tools/xtask"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.91"
+license = "MIT OR Apache-2.0"
 publish = false
 
 # Each app enables only the framework features it uses.

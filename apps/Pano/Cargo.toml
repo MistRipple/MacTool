@@ -3,6 +3,7 @@ name = "pano"
 version = "0.1.19"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 default-run = "pano"
 description = "Pano — Classic native macOS Launchpad in pure Rust"

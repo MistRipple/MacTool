@@ -1,6 +1,8 @@
 # MistRipple MacTool
 
-一个私有 Cargo 工作区维护 9 款独立的 macOS 应用。业务代码用 Rust 2024 编写，通过 objc2 调用 AppKit。Meno 和 Zipo 的 Finder 扩展使用 Objective-C 桥接，Zipo 通过 UnRAR 读取 RAR。系统基线为 macOS 13.0，每个正式应用及其扩展均包含 Apple Silicon 和 Intel 两个架构。
+一个开源 Cargo 工作区维护 9 款独立的 macOS 原生应用（[MIT](LICENSE-MIT) / [Apache-2.0](LICENSE-APACHE) 双许可；第三方依赖说明见 [NOTICE](NOTICE)）。业务代码用 Rust 2024 编写，通过 `objc2` 调用 AppKit。Meno 和 Zipo 的 Finder 扩展使用 Objective-C 桥接，Zipo 通过 UnRAR（[许可说明](NOTICE)）读取 RAR。系统基线为 macOS 13.0，每个正式应用及其扩展均包含 Apple Silicon 和 Intel 两个架构。
+
+> **下载与问题反馈**：普通用户请优先通过 [MistHub](https://github.com/MistRipple/misthub-releases)、[Homebrew Tap](https://github.com/MistRipple/homebrew-tap) 或下方各应用的独立发行页下载官方签名包并提交使用问题；本仓库仅托管源码与工程构建脚手架。
 
 | 应用 | 用途 | Cargo 包名 |
 | --- | --- | --- |
@@ -57,4 +59,4 @@ cargo xtask registry
 | `dist/media/<Name>/` | 宣传视频与配图 |
 | `target/` | Cargo 构建缓存 |
 
-这些目录均不纳入 Git。公开下载、Homebrew Tap 和 MistHub 注册表各自独立。推送私有源码不会触发对外发行。
+这些目录均不纳入 Git。公开下载、Homebrew Tap 和 MistHub 注册表各自独立。推送源码不会触发对外发行；历史旧私库归档保留为只读私有存档。

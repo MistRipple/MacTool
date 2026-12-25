@@ -3,6 +3,7 @@ name = "velo"
 version = "0.1.10"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 default-run = "velo"
 description = "Velo — Ultra-fast native macOS photo viewer in pure Rust"
