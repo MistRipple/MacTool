@@ -51,6 +51,7 @@ impl PanoAppDelegate {
     pub(super) fn handle_settings_event(&self, ev: SettingsEvent, mtm: MainThreadMarker) {
         match ev {
             SettingsEvent::SettingsChanged(next) => self.apply_settings(next, mtm),
+            SettingsEvent::BlurChanged(strength) => self.preview_blur(strength),
             SettingsEvent::ChooseBackgroundImage => self.choose_background_image(mtm),
             SettingsEvent::UseBackground(mode) => self.use_background(mode, mtm),
             SettingsEvent::RestoreHiddenApps => {
@@ -89,6 +90,9 @@ impl PanoAppDelegate {
     }
 
     pub(super) fn persist_settings(&self, mtm: MainThreadMarker) {
+        if let Some(timer) = self.ivars().blur_save_timer.take() {
+            timer.invalidate();
+        }
         if self.ivars().saving_settings.replace(true) {
             return;
         }

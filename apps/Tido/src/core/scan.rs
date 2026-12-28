@@ -1,5 +1,7 @@
 mod build;
+pub(super) use build::{is_build_output, project_for_item};
 mod bulk;
+mod git;
 mod scheduler;
 mod traversal;
 use super::*;
@@ -123,6 +125,24 @@ const CHAT: &[(&str, &[&str])] = &[
     ("Signal", &["Application Support/Signal"]),
 ];
 
+// Compare saved exclusions using the same spelling rules as Git and launchd.
+// Never use a folded name to access the filesystem. Most components are ASCII.
+fn protected_name_eq(a: &OsStr, b: &OsStr) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || ((!a.is_ascii() || !b.is_ascii())
+            && protection_key(Path::new(a)) == protection_key(Path::new(b)))
+}
+
+pub(super) fn protected_suffix<'a>(path: &'a Path, base: &Path) -> Option<&'a Path> {
+    let mut parts = path.components();
+    for part in base.components() {
+        if !protected_name_eq(parts.next()?.as_os_str(), part.as_os_str()) {
+            return None;
+        }
+    }
+    Some(parts.as_path())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scope {
     pub home: PathBuf,
@@ -133,17 +153,20 @@ pub struct Scope {
     pub minimum: u64,
 }
 impl Scope {
-    pub fn local(home: PathBuf, mode: Mode) -> Self {
-        let root = match mode {
-            Mode::Large | Mode::Duplicates => resolve_under(&home, Path::new("Downloads"))
+    pub(crate) fn default_root(home: &Path, mode: Mode) -> PathBuf {
+        match mode {
+            Mode::Large | Mode::Duplicates => resolve_under(home, Path::new("Downloads"))
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| home.join("Downloads")),
             Mode::Dev => ["code", "Developer", "Projects"]
                 .iter()
-                .find_map(|d| resolve_under(&home, Path::new(d)).filter(|p| p.is_dir()))
-                .unwrap_or_else(|| home.clone()),
-            _ => home.clone(),
-        };
+                .find_map(|d| resolve_under(home, Path::new(d)).filter(|p| p.is_dir()))
+                .unwrap_or_else(|| home.to_path_buf()),
+            _ => home.to_path_buf(),
+        }
+    }
+    pub fn local(home: PathBuf, mode: Mode) -> Self {
+        let root = Self::default_root(&home, mode);
         let user_apps = resolve_under(&home, Path::new("Applications"))
             .unwrap_or_else(|| home.join("Applications"));
         let user_im = resolve_under(&home, Path::new("Library/Input Methods"))
@@ -166,25 +189,32 @@ impl Scope {
         }
     }
     pub(super) fn excluded(&self, p: &Path) -> bool {
-        self.ignored.iter().any(|x| p.starts_with(x)) || self.own_data(p)
+        self.ignored
+            .iter()
+            .any(|x| protected_suffix(p, x).is_some())
+            || self.own_data(p)
     }
     /// Direct child names inside `dir` that are excluded (assuming `dir` itself is not excluded).
     /// Computed once per directory so inner file loops avoid allocating child `PathBuf`s.
     pub(super) fn excluded_children(&self, dir: &Path) -> Vec<&OsStr> {
         let mut out = Vec::new();
         for x in &self.ignored {
-            if x.parent() == Some(dir)
-                && let Some(name) = x.file_name()
+            if let Some(rel) = protected_suffix(x, dir)
+                && rel.parent() == Some(Path::new(""))
+                && let Some(name) = rel.file_name()
             {
                 out.push(name);
             }
         }
         if let Ok(rel) = dir.strip_prefix(&self.home) {
-            if rel == Path::new("Library/Application Support") {
+            if rel
+                .as_os_str()
+                .eq_ignore_ascii_case("Library/Application Support")
+            {
                 out.push(OsStr::new("Tido"));
-            } else if rel == Path::new("Library/Caches") {
+            } else if rel.as_os_str().eq_ignore_ascii_case("Library/Caches") {
                 out.push(OsStr::new("dev.tido.app"));
-            } else if rel == Path::new("Library/Preferences") {
+            } else if rel.as_os_str().eq_ignore_ascii_case("Library/Preferences") {
                 out.push(OsStr::new("dev.tido.app.plist"));
             }
         }
@@ -192,9 +222,9 @@ impl Scope {
     }
     fn own_data(&self, p: &Path) -> bool {
         p.strip_prefix(&self.home).is_ok_and(|rel| {
-            rel.starts_with("Library/Application Support/Tido")
-                || rel.starts_with("Library/Caches/dev.tido.app")
-                || rel == Path::new("Library/Preferences/dev.tido.app.plist")
+            starts_with_ci(rel, "Library/Application Support/Tido")
+                || starts_with_ci(rel, "Library/Caches/dev.tido.app")
+                || starts_with_ci(rel, "Library/Preferences/dev.tido.app.plist")
         })
     }
     pub fn blocked(&self, p: &Path) -> bool {
@@ -202,7 +232,7 @@ impl Scope {
             || self
                 .ignored
                 .iter()
-                .any(|x| p.starts_with(x) || x.starts_with(p))
+                .any(|x| protected_suffix(p, x).is_some() || protected_suffix(x, p).is_some())
     }
 }
 pub(crate) fn cloud(m: &fs::Metadata) -> bool {
@@ -257,8 +287,29 @@ fn direct_browser_cache_id(name: &str) -> Option<&'static str> {
         "zen" => Some("app.zen-browser.zen"),
         "chromium" => Some("org.chromium.Chromium"),
         "orion" => Some("com.kagi.kagimacOS"),
+        "cursor" => Some("com.todesktop.230313mzl4w4u92"),
+        "windsurf" => Some("com.exafunction.windsurf"),
+        "chatgpt" => Some("com.openai.chat"),
+        "claude" => Some("com.anthropic.claudefordesktop"),
+        "ollama" => Some("com.electron.ollama"),
+        "comet" => Some("ai.perplexity.comet"),
+        "codex" => Some("com.openai.codex"),
+        "unity" => Some("com.unity3d.unityhub"),
+        "claude-hostloop-plugins" => Some(""),
+        "jetbrains" => Some(""),
         _ => None,
     }
+}
+
+/// Strip Squirrel/ShipIt updater suffix so running-app checks match the real host app.
+fn normalize_cache_owner_id(name: &str) -> String {
+    if name.len() > 7 && name[name.len() - 7..].eq_ignore_ascii_case(".ShipIt") {
+        let host = &name[..name.len() - 7];
+        if valid_id(host) {
+            return host.to_owned();
+        }
+    }
+    name.to_owned()
 }
 fn ends_with_ci(haystack: &[u8], suffix: &[u8]) -> bool {
     haystack.len() >= suffix.len()
@@ -270,6 +321,9 @@ fn ext_bytes(name: &[u8]) -> Option<&[u8]> {
 }
 fn has_ext_ci(name: &[u8], ext: &[u8]) -> bool {
     ext_bytes(name).is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+fn installer_bundle(name: &[u8]) -> bool {
+    has_ext_ci(name, b"mpkg") || has_ext_ci(name, b"pkg")
 }
 fn is_package_name(name: &[u8]) -> bool {
     let Some(ext) = ext_bytes(name) else {
@@ -336,7 +390,7 @@ fn has_log_suffix(name: &[u8]) -> bool {
 fn package(p: &Path) -> bool {
     p.file_name().is_some_and(|n| is_package_name(n.as_bytes()))
 }
-fn user_path_within(s: &Scope, root: &Path, p: &Path) -> bool {
+pub(super) fn user_path_within(s: &Scope, root: &Path, p: &Path) -> bool {
     let user_lib = s.home.join("Library");
     p.starts_with(root)
         && !p.starts_with(&user_lib)
@@ -374,15 +428,26 @@ pub fn folder_supported(s: &Scope, mode: Mode, dir: &Path) -> bool {
         return dir.is_dir();
     }
     user_path_within(s, dir, dir)
+        && !dir.ancestors().any(|p| {
+            p.file_name()
+                .is_some_and(|n| installer_bundle(n.as_bytes()))
+        })
 }
 #[derive(Default)]
 pub(super) struct Meter {
     links: HashSet<(u64, u64)>,
 }
 pub(super) struct Measurement {
-    bytes: u64,
+    pub bytes: u64,
     pub fingerprint: [u8; 32],
-    pub suspicious: bool,
+    pub hold: Option<Hold>,
+    pub latest_modified: i64,
+    pub regular_tree: bool,
+    pub contains_image: bool,
+}
+
+pub(super) fn recent_build(modified: i64) -> bool {
+    modified > (now() as i64).saturating_sub(7 * 86_400)
 }
 
 fn hash_entry_meta(digest: &mut Sha256, path: &Path, m: &fs::Metadata) {
@@ -500,17 +565,34 @@ impl Meter {
         ctx: &mut MeasureCtx<'_>,
     ) -> Option<Measurement> {
         let mut digest = Sha256::new();
+        let mut hold = None;
+        let mut installed_at = None;
         if kind == Kind::Build {
             let (name, marker) = build::evidence(ctx.scope, path)?;
             if let Some(marker) = marker {
                 hash_entry_meta(&mut digest, Path::new(name), &marker);
             }
+            if path.file_name().is_some_and(|name| name == "node_modules") {
+                if let Some(install) = build::node_install(ctx.scope, path) {
+                    hash_entry_meta(&mut digest, &install.lock, &install.lock_meta);
+                    hash_entry_meta(&mut digest, &install.record, &install.record_meta);
+                    installed_at = Some((
+                        install.record_meta.mtime(),
+                        install.record_meta.mtime_nsec(),
+                    ));
+                } else {
+                    hold = Some(Hold::UnverifiedInstall);
+                }
+            }
         }
         let mut bytes = self.bytes_meta(root);
         hash_entry_meta(&mut digest, path, root);
-        let mut suspicious = false;
+        let mut latest_modified = root.mtime();
+        let mut regular_tree = true;
+        let mut contains_image = false;
         if root.is_dir() {
             let check_suspicious = matches!(kind, Kind::Build | Kind::Package);
+            let is_build = is_build_output(kind, path, ctx.scope);
             let root_dev = root.dev();
             let mut pending = Pending::new((), path);
             let mut entries: Vec<MeasuredEntry> = Vec::new();
@@ -574,11 +656,39 @@ impl Meter {
                         continue;
                     }
                     let name_os = OsStr::from_bytes(&names[e.name_range.clone()]);
+                    // Moving the enclosing directory also moves any disk image
+                    // backing an attached volume. Reuse the fingerprint walk.
+                    if !contains_image && !e.is_symlink() {
+                        contains_image = crate::platform::image_path(Path::new(name_os));
+                    }
+                    // Reuse the fingerprint walk for activity. Finder metadata is
+                    // still fingerprinted, but is not evidence of a recent build.
+                    if !is_build || (e.is_file() && name_os != ".DS_Store") {
+                        latest_modified = latest_modified.max(e.mtime.0);
+                    }
+                    regular_tree &= e.is_dir() || (e.is_file() && e.nlink == 1);
                     scratch_path.push(name_os);
-                    if check_suspicious
-                        && build::suspicious(kind, path, &scratch_path, e.is_dir(), e.is_file())
+                    if (matches!(
+                        kind,
+                        Kind::Cache | Kind::Installer | Kind::Related | Kind::Orphan
+                    ) && build::vcs_marker(name_os))
+                        || (check_suspicious
+                            && build::suspicious(
+                                kind,
+                                path,
+                                &scratch_path,
+                                e.is_dir(),
+                                e.is_file(),
+                            ))
                     {
-                        suspicious = true;
+                        hold = Some(Hold::PossibleSource);
+                    } else if hold.is_none()
+                        && e.is_file()
+                        && name_os != ".DS_Store"
+                        && installed_at.is_some_and(|when| e.mtime > when)
+                        && !build::node_tool_cache(path, &scratch_path)
+                    {
+                        hold = Some(Hold::ModifiedDependency);
                     }
                     hash_measured_entry(&mut digest, &scratch_path, e);
                     if e.is_symlink() {
@@ -597,7 +707,10 @@ impl Meter {
         (!ctx.prog.stop()).then(|| Measurement {
             bytes,
             fingerprint: digest.finalize().into(),
-            suspicious,
+            hold,
+            latest_modified,
+            regular_tree,
+            contains_image,
         })
     }
 }
@@ -613,6 +726,14 @@ impl Inventory {
         *self.counts.entry(id.to_ascii_lowercase()).or_default() += 1;
     }
 }
+/// Scan and removal must recognize the same owner aliases, including a host
+/// installed after a helper was initially reported as an orphan.
+pub(super) fn has_owner(counts: &HashMap<String, usize>, id: &str) -> bool {
+    crate::platform::host_bundle_ids(id)
+        .iter()
+        .any(|cand| counts.contains_key(&cand.to_ascii_lowercase()))
+}
+
 enum WalkAction {
     Descend(PathBuf),
     CheckDevBuild(PathBuf),
@@ -632,11 +753,47 @@ enum AppAction {
     Descend(PathBuf),
 }
 
+/// One inventory per read-only scan. Cleanup constructs fresh guards per row,
+/// even for duplicate copies and for jobs submitted from a different view.
+#[derive(Default)]
+pub(super) struct Guards {
+    git: git::GitCheck,
+    agents: std::cell::OnceCell<launch_agents::Inventory>,
+}
+impl Guards {
+    pub(super) fn inventory(&self, scope: &Scope, prog: &Progress) -> &launch_agents::Inventory {
+        self.agents
+            .get_or_init(|| launch_agents::Inventory::read(scope, prog))
+    }
+
+    pub(super) fn hold(
+        &mut self,
+        path: &Path,
+        project: Option<&Path>,
+        scope: &Scope,
+        prog: &Progress,
+    ) -> Option<Hold> {
+        let agent = self.inventory(scope, prog).hold(path, project, scope);
+        // Uncertainty must never mask a tracked file or an unreadable index.
+        if agent == Some(Hold::LaunchAgent) {
+            return agent;
+        }
+        self.git.hold(path, scope, prog).or(agent)
+    }
+
+    fn protect(&mut self, row: &mut Row, scope: &Scope, prog: &Progress) {
+        let project = project_for_item(row.kind, &row.path, scope);
+        row.active_build = project.is_some() && recent_build(row.modified);
+        row.hold = self.hold(&row.path, project, scope, prog);
+    }
+}
+
 struct Scanner<'a> {
     s: &'a Scope,
     prog: &'a Progress,
     out: Report,
     reader: BulkReader,
+    guards: Guards,
 }
 impl<'a> Scanner<'a> {
     fn new(s: &'a Scope, prog: &'a Progress) -> Self {
@@ -645,8 +802,60 @@ impl<'a> Scanner<'a> {
             prog,
             out: Report::default(),
             reader: BulkReader::new(),
+            guards: Guards::default(),
         }
     }
+    fn add_swift_outputs(&mut self, root: &Path) {
+        for parent in [root.to_owned(), root.join("index-build")] {
+            if self.prog.stop()
+                || self.out.exhausted
+                || self.s.excluded(&parent)
+                || !parent
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && !cloud(&m))
+                || !exact(&parent)
+            {
+                continue;
+            }
+            for name in build::SWIFT_OUTPUTS {
+                let path = parent.join(name);
+                if !self.s.excluded(&path)
+                    && let Ok(meta) = path.symlink_metadata()
+                    && meta.is_dir()
+                {
+                    self.add_known(&path, meta, Kind::Build, "", 0);
+                }
+            }
+        }
+    }
+
+    // A global DerivedData wipe would include checkouts, indexes and arbitrary
+    // siblings. Only consider per-project compiler outputs.
+    fn add_xcode_outputs(&mut self, root: &Path, id: &str) {
+        let mut projects = Vec::new();
+        let mut stats = ReadStats::default();
+        self.reader
+            .read_dir(root, self.s, self.prog, &mut stats, |e, _| {
+                if e.is_dir() && !e.is_cloud() && !e.name.starts_with(b".") {
+                    projects.push(root.join(e.name_os()));
+                }
+                true
+            });
+        stats.apply(&mut self.out);
+        for project in projects {
+            if self.prog.stop() || self.out.exhausted {
+                break;
+            }
+            let path = project.join("Build");
+            if !self.s.excluded(&path)
+                && let Ok(meta) = path.symlink_metadata()
+                && meta.is_dir()
+            {
+                self.add_known(&path, meta, Kind::Package, id, 0);
+            }
+        }
+    }
+
     fn add(&mut self, p: &Path, k: Kind, id: &str, group: usize) {
         if self.prog.stop() || self.out.exhausted || self.s.excluded(p) {
             return;
@@ -660,6 +869,17 @@ impl<'a> Scanner<'a> {
                 return;
             }
         };
+        if matches!(k, Kind::Build | Kind::Package) && m.is_dir() && !cloud(&m) && exact(p) {
+            if k == Kind::Build && p.ends_with(".build") && build::swift_has_dependencies(self.s, p)
+            {
+                self.add_swift_outputs(p);
+                return;
+            }
+            if k == Kind::Package && build::is_derived_data(self.s, p) {
+                self.add_xcode_outputs(p, id);
+                return;
+            }
+        }
         self.add_known(p, m, k, id, group);
     }
     // Directory walks have already checked exclusions and loaded the metadata.
@@ -690,26 +910,44 @@ impl<'a> Scanner<'a> {
             return;
         }
         let mut r = Row::display(p.into(), k, bytes);
+        r.contains_image = measure.contains_image;
         r.id = id.into();
         r.group = group;
-        r.modified = m.mtime();
+        let is_build = is_build_output(k, p, self.s);
+        r.modified = if is_build {
+            measure.latest_modified
+        } else {
+            m.mtime()
+        };
         if matches!(k, Kind::Orphan | Kind::Related) && self.out.inventory_incomplete {
             r.hold = Some(Hold::UnverifiedOwner);
         } else if self.s.blocked(p) {
             r.hold = Some(Hold::Protected);
-        } else if self.out.exhausted || before != self.out.skipped || m.is_file() && m.nlink() != 1
+        } else if self.out.exhausted
+            || before != self.out.skipped
+            || m.is_file() && m.nlink() != 1
+            || is_build && r.modified <= 0
         {
             r.hold = Some(Hold::Incomplete);
-        } else if measure.suspicious {
-            r.hold = Some(Hold::PossibleSource);
+        } else if measure.hold.is_some() {
+            r.hold = measure.hold;
         } else if !matches!(k, Kind::Social | Kind::File | Kind::Folder) {
-            r.stamp = Some(Stamp::new(&m));
-            r.tree = Some(measure.fingerprint)
+            self.guards.protect(&mut r, self.s, self.prog);
+            // Keep the original measurement for a read-only recheck. The hold
+            // still prevents selection, including through other cleanup views.
+            if r.hold.is_none() || (is_build && r.hold == Some(Hold::AgentsUnknown)) {
+                r.stamp = Some(Stamp::new(&m));
+                r.tree = Some(measure.fingerprint);
+            }
         }
         self.out.rows.push(r);
     }
     fn walk(&mut self, root: &Path, mode: Mode) -> Vec<duplicates::Candidate> {
-        if self.s.excluded(root) || mode == Mode::Dev && build::in_cache(self.s, root) {
+        if self.s.excluded(root)
+            || mode == Mode::Dev && build::in_cache(self.s, root)
+            || matches!(mode, Mode::Dev | Mode::Large | Mode::Duplicates)
+                && !folder_supported(self.s, mode, root)
+        {
             return vec![];
         }
         let mut pending = Pending::new((), root);
@@ -759,8 +997,10 @@ impl<'a> Scanner<'a> {
                         return true;
                     }
                     if e.is_dir() {
-                        if mode == Mode::Smart && !in_logs && has_ext_ci(e.name, b"mpkg") {
-                            actions.push(WalkAction::Add(d.join(e.name_os()), Kind::Installer));
+                        if installer_bundle(e.name) {
+                            if mode == Mode::Smart && !in_logs {
+                                actions.push(WalkAction::Add(d.join(e.name_os()), Kind::Installer));
+                            }
                             return true;
                         }
                         if mode == Mode::Dev && build::is_build_dir_name(e.name) {
@@ -792,7 +1032,8 @@ impl<'a> Scanner<'a> {
                                 && (has_ext_ci(e.name, b"dmg")
                                     || has_ext_ci(e.name, b"pkg")
                                     || has_ext_ci(e.name, b"mpkg")
-                                    || has_ext_ci(e.name, b"xip")) =>
+                                    || has_ext_ci(e.name, b"xip")
+                                    || has_ext_ci(e.name, b"iso")) =>
                         {
                             actions.push(WalkAction::Add(d.join(e.name_os()), Kind::Installer));
                         }
@@ -875,31 +1116,48 @@ impl<'a> Scanner<'a> {
         ];
         for sub in SUBS {
             if self.prog.stop() || inv.counts.len() >= MAX_ROWS {
+                inv.incomplete = true;
                 return;
             }
-            let Some(dir) = resolve_under(app_bundle, Path::new(sub)) else {
-                continue;
-            };
+            let dir = app_bundle.join(sub);
+            // An absent optional folder is normal. An unreadable one cannot
+            // establish that its helpers have no claim on Library data.
+            match dir.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(m) if m.is_dir() && !cloud(&m) && !self.s.blocked(&dir) && exact(&dir) => (),
+                _ => {
+                    inv.incomplete = true;
+                    continue;
+                }
+            }
             let Ok(reader) = fs::read_dir(&dir) else {
+                inv.incomplete = true;
                 continue;
             };
-            for entry in reader.flatten() {
-                if self.prog.stop() || inv.counts.len() >= MAX_ROWS {
+            for (index, entry) in reader.enumerate() {
+                if self.prog.stop() || index >= MAX_ROWS || inv.counts.len() >= MAX_ROWS {
+                    inv.incomplete = true;
                     return;
                 }
+                let Ok(entry) = entry else {
+                    inv.incomplete = true;
+                    continue;
+                };
                 let p = entry.path();
-                let is_nested = p.extension().is_some_and(|e| {
+                if !p.extension().is_some_and(|e| {
                     e.eq_ignore_ascii_case("app")
                         || e.eq_ignore_ascii_case("appex")
                         || e.eq_ignore_ascii_case("xpc")
-                });
-                if !is_nested {
+                }) {
                     continue;
                 }
-                if p.symlink_metadata().is_ok_and(|m| m.is_dir() && !cloud(&m))
+                if !self.s.blocked(&p)
+                    && p.symlink_metadata().is_ok_and(|m| m.is_dir() && !cloud(&m))
                     && let Some(id) = bundle_id(&p)
                 {
                     inv.count(&id);
+                } else {
+                    inv.incomplete = true;
                 }
             }
         }
@@ -921,9 +1179,8 @@ impl<'a> Scanner<'a> {
             self.reader
                 .read_dir(&dir, self.s, self.prog, &mut stats, |e, stats| {
                     let is_app = has_ext_ci(e.name, b"app");
-                    let is_owner_bundle = is_app
-                        || (!collect_apps
-                            && (has_ext_ci(e.name, b"appex") || has_ext_ci(e.name, b"prefpane")));
+                    let is_owner_bundle =
+                        is_app || has_ext_ci(e.name, b"appex") || has_ext_ci(e.name, b"prefpane");
                     if e.is_symlink() {
                         actions.push(AppAction::Symlink {
                             path: dir.join(e.name_os()),
@@ -1043,69 +1300,53 @@ impl<'a> Scanner<'a> {
         inv.incomplete |= self.out.truncated || self.out.skipped != 0 || self.prog.stop();
         inv
     }
-    fn app_rows(&mut self, orphan: bool) {
+    fn app_rows(&mut self, include_apps: bool, include_orphans: bool) {
+        self.prog
+            .set_detail("发现已安装应用", "Discovering installed apps");
         let Inventory {
             mut apps,
             counts,
             incomplete,
-        } = self.installed(!orphan);
+        } = self.installed(include_apps);
         self.out.inventory_incomplete = incomplete;
         if self.prog.stop() || self.out.exhausted {
             return;
         }
         let lib = resolve_or_raw(&self.s.home, Path::new("Library"));
-        if orphan {
-            let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-            for sub in LIBS {
-                // Require a confirmed host application for sensitive extension and service data.
-                if matches!(sub, "LaunchAgents" | "Containers" | "Application Scripts") {
-                    continue;
-                }
-                let dir = resolve_or_raw(&lib, Path::new(sub));
-                candidates.clear();
-                let mut stats = ReadStats::default();
-                self.reader
-                    .read_dir(&dir, self.s, self.prog, &mut stats, |e, _| {
-                        let Some(name) = e.name_str() else {
-                            return true;
-                        };
-                        let Some(id) = (match sub {
-                            "Preferences" | "LaunchAgents" => name.strip_suffix(".plist"),
-                            "Saved Application State" => name.strip_suffix(".savedState"),
-                            _ => Some(name),
-                        }) else {
-                            return true;
-                        };
-                        if valid_id(id)
-                            && id.matches('.').count() >= 2
-                            && !protected_id(id)
-                            && !crate::platform::host_bundle_ids(id)
-                                .iter()
-                                .any(|cand| counts.contains_key(&cand.to_ascii_lowercase()))
-                        {
-                            let p = dir.join(e.name_os());
-                            if !social_path(&lib, &p) {
-                                candidates.push((p, id.to_owned()));
-                            }
-                        }
-                        true
-                    });
-                stats.apply(&mut self.out);
-                for (p, id) in candidates.drain(..) {
-                    if self.prog.stop() || self.out.exhausted {
-                        break;
-                    }
-                    self.add(&p, Kind::Orphan, &id, 0);
-                }
-            }
-        } else {
+        let mut next_group = 1usize;
+        if include_apps {
             apps.sort_by_key(|(p, _)| p.file_name().unwrap_or_default().to_ascii_lowercase());
+            if !apps.is_empty() {
+                self.prog.total.store(apps.len() as u64, Relaxed);
+                self.prog.checked.store(0, Relaxed);
+            }
             for (index, (path, id)) in apps.into_iter().enumerate() {
                 if self.prog.stop() || self.out.exhausted {
                     break;
                 }
+                let app_name = path
+                    .file_stem()
+                    .or_else(|| path.file_name())
+                    .map_or_else(|| id.clone(), |n| n.to_string_lossy().into_owned());
+                self.prog.set_detail(
+                    format!("分析应用 · {app_name}"),
+                    format!("Analyzing · {app_name}"),
+                );
                 let group = index + 1;
+                next_group = group + 1;
                 self.add(&path, Kind::App, &id, group);
+                if let Some(row) = self
+                    .out
+                    .rows
+                    .last_mut()
+                    .filter(|r| r.group == group && r.kind == Kind::App && r.selectable())
+                {
+                    let info = crate::core::thin::inspect_app_universal_overhead(&path, self.prog);
+                    if info.reclaimable_bytes > 0 {
+                        row.note = crate::core::thin::format_universal_note(&info);
+                    }
+                }
+                self.prog.checked.store((index + 1) as u64, Relaxed);
                 if counts[&id.to_ascii_lowercase()] != 1
                     || self
                         .out
@@ -1135,6 +1376,60 @@ impl<'a> Scanner<'a> {
                     if !social_path(&lib, &p) {
                         self.add(&p, Kind::Related, &id, group)
                     }
+                }
+            }
+        }
+        if include_orphans && !self.prog.stop() && !self.out.exhausted {
+            self.prog.total.store(0, Relaxed);
+            self.prog.clear_fraction();
+            self.prog
+                .set_detail("检查卸载残留数据", "Checking app leftovers");
+            let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+            for sub in LIBS {
+                // Require a confirmed host application for sensitive extension and service data.
+                if matches!(sub, "LaunchAgents" | "Containers" | "Application Scripts") {
+                    continue;
+                }
+                let dir = resolve_or_raw(&lib, Path::new(sub));
+                candidates.clear();
+                let mut stats = ReadStats::default();
+                self.reader
+                    .read_dir(&dir, self.s, self.prog, &mut stats, |e, _| {
+                        let Some(name) = e.name_str() else {
+                            return true;
+                        };
+                        let Some(id) = (match sub {
+                            "Preferences" | "LaunchAgents" => name.strip_suffix(".plist"),
+                            "Saved Application State" => name.strip_suffix(".savedState"),
+                            _ => Some(name),
+                        }) else {
+                            return true;
+                        };
+                        if valid_id(id)
+                            && id.matches('.').count() >= 2
+                            && !protected_id(id)
+                            && !has_owner(&counts, id)
+                        {
+                            let p = dir.join(e.name_os());
+                            if !social_path(&lib, &p) {
+                                candidates.push((p, id.to_owned()));
+                            }
+                        }
+                        true
+                    });
+                stats.apply(&mut self.out);
+                for (p, id) in candidates.drain(..) {
+                    if self.prog.stop() || self.out.exhausted {
+                        break;
+                    }
+                    let group = if include_apps {
+                        let g = next_group;
+                        next_group += 1;
+                        g
+                    } else {
+                        0
+                    };
+                    self.add(&p, Kind::Orphan, &id, group);
                 }
             }
         }
@@ -1211,6 +1506,30 @@ fn installed_app_name_map(
     map
 }
 
+fn electron_app_support_id(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "cursor" => Some("com.todesktop.230313mzl4w4u92"),
+        "windsurf" => Some("com.exafunction.windsurf"),
+        "code" => Some("com.microsoft.VSCode"),
+        "claude" => Some("com.anthropic.claudefordesktop"),
+        "chatgpt" => Some("com.openai.chat"),
+        "notion" => Some("notion.id"),
+        "spotify" => Some("com.spotify.client"),
+        "figma" => Some("com.figma.Desktop"),
+        "obsidian" => Some("md.obsidian"),
+        "linear" => Some("com.linear"),
+        "postman" => Some("com.postmanlabs.mac"),
+        "insomnia" => Some("com.insomnia.app"),
+        "raycast" => Some("com.raycast.macos"),
+        "arc" => Some("company.thebrowser.Browser"),
+        "lm studio" => Some("ai.elementlabs.lmstudio"),
+        "cherrystudio" | "cherry studio" => Some("com.kangfenmao.CherryStudio"),
+        "zed" => Some("dev.zed.Zed"),
+        "antigravity" => Some("com.google.antigravity"),
+        _ => None,
+    }
+}
+
 fn match_app_cache_owner(name: &str, app_names: &HashMap<String, String>) -> Option<String> {
     let low = name.to_ascii_lowercase();
     for cand in [
@@ -1237,6 +1556,15 @@ pub fn run(mode: Mode, s: &Scope, prog: &Progress) -> Report {
     let lib = resolve_or_raw(&s.home, Path::new("Library"));
     match mode {
         Mode::Smart => {
+            let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+            let mut add_unique = |scanner: &mut Scanner<'_>, p: &Path, kind: Kind, id: &str| {
+                let key = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                if seen_paths.insert(key) {
+                    scanner.add(p, kind, id, 0);
+                }
+            };
+
+            prog.set_detail("扫描应用与浏览器缓存", "Scanning app & browser caches");
             let app_names = installed_app_name_map(s, prog, &mut x.reader);
             let caches_dir = resolve_or_raw(&lib, Path::new("Caches"));
             let mut direct_caches: Vec<(PathBuf, String)> = Vec::new();
@@ -1261,7 +1589,7 @@ pub fn run(mode: Mode, s: &Scope, prog: &Progress) -> Report {
                 } else if let Some(id) = direct_browser_cache_id(name) {
                     direct_caches.push((p, id.to_owned()));
                 } else if valid_id(name) {
-                    direct_caches.push((p, name.to_owned()));
+                    direct_caches.push((p, normalize_cache_owner_id(name)));
                 } else if let Some(id) = match_app_cache_owner(name, &app_names) {
                     direct_caches.push((p, id));
                 }
@@ -1272,7 +1600,7 @@ pub fn run(mode: Mode, s: &Scope, prog: &Progress) -> Report {
                 if prog.stop() || x.out.exhausted {
                     break;
                 }
-                x.add(&p, Kind::Cache, &name, 0);
+                add_unique(&mut x, &p, Kind::Cache, &name);
             }
             for (browser_dir, name) in browser_dirs {
                 if prog.stop() || x.out.exhausted {
@@ -1290,6 +1618,7 @@ pub fn run(mode: Mode, s: &Scope, prog: &Progress) -> Report {
                             ("Google", Some("Chrome Beta")) => "com.google.Chrome.beta",
                             ("Google", Some("Chrome Canary")) => "com.google.Chrome.canary",
                             ("Google", Some("Chrome Dev")) => "com.google.Chrome.dev",
+                            ("Google", Some("Chrome-headless")) => "com.google.Chrome",
                             ("BraveSoftware", Some("Brave-Browser")) => "com.brave.Browser",
                             ("BraveSoftware", Some("Brave-Browser-Beta")) => {
                                 "com.brave.Browser.beta"
@@ -1307,33 +1636,237 @@ pub fn run(mode: Mode, s: &Scope, prog: &Progress) -> Report {
                     if prog.stop() || x.out.exhausted {
                         break;
                     }
-                    x.add(&child, Kind::Cache, id, 0);
+                    add_unique(&mut x, &child, Kind::Cache, id);
                 }
             }
+
+            // Unified sweep: include package-manager & tool caches directly in Smart Clean.
+            prog.set_detail("扫描开发工具与包缓存", "Scanning dev & package caches");
+            for (path, host_id) in build::CACHES {
+                if prog.stop() || x.out.exhausted {
+                    break;
+                }
+                let resolved = resolve_or_raw(&s.home, Path::new(path));
+                if resolved.exists() {
+                    add_unique(&mut x, &resolved, Kind::Package, host_id);
+                }
+            }
+
+            // Unified sweep (`mo clean` + `mo purge`): discover project build outputs
+            // (`target`, `node_modules`, `.next`, `build`, `Pods`, etc.) in standard code roots.
+            prog.set_detail("扫描项目构建产物", "Scanning project build outputs");
+            const DEV_ROOTS: &[&str] = &[
+                "code",
+                "Developer",
+                "Projects",
+                "workspace",
+                "Workspace",
+                "src",
+            ];
+            let mut walked_dev: HashSet<PathBuf> = HashSet::new();
+            for rel in DEV_ROOTS {
+                if prog.stop() || x.out.exhausted {
+                    break;
+                }
+                if let Some(dir) = resolve_under(&s.home, Path::new(rel)).filter(|p| p.is_dir())
+                    && walked_dev.insert(dir.clone())
+                {
+                    x.walk(&dir, Mode::Dev);
+                }
+            }
+
+            // Safe rebuildable Chromium/Electron cache leaves inside third-party Application Support dirs.
+            prog.set_detail("扫描容器与桌面应用缓存", "Scanning container & app caches");
+            let app_support_dir = resolve_or_raw(&lib, Path::new("Application Support"));
+            if app_support_dir.is_dir() {
+                const LEAF_CACHES: &[&str] = &[
+                    "Cache",
+                    "Cache.noindex",
+                    "Code Cache",
+                    "GPUCache",
+                    "GPUPersistentCache",
+                    "GrShaderCache",
+                    "ShaderCache",
+                    "GraphiteDawnCache",
+                    "DawnGraphiteCache",
+                    "DawnWebGPUCache",
+                    "CachedData",
+                    "CachedExtensionVSIXs",
+                    "Extensions Update Cache",
+                    "Crashpad/completed",
+                ];
+                let mut electron_roots: Vec<(PathBuf, String)> = Vec::new();
+                let mut as_stats = ReadStats::default();
+                x.reader
+                    .read_dir(&app_support_dir, s, prog, &mut as_stats, |e, _| {
+                        if !e.is_dir() || e.is_symlink() || e.is_cloud() {
+                            return true;
+                        }
+                        let Some(name) = e.name_str() else {
+                            return true;
+                        };
+                        if name.starts_with('.') || is_protected_cache_name(name) {
+                            return true;
+                        }
+                        let app_dir = app_support_dir.join(e.name_os());
+                        if social_path(&lib, &app_dir) || s.excluded(&app_dir) {
+                            return true;
+                        }
+                        let owner = electron_app_support_id(name)
+                            .map(str::to_owned)
+                            .or_else(|| match_app_cache_owner(name, &app_names));
+                        if let Some(id) = owner {
+                            electron_roots.push((app_dir, id));
+                        }
+                        true
+                    });
+                as_stats.apply(&mut x.out);
+                for (app_dir, id) in electron_roots {
+                    if prog.stop() || x.out.exhausted {
+                        break;
+                    }
+                    for leaf in LEAF_CACHES {
+                        if prog.stop() || x.out.exhausted {
+                            break;
+                        }
+                        let candidate = app_dir.join(leaf);
+                        if candidate
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_dir() && !m.is_symlink() && !cloud(&m))
+                        {
+                            add_unique(&mut x, &candidate, Kind::Cache, &id);
+                        }
+                    }
+                }
+
+                // Strictly rebuildable Chromium browser root & profile cache leaves only.
+                // Never touches Cookies, Login Data, Bookmarks, History, Local Storage or IndexedDB.
+                const CHROMIUM_ROOTS: &[(&str, &str)] = &[
+                    ("Google/Chrome", "com.google.Chrome"),
+                    ("Google/Chrome Beta", "com.google.Chrome.beta"),
+                    ("Google/Chrome Canary", "com.google.Chrome.canary"),
+                    ("BraveSoftware/Brave-Browser", "com.brave.Browser"),
+                    ("Microsoft Edge", "com.microsoft.edgemac"),
+                    ("Arc/User Data", "company.thebrowser.Browser"),
+                    ("Vivaldi", "com.vivaldi.Vivaldi"),
+                    ("Chromium", "org.chromium.Chromium"),
+                ];
+                const BROWSER_TOP_LEAVES: &[&str] = &[
+                    "GrShaderCache",
+                    "ShaderCache",
+                    "GraphiteDawnCache",
+                    "GPUPersistentCache",
+                    "Crashpad/completed",
+                ];
+                const PROFILE_LEAVES: &[&str] = &[
+                    "Code Cache",
+                    "GPUCache",
+                    "DawnGraphiteCache",
+                    "DawnWebGPUCache",
+                    "Service Worker/CacheStorage",
+                ];
+                for (rel_root, host_id) in CHROMIUM_ROOTS {
+                    if prog.stop() || x.out.exhausted {
+                        break;
+                    }
+                    let root_dir = resolve_or_raw(&app_support_dir, Path::new(rel_root));
+                    if !root_dir
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_dir() && !m.is_symlink() && !cloud(&m))
+                    {
+                        continue;
+                    }
+                    for leaf in BROWSER_TOP_LEAVES {
+                        if prog.stop() || x.out.exhausted {
+                            break;
+                        }
+                        let candidate = root_dir.join(leaf);
+                        if candidate
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_dir() && !m.is_symlink() && !cloud(&m))
+                        {
+                            add_unique(&mut x, &candidate, Kind::Cache, host_id);
+                        }
+                    }
+                    let mut profiles: Vec<PathBuf> = Vec::new();
+                    let mut pr_stats = ReadStats::default();
+                    x.reader
+                        .read_dir(&root_dir, s, prog, &mut pr_stats, |e, _| {
+                            if !e.is_dir() || e.is_symlink() || e.is_cloud() {
+                                return true;
+                            }
+                            let Some(name) = e.name_str() else {
+                                return true;
+                            };
+                            if name == "Default" || name.starts_with("Profile ") {
+                                profiles.push(root_dir.join(e.name_os()));
+                            }
+                            true
+                        });
+                    pr_stats.apply(&mut x.out);
+                    for profile_dir in profiles {
+                        for leaf in PROFILE_LEAVES {
+                            if prog.stop() || x.out.exhausted {
+                                break;
+                            }
+                            let candidate = profile_dir.join(leaf);
+                            if candidate
+                                .symlink_metadata()
+                                .is_ok_and(|m| m.is_dir() && !m.is_symlink() && !cloud(&m))
+                            {
+                                add_unique(&mut x, &candidate, Kind::Cache, host_id);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Safe third-party sandboxed container caches (`~/Library/Containers/<id>/Data/Library/Caches/<id>`).
+            let containers_dir = resolve_or_raw(&lib, Path::new("Containers"));
+            if containers_dir.is_dir() {
+                let mut container_caches: Vec<(PathBuf, String)> = Vec::new();
+                let mut c_stats = ReadStats::default();
+                x.reader
+                    .read_dir(&containers_dir, s, prog, &mut c_stats, |e, _| {
+                        if !e.is_dir() || e.is_symlink() || e.is_cloud() {
+                            return true;
+                        }
+                        let Some(id) = e.name_str() else {
+                            return true;
+                        };
+                        if !valid_id(id) || protected_id(id) {
+                            return true;
+                        }
+                        let container = containers_dir.join(e.name_os());
+                        if social_path(&lib, &container) || s.excluded(&container) {
+                            return true;
+                        }
+                        let cache = container.join("Data/Library/Caches").join(id);
+                        if cache
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_dir() && !m.is_symlink() && !cloud(&m))
+                        {
+                            container_caches.push((cache, id.to_owned()));
+                        }
+                        true
+                    });
+                c_stats.apply(&mut x.out);
+                for (cache, id) in container_caches {
+                    if prog.stop() || x.out.exhausted {
+                        break;
+                    }
+                    add_unique(&mut x, &cache, Kind::Cache, &id);
+                }
+            }
+
+            prog.set_detail("扫描日志与安装包", "Scanning logs & installers");
             for path in [
                 resolve_or_raw(&lib, Path::new("Logs")),
                 resolve_or_raw(&s.home, Path::new("Downloads")),
+                resolve_or_raw(&s.home, Path::new("Desktop")),
             ] {
                 if !matches!(path.try_exists(), Ok(false)) {
                     x.walk(&path, mode);
-                }
-            }
-            if x.out.rows.iter().any(|r| {
-                r.kind == Kind::Installer
-                    && r.path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("dmg"))
-            }) {
-                let mounted = crate::platform::mounted_disk_images();
-                if !mounted.is_empty() {
-                    for row in &mut x.out.rows {
-                        if row.kind == Kind::Installer
-                            && row.hold.is_none()
-                            && mounted.contains(&row.path)
-                        {
-                            row.hold = Some(Hold::MountedImage);
-                        }
-                    }
                 }
             }
         }
@@ -1348,10 +1881,15 @@ pub fn run(mode: Mode, s: &Scope, prog: &Progress) -> Report {
             }
             x.walk(&s.root, mode);
         }
-        Mode::Apps | Mode::Orphans => x.app_rows(mode == Mode::Orphans),
+        Mode::Apps => x.app_rows(true, true),
+        Mode::Orphans => x.app_rows(false, true),
         Mode::Duplicates => {
             let files = x.walk(&s.root, mode);
             duplicates::groups(files, prog, &mut x.out);
+            // Keep protection attached to the path when the user switches keepers.
+            for row in &mut x.out.rows {
+                x.guards.protect(row, s, prog);
+            }
         }
         Mode::Social => {
             for (i, (name, dirs)) in CHAT.iter().enumerate() {
@@ -1362,7 +1900,26 @@ pub fn run(mode: Mode, s: &Scope, prog: &Progress) -> Report {
             }
         }
         Mode::Changes => return history::changes(s),
-        Mode::Settings => {}
+        Mode::Optimize | Mode::Monitor | Mode::Brew | Mode::Settings => {}
+    }
+    if x.out.rows.iter().any(|row| {
+        (row.selectable() || row.can_recheck_build() || row.kind == Kind::Original)
+            && row.needs_image_check()
+    }) {
+        let images = crate::platform::mounted_disk_images_detailed(prog);
+        for row in &mut x.out.rows {
+            if (row.selectable()
+                || row.can_recheck_build()
+                || (row.kind == Kind::Original && row.hold.is_none()))
+                && row.needs_image_check()
+            {
+                row.hold = match &images {
+                    None => Some(Hold::Incomplete),
+                    Some(list) if row.mounted_image(list) => Some(Hold::MountedImage),
+                    _ => row.hold,
+                };
+            }
+        }
     }
     if !matches!(mode, Mode::Apps | Mode::Duplicates) {
         x.out.rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));

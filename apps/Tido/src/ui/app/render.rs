@@ -1,17 +1,73 @@
+mod brew;
+mod monitor;
+mod optimize;
 mod results;
 mod settings;
+mod sweep;
 
 use super::*;
+use crate::ui::glass::{
+    FloatingPillView, GlassModuleView, ModuleTone, ScopeTabItem, SegmentBarView, add_hairline,
+    create_window_backdrop, is_native_glass_view, make_glass_icon_well, make_glass_pill,
+    make_glass_scope_tabs, set_glass_content_view, update_window_backdrop_appearance,
+};
 mod chrome;
 mod scroll;
 mod sunburst;
-pub(super) use scroll::ScrollList;
+pub(super) use monitor::MonitorLiveState;
+pub(super) use scroll::{IconLoader, ScrollList};
 pub(super) use sunburst::SunburstSync;
 
-const SIDE: f64 = 220.;
-const HEADER_H: f64 = 56.;
-const INLINE_PROGRESS_H: f64 = 38.;
-const RESULTS_FOOTER: f64 = 68.;
+pub(super) fn history_notice(
+    report: &Report,
+    filter: ChangeFilter,
+    l: Lang,
+) -> Option<(&'static str, &'static str)> {
+    let empty = "clock.arrow.circlepath";
+    let error = "exclamationmark.triangle";
+    if filter == ChangeFilter::Activity {
+        return match report.activity.as_deref() {
+            None => Some((
+                error,
+                l.t(
+                    "操作记录无法读取，请检查文件格式、大小和权限",
+                    "Cannot read activity. Check the file format, size and permissions.",
+                ),
+            )),
+            Some([]) => Some((
+                empty,
+                l.t(
+                    "尚无清理、卸载、瘦身或优化操作记录",
+                    "No clean, uninstall, slim or optimize activity yet",
+                ),
+            )),
+            Some(_) => None,
+        };
+    }
+    if report.notice == SnapshotNotice::StoreError {
+        Some((
+            error,
+            l.t(
+                "历史快照无法读取，请检查文件格式、大小和权限",
+                "Cannot read snapshots. Check the file format, size and permissions.",
+            ),
+        ))
+    } else if report.rows.is_empty() {
+        Some((
+            empty,
+            l.t(
+                "暂无快照，完整扫描同一范围两次即可对比空间变化",
+                "No snapshots yet. Scan the same scope twice to compare sizes.",
+            ),
+        ))
+    } else {
+        None
+    }
+}
+
+const HEADER_H: f64 = 62.;
+const PAGE_PAD_X: f64 = 40.;
+const RESULTS_FOOTER: f64 = 0.;
 
 fn card_height(available: f64) -> f64 {
     (available - RESULTS_FOOTER).max(160.)
@@ -56,16 +112,6 @@ fn digit_text(
     t
 }
 
-fn picture(v: &NSView, img: Option<Retained<NSImage>>, f: CGRect, tint: Option<Retained<NSColor>>) {
-    let view = NSImageView::initWithFrame(NSImageView::alloc(v.mtm()), f);
-    view.setImage(img.as_deref());
-    view.setImageScaling(NSImageScaling::ScaleProportionallyDown);
-    if let Some(color) = tint {
-        view.setContentTintColor(Some(&color))
-    }
-    v.addSubview(&view)
-}
-
 /// Crisp native vector SF Symbol rendered at exact point size with zero bitmap stretching (`ScaleNone`).
 fn symbol_in(
     v: &NSView,
@@ -103,52 +149,40 @@ fn symbol(v: &NSView, s: &str, x: f64, y: f64, n: f64, active: bool) {
     );
 }
 
-fn panel(v: &NSView, f: CGRect, style: SurfaceStyle) -> Retained<MistCardView> {
-    let card = MistCardView::new(f, style, false, v.mtm());
+fn panel(v: &NSView, f: CGRect, style: SurfaceStyle) -> Retained<GlassModuleView> {
+    let (tone, radius) = match style {
+        SurfaceStyle::ContentCanvas => (ModuleTone::WindowCanvas, 0.0),
+        SurfaceStyle::ElevatedCard => (ModuleTone::Card, 19.0),
+        SurfaceStyle::BottomDock => (ModuleTone::Dock, 0.0),
+        SurfaceStyle::StorageWell => (ModuleTone::Tile, 16.0),
+        SurfaceStyle::IconBadge => (ModuleTone::IconWell, f.size.width.min(f.size.height) * 0.5),
+        SurfaceStyle::Hairline => (ModuleTone::Hairline, 0.0),
+        SurfaceStyle::Pill { .. } => (ModuleTone::SoftPill, f.size.height * 0.5),
+        _ => (ModuleTone::Card, 14.0),
+    };
+    let card = GlassModuleView::new(f, radius, tone, v.mtm());
     v.addSubview(&card);
     card
 }
 
 fn line(v: &NSView, x: f64, y: f64, w: f64) {
-    panel(v, rect(x, y, w, 0.5), SurfaceStyle::Hairline);
+    add_hairline(v, rect(x, y, w, 0.5));
 }
 
 fn storage_meter(v: &NSView, f: CGRect, used_ratio: f64) {
-    panel(
-        v,
-        f,
-        SurfaceStyle::Pill {
-            r: 0.5,
-            g: 0.54,
-            b: 0.60,
-            alpha: 0.18,
-        },
-    );
+    let bar = SegmentBarView::new(f, v.mtm());
     let clamped = used_ratio.clamp(0.0, 1.0);
     if clamped > 0. {
-        let (r, g, b) = if clamped >= 0.90 {
-            (0.95, 0.27, 0.25) // Apple Red (>90% full)
+        let color = if clamped >= 0.90 {
+            (0.95, 0.27, 0.25, 0.95) // Apple Red (>90% full)
         } else if clamped >= 0.78 {
-            (0.98, 0.58, 0.14) // Apple Orange (78–90% full)
+            (0.98, 0.58, 0.14, 0.95) // Apple Orange (78–90% full)
         } else {
-            (0.0, 0.478, 1.0) // Apple Blue
+            (0.18, 0.52, 0.96, 0.95) // Apple Blue
         };
-        panel(
-            v,
-            rect(
-                f.origin.x,
-                f.origin.y,
-                (f.size.width * clamped).max(3.),
-                f.size.height,
-            ),
-            SurfaceStyle::Pill {
-                r,
-                g,
-                b,
-                alpha: 0.92,
-            },
-        );
+        bar.set_segments(vec![(clamped, color)]);
     }
+    v.addSubview(&bar);
 }
 
 fn meter(v: &NSView, f: CGRect, fraction: f64) {
@@ -178,199 +212,6 @@ fn meter(v: &NSView, f: CGRect, fraction: f64) {
                 alpha: 0.85,
             },
         );
-    }
-}
-
-fn hint(mode: Mode, l: Lang) -> &'static str {
-    match mode {
-        Mode::Smart => l.t(
-            "定位可重建缓存、过期日志和下载目录中的安装包。",
-            "Find app caches, old logs and installers in Downloads.",
-        ),
-        Mode::Space => l.t(
-            "点击文件夹查看下一级。磁盘内容变化后，可重新扫描更新。",
-            "Explore folders instantly. Scan again to refresh disk usage.",
-        ),
-        Mode::Large => l.t(
-            "按文件大小筛选个人文件，可按磁盘占用或修改时间排序。",
-            "Filter personal files by size, then sort by disk usage or modification time.",
-        ),
-        Mode::Dev => l.t(
-            "检查项目构建目录和本机开发缓存，锁定疑似源码。",
-            "Inspect project builds and local caches. Suspected source is locked.",
-        ),
-        Mode::Apps => l.t(
-            "选择应用单独卸载，或连同匹配的用户数据一起核对。",
-            "Select an app alone or review it with its matched data.",
-        ),
-        Mode::Orphans => l.t(
-            "根据应用标识符匹配。外置或未发现的应用可能仍在使用这些数据。",
-            "Unmatched identifiers may belong to apps on another disk.",
-        ),
-        Mode::Duplicates => l.t(
-            "逐字节核对内容。点击图钉可更换每组保留的文件。",
-            "Byte-for-byte verification. Pin a file to keep it instead.",
-        ),
-        Mode::Social => l.t(
-            "按应用查看聊天文件和本地数据，只读分析。",
-            "Inspect local chat data by app. Files stay untouched.",
-        ),
-        Mode::Changes => l.t(
-            "对比相同范围最近两次完整扫描，展示变化最大的 100 项。",
-            "Compare the last two complete scans per scope. Top 100 changes.",
-        ),
-        Mode::Settings => l.t(
-            "语言、外观与本地数据保护",
-            "Language, appearance and local data protection",
-        ),
-    }
-}
-
-fn intro(mode: Mode, l: Lang) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
-    match mode {
-        Mode::Smart => vec![
-            (
-                "square.stack.3d.up",
-                l.t("应用缓存", "App Caches"),
-                l.t(
-                    "检查用户资源库中的第三方与主流浏览器缓存（自动保护系统目录）",
-                    "Check third-party and browser caches in Library while protecting system data",
-                ),
-                l.t("可重建", "Rebuildable"),
-            ),
-            (
-                "doc.text",
-                l.t("旧日志与崩溃报告", "Old Logs & Crash Reports"),
-                l.t(
-                    "筛选超过 7 天的日志、轮转归档与诊断崩溃记录",
-                    "Review logs, rotated archives and diagnostics older than 7 days",
-                ),
-                l.t("> 7 天", "> 7 Days"),
-            ),
-            (
-                "shippingbox",
-                l.t("安装包", "Installers"),
-                l.t(
-                    "查找下载目录里的 DMG、PKG 与 XIP，自动锁定已挂载映像",
-                    "Locate DMG, PKG and XIP files in Downloads; mounted images stay locked",
-                ),
-                "DMG · PKG · XIP",
-            ),
-        ],
-        Mode::Dev => vec![
-            (
-                "hammer",
-                l.t("历史项目构建", "Project Builds"),
-                "Rust · SwiftPM · Node.js · Python · Gradle · Next.js",
-                l.t("源码保护", "Source Protection"),
-            ),
-            (
-                "shippingbox",
-                l.t("包管理器缓存", "Package Managers"),
-                "Cargo · Homebrew · pip · Yarn · npm · Go · CocoaPods",
-                l.t("可重下", "Re-fetchable"),
-            ),
-            (
-                "wrench.and.screwdriver",
-                l.t("开发环境", "Development Tools"),
-                "Xcode DerivedData · Gradle · uv",
-                l.t("本机缓存", "Local Cache"),
-            ),
-        ],
-        Mode::Social => vec![
-            (
-                "message",
-                l.t("即时通讯", "Messaging"),
-                "WeChat · QQ · Telegram · WhatsApp",
-                l.t("只读统计", "Read-Only"),
-            ),
-            (
-                "bubble.left.and.bubble.right",
-                l.t("团队协作", "Teams"),
-                "Slack · Discord · Feishu · DingTalk",
-                l.t("只读统计", "Read-Only"),
-            ),
-            (
-                "lock.shield",
-                l.t("隐私边界", "Privacy First"),
-                l.t(
-                    "按目录统计占用，不读取聊天内容",
-                    "Measure folder usage without reading messages",
-                ),
-                l.t("零修改", "No Writes"),
-            ),
-        ],
-        Mode::Changes => vec![
-            (
-                "clock",
-                l.t("建立基线", "Create a Baseline"),
-                l.t(
-                    "先运行一次空间分析，完整结果将保存在本机",
-                    "Run Disk Usage to save your first complete local snapshot.",
-                ),
-                l.t("第 1 步", "Step 1"),
-            ),
-            (
-                "arrow.triangle.2.circlepath",
-                l.t("再次扫描对比", "Scan Again to Compare"),
-                l.t(
-                    "使用相同目录和过滤条件后，在这里查看变化",
-                    "Use the same folder and filters to see changes here.",
-                ),
-                l.t("第 2 步", "Step 2"),
-            ),
-        ],
-        _ => vec![
-            (
-                "magnifyingglass",
-                l.t("按需扫描", "Scan on Demand"),
-                match mode {
-                    Mode::Space => l.t(
-                        "选定一个目录后扫描一次，浏览子目录无需重新扫描",
-                        "Scan a folder once, then explore its subfolders without rescanning.",
-                    ),
-                    Mode::Large => l.t(
-                        "选择文件夹，使用顶部门槛分段控件一键切换大小阈值",
-                        "Choose a folder and switch the minimum size threshold above.",
-                    ),
-                    Mode::Duplicates => l.t(
-                        "选择一个文件夹，同时检查符合条件的子目录",
-                        "Choose a folder to check it and its eligible subfolders.",
-                    ),
-                    Mode::Apps => l.t(
-                        "检查应用程序目录，系统应用受保护",
-                        "Check your Applications folders. System apps are protected.",
-                    ),
-                    Mode::Orphans => l.t(
-                        "从个人资源库中查找偏好设置、缓存和应用支持文件",
-                        "Look for preferences, caches and support files in your Library.",
-                    ),
-                    _ => l.t(
-                        "扫描时可以切换到其他面板",
-                        "You can switch panels during a scan.",
-                    ),
-                },
-                l.t("只读", "Read-Only"),
-            ),
-            (
-                "eye",
-                l.t("核对详情", "Inspect Results"),
-                l.t(
-                    "查看路径与影响，或在访达中定位",
-                    "Check paths and impacts or reveal files in Finder.",
-                ),
-                l.t("可追溯", "Transparent"),
-            ),
-            (
-                "shield.checkered",
-                l.t("由你决定", "Stay in Control"),
-                l.t(
-                    "扫描不会移动文件，也不会自动清空废纸篓",
-                    "Scanning moves nothing. Trash is never emptied automatically.",
-                ),
-                l.t("废纸篓", "Trash Safe"),
-            ),
-        ],
     }
 }
 
@@ -424,145 +265,221 @@ impl Controller {
         b
     }
 
-    fn build_sidebar(
+    fn build_topbar(
         &self,
-        sidebar_host: &NSView,
-        h: f64,
+        topbar_host: &NSView,
+        w: f64,
         l: Lang,
         active: Mode,
-    ) -> (Vec<NavRow>, Retained<MistFlippedView>) {
-        clear_subviews(sidebar_host);
+    ) -> (
+        Vec<NavPill>,
+        Retained<NSImageView>,
+        Retained<MistFlippedView>,
+    ) {
+        clear_subviews(topbar_host);
         let mtm = self.mtm();
-        let f = rect(0., 0., SIDE, h);
-        let bg = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), f);
-        bg.setMaterial(NSVisualEffectMaterial::Sidebar);
-        bg.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-        bg.setState(NSVisualEffectState::FollowsWindowActiveState);
-        sidebar_host.addSubview(&bg);
-        let v = MistFlippedView::new(f, mtm);
-        bg.addSubview(&v);
-
-        // Compact MistRipple brand mark below traffic lights (no visual clash with Hero icon)
-        picture(
-            &v,
-            NSApplication::sharedApplication(mtm).applicationIconImage(),
-            rect(16., 40., 28., 28.),
-            None,
-        );
-        let brand = make_bold_title("Tido", 15.5, mtm);
-        brand.setFrame(rect(50., 44., 62., 20.));
-        v.addSubview(&brand);
-
-        let ver = make_colored_label(
-            concat!("v", env!("CARGO_PKG_VERSION")),
-            10.5,
-            false,
-            &NSColor::tertiaryLabelColor(),
-            mtm,
-        );
-        ver.setFrame(rect(96., 48., 64., 14.));
-        v.addSubview(&ver);
-
-        for (y, name) in [
-            (84., l.t("储存空间", "STORAGE")),
-            (248., l.t("应用与数据", "APPS & DATA")),
-        ] {
-            let sec = make_colored_label(name, 10.5, true, &NSColor::tertiaryLabelColor(), mtm);
-            sec.setFrame(rect(22., y, SIDE - 36., 14.));
-            v.addSubview(&sec);
-        }
-
+        let active_sec = NavSection::from_mode(active);
         let vars = self.ivars();
         let saved_states = vars.indicator_states.borrow();
-        let mut nav_rows = Vec::with_capacity(MODES.len());
-        for (idx, mode) in MODES.into_iter().enumerate() {
-            let y = match idx {
-                0..=3 => 102. + idx as f64 * 33.,
-                4..=8 => 266. + (idx - 4) as f64 * 33.,
-                _ => h - 42.,
-            };
-            let selected = mode == active;
-            let row =
-                TidoInteractiveRow::new(rect(12., y, SIDE - 24., 31.), selected, 8.0, true, mtm);
-            v.addSubview(&row);
-            let nav_tint = if selected {
-                NSColor::controlAccentColor()
+
+        // Centered floating Tahoe Liquid Glass navigation capsule (6 flat destinations)
+        let primary_sections = [
+            NavSection::Clean,
+            NavSection::Space,
+            NavSection::Apps,
+            NavSection::Brew,
+            NavSection::Optimize,
+            NavSection::Monitor,
+        ];
+        let pad = 4.;
+        let seg_h = 30.;
+        let pill_h = seg_h + pad * 2.;
+        let seg_w = if l == Lang::Zh { 60. } else { 66. };
+        let nav_w = seg_w * primary_sections.len() as f64 + pad * 2.;
+        let nav_x = ((w - nav_w) * 0.5).round();
+        let nav_y = 12.;
+
+        // Persistent compact disk capacity indicator right of nav capsule beside Settings gear.
+        let gear_x = w - 58.0;
+        let nav_right = nav_x + nav_w;
+        let disk_w = (gear_x - nav_right - 28.0).clamp(150.0, 184.0);
+        let disk_x = (gear_x - disk_w - 14.0).round();
+        let disk_host = MistFlippedView::new(rect(disk_x, 13.0, disk_w, 36.0), mtm);
+        topbar_host.addSubview(&disk_host);
+
+        let nav_container =
+            FloatingPillView::new(rect(nav_x, nav_y, nav_w, pill_h), pill_h * 0.5, mtm);
+        topbar_host.addSubview(&nav_container);
+        let surface = nav_container.surface();
+
+        let mut nav_pills = Vec::with_capacity(primary_sections.len());
+        for (idx, section) in primary_sections.into_iter().enumerate() {
+            let sx = pad + idx as f64 * seg_w;
+            let selected = section == active_sec;
+            let active_bg = GlassModuleView::new(
+                rect(sx, pad, seg_w, seg_h),
+                seg_h * 0.5,
+                ModuleTone::SoftPill,
+                mtm,
+            );
+            active_bg.setHidden(!selected);
+            surface.addSubview(&active_bg);
+
+            let title = section.title(l);
+            let label = make_label(title, 13.0, selected, !selected, mtm);
+            label.setAlignment(NSTextAlignment::Center);
+            label.setTextColor(Some(&*if selected {
+                NSColor::labelColor()
             } else {
                 NSColor::secondaryLabelColor()
-            };
-            let icon = symbol_in(
-                &row,
-                mode.symbol(),
-                rect(8., 0., 24., 31.),
-                14.,
-                selected,
-                &nav_tint,
-            );
-            let title = mode.title(l);
-            // High-contrast labelColor on selected row (only SF Symbol gets Apple Blue — MistHub HIG)
-            let label = text(
-                &row,
-                title,
-                rect(36., 7., SIDE - 82., 18.),
-                13.,
-                selected,
-                false,
-            );
-            label.setTextColor(Some(&NSColor::labelColor()));
+            }));
+            label.setFrame(rect(sx, pad + 6.5, seg_w, 17.));
+            surface.addSubview(&label);
 
-            let status = if mode != active && vars.jobs.borrow().running(mode) {
-                InlineFeedbackState::Loading
-            } else {
-                saved_states
-                    .get(&mode)
-                    .cloned()
-                    .unwrap_or(InlineFeedbackState::Idle)
-            };
+            let status = section.feedback(&saved_states);
             let indicator = InlineFeedbackSlot::new_status_dot(
-                rect(SIDE - 46., 8., 15., 15.),
+                rect(sx + seg_w - 13., pad + 4., 10., 10.),
                 DotTone::Green,
                 &status,
                 mtm,
             );
             indicator.setHidden(matches!(status, InlineFeedbackState::Idle));
-            row.addSubview(&indicator);
-            self.hit(&row, row.bounds(), idx as isize, title);
-            nav_rows.push(NavRow {
-                mode,
-                surface: row,
-                icon,
+            surface.addSubview(&indicator);
+
+            self.hit(
+                &surface,
+                rect(sx, pad, seg_w, seg_h),
+                TAG_SECTION_BASE + idx as isize,
+                title,
+            );
+            nav_pills.push(NavPill {
+                section,
+                active_bg,
                 label,
                 indicator,
             });
         }
 
-        let storage_host = MistFlippedView::new(rect(12., h - 116., SIDE - 24., 54.), mtm);
-        v.addSubview(&storage_host);
-        line(&v, 14., h - 52., SIDE - 28.);
-        (nav_rows, storage_host)
+        // Right-aligned circular floating glass Settings gear button
+        let gear_sz = 32.;
+        let gear_container =
+            FloatingPillView::new(rect(w - 58., 15., gear_sz, gear_sz), gear_sz * 0.5, mtm);
+        topbar_host.addSubview(&gear_container);
+        let gear_surface = gear_container.surface();
+        let settings_active = active_sec == NavSection::Settings;
+        let gear_tint = if settings_active {
+            NSColor::controlAccentColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+        let settings_icon = symbol_in(
+            &gear_surface,
+            "gearshape",
+            rect(0., 0., gear_sz, gear_sz),
+            14.5,
+            settings_active,
+            &gear_tint,
+        );
+        self.hit(
+            &gear_surface,
+            rect(0., 0., gear_sz, gear_sz),
+            TAG_SECTION_BASE + (NAV_SECTIONS.len() as isize - 1),
+            NavSection::Settings.title(l),
+        );
+
+        (nav_pills, settings_icon, disk_host)
     }
 
-    pub(super) fn update_sidebar_selection(&self, active: Mode) {
-        let Some(shell) = self.ivars().shell.borrow().as_ref().map(|s| {
-            s.nav_rows
-                .iter()
-                .map(|r| (r.mode, r.surface.clone(), r.icon.clone(), r.label.clone()))
-                .collect::<Vec<_>>()
+    pub(super) fn render_topbar_disk(&self) {
+        let Some(disk_host) = self
+            .ivars()
+            .shell
+            .borrow()
+            .as_ref()
+            .map(|s| s.disk_host.clone())
+        else {
+            return;
+        };
+        clear_subviews(&disk_host);
+        let Some(disk) = *self.ivars().disk_space.borrow() else {
+            return;
+        };
+        let dw = disk_host.bounds().size.width;
+        let l = language();
+        let m = self.mtm();
+        let used_ratio = (1.0 - disk.available as f64 / disk.total.max(1) as f64).clamp(0.0, 1.0);
+        let icon_tint = if used_ratio >= 0.90 {
+            NSColor::systemRedColor()
+        } else if used_ratio >= 0.78 {
+            NSColor::systemOrangeColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+        symbol_in(
+            &disk_host,
+            "internaldrive",
+            rect(0.0, 4.5, 14.0, 14.0),
+            10.5,
+            false,
+            &icon_tint,
+        );
+        let cap_txt = if l == Lang::Zh {
+            if dw >= 170.0 {
+                format!("可用 {} / {}", size(disk.available), size(disk.total))
+            } else {
+                format!("可用 {}", size(disk.available))
+            }
+        } else if dw >= 176.0 {
+            format!("{} / {} free", size(disk.available), size(disk.total))
+        } else {
+            format!("{} free", size(disk.available))
+        };
+        let cap_lbl = make_mono_digit_label(&cap_txt, 11.2, false, true, m);
+        cap_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        cap_lbl.setFrame(rect(17.0, 4.0, (dw - 17.0).max(80.0), 15.0));
+        disk_host.addSubview(&cap_lbl);
+
+        storage_meter(&disk_host, rect(0.0, 23.5, dw, 4.5), used_ratio);
+
+        let tip = if l == Lang::Zh {
+            format!(
+                "Macintosh HD · 可用 {} / 共 {}（已用 {:.0}%）· 点击查看空间分析",
+                size(disk.available),
+                size(disk.total),
+                used_ratio * 100.0
+            )
+        } else {
+            format!(
+                "Macintosh HD · {} free of {} ({:.0}% used) · Click for Disk Usage",
+                size(disk.available),
+                size(disk.total),
+                used_ratio * 100.0
+            )
+        };
+        self.hit(
+            &disk_host,
+            rect(0.0, 0.0, dw, 36.0),
+            TAG_SECTION_BASE + 1,
+            &tip,
+        );
+    }
+
+    pub(super) fn update_nav_selection(&self, active: Mode) {
+        let active_sec = NavSection::from_mode(active);
+        let Some((pills, settings_icon)) = self.ivars().shell.borrow().as_ref().map(|s| {
+            (
+                s.nav_pills
+                    .iter()
+                    .map(|p| (p.section, p.active_bg.clone(), p.label.clone()))
+                    .collect::<Vec<_>>(),
+                s.settings_icon.clone(),
+            )
         }) else {
             return;
         };
-        for (mode, surface, icon, label) in shell {
-            let selected = mode == active;
-            surface.set_selected(selected);
-            let tint = if selected {
-                NSColor::controlAccentColor()
-            } else {
-                NSColor::secondaryLabelColor()
-            };
-            if let Some(img) = sf_symbol(mode.symbol(), 14., selected) {
-                icon.setImage(Some(&img));
-            }
-            icon.setContentTintColor(Some(&tint));
+        for (section, active_bg, label) in pills {
+            let selected = section == active_sec;
+            active_bg.setHidden(!selected);
             let weight = unsafe {
                 if selected {
                     NSFontWeightSemibold
@@ -570,63 +487,24 @@ impl Controller {
                     NSFontWeightRegular
                 }
             };
-            label.setFont(Some(&NSFont::systemFontOfSize_weight(13., weight)));
+            label.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, weight)));
+            label.setTextColor(Some(&*if selected {
+                NSColor::labelColor()
+            } else {
+                NSColor::secondaryLabelColor()
+            }));
         }
-    }
-
-    pub(super) fn render_storage_well(&self) {
-        let vars = self.ivars();
-        let host = vars.shell.borrow().as_ref().map(|s| s.storage_host.clone());
-        let Some(host) = host else {
-            return;
-        };
-        clear_subviews(&host);
-        let Some(disk) = *vars.disk_space.borrow() else {
-            return;
-        };
-        let l = language();
-        let mtm = self.mtm();
-        let used_ratio = 1. - disk.available as f64 / disk.total.max(1) as f64;
-        let well = panel(&host, host.bounds(), SurfaceStyle::StorageWell);
-        let tip = if disk.available > disk.immediate {
-            format!(
-                "{} {} · {} {} · {} {}",
-                l.t("可用（含系统可清除）", "Available (incl. purgeable)"),
-                size(disk.available),
-                l.t("立即可用", "Immediately free"),
-                size(disk.immediate),
-                l.t("总容量", "Total"),
-                size(disk.total),
-            )
-        } else {
-            format!(
-                "{} {} · {} {}",
-                l.t("可用空间", "Available"),
-                size(disk.available),
-                l.t("总容量", "Total"),
-                size(disk.total),
-            )
-        };
-        well.setToolTip(Some(&ns(&tip)));
-        digit_text(
-            &well,
-            &format!("{} {}", size(disk.available), l.t("可用", "free")),
-            rect(12., 10., 116., 16.),
-            12.,
-            true,
-            false,
-        );
-        let total_lbl = make_mono_digit_label(&size(disk.total), 10.5, false, true, mtm);
-        total_lbl.setTextColor(Some(&NSColor::tertiaryLabelColor()));
-        total_lbl.setAlignment(NSTextAlignment::Right);
-        total_lbl.setFrame(rect(116., 11., well.bounds().size.width - 128., 15.));
-        well.addSubview(&total_lbl);
-
-        storage_meter(
-            &well,
-            rect(12., 34., well.bounds().size.width - 24., 6.),
-            used_ratio,
-        );
+        if let Some(icon) = settings_icon {
+            let settings_active = active_sec == NavSection::Settings;
+            if let Some(img) = sf_symbol("gearshape", 14.5, settings_active) {
+                icon.setImage(Some(&img));
+            }
+            icon.setContentTintColor(Some(&*if settings_active {
+                NSColor::controlAccentColor()
+            } else {
+                NSColor::secondaryLabelColor()
+            }));
+        }
     }
 
     pub(super) fn render_full(&self) {
@@ -639,42 +517,54 @@ impl Controller {
         let window = &v.window;
         let f = window.frame().size;
         let h = f.height.max(640.).round();
-        let w = (f.width.max(960.) - SIDE).round();
+        let w = f.width.max(960.).round();
         let mode = v.panels.borrow().current.mode;
 
         let mut shell_slot = v.shell.borrow_mut();
         let shell = shell_slot.get_or_insert_with(|| {
-            let root = MistFlippedView::new(rect(0., 0., w + SIDE, h), m);
-            let sidebar_host = MistFlippedView::new(rect(0., 0., SIDE, h), m);
-            let body_host = MistFlippedView::new(rect(SIDE, 0., w, h), m);
-            root.addSubview(&sidebar_host);
-            root.addSubview(&body_host);
-            let divider = panel(&root, rect(SIDE, 0., 0.5, h), SurfaceStyle::Hairline);
-            let toast_host = MistFlippedView::new(rect(SIDE, h - 108., w, 46.), m);
+            let backdrop = create_window_backdrop(rect(0., 0., w, h), false, m);
+            let canvas_tone = if is_native_glass_view(&backdrop) {
+                ModuleTone::GlassSurface
+            } else {
+                ModuleTone::WindowCanvas
+            };
+            let root = GlassModuleView::new(rect(0., 0., w, h), 0.0, canvas_tone, m);
+            let body_host = MistFlippedView::new(rect(0., HEADER_H, w, h - HEADER_H), m);
+            let topbar_host = MistFlippedView::new(rect(0., 0., w, HEADER_H), m);
+            let disk_host = MistFlippedView::new(rect(w - 256., 13., 184., 36.), m);
+            let toast_host = MistFlippedView::new(rect(0., h - 122., w, 46.), m);
             toast_host.setHidden(true);
+            root.addSubview(&body_host);
+            root.addSubview(&topbar_host);
             root.addSubview(&toast_host);
-            window.setContentView(Some(&root));
+            set_glass_content_view(&backdrop, &root);
+            window.setContentView(Some(&backdrop));
+            update_window_backdrop_appearance(&backdrop, is_dark_appearance(&root));
             Shell {
+                backdrop,
                 root,
-                sidebar_host,
-                divider,
+                topbar_host,
+                disk_host,
                 body_host,
                 toast_host,
-                storage_host: MistFlippedView::new(rect(0., 0., 0., 0.), m),
-                nav_rows: Vec::new(),
+                nav_pills: Vec::new(),
+                settings_icon: None,
             }
         });
-        shell.root.setFrame(rect(0., 0., w + SIDE, h));
-        shell.sidebar_host.setFrame(rect(0., 0., SIDE, h));
-        shell.divider.setFrame(rect(SIDE, 0., 0.5, h));
-        shell.body_host.setFrame(rect(SIDE, 0., w, h));
-        shell.toast_host.setFrame(rect(SIDE, h - 108., w, 46.));
-        let sidebar = shell.sidebar_host.clone();
-        let (nav_rows, storage_host) = self.build_sidebar(&sidebar, h, l, mode);
-        shell.nav_rows = nav_rows;
-        shell.storage_host = storage_host;
+        shell.backdrop.setFrame(rect(0., 0., w, h));
+        shell.root.setFrame(rect(0., 0., w, h));
+        shell.topbar_host.setFrame(rect(0., 0., w, HEADER_H));
+        shell
+            .body_host
+            .setFrame(rect(0., HEADER_H, w, h - HEADER_H));
+        shell.toast_host.setFrame(rect(0., h - 122., w, 46.));
+        let topbar = shell.topbar_host.clone();
+        let (nav_pills, settings_icon, disk_host) = self.build_topbar(&topbar, w, l, mode);
+        shell.nav_pills = nav_pills;
+        shell.settings_icon = Some(settings_icon);
+        shell.disk_host = disk_host;
         drop(shell_slot);
-        self.render_storage_well();
+        self.render_topbar_disk();
         self.render_body();
         self.render_toast();
     }
@@ -685,6 +575,9 @@ impl Controller {
         let v = self.ivars();
         if v.panels.borrow().current.mode == Mode::Settings {
             self.save_settings_scroll();
+        }
+        if let Some(clip) = v.body.borrow().brew_clip.as_ref() {
+            v.brew_scroll_y.set(clip.bounds().origin.y.max(0.0));
         }
         self.detach_list();
         v.body.replace(BodyViews::default());
@@ -698,25 +591,75 @@ impl Controller {
         let h = bounds.height;
         let busy = self.current_busy();
 
-        let body = panel(&body_host, rect(0., 0., w, h), SurfaceStyle::ContentCanvas);
         let s = self.state();
         let mode = s.mode;
+        let section = NavSection::from_mode(mode);
+        v.last_sub_mode.borrow_mut().insert(section, mode);
+        let modes = section.sub_modes();
+        let offset = if modes.len() > 1 {
+            let items = modes
+                .iter()
+                .map(|mode| (mode.title(l), false, None))
+                .collect::<Vec<_>>();
+            let selected = modes
+                .iter()
+                .position(|&m| m == mode)
+                .expect("mode in section");
+            let (tabs, width) = make_glass_scope_tabs(
+                &items,
+                selected,
+                CGPoint::new(0., 0.),
+                w - 2. * PAGE_PAD_X,
+                30.,
+                self,
+                sel!(tidoSubMode:),
+                m,
+            );
+            tabs.setFrameOrigin(CGPoint::new(((w - width) * 0.5).round(), 0.));
+            body_host.addSubview(&tabs);
+            36.
+        } else {
+            0.
+        };
+        let h = h - offset;
+        let body = MistFlippedView::new(rect(0., offset, w, h), m);
+        body_host.addSubview(&body);
 
-        // -------------------------------------------------------------------
-        // Unified 56pt Apple Toolbar + Adaptive Content Canvas
-        // -------------------------------------------------------------------
-        self.render_toolbar(&body, &s, l, busy);
         if mode == Mode::Settings {
             drop(s);
             self.settings(&body, w, h, l);
             return;
         }
+        if mode == Mode::Monitor {
+            drop(s);
+            self.render_monitor(&body, w, h, l);
+            return;
+        }
+        if mode == Mode::Brew {
+            drop(s);
+            self.render_brew(&body, w, h, l);
+            return;
+        }
+        if mode == Mode::Optimize {
+            let jobs = v.jobs.borrow();
+            let job = jobs.0.get(&mode);
+            if let Some(kind @ (JobKind::OptimizeApply | JobKind::QuickLook)) = job.map(|j| j.kind)
+            {
+                self.render_maintenance_progress(&body, w, &s, l, kind);
+            } else if let Some(report) = &s.opt_report {
+                self.render_optimize(&body, w, h, &s, report, l, busy);
+            } else {
+                self.render_empty_or_scanning(&body, w, h, offset, &s, l, busy);
+            }
+            if let Some(job) = job {
+                self.show_progress(job);
+            }
+            drop(s);
+            return;
+        }
 
-        let scanned = s.report.is_some();
-        let show_empty = !scanned
-            || (mode == Mode::Changes && s.report.as_ref().is_some_and(|r| r.rows.is_empty()));
-        if show_empty {
-            self.render_empty_or_scanning(&body, w, h, &s, l, busy);
+        if s.report.is_none() {
+            self.render_empty_or_scanning(&body, w, h, offset, &s, l, busy);
             if busy && let Some(job) = v.jobs.borrow().0.get(&mode) {
                 self.show_progress(job);
             }
@@ -724,149 +667,23 @@ impl Controller {
             return;
         }
 
-        // Active Workspace (scanned): optional 38pt inline progress bar when rescanning/removing
-        let mut top_y = HEADER_H;
-        if busy {
-            self.render_inline_progress(&body, w, l);
-            if let Some(job) = v.jobs.borrow().0.get(&mode) {
-                self.show_progress(job);
-            }
-            top_y += INLINE_PROGRESS_H;
-        }
-
-        let y = top_y + 12.;
-        let content_y = y + 34.;
-        let search_x = w - 222.;
-        let sort_w = if l == Lang::Zh { 134. } else { 158. };
-        let sort_x = if !s.review {
-            search_x - sort_w - 10.
+        // Active Workspace (scanned): locked 56pt header (inline progress replaces right buttons when busy)
+        let content_y = if s.review {
+            self.render_review_header(&body, &s, l, w, 0., busy);
+            56.
+        } else if matches!(mode, Mode::Smart | Mode::Apps) {
+            self.render_summary_header_row(&body, &s, l, w, 0., busy);
+            56.
         } else {
-            w - 28. - sort_w
+            self.render_open_header(&body, &s, l, w, 0., busy);
+            56.
         };
-        let has_sort_slot = !(mode == Mode::Space && s.map);
-        let caption_right = if has_sort_slot {
-            sort_x - 10.
-        } else if !s.review {
-            search_x - 10.
-        } else {
-            w - 28.
-        };
-
-        let sort_host = MistFlippedView::new(rect(sort_x, y - 1., sort_w, 25.), m);
-        body.addSubview(&sort_host);
-        v.body.borrow_mut().sort_host = Some(sort_host);
-
-        // Keep Space folder path visible even when skipped entries prevent saving a snapshot.
-        let mut notice_pill: Option<(String, String)> = None;
-        let (caption, is_warning) = if !s.message.is_empty() {
-            (s.message.clone(), false)
-        } else if s.report.as_ref().is_some_and(|r| r.inventory_incomplete) {
-            (
-                l.t(
-                    "部分应用身份未知，已锁定关联数据和残留",
-                    "Unknown app identities. Data and leftovers locked.",
-                )
-                .into(),
-                true,
-            )
-        } else if mode == Mode::Space {
-            if let Some(r) = &s.report
-                && r.notice.active()
-            {
-                let short = match r.notice {
-                    SnapshotNotice::LimitReached => l.t("已达上限", "Partial").to_string(),
-                    SnapshotNotice::SkippedEntries => {
-                        format!("{} {}", l.t("跳过", "Skipped"), r.skipped)
-                    }
-                    SnapshotNotice::TooManyRows => l.t("未存快照", "No snapshot").to_string(),
-                    SnapshotNotice::StoreError => l.t("快照异常", "History error").to_string(),
-                    SnapshotNotice::None => String::new(),
-                };
-                notice_pill = Some((short, r.notice.message(r.skipped, l)));
-            }
-            (s.path().display().to_string(), false)
-        } else if let Some(r) = &s.report
-            && r.notice.active()
-        {
-            (r.notice.message(r.skipped, l), true)
-        } else if mode.folder() {
-            (s.path().display().to_string(), false)
-        } else if mode == Mode::Changes {
-            (l.t("最近扫描记录", "Latest Scans").into(), false)
-        } else if s.review {
-            (
-                l.t(
-                    "取消勾选即可保留原件，核对无误后点击底部按钮移至废纸篓",
-                    "Uncheck items to keep; confirm Move to Trash below",
-                )
-                .into(),
-                false,
-            )
-        } else {
-            (l.t("扫描结果", "Scan Results").into(), false)
-        };
-
-        let mut cap_w = (caption_right - 30.).max(80.);
-        if let Some((short, full_tip)) = notice_pill {
-            let (pill, pw) = make_pill(
-                &short,
-                SurfaceStyle::Pill {
-                    r: 0.98,
-                    g: 0.58,
-                    b: 0.14,
-                    alpha: 0.16,
-                },
-                &NSColor::systemOrangeColor(),
-                CGPoint::new(caption_right - 10., y + 2.),
-                m,
-            );
-            let px = (caption_right - pw).max(160.);
-            pill.setFrame(rect(px.round(), (y + 2.).round(), pw, 20.));
-            pill.setToolTip(Some(&ns(&full_tip)));
-            body.addSubview(&pill);
-            cap_w = (px - 38.).max(80.);
+        if busy && let Some(job) = v.jobs.borrow().0.get(&mode) {
+            self.show_progress(job);
         }
 
-        if mode == Mode::Space && s.message.is_empty() {
-            self.render_breadcrumb(&body, &s, l, 28., y, cap_w, busy);
-        } else {
-            let cap = text(
-                &body,
-                &caption,
-                rect(30., y + 3., cap_w, 19.),
-                12.5,
-                true,
-                s.review,
-            );
-            if is_warning {
-                cap.setTextColor(Some(&NSColor::systemOrangeColor()));
-            }
-        }
-
-        if !s.review {
-            let search = NSSearchField::initWithFrame(
-                NSSearchField::alloc(m),
-                rect(search_x, y - 1., 194., 25.),
-            );
-            search.setPlaceholderString(Some(&ns(l.t("搜索路径或名称", "Filter path or name"))));
-            search.setToolTip(Some(&ns(l.t(
-                "输入关键词实时筛选（⌘F 快速聚焦）",
-                "Type to filter live (⌘F to focus)",
-            ))));
-            search.setStringValue(&ns(&s.query));
-            // Native AppKit debounced live search (keeps focus intact while filtering).
-            search.setSendsWholeSearchString(false);
-            search.setSendsSearchStringImmediately(false);
-            search.setEnabled(!busy);
-            unsafe {
-                search.setTarget(Some(self));
-                search.setAction(Some(sel!(tidoSearch:)))
-            }
-            body.addSubview(&search);
-            v.body.borrow_mut().search_field = Some(search);
-        }
-
-        let results_host = MistFlippedView::new(rect(0., content_y, w, h - content_y), m);
+        let results_host =
+            MistFlippedView::new(rect(0., content_y, w, (h - content_y).max(120.)), m);
         body.addSubview(&results_host);
         v.body.borrow_mut().results_host = Some(results_host);
         drop(s);
@@ -881,13 +698,25 @@ impl Controller {
         action: objc2::runtime::Sel,
         busy: bool,
     ) {
-        let refs: Vec<(&str, bool)> = labels.iter().map(|(s, m)| (s.as_str(), *m)).collect();
-        let (tabs, _) = make_apple_scope_tabs(
-            &refs,
+        let items: Vec<ScopeTabItem<'_>> =
+            labels.iter().map(|(s, m)| (s.as_str(), *m, None)).collect();
+        self.attach_glass_scope_bar(host, &items, selected, action, busy);
+    }
+
+    fn attach_glass_scope_bar(
+        &self,
+        host: &NSView,
+        items: &[ScopeTabItem<'_>],
+        selected: usize,
+        action: objc2::runtime::Sel,
+        busy: bool,
+    ) {
+        let (tabs, _) = make_glass_scope_tabs(
+            items,
             selected,
-            CGPoint::new(28., 0.),
-            host.bounds().size.width - 56.,
-            27.,
+            CGPoint::new(PAGE_PAD_X, 0.),
+            host.bounds().size.width - PAGE_PAD_X * 2.,
+            28.,
             self,
             action,
             self.mtm(),
@@ -903,7 +732,7 @@ impl Controller {
         let Some(r) = &s.report else {
             return;
         };
-        if s.review || r.rows.is_empty() {
+        if s.review || (r.rows.is_empty() && !s.space_large && s.mode != Mode::Large) {
             return;
         }
         let q = s.query.to_lowercase();
@@ -918,39 +747,52 @@ impl Controller {
             Mode::Smart => {
                 let mut all_bytes = 0u64;
                 let mut all_sel = 0usize;
-                let mut per_kind = [(0usize, 0u64, 0usize); 3];
-                let kinds = [Kind::Cache, Kind::Log, Kind::Installer];
+                let mut per_cat = [(0usize, 0u64, 0usize); 6];
                 for (idx, row) in r.rows.iter().enumerate() {
                     let is_sel = s.selected.contains(&idx);
                     if is_sel {
                         all_sel += 1;
                     }
-                    if let Some(pos) = kinds.iter().position(|&k| k == row.kind) {
-                        if is_sel {
-                            per_kind[pos].2 += 1;
-                        }
-                        if State::matches_query(row, &q, l) {
-                            all_bytes = all_bytes.saturating_add(row.bytes);
-                            per_kind[pos].0 += 1;
-                            per_kind[pos].1 = per_kind[pos].1.saturating_add(row.bytes);
-                        }
+                    let cat = SmartCategory::classify(row);
+                    let pos = SmartCategory::ALL
+                        .iter()
+                        .position(|&c| c == cat)
+                        .unwrap_or(3);
+                    if is_sel {
+                        per_cat[pos].2 += 1;
+                    }
+                    if State::matches_query(row, &q, l) {
+                        all_bytes = all_bytes.saturating_add(row.bytes);
+                        per_cat[pos].0 += 1;
+                        per_cat[pos].1 = per_cat[pos].1.saturating_add(row.bytes);
                     }
                 }
-                let mut labels = vec![(
+                let mut owned = Vec::with_capacity(7);
+                owned.push((
                     format_size_tab(l.t("全部", "All"), all_bytes, all_sel),
                     false,
-                )];
-                for (pos, k) in kinds.iter().enumerate() {
-                    let (count, bytes, sel) = per_kind[pos];
-                    labels.push((format_size_tab(k.label(l), bytes, sel), count == 0));
+                    None,
+                ));
+                for (pos, cat) in SmartCategory::ALL.iter().enumerate() {
+                    let (count, bytes, sel) = per_cat[pos];
+                    let txt = if sel > 0 {
+                        format!("{} ({sel}) · {}", cat.label(l), size(bytes))
+                    } else if count > 0 {
+                        format!("{} · {}", cat.label(l), size(bytes))
+                    } else {
+                        cat.label(l).to_string()
+                    };
+                    owned.push((txt, count == 0, Some(cat.color_rgba())));
                 }
-                let selected = match s.kind_filter {
-                    Some(Kind::Cache) => 1,
-                    Some(Kind::Log) => 2,
-                    Some(Kind::Installer) => 3,
-                    _ => 0,
-                };
-                self.attach_scope_bar(host, &labels, selected, sel!(tidoSmartFilter:), busy);
+                let selected = s
+                    .smart_category
+                    .and_then(|c| SmartCategory::ALL.iter().position(|&x| x == c))
+                    .map_or(0, |i| i + 1);
+                let items: Vec<ScopeTabItem<'_>> = owned
+                    .iter()
+                    .map(|(txt, muted, dot)| (txt.as_str(), *muted, *dot))
+                    .collect();
+                self.attach_glass_scope_bar(host, &items, selected, sel!(tidoSmartFilter:), busy);
             }
             Mode::Dev => {
                 let mut all_bytes = 0u64;
@@ -988,7 +830,7 @@ impl Controller {
                 };
                 self.attach_scope_bar(host, &labels, selected, sel!(tidoDevFilter:), busy);
             }
-            Mode::Large => {
+            Mode::Large | Mode::Space => {
                 let mut all_bytes = 0u64;
                 let mut all_sel = 0usize;
                 let mut per_cat = [(0usize, 0u64, 0usize); 3];
@@ -1034,7 +876,41 @@ impl Controller {
                     LargeFilter::Other => 3,
                     LargeFilter::All => 0,
                 };
-                self.attach_scope_bar(host, &labels, selected, sel!(tidoLargeFilter:), busy);
+                let seg_w = 178.;
+                let seg_x = host.bounds().size.width - PAGE_PAD_X - seg_w;
+                let categories =
+                    MistFlippedView::new(rect(0., 0., seg_x + PAGE_PAD_X - 12., 28.), self.mtm());
+                self.attach_scope_bar(&categories, &labels, selected, sel!(tidoLargeFilter:), busy);
+                host.addSubview(&categories);
+                if s.mode == Mode::Large || s.space_large {
+                    let sel_idx = space::LARGE_THRESHOLDS
+                        .iter()
+                        .position(|&v| v == s.scope.minimum)
+                        .unwrap_or(0);
+                    let seg = make_apple_segmented_tabs(
+                        &["100 MB", "500 MB", "1 GB"],
+                        sel_idx,
+                        rect(seg_x, 2., seg_w, 25.),
+                        self,
+                        sel!(tidoLargeMin:),
+                        self.mtm(),
+                    );
+                    if busy {
+                        seg.setAlphaValue(0.55);
+                    }
+                    seg.setToolTip(Some(&ns(if s.space_large {
+                        l.t(
+                            "筛选只读预览，无需重扫",
+                            "Filter the read-only preview without rescanning",
+                        )
+                    } else {
+                        l.t(
+                            "更改门槛将清空选择并重新扫描",
+                            "Changing the threshold clears selections and rescans",
+                        )
+                    })));
+                    host.addSubview(&seg);
+                }
             }
             Mode::Changes => {
                 let mut all_cnt = 0usize;
@@ -1053,6 +929,11 @@ impl Controller {
                         }
                     }
                 }
+                let activity = l.t("操作记录", "Activity");
+                let op_label = match r.activity.as_ref() {
+                    Some(entries) => format!("{activity} · {}", entries.len()),
+                    None => format!("{activity} · !"),
+                };
                 let labels = [
                     (format!("{} · {all_cnt}", l.t("全部快照", "All")), false),
                     (
@@ -1063,13 +944,72 @@ impl Controller {
                         format!("{} · {shrunk}", l.t("仅看减少", "Shrunk")),
                         shrunk == 0,
                     ),
+                    (op_label, false),
                 ];
                 let selected = match s.change_filter {
                     ChangeFilter::All => 0,
                     ChangeFilter::Grown => 1,
                     ChangeFilter::Shrunk => 2,
+                    ChangeFilter::Activity => 3,
                 };
                 self.attach_scope_bar(host, &labels, selected, sel!(tidoChangeFilter:), busy);
+            }
+            Mode::Apps => {
+                let mut all_cnt = 0usize;
+                let mut univ_cnt = 0usize;
+                let mut univ_bytes = 0u64;
+                let mut orphan_cnt = 0usize;
+                let mut orphan_bytes = 0u64;
+                for row in &r.rows {
+                    if !State::matches_query(row, &q, l) {
+                        continue;
+                    }
+                    match row.kind {
+                        Kind::App => {
+                            all_cnt += 1;
+                            if let Some((b, mas)) = thin::parse_universal_note(&row.note)
+                                && b > 0
+                                && !mas
+                            {
+                                univ_cnt += 1;
+                                univ_bytes = univ_bytes.saturating_add(b);
+                            }
+                        }
+                        Kind::Orphan => {
+                            orphan_cnt += 1;
+                            orphan_bytes = orphan_bytes.saturating_add(row.bytes);
+                        }
+                        _ => {}
+                    }
+                }
+                let labels = [
+                    (
+                        format!("{} · {}", l.t("全部", "All"), all_cnt + orphan_cnt),
+                        false,
+                    ),
+                    (
+                        format!(
+                            "{} ({univ_cnt}) · ~{}",
+                            l.t("可瘦身", "Universal"),
+                            size(univ_bytes)
+                        ),
+                        univ_cnt == 0,
+                    ),
+                    (
+                        format!(
+                            "{} ({orphan_cnt}) · {}",
+                            l.t("疑似残留", "Leftovers"),
+                            size(orphan_bytes)
+                        ),
+                        orphan_cnt == 0,
+                    ),
+                ];
+                let sel_idx = match s.apps_filter {
+                    AppsFilter::All => 0,
+                    AppsFilter::Universal => 1,
+                    AppsFilter::Orphans => 2,
+                };
+                self.attach_scope_bar(host, &labels, sel_idx, sel!(tidoAppsFilter:), busy);
             }
             _ => {}
         }
@@ -1081,13 +1021,17 @@ impl Controller {
         let l = language();
         let v = self.ivars();
         self.detach_list();
-        let (host, sort_host) = {
+        let (host, sort_host, filter_host) = {
             let mut bv = v.body.borrow_mut();
             bv.header_select = None;
             bv.scope_host = None;
             bv.dock_host = None;
             bv.sunburst = None;
-            (bv.results_host.clone(), bv.sort_host.clone())
+            (
+                bv.results_host.clone(),
+                bv.sort_host.clone(),
+                bv.filter_host.clone(),
+            )
         };
         let Some(host) = host else {
             self.render_body();
@@ -1102,6 +1046,7 @@ impl Controller {
         let indices = s.visible(l);
         let treemap = s.mode == Mode::Space
             && s.map
+            && !s.space_large
             && s.report
                 .as_ref()
                 .is_some_and(|r| indices.iter().any(|&i| r.rows[i].bytes > 0));
@@ -1113,28 +1058,173 @@ impl Controller {
                 self.sort_controls(sort_host, &s, l, sort_host.bounds(), busy);
             }
         }
+        if let Some(filter_host) = filter_host.as_ref() {
+            self.render_filter_button(filter_host, &s, l, busy);
+        }
 
         let mut local_y = 0.;
+        if !s.review && s.report.as_ref().is_some_and(|r| !r.rows.is_empty()) {
+            if mode == Mode::Smart {
+                local_y += self.render_smart_sweep_hero(&host, &s, l, w, busy);
+            } else if mode == Mode::Apps {
+                local_y += self.render_apps_summary_band(&host, &s, l, w, busy);
+            } else if mode == Mode::Dev {
+                local_y += self.render_mode_summary_hero(&host, &s, l, w);
+            }
+        }
         if !s.review
-            && s.report.as_ref().is_some_and(|r| !r.rows.is_empty())
-            && matches!(mode, Mode::Smart | Mode::Dev | Mode::Large | Mode::Changes)
+            && s.report.as_ref().is_some_and(|r| {
+                matches!(mode, Mode::Large | Mode::Changes)
+                    || (mode == Mode::Space && s.space_large)
+                    || (!r.rows.is_empty() && mode == Mode::Dev)
+            })
         {
-            let scope_host = MistFlippedView::new(rect(0., 0., w, 37.), self.mtm());
+            let scope_host = MistFlippedView::new(rect(0., local_y, w, 36.), self.mtm());
             host.addSubview(&scope_host);
             self.render_scope_bar(&scope_host, &s, l, busy);
             v.body.borrow_mut().scope_host = Some(scope_host);
-            local_y = 37.;
+            local_y += 36.;
         }
 
-        let list_h = card_height(host_h - local_y);
-        let list = panel(
-            &host,
-            rect(28., local_y, w - 56., list_h),
-            SurfaceStyle::ElevatedCard,
-        );
+        let cw = (w - PAGE_PAD_X * 2.).max(240.);
+        let list_h = if treemap {
+            (host_h - local_y - 62.).max(220.)
+        } else {
+            card_height(host_h - local_y)
+        };
+        let list = MistFlippedView::new(rect(PAGE_PAD_X, local_y, cw, list_h), self.mtm());
+        host.addSubview(&list);
+        if mode == Mode::Changes
+            && let Some(report) = &s.report
+        {
+            if let Some((icon, message)) = history_notice(report, s.change_filter, l) {
+                symbol(&list, icon, cw / 2. - 14., list_h / 2. - 36., 24., false);
+                text(
+                    &list,
+                    message,
+                    rect(18., list_h / 2., cw - 36., 22.),
+                    13.5,
+                    true,
+                    true,
+                )
+                .setAlignment(NSTextAlignment::Center);
+                return;
+            }
+            if s.change_filter == ChangeFilter::Activity {
+                if let Some(entries) = &report.activity {
+                    self.render_oplog_list(&list, entries, &s.query, l);
+                }
+                return;
+            }
+        }
         self.results(&host, &list, &s, l, indices, treemap);
         drop(s);
         self.refresh_rows();
+    }
+
+    fn render_oplog_list(&self, list: &NSView, entries: &[oplog::OpEntry], query: &str, l: Lang) {
+        let m = self.mtm();
+        let query = query.to_lowercase();
+        let entries: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                query.is_empty()
+                    || entry.summary.to_lowercase().contains(&query)
+                    || entry.kind.label(l).to_lowercase().contains(&query)
+            })
+            .collect();
+        let w = list.bounds().size.width;
+        let h = list.bounds().size.height;
+        if entries.is_empty() {
+            symbol(
+                list,
+                "clock.arrow.circlepath",
+                w / 2. - 14.,
+                h / 2. - 36.,
+                24.,
+                false,
+            );
+            text(
+                list,
+                l.t("没有匹配的操作记录", "No matching activity"),
+                rect(24., h / 2., w - 48., 22.),
+                13.5,
+                true,
+                true,
+            )
+            .setAlignment(NSTextAlignment::Center);
+            return;
+        }
+        let scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(m),
+            rect(1., 1., w - 2., (h - 2.).max(40.)),
+        );
+        scroll.setDrawsBackground(false);
+        scroll.setHasHorizontalScroller(false);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        list.addSubview(&scroll);
+
+        let row_h = 54.;
+        let doc_h = (entries.len() as f64 * row_h + 8.).max(h - 2.);
+        let doc = MistFlippedView::new(rect(0., 0., scroll.contentSize().width, doc_h), m);
+        doc.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        scroll.setDocumentView(Some(&doc));
+        let rw = (scroll.contentSize().width - 8.).max(160.);
+
+        for (i, entry) in entries.iter().enumerate() {
+            let ry = 4. + i as f64 * row_h;
+            let row =
+                TidoInteractiveRow::new(rect(4., ry + 1., rw, row_h - 2.), false, 7.0, false, m);
+            doc.addSubview(&row);
+            if i > 0 {
+                line(&row, 14., 0., rw - 28.);
+            }
+            let (badge_pill, pw) = make_pill(
+                entry.kind.label(l),
+                SurfaceStyle::Pill {
+                    r: 0.0,
+                    g: 0.478,
+                    b: 1.0,
+                    alpha: 0.13,
+                },
+                &NSColor::controlAccentColor(),
+                CGPoint::new(14., 16.),
+                m,
+            );
+            row.addSubview(&badge_pill);
+            let tx = 14. + pw + 10.;
+            text(
+                &row,
+                &entry.summary,
+                rect(tx, 9., (rw - tx - 170.).max(80.), 18.),
+                13.,
+                true,
+                false,
+            );
+            digit_text(
+                &row,
+                &format!(
+                    "{}  ·  {} {}",
+                    now_date(entry.time as i64),
+                    entry.items,
+                    l.t("项", "items")
+                ),
+                rect(tx, 29., (rw - tx - 170.).max(80.), 16.),
+                11.5,
+                false,
+                true,
+            );
+            digit_text(
+                &row,
+                &size(entry.bytes),
+                rect(rw - 140., 17., 124., 18.),
+                13.,
+                true,
+                false,
+            )
+            .setAlignment(NSTextAlignment::Right);
+        }
     }
 }
 
@@ -1262,21 +1352,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn results_card_expands_with_window_height_and_intro_copy_is_distinct() {
-        for mode in MODES {
-            if mode == Mode::Settings {
-                continue;
-            }
-            for lang in [Lang::Zh, Lang::En] {
-                let items = intro(mode, lang);
-                assert!((2..=3).contains(&items.len()));
-                assert!(
-                    items
-                        .iter()
-                        .all(|(_, _, detail, _)| *detail != hint(mode, lang))
-                );
-            }
-        }
+    fn results_card_expands_with_window_height() {
         assert_eq!(card_height(900.) - card_height(400.), 500.);
         assert_eq!(card_height(100.), 160.);
     }

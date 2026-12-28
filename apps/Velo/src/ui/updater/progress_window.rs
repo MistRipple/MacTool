@@ -8,11 +8,11 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSApplication, NSBackingStoreType,
-    NSBezelStyle, NSButton, NSColor, NSControlSize, NSFont, NSImage, NSImageScaling,
-    NSImageSymbolConfiguration, NSImageView, NSProgressIndicator, NSProgressIndicatorStyle,
-    NSScreen, NSTextAlignment, NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSBackingStoreType, NSBezelStyle, NSButton,
+    NSColor, NSControlSize, NSFont, NSImage, NSImageScaling, NSImageSymbolConfiguration,
+    NSImageView, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTextAlignment,
+    NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURLSessionDataTask};
@@ -159,19 +159,9 @@ impl VeloUpdateProgressController {
         vfx.setState(NSVisualEffectState::Active);
         content.addSubview(&vfx);
 
-        if let Some(icon_img) = NSApplication::sharedApplication(mtm).applicationIconImage() {
-            let icon_view = NSImageView::imageViewWithImage(&icon_img, mtm);
-            icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            icon_view.setFrame(CGRect::new(
-                CGPoint::new(22.0, 84.0),
-                CGSize::new(56.0, 56.0),
-            ));
-            vfx.addSubview(&icon_view);
-        }
-
         let spinner = NSProgressIndicator::initWithFrame(
             NSProgressIndicator::alloc(mtm),
-            CGRect::new(CGPoint::new(94.0, 124.0), CGSize::new(16.0, 16.0)),
+            CGRect::new(CGPoint::new(24.0, 124.0), CGSize::new(16.0, 16.0)),
         );
         spinner.setStyle(NSProgressIndicatorStyle::Spinning);
         spinner.setControlSize(NSControlSize::Small);
@@ -184,7 +174,7 @@ impl VeloUpdateProgressController {
 
         let status_badge = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(93.0, 123.0), CGSize::new(18.0, 18.0)),
+            CGRect::new(CGPoint::new(23.0, 123.0), CGSize::new(18.0, 18.0)),
         );
         status_badge.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         status_badge.setHidden(true);
@@ -197,8 +187,8 @@ impl VeloUpdateProgressController {
         title_label.setTextColor(Some(&NSColor::labelColor()));
         title_label.setAlignment(NSTextAlignment::Left);
         title_label.setFrame(CGRect::new(
-            CGPoint::new(117.0, 121.0),
-            CGSize::new(307.0, 22.0),
+            CGPoint::new(47.0, 121.0),
+            CGSize::new(win_w - 71.0, 22.0),
         ));
         vfx.addSubview(&title_label);
 
@@ -209,15 +199,15 @@ impl VeloUpdateProgressController {
         stage_label.setTextColor(Some(&NSColor::controlAccentColor()));
         stage_label.setAlignment(NSTextAlignment::Left);
         stage_label.setFrame(CGRect::new(
-            CGPoint::new(94.0, 99.0),
-            CGSize::new(330.0, 16.0),
+            CGPoint::new(24.0, 99.0),
+            CGSize::new(win_w - 48.0, 16.0),
         ));
         stage_label.setHidden(!show_stage);
         vfx.addSubview(&stage_label);
 
         let progress_bar = NSProgressIndicator::initWithFrame(
             NSProgressIndicator::alloc(mtm),
-            CGRect::new(CGPoint::new(94.0, 74.0), CGSize::new(330.0, 18.0)),
+            CGRect::new(CGPoint::new(24.0, 74.0), CGSize::new(win_w - 48.0, 18.0)),
         );
         progress_bar.setStyle(NSProgressIndicatorStyle::Bar);
         progress_bar.setMinValue(0.0);
@@ -237,8 +227,8 @@ impl VeloUpdateProgressController {
         detail_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         detail_label.setAlignment(NSTextAlignment::Left);
         detail_label.setFrame(CGRect::new(
-            CGPoint::new(94.0, 48.0),
-            CGSize::new(330.0, 18.0),
+            CGPoint::new(24.0, 48.0),
+            CGSize::new(win_w - 48.0, 18.0),
         ));
         vfx.addSubview(&detail_label);
 
@@ -248,7 +238,7 @@ impl VeloUpdateProgressController {
             btn.setBezelStyle(NSBezelStyle::Push);
             btn.setControlSize(NSControlSize::Regular);
             btn.setFrame(CGRect::new(
-                CGPoint::new(342.0, 14.0),
+                CGPoint::new(win_w - 24.0 - 82.0, 14.0),
                 CGSize::new(82.0, 28.0),
             ));
             btn

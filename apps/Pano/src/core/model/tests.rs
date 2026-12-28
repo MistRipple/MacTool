@@ -517,6 +517,30 @@ fn pull_out_of_folder_to_main_slot_and_between_folders() {
 }
 
 #[test]
+fn blur_defaults_migrate_and_persist_independently() {
+    let mut settings: AppSettings = serde_json::from_str(
+        r#"{"background":"image","has_background_image":true,"language":"zh"}"#,
+    )
+    .unwrap();
+    assert_eq!(settings.blur_strength(), 100);
+    settings.set_blur_strength(0);
+    settings.background = BackgroundMode::Live;
+    assert_eq!(settings.blur_strength(), 100);
+    settings.set_blur_strength(87);
+    let json = serde_json::to_string(&settings).unwrap();
+    let mut loaded: AppSettings = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded.blur_strength(), 87);
+    loaded.background = BackgroundMode::Image;
+    assert_eq!(loaded.blur_strength(), 0);
+    loaded.set_blur_strength(130);
+    assert_eq!(loaded.blur_strength(), 100);
+    let invalid: AppSettings =
+        serde_json::from_str(r#"{"live_blur":120,"image_blur":255}"#).unwrap();
+    let fixed = invalid.sanitized();
+    assert_eq!((fixed.live_blur, fixed.image_blur), (100, 100));
+}
+
+#[test]
 fn settings_deserialize_old_schema_and_english_smart_organize() {
     let old_json = r#"{"cols":8,"rows":5,"launch_at_login":true,"hot_corner":"top_left"}"#;
     let parsed: AppSettings = serde_json::from_str(old_json).unwrap();

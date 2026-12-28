@@ -7,10 +7,10 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
-    NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight, NSApplication, NSBezelStyle,
-    NSButton, NSColor, NSControlSize, NSFont, NSImage, NSImageScaling, NSImageSymbolConfiguration,
-    NSImageView, NSSlider, NSTextAlignment, NSTextField, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight, NSBezelStyle, NSButton, NSColor,
+    NSControlSize, NSFont, NSImage, NSImageSymbolConfiguration, NSSlider, NSTextAlignment,
+    NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
@@ -483,7 +483,7 @@ impl HudOverlay {
 
         // 5. Empty welcome card (visible only when no media is loaded)
         let card_w = 388.0;
-        let card_h = 292.0;
+        let card_h = 212.0;
         let empty_card = make_frosted_capsule(
             CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h)),
             24.0,
@@ -492,32 +492,16 @@ impl HudOverlay {
             mtm,
         );
 
-        let app_icon = NSApplication::sharedApplication(mtm)
-            .applicationIconImage()
-            .or_else(|| {
-                let sym = NSString::from_str("photo.on.rectangle.angled");
-                NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)
-            });
-        if let Some(icon_img) = app_icon {
-            let icon_view = NSImageView::imageViewWithImage(&icon_img, mtm);
-            icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            icon_view.setFrame(CGRect::new(
-                CGPoint::new((card_w - 96.0) * 0.5, 176.0),
-                CGSize::new(96.0, 96.0),
-            ));
-            empty_card.addSubview(&icon_view);
-        }
-
         let empty_title = make_semibold_label("Velo", 24.0, mtm);
         empty_title.setFrame(CGRect::new(
-            CGPoint::new(24.0, 140.0),
+            CGPoint::new(24.0, 154.0),
             CGSize::new(card_w - 48.0, 30.0),
         ));
         empty_card.addSubview(&empty_title);
 
         let empty_subtitle = make_label(default_welcome_subtitle(lang), 13.0, false, mtm);
         empty_subtitle.setFrame(CGRect::new(
-            CGPoint::new(24.0, 114.0),
+            CGPoint::new(24.0, 124.0),
             CGSize::new(card_w - 48.0, 20.0),
         ));
         empty_card.addSubview(&empty_subtitle);
@@ -555,14 +539,14 @@ impl HudOverlay {
             btn.setBezelColor(Some(&NSColor::controlAccentColor()));
             btn.setImageHugsTitle(true);
             btn.setFrame(CGRect::new(
-                CGPoint::new((card_w - 156.0) * 0.5, 62.0),
+                CGPoint::new((card_w - 156.0) * 0.5, 68.0),
                 CGSize::new(156.0, 36.0),
             ));
             btn
         };
         empty_card.addSubview(&empty_open_btn);
 
-        let card_divider = make_horizontal_divider(44.0, 44.0, card_w - 88.0, mtm);
+        let card_divider = make_horizontal_divider(44.0, 46.0, card_w - 88.0, mtm);
         empty_card.addSubview(&card_divider);
 
         let empty_hint = make_label(welcome_hint(lang), 11.0, false, mtm);

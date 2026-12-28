@@ -110,7 +110,7 @@ impl PanoLaunchpadView {
         let mut folder_content_view: Option<Retained<PassThroughView>> = None;
         let mut folder_panel_layer: Option<Retained<CALayer>> = None;
         let folder_content_layer: Retained<CALayer> = if let Some(gv) =
-            glass::create_glass_effect_view(init_panel_rect, 34.0, GlassStyle::Regular, mtm)
+            glass::create_glass_effect_view(init_panel_rect, 34.0, GlassStyle::Clear, mtm)
         {
             let content = PassThroughView::new(
                 CGRect::new(CGPoint::new(0.0, 0.0), init_panel_rect.size),

@@ -600,21 +600,10 @@ impl HubWindowController {
             mtm,
         );
 
-        let icon = NSImageView::initWithFrame(
-            NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(20.0, 16.0), CGSize::new(44.0, 44.0)),
-        );
-        icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-        let app = NSApplication::sharedApplication(mtm);
-        if let Some(icon_img) = app.applicationIconImage() {
-            icon.setImage(Some(&icon_img));
-        }
-        card4.addSubview(&icon);
-
         let ab_title = make_bold_title(&format!("MistHub v{ver}"), 15.0, mtm);
         ab_title.setFrame(CGRect::new(
-            CGPoint::new(76.0, 16.0),
-            CGSize::new(260.0, 20.0),
+            CGPoint::new(20.0, 16.0),
+            CGSize::new((card_w - 148.0).max(260.0), 20.0),
         ));
         card4.addSubview(&ab_title);
 
@@ -652,8 +641,8 @@ impl HubWindowController {
             mtm,
         );
         ab_sub.setFrame(CGRect::new(
-            CGPoint::new(76.0, 39.0),
-            CGSize::new(440.0, 16.0),
+            CGPoint::new(20.0, 39.0),
+            CGSize::new((card_w - 148.0).max(300.0), 16.0),
         ));
         card4.addSubview(&ab_sub);
         self.register_feedback_subtitle("self_update", &ab_sub, ab_idle, ab_loading);

@@ -23,8 +23,8 @@ use objc2_foundation::{
     NSString, NSTimer, NSURLSessionDataTask,
 };
 use objc2_quartz_core::{
-    CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransaction,
-    CATransform3D, NSValueCATransform3DAdditions, kCAFilterTrilinear, kCAGravityResizeAspect,
+    CABasicAnimation, CALayer, CAMediaTiming, CATransaction, CATransform3D,
+    NSValueCATransform3DAdditions,
 };
 
 use crate::core::i18n::{self, Lang};
@@ -591,7 +591,6 @@ define_class!(
 struct ProgressControllerIvars {
     window: Retained<ProgressHudWindow>,
     content_view: Retained<NSVisualEffectView>,
-    icon_layer: Retained<CALayer>,
     status_label: Retained<NSTextField>,
     progress_bar: Retained<NSProgressIndicator>,
     cancel_btn: Retained<NSButton>,
@@ -601,7 +600,7 @@ struct ProgressControllerIvars {
 
 define_class!(
     /// Sleek borderless dark frosted-glass floating HUD card matching Pano's `SettingsPanelWindow`,
-    /// with Plan A ("Quiet Fluid") bloom-in/fade-out animations, pure-GPU breathing app icon,
+    /// with Plan A ("Quiet Fluid") bloom-in/fade-out animations,
     /// real-time byte download progress, verification phases, and a Cancel action.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -682,45 +681,7 @@ impl UpdateProgressController {
             )));
         }
 
-        // Left Pano app icon CALayer with pure-GPU gentle breathing animation (0.0% CPU)
-        let scale = screen_for_mouse(mtm)
-            .or_else(|| NSScreen::mainScreen(mtm))
-            .map(|s| s.backingScaleFactor())
-            .unwrap_or(2.0);
-        let icon_size = 54.0;
-        let icon_layer = CALayer::layer();
-        icon_layer.setBounds(CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(icon_size, icon_size),
-        ));
-        icon_layer.setPosition(CGPoint::new(22.0 + icon_size * 0.5, h * 0.5));
-        icon_layer.setContentsScale(scale);
-        icon_layer.setContentsGravity(unsafe { kCAGravityResizeAspect });
-        icon_layer.setMinificationFilter(unsafe { kCAFilterTrilinear });
-        if let Some(app_icon) = NSApplication::sharedApplication(mtm).applicationIconImage() {
-            let mut proposed = CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(icon_size * scale, icon_size * scale),
-            );
-            let cg_ptr: *mut objc2_core_graphics::CGImage = unsafe {
-                msg_send![
-                    &*app_icon,
-                    CGImageForProposedRect: &mut proposed as *mut CGRect,
-                    context: std::ptr::null::<AnyObject>(),
-                    hints: std::ptr::null::<AnyObject>()
-                ]
-            };
-            if !cg_ptr.is_null() {
-                unsafe {
-                    icon_layer.setContents(Some(&*(cg_ptr as *const AnyObject)));
-                }
-            }
-        }
-        if let Some(root_layer) = content.layer() {
-            root_layer.addSublayer(&icon_layer);
-        }
-
-        let right_x = 92.0;
+        let right_x = 22.0;
         let right_pad = 22.0;
         let right_w = w - right_x - right_pad;
 
@@ -780,7 +741,6 @@ impl UpdateProgressController {
         let this = mtm.alloc::<Self>().set_ivars(ProgressControllerIvars {
             window,
             content_view: content,
-            icon_layer,
             status_label,
             progress_bar,
             cancel_btn,
@@ -795,25 +755,6 @@ impl UpdateProgressController {
                 .setAction(Some(sel!(onCancelClicked:)));
         }
         ctrl
-    }
-
-    fn start_icon_breathing(&self) {
-        let icon = &self.ivars().icon_layer;
-        let scale_anim =
-            CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform.scale")));
-        let v0 = objc2_foundation::NSNumber::new_f64(1.0);
-        let v1 = objc2_foundation::NSNumber::new_f64(1.055);
-        unsafe {
-            scale_anim.setFromValue(Some(v0.as_ref()));
-            scale_anim.setToValue(Some(v1.as_ref()));
-        }
-        scale_anim.setDuration(1.05);
-        scale_anim.setAutoreverses(true);
-        scale_anim.setRepeatCount(f32::INFINITY);
-        let ease = CAMediaTimingFunction::functionWithControlPoints(0.42, 0.0, 0.58, 1.0);
-        scale_anim.setTimingFunction(Some(&ease));
-        let base: &CAAnimation = scale_anim.as_ref();
-        icon.addAnimation_forKey(base, Some(&NSString::from_str("pano.hud.breathe")));
     }
 
     fn show(&self, mtm: MainThreadMarker) {
@@ -869,7 +810,6 @@ impl UpdateProgressController {
             );
             CATransaction::commit();
         }
-        self.start_icon_breathing();
     }
 
     fn set_download_progress(&self, received: u64, total: u64) {
@@ -920,9 +860,6 @@ impl UpdateProgressController {
 
     fn close_animated(&self) {
         *self.ivars().on_cancel.borrow_mut() = None;
-        self.ivars()
-            .icon_layer
-            .removeAnimationForKey(&NSString::from_str("pano.hud.breathe"));
         unsafe {
             self.ivars().progress_bar.stopAnimation(None);
         }
@@ -986,9 +923,6 @@ impl UpdateProgressController {
 
     fn close_immediately(&self) {
         *self.ivars().on_cancel.borrow_mut() = None;
-        self.ivars()
-            .icon_layer
-            .removeAnimationForKey(&NSString::from_str("pano.hud.breathe"));
         unsafe {
             self.ivars().progress_bar.stopAnimation(None);
         }

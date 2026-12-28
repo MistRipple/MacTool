@@ -6,58 +6,9 @@
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
 	<string>Zipo</string>
-	<key>CFBundleExecutable</key>
-	<string>zipo</string>
-	<key>CFBundleIconFile</key>
-	<string>AppIcon</string>
-	<key>CFBundleIdentifier</key>
-	<string>dev.zipo.app</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>Zipo</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>0.1.3</string>
-	<key>CFBundleVersion</key>
-	<string>4</string>
-	<key>LSApplicationCategoryType</key>
-	<string>public.app-category.utilities</string>
-	<key>LSMinimumSystemVersion</key>
-	<string>13.0</string>
-	<key>NSHighResolutionCapable</key>
-	<true/>
-	<key>NSSupportsAutomaticGraphicsSwitching</key>
-	<true/>
-	<key>NSDesktopFolderUsageDescription</key>
-	<string>Zipo 需要访问桌面目录以预览、解压或创建压缩包。</string>
-	<key>NSDocumentsFolderUsageDescription</key>
-	<string>Zipo 需要访问文稿目录以预览、解压或创建压缩包。</string>
-	<key>NSDownloadsFolderUsageDescription</key>
-	<string>Zipo 需要访问下载目录以预览、解压或创建压缩包。</string>
-	<key>NSRemovableVolumesUsageDescription</key>
-	<string>Zipo 需要访问外接存储设备以预览、解压或创建压缩包。</string>
-	<key>CFBundleURLTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleURLName</key>
-			<string>dev.zipo.app.handoff</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>zipo</string>
-			</array>
-		</dict>
-	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
-			<key>CFBundleTypeName</key>
-			<string>Archive File</string>
-			<key>CFBundleTypeRole</key>
-			<string>Editor</string>
-			<key>LSHandlerRank</key>
-			<string>Alternate</string>
 			<key>CFBundleTypeExtensions</key>
 			<array>
 				<string>zip</string>
@@ -76,6 +27,12 @@
 				<string>bz2</string>
 				<string>zst</string>
 			</array>
+			<key>CFBundleTypeName</key>
+			<string>Archive File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.zip-archive</string>
@@ -90,5 +47,48 @@
 			</array>
 		</dict>
 	</array>
+	<key>CFBundleExecutable</key>
+	<string>zipo</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.zipo.app</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Zipo</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.4</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.zipo.app.handoff</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>zipo</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>5</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Zipo 需要访问桌面目录以预览、解压或创建压缩包。</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Zipo 需要访问文稿目录以预览、解压或创建压缩包。</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Zipo 需要访问下载目录以预览、解压或创建压缩包。</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Zipo 需要访问外接存储设备以预览、解压或创建压缩包。</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
 </dict>
 </plist>

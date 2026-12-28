@@ -5,8 +5,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSButton,
-    NSButtonType, NSCellImagePosition, NSColor, NSFont, NSImageScaling, NSImageView,
+    NSButton, NSButtonType, NSCellImagePosition, NSColor, NSFont, NSImageScaling, NSImageView,
     NSLineBreakMode, NSMenu, NSTextAlignment, NSTextField, NSView, NSWindow,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -144,39 +143,6 @@ pub fn make_floating_toast(
     ));
     toast.addSubview(&lbl);
     toast
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreeWayChoice {
-    First,
-    Second,
-    Cancel,
-}
-
-pub fn three_way_alert(
-    title: &str,
-    body: &str,
-    first_label: &str,
-    second_label: &str,
-    cancel_label: &str,
-    style: NSAlertStyle,
-    mtm: MainThreadMarker,
-) -> ThreeWayChoice {
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(style);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str(first_label));
-    alert.addButtonWithTitle(&NSString::from_str(second_label));
-    alert.addButtonWithTitle(&NSString::from_str(cancel_label));
-    let resp = alert.runModal();
-    if resp == NSAlertFirstButtonReturn {
-        ThreeWayChoice::First
-    } else if resp == NSAlertSecondButtonReturn {
-        ThreeWayChoice::Second
-    } else {
-        ThreeWayChoice::Cancel
-    }
 }
 
 /// Native macOS System Settings style borderless inline picker button (right-aligned text

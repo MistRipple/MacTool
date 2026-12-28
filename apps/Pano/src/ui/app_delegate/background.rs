@@ -73,7 +73,7 @@ impl PanoAppDelegate {
                     ctrl.set_loading_background(false);
                 }
                 match result {
-                    Ok(image) => owner.display_background(Some(&image), mtm),
+                    Ok(image) => owner.display_background(Some(image), mtm),
                     Err(error) => {
                         if restoring {
                             let mut settings = owner.ivars().settings.borrow().clone();
@@ -97,17 +97,51 @@ impl PanoAppDelegate {
         );
     }
 
-    fn display_background(&self, decoded: Option<&DecodedImage>, mtm: MainThreadMarker) {
-        let image = decoded.map(DecodedImage::image);
+    pub(super) fn render_background(&self) {
+        let iv = self.ivars();
+        let image = iv.background_image.borrow();
+        let levels = image.as_ref().map_or(&[][..], DecodedImage::levels);
+        let strength = if levels.is_empty() {
+            iv.settings.borrow().live_blur
+        } else {
+            iv.settings.borrow().image_blur
+        };
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        if let Some(view) = self.ivars().launchpad_view.borrow().as_ref() {
-            view.set_background_image(image);
+        if let Some(view) = iv.launchpad_view.borrow().as_ref() {
+            view.set_background(levels, strength);
         }
-        if let Some(cover) = self.ivars().menubar_cover.borrow().as_ref() {
-            cover.set_background_image(image);
+        if let Some(cover) = iv.menubar_cover.borrow().as_ref() {
+            cover.set_background(levels, strength);
         }
         CATransaction::commit();
+    }
+
+    pub(super) fn preview_blur(&self, strength: u8) {
+        let iv = self.ivars();
+        if iv.loading_background.get() || iv.settings.borrow().blur_strength() == strength {
+            return;
+        }
+        iv.settings.borrow_mut().set_blur_strength(strength);
+        if let Some(view) = iv.launchpad_view.borrow().as_ref() {
+            view.update_settings_only(iv.settings.borrow().clone());
+        }
+        self.render_background();
+        if let Some(timer) = iv.blur_save_timer.take() {
+            timer.invalidate();
+        }
+        let owner = objc2::rc::Weak::new(self);
+        let save = RcBlock::new(move |_: NonNull<NSTimer>| {
+            if let Some(owner) = owner.load() {
+                owner.persist_settings(MainThreadMarker::from(&*owner));
+            }
+        });
+        let timer =
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.2, false, &save) };
+        iv.blur_save_timer.replace(Some(timer));
+    }
+
+    fn display_background(&self, image: Option<DecodedImage>, mtm: MainThreadMarker) {
         let mut settings = self.ivars().settings.borrow().clone();
         settings.background = if image.is_some() {
             settings.has_background_image = true;
@@ -115,6 +149,10 @@ impl PanoAppDelegate {
         } else {
             BackgroundMode::Live
         };
+        if self.ivars().launchpad_view.borrow().is_some() {
+            self.ivars().background_image.replace(image);
+            self.render_background();
+        }
         if settings != *self.ivars().settings.borrow() {
             self.apply_settings(settings, mtm);
         }

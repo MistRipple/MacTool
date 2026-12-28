@@ -263,21 +263,11 @@ impl HubWindowController {
             host.addSubview(&gh_sub);
         } else {
             let (cur_ver, _, _) = current_bundle_info(env!("CARGO_PKG_VERSION"));
-            let app_icon = NSImageView::initWithFrame(
-                NSImageView::alloc(mtm),
-                CGRect::new(CGPoint::new(16.0, footer_y + 13.0), CGSize::new(32.0, 32.0)),
-            );
-            app_icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            let app = NSApplication::sharedApplication(mtm);
-            if let Some(icon_img) = app.applicationIconImage() {
-                app_icon.setImage(Some(&icon_img));
-            }
-            host.addSubview(&app_icon);
 
             let brand_name = make_label("MistHub", 12.5, true, false, mtm);
             brand_name.setFrame(CGRect::new(
-                CGPoint::new(56.0, footer_y + 12.0),
-                CGSize::new(154.0, 16.0),
+                CGPoint::new(18.0, footer_y + 12.0),
+                CGSize::new(SIDEBAR_W - 36.0, 16.0),
             ));
             host.addSubview(&brand_name);
 
@@ -292,8 +282,8 @@ impl HubWindowController {
                 mtm,
             );
             brand_sub.setFrame(CGRect::new(
-                CGPoint::new(56.0, footer_y + 29.0),
-                CGSize::new(154.0, 14.0),
+                CGPoint::new(18.0, footer_y + 29.0),
+                CGSize::new(SIDEBAR_W - 36.0, 14.0),
             ));
             host.addSubview(&brand_sub);
         }

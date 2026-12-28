@@ -21,9 +21,16 @@ pub(super) const CACHES: &[(&str, &str)] = &[
     ("Library/Caches/ms-playwright", ""),
     ("Library/Caches/Cypress", ""),
     ("Library/Caches/puppeteer", ""),
-    ("Library/Caches/JetBrains", ""),
     ("Library/Caches/flutter_engine", ""),
     ("Library/Caches/claude-cli-nodejs", ""),
+    ("Library/Caches/com.apple.dt.Xcode", "com.apple.dt.Xcode"),
+    ("Library/Caches/org.carthage.CarthageKit", ""),
+    // Poetry's `virtualenvs` child contains live interpreters used by projects.
+    // Scan only the two rebuildable download/artifact stores.
+    ("Library/Caches/pypoetry/artifacts", ""),
+    ("Library/Caches/pypoetry/cache", ""),
+    ("Library/Caches/pdm", ""),
+    ("Library/Caches/pipenv", ""),
     ("Library/Caches/typescript", ""),
     ("Library/Caches/node-gyp", ""),
     ("Library/Caches/deno", ""),
@@ -33,6 +40,7 @@ pub(super) const CACHES: &[(&str, &str)] = &[
     (".cargo/registry/cache", ""),
     (".cargo/registry/src", ""),
     (".gradle/caches", ""),
+    (".gradle/wrapper/dists", ""),
     (".ccache", ""),
     (".cache/pip", ""),
     (".cache/uv", ""),
@@ -40,8 +48,20 @@ pub(super) const CACHES: &[(&str, &str)] = &[
     (".cache/go-build", ""),
     (".cache/pre-commit", ""),
     (".cache/bazel", ""),
+    (".cache/ruff", ""),
+    (".cache/mypy", ""),
+    (".cache/jest", ""),
+    (".cache/turbo", ""),
+    (".cache/vite", ""),
+    (".cache/esbuild", ""),
+    (".cache/ms-playwright", ""),
     ("go/pkg/mod/cache/download", ""),
 ];
+
+// These roots are deliberately absent from `CACHES`, but generic project walks
+// must still prune them. JetBrains stores indexes and local state alongside
+// caches, while Poetry's virtualenvs are active environments used by projects.
+const PRUNED_CACHE_ROOTS: &[&str] = &["Library/Caches/JetBrains", "Library/Caches/pypoetry"];
 
 pub(super) fn is_dot_build_dir_name(name: &[u8]) -> bool {
     matches!(
@@ -68,14 +88,100 @@ pub(super) fn is_build_dir_name(name: &[u8]) -> bool {
     ) || is_dot_build_dir_name(name)
 }
 
-pub(super) fn in_cache(scope: &Scope, path: &Path) -> bool {
+pub(in crate::core) fn is_derived_data(scope: &Scope, path: &Path) -> bool {
     path.strip_prefix(&scope.home)
-        .is_ok_and(|rel| CACHES.iter().any(|(cache, _)| starts_with_ci(rel, cache)))
+        .is_ok_and(|rel| starts_with_ci(rel, "Library/Developer/Xcode/DerivedData"))
+}
+
+/// Xcode outputs appear in the developer cache category but have the same
+/// activity, project usage and LaunchAgent protections as other build products.
+pub(in crate::core) fn is_build_output(kind: Kind, path: &Path, scope: &Scope) -> bool {
+    kind == Kind::Build || (kind == Kind::Package && is_derived_data(scope, path))
+}
+
+pub(super) fn in_cache(scope: &Scope, path: &Path) -> bool {
+    path.strip_prefix(&scope.home).is_ok_and(|rel| {
+        CACHES.iter().any(|(cache, _)| starts_with_ci(rel, cache))
+            || PRUNED_CACHE_ROOTS
+                .iter()
+                .any(|cache| starts_with_ci(rel, cache))
+    })
+}
+
+// Dependency worktrees may contain uncommitted edits. Only offer real compiler
+// output directories alongside them. Symlink aliases such as debug are skipped.
+pub(super) const SWIFT_OUTPUTS: &[&str] = &[
+    "arm64-apple-macosx",
+    "x86_64-apple-macosx",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    "out",
+    "debug",
+    "release",
+];
+
+pub(super) fn swift_has_dependencies(scope: &Scope, root: &Path) -> bool {
+    ["checkouts", "repositories", "artifacts", "workspace-state.json", "index-build"]
+        .iter().any(|name| {
+            let path = root.join(name);
+            scope.excluded(&path) || !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+fn swift_scratch(output: &Path) -> Option<&Path> {
+    if !SWIFT_OUTPUTS.contains(&output.file_name()?.to_str()?) {
+        return None;
+    }
+    let parent = output.parent()?;
+    let scratch = if parent.ends_with("index-build") {
+        parent.parent()?
+    } else {
+        parent
+    };
+    scratch.ends_with(".build").then_some(scratch)
+}
+
+/// The file views may enter a build tree below its root (including when the
+/// user selected a subdirectory). Use the outer output, e.g. Cargo's target
+/// rather than target/debug/build. A name alone can only add protection.
+pub(in crate::core) fn project_for_item<'a>(
+    kind: Kind,
+    path: &'a Path,
+    scope: &Scope,
+) -> Option<&'a Path> {
+    if is_build_output(kind, path, scope) {
+        return swift_scratch(path).unwrap_or(path).parent();
+    }
+    if !matches!(
+        kind,
+        Kind::Large | Kind::Installer | Kind::Original | Kind::Copy
+    ) {
+        return None;
+    }
+    path.parent()?
+        .ancestors()
+        .take_while(|dir| *dir != scope.home)
+        .filter(|dir| {
+            dir.file_name()
+                .is_some_and(|name| is_build_dir_name(name.as_bytes()))
+        })
+        .filter_map(Path::parent)
+        .filter(|project| user_path_within(scope, project, project))
+        .last()
+}
+
+pub(super) fn vcs_marker(name: &OsStr) -> bool {
+    [".git", ".hg", ".svn", ".jj"]
+        .iter()
+        .any(|marker| name.eq_ignore_ascii_case(marker))
 }
 
 // Include marker metadata in the directory fingerprint. A missing, replaced or
 // linked marker must never turn an old result into a valid deletion plan.
 pub(super) fn evidence(scope: &Scope, dir: &Path) -> Option<(&'static str, Option<fs::Metadata>)> {
+    if let Some(scratch) = swift_scratch(dir) {
+        return evidence(scope, scratch);
+    }
     let markers: &[&str] = match dir.file_name()?.to_str()? {
         "target" => &["Cargo.toml"],
         "node_modules" | ".next" | ".nuxt" | ".svelte-kit" | ".astro" | ".turbo"
@@ -104,6 +210,19 @@ pub(super) fn evidence(scope: &Scope, dir: &Path) -> Option<(&'static str, Optio
     if !user_path(scope, project) || in_cache(scope, dir) {
         return None;
     }
+    if dir.file_name().is_some_and(|name| name == "node_modules")
+        && !["bun.lock", "bun.lockb"].iter().any(|name| {
+            let p = project.join(name);
+            !scope.excluded(&p) && p.symlink_metadata().is_ok_and(|m| m.is_file())
+        })
+        && !NODE_RECORDS.iter().any(|(lock, record)| {
+            [project.join(lock), dir.join(record)]
+                .iter()
+                .any(|p| !scope.excluded(p) && p.symlink_metadata().is_ok_and(|m| m.is_file()))
+        })
+    {
+        return None;
+    }
     if markers.is_empty() {
         return Some(("__pycache__", None));
     }
@@ -114,6 +233,64 @@ pub(super) fn evidence(scope: &Scope, dir: &Path) -> Option<(&'static str, Optio
         }
         let meta = path.symlink_metadata().ok()?;
         (meta.is_file() && !cloud(&meta) && exact(&path)).then_some((name, Some(meta)))
+    })
+}
+
+// A lock alone does not prove this particular tree was installed. Keep partial
+// evidence visible for review, including Bun projects with no supported record.
+const NODE_RECORDS: &[(&str, &str)] = &[
+    ("package-lock.json", ".package-lock.json"),
+    ("npm-shrinkwrap.json", ".package-lock.json"),
+    ("pnpm-lock.yaml", ".modules.yaml"),
+    ("yarn.lock", ".yarn-integrity"),
+    ("yarn.lock", ".yarn-state.yml"),
+];
+
+pub(super) struct NodeInstall {
+    pub lock: PathBuf,
+    pub lock_meta: fs::Metadata,
+    pub record: PathBuf,
+    pub record_meta: fs::Metadata,
+}
+
+pub(super) fn node_install(scope: &Scope, dir: &Path) -> Option<NodeInstall> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let project = dir.parent()?;
+    let readable = |p: &Path| {
+        if scope.excluded(p) {
+            return None;
+        }
+        let meta = p.symlink_metadata().ok()?;
+        if !meta.is_file() || cloud(&meta) || !exact(p) {
+            return None;
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(p)
+            .ok()?;
+        (Stamp::new(&file.metadata().ok()?) == Stamp::new(&meta)).then_some(meta)
+    };
+    readable(&project.join("package.json"))?;
+    NODE_RECORDS.iter().find_map(|(lock, record)| {
+        let lock = project.join(lock);
+        let record = dir.join(record);
+        Some(NodeInstall {
+            lock_meta: readable(&lock)?,
+            record_meta: readable(&record)?,
+            lock,
+            record,
+        })
+    })
+}
+
+/// Only ignore writes to the tool caches directly inside node_modules. Other
+/// checks, including nested repositories, still inspect these directories.
+pub(super) fn node_tool_cache(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|rel| {
+        [".cache", ".vite", ".vite-temp", ".vitest-cache"]
+            .iter()
+            .any(|dir| rel.starts_with(dir) && rel != Path::new(dir))
     })
 }
 
@@ -252,22 +429,21 @@ pub(super) fn suspicious(
     };
     let direct = child.parent() == Some(root);
     let kind = root.file_name().and_then(OsStr::to_str).unwrap_or_default();
-    let top = rel
-        .components()
-        .next()
-        .and_then(|c| c.as_os_str().to_str())
-        .unwrap_or_default();
-
-    if matches!(name, ".git" | ".hg" | ".svn" | ".jj") {
-        // Package manager caches (e.g. Xcode DerivedData/SourcePackages, Homebrew, CocoaPods),
-        // SwiftPM checkouts/repositories and nested dependency trees routinely hold cloned VCS metadata.
-        let nested_vcs_expected = !direct
-            && (category == Kind::Package
-                || matches!(kind, "node_modules" | "Pods")
-                || (kind == ".build" && matches!(top, "checkouts" | "repositories")));
-        if !nested_vcs_expected {
-            return true;
-        }
+    // A nested repo can contain local changes even under dependency caches.
+    if vcs_marker(OsStr::new(name))
+        || name
+            .as_bytes()
+            .last_chunk::<13>()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"-keypair.json"))
+        || (category == Kind::Package && name.eq_ignore_ascii_case("SourcePackages"))
+        || (kind == ".build"
+            && direct
+            && matches!(
+                name,
+                "checkouts" | "repositories" | "artifacts" | "workspace-state.json" | "index-build"
+            ))
+    {
+        return true;
     }
     if direct && is_dir {
         let recognized = match kind {
@@ -314,6 +490,7 @@ pub(super) fn suspicious(
         "Cargo.toml"
             | "pyproject.toml"
             | "go.mod"
+            | "pom.xml"
             | "build.gradle"
             | "build.gradle.kts"
             | "Package.swift"

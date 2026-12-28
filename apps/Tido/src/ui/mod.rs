@@ -1,3 +1,6 @@
+mod glass;
+mod menubar;
+mod popover;
 pub mod widgets;
 use objc2::MainThreadMarker;
 pub fn activate_tido_app(mtm: MainThreadMarker) {

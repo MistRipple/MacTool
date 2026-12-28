@@ -696,20 +696,10 @@ impl MenoSettingsController {
         );
         pane_updates.addSubview(&hero_card);
 
-        if let Some(icon_img) = NSApplication::sharedApplication(mtm).applicationIconImage() {
-            let iv = NSImageView::imageViewWithImage(&icon_img, mtm);
-            iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            iv.setFrame(CGRect::new(
-                CGPoint::new(16.0, 20.0),
-                CGSize::new(52.0, 52.0),
-            ));
-            hero_card.addSubview(&iv);
-        }
-
         let hero_name = make_label(&format!("Meno  v{ver}"), 16.0, true, false, mtm);
         hero_name.setFrame(CGRect::new(
-            CGPoint::new(80.0, 18.0),
-            CGSize::new(CARD_W - 96.0, 21.0),
+            CGPoint::new(16.0, 18.0),
+            CGSize::new(CARD_W - 32.0, 21.0),
         ));
         hero_card.addSubview(&hero_name);
 
@@ -721,8 +711,8 @@ impl MenoSettingsController {
             mtm,
         );
         hero_desc_lbl.setFrame(CGRect::new(
-            CGPoint::new(80.0, 41.0),
-            CGSize::new(CARD_W - 96.0, 16.0),
+            CGPoint::new(16.0, 41.0),
+            CGSize::new(CARD_W - 32.0, 16.0),
         ));
         hero_card.addSubview(&hero_desc_lbl);
 
@@ -734,8 +724,8 @@ impl MenoSettingsController {
             mtm,
         );
         hero_meta_lbl.setFrame(CGRect::new(
-            CGPoint::new(80.0, 61.0),
-            CGSize::new(CARD_W - 96.0, 15.0),
+            CGPoint::new(16.0, 61.0),
+            CGSize::new(CARD_W - 32.0, 15.0),
         ));
         hero_card.addSubview(&hero_meta_lbl);
 

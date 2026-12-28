@@ -1122,7 +1122,7 @@ impl TidoRankRow {
 pub(in crate::ui::app) struct SunburstSync {
     view: Retained<TidoSunburstView>,
     rows: Vec<Retained<TidoRankRow>>,
-    dock_dot: Retained<MistCardView>,
+    dock_dot: Retained<NSView>,
     dock_path: Retained<NSTextField>,
     dock_meta: Retained<NSTextField>,
     dock_hint: Retained<NSTextField>,
@@ -1163,10 +1163,10 @@ impl SunburstSync {
             .width
             .ceil()
             .min(self.dock_path_max_w);
-        self.dock_path.setFrame(rect(46.0, 19.0, actual_w, 18.0));
+        self.dock_path.setFrame(rect(36.0, 11.5, actual_w, 17.0));
         self.dock_meta.setStringValue(&ns(meta_text));
         self.dock_meta
-            .setFrame(rect(46.0 + actual_w + 10.0, 19.5, self.dock_meta_w, 17.0));
+            .setFrame(rect(36.0 + actual_w + 10.0, 12.0, self.dock_meta_w, 16.0));
         self.dock_hint.setStringValue(&ns(hint_text));
     }
 
@@ -1326,27 +1326,33 @@ impl Controller {
             btn.set_enabled(!busy);
         }
 
-        // Build live interactive bottom inspector dock
+        // Build live floating glass inspector pill at bottom
         clear_subviews(dock_host);
-        let body_w = dock_host.bounds().size.width;
-        let dock = panel(
-            dock_host,
-            rect(0.0, 0.0, body_w, 56.0),
-            SurfaceStyle::BottomDock,
+        let host_w = dock_host.bounds().size.width;
+        let pill_w = (host_w - PAGE_PAD_X * 2.).clamp(460.0, 780.0);
+        let pill_h = 40.0;
+        let pill_x = ((host_w - pill_w) * 0.5).round();
+        let container = crate::ui::glass::FloatingPillView::new(
+            rect(pill_x, 4.0, pill_w, pill_h),
+            pill_h * 0.5,
+            mtm,
         );
-        line(&dock, 0.0, 0.0, body_w);
+        dock_host.addSubview(&container);
+        let dock = container.surface();
+        let body_w = pill_w;
 
         let (dr, dg, db) = swatch_rgb(PALETTE[0].0, PALETTE[0].1, false, false);
-        let dock_dot = panel(
-            &dock,
-            rect(28.0, 23.0, 10.0, 10.0),
-            SurfaceStyle::Pill {
-                r: dr,
-                g: dg,
-                b: db,
-                alpha: 0.95,
-            },
-        );
+        let dock_dot =
+            NSView::initWithFrame(NSView::alloc(dock.mtm()), rect(18.0, 15.0, 10.0, 10.0));
+        dock_dot.setWantsLayer(true);
+        if let Some(layer) = dock_dot.layer() {
+            layer.setCornerRadius(5.0);
+            layer.setMasksToBounds(true);
+            layer.setBackgroundColor(Some(
+                &NSColor::colorWithSRGBRed_green_blue_alpha(dr, dg, db, 0.95).CGColor(),
+            ));
+        }
+        dock.addSubview(&dock_dot);
         let default_path = title;
         let default_meta = format!(
             "{} · {} {}",
@@ -1368,26 +1374,26 @@ impl Controller {
             .to_string()
         };
 
-        let hint_w = (body_w * 0.40).clamp(210.0, 360.0);
-        let meta_w = 160.0;
-        let path_max_w = (body_w - 46.0 - meta_w - hint_w - 44.0).max(120.0);
+        let hint_w = (body_w * 0.36).clamp(180.0, 290.0);
+        let meta_w = 148.0;
+        let path_max_w = (body_w - 36.0 - meta_w - hint_w - 36.0).max(110.0);
 
-        let dock_path = make_label(&default_path, 12.5, true, false, mtm);
+        let dock_path = make_label(&default_path, 12.0, true, false, mtm);
         dock_path.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
         dock_path.sizeToFit();
         let actual_path_w = dock_path.frame().size.width.ceil().min(path_max_w);
-        dock_path.setFrame(rect(46.0, 19.0, actual_path_w, 18.0));
+        dock_path.setFrame(rect(36.0, 11.5, actual_path_w, 17.0));
         dock.addSubview(&dock_path);
 
-        let dock_meta = make_mono_digit_label(&default_meta, 12.0, false, true, mtm);
+        let dock_meta = make_mono_digit_label(&default_meta, 11.5, false, true, mtm);
         dock_meta.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        dock_meta.setFrame(rect(46.0 + actual_path_w + 10.0, 19.5, meta_w, 17.0));
+        dock_meta.setFrame(rect(36.0 + actual_path_w + 10.0, 12.0, meta_w, 16.0));
         dock.addSubview(&dock_meta);
 
-        let dock_hint = make_label(&default_hint, 11.5, false, true, mtm);
+        let dock_hint = make_label(&default_hint, 11.0, false, true, mtm);
         dock_hint.setAlignment(NSTextAlignment::Right);
         dock_hint.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        dock_hint.setFrame(rect(body_w - 28.0 - hint_w, 20.0, hint_w, 16.0));
+        dock_hint.setFrame(rect(body_w - 18.0 - hint_w, 12.5, hint_w, 15.0));
         dock.addSubview(&dock_hint);
 
         self.ivars().body.borrow_mut().sunburst = Some(SunburstSync {

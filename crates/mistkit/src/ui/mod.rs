@@ -1,10 +1,9 @@
 //! Shared AppKit primitives. Product views own layout, state and colors.
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance, NSAppearanceCustomization,
-    NSAppearanceNameDarkAqua, NSColor, NSControlSize, NSFont, NSImage, NSImageScaling,
-    NSImageSymbolConfiguration, NSImageView, NSProgressIndicator, NSProgressIndicatorStyle,
-    NSTextAlignment, NSTextField, NSView,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSColor, NSControlSize,
+    NSFont, NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSTextAlignment, NSTextField, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
@@ -142,37 +141,10 @@ pub fn make_confirmed_check_icon(
     iv
 }
 
-pub fn show_alert(
-    title: &str,
-    body: &str,
-    style: NSAlertStyle,
-    ok_label: &str,
-    mtm: MainThreadMarker,
-) {
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(style);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str(ok_label));
-    let _ = alert.runModal();
-}
-
-pub fn confirm_alert(
-    title: &str,
-    body: &str,
-    confirm_label: &str,
-    cancel_label: &str,
-    style: NSAlertStyle,
-    mtm: MainThreadMarker,
-) -> bool {
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(style);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str(confirm_label));
-    alert.addButtonWithTitle(&NSString::from_str(cancel_label));
-    alert.runModal() == NSAlertFirstButtonReturn
-}
+mod dialog;
+pub use dialog::{
+    ThreeWayChoice, confirm_alert, confirm_destructive_alert, show_alert, three_way_alert,
+};
 
 #[cfg(feature = "update-ui")]
 pub mod updater;

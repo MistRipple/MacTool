@@ -4,9 +4,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSApplication, NSColor, NSControlSize, NSImageScaling, NSImageView, NSLineBreakMode,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle, NSTextAlignment,
-    NSTextField, NSView,
+    NSColor, NSControlSize, NSLineBreakMode, NSProgressIndicator, NSProgressIndicatorStyle,
+    NSScrollView, NSScrollerStyle, NSTextAlignment, NSTextField, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
@@ -60,21 +59,11 @@ pub fn render_sidebar(
     let lang = state.lang;
     let h = state.win_height;
 
-    // 1. Brand Header below macOS traffic lights (y = 42, matching Tido)
-    let app_icon_iv = NSImageView::initWithFrame(
-        NSImageView::alloc(mtm),
-        CGRect::new(CGPoint::new(16.0, 42.0), CGSize::new(26.0, 26.0)),
-    );
-    app_icon_iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-    if let Some(icon) = NSApplication::sharedApplication(mtm).applicationIconImage() {
-        app_icon_iv.setImage(Some(&icon));
-    }
-    host.addSubview(&app_icon_iv);
-
+    // 1. Brand Header below macOS traffic lights (y = 42, matching Tido — desktop icon only)
     let brand = make_bold_title("Sifto", 15.0, mtm);
     brand.setFrame(CGRect::new(
-        CGPoint::new(50.0, 46.0),
-        CGSize::new(56.0, 19.0),
+        CGPoint::new(20.0, 46.0),
+        CGSize::new(52.0, 19.0),
     ));
     host.addSubview(&brand);
 
@@ -86,7 +75,7 @@ pub fn render_sidebar(
         mtm,
     );
     ver.setFrame(CGRect::new(
-        CGPoint::new(96.0, 49.0),
+        CGPoint::new(66.0, 49.0),
         CGSize::new(64.0, 15.0),
     ));
     host.addSubview(&ver);

@@ -238,8 +238,12 @@ impl MenuBarCoverWindow {
         strip_h
     }
 
-    pub fn set_background_image(&self, image: Option<&Retained<CGImage>>) {
-        self.ivars().cover_view.ivars().backdrop.set_image(image);
+    pub fn set_background(&self, levels: &[Retained<CGImage>], strength: u8) {
+        self.ivars()
+            .cover_view
+            .ivars()
+            .backdrop
+            .set_background(levels, strength);
     }
 
     pub fn set_visual_opacity(&self, present_ease: f32, dim_level: f32) {

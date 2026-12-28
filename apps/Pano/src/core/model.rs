@@ -740,6 +740,14 @@ pub struct AppSettings {
     pub background: BackgroundMode,
     #[serde(default)]
     pub has_background_image: bool,
+    #[serde(default = "default_blur")]
+    pub live_blur: u8,
+    #[serde(default = "default_blur")]
+    pub image_blur: u8,
+}
+
+pub const fn default_blur() -> u8 {
+    100
 }
 
 fn default_cols() -> usize {
@@ -762,11 +770,28 @@ impl Default for AppSettings {
             language: AppLanguage::Auto,
             background: BackgroundMode::Live,
             has_background_image: false,
+            live_blur: default_blur(),
+            image_blur: default_blur(),
         }
     }
 }
 
 impl AppSettings {
+    pub fn blur_strength(&self) -> u8 {
+        match self.background {
+            BackgroundMode::Live => self.live_blur,
+            BackgroundMode::Image => self.image_blur,
+        }
+    }
+
+    pub fn set_blur_strength(&mut self, strength: u8) {
+        let target = match self.background {
+            BackgroundMode::Live => &mut self.live_blur,
+            BackgroundMode::Image => &mut self.image_blur,
+        };
+        *target = strength.min(100);
+    }
+
     pub fn per_page(&self) -> usize {
         self.cols.clamp(5, 9) * self.rows.clamp(4, 7)
     }
@@ -774,6 +799,8 @@ impl AppSettings {
     pub fn sanitized(mut self) -> Self {
         self.cols = self.cols.clamp(5, 9);
         self.rows = self.rows.clamp(4, 7);
+        self.live_blur = self.live_blur.min(100);
+        self.image_blur = self.image_blur.min(100);
         if !self.has_background_image {
             self.background = BackgroundMode::Live;
         }

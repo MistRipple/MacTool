@@ -13,10 +13,18 @@ impl SceneLayers {
 }
 
 impl PanoLaunchpadView {
-    pub fn set_background_image(&self, image: Option<&Retained<CGImage>>) {
+    pub fn set_background(&self, levels: &[Retained<CGImage>], strength: u8) {
         if let Some(layers) = self.ivars().layers.borrow().as_ref()
-            && layers.backdrop.set_image(image)
+            && layers.backdrop.set_background(levels, strength)
         {
+            if let Some(panel) = &layers.folder_panel_glass {
+                let style = if levels.is_empty() {
+                    GlassStyle::Clear
+                } else {
+                    GlassStyle::Regular
+                };
+                glass::set_glass_style(panel, style);
+            }
             self.sync_canvas_appearance();
             layers.refresh_tile_styles(self.ivars().state.borrow().backing_scale);
             self.sync_page_dots();

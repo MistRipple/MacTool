@@ -10,12 +10,12 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSBackingStoreType,
-    NSBorderType, NSButton, NSColor, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
-    NSFont, NSImageScaling, NSImageView, NSPopUpButton, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScreen, NSScrollView, NSScrollerStyle, NSSearchField, NSSwitch,
-    NSTextAlignment, NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSBackingStoreType, NSBorderType, NSButton,
+    NSColor, NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSImageScaling,
+    NSImageView, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
+    NSScrollView, NSScrollerStyle, NSSearchField, NSSwitch, NSTextAlignment, NSTextField,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};

@@ -1,10 +1,116 @@
 use super::*;
+use crate::ui::glass::{FloatingPillView, add_color_dot};
+use objc2::AnyThread;
 use objc2_foundation::NSNotificationCenter;
 
-const ROW_HEIGHT: f64 = 60.;
+const ROW_HEIGHT: f64 = 54.;
+const DOC_BOTTOM_PAD: f64 = 76.;
 const EXTRA_ROWS: usize = 3;
-const ICON_PX: u32 = 68;
+const ICON_PX: u32 = 64;
+const MAX_PENDING_ICONS: usize = 128;
 const ICON_COST: usize = (ICON_PX as usize) * (ICON_PX as usize) * 4;
+
+fn cache_leaf_suffix(path_str: &str, l: Lang) -> String {
+    let lower = path_str.to_lowercase();
+    if lower.contains("code cache") {
+        l.t("代码缓存", "Code Cache").into()
+    } else if lower.contains("gpucache") {
+        l.t("GPU 缓存", "GPU Cache").into()
+    } else {
+        let profile = path_str.split('/').find(|seg| seg.starts_with("Profile "));
+        let base = if lower.contains("cachestorage") || lower.contains("service worker") {
+            l.t("网页缓存", "Cache")
+        } else {
+            l.t("应用缓存", "Cache")
+        };
+        match profile {
+            Some(p) => format!("{base} ({p})"),
+            None => base.into(),
+        }
+    }
+}
+
+fn smart_row_title_and_subtitle(row: &Row, home: &Path, l: Lang) -> (String, String) {
+    let cat = SmartCategory::classify(row);
+    let cat_label = cat.label(l);
+    let path_str = row.path.to_string_lossy();
+    let short_path = path_str
+        .strip_prefix(&*home.to_string_lossy())
+        .map_or_else(|| path_str.to_string(), |rest| format!("~{rest}"));
+    let title = match row.kind {
+        Kind::Build => {
+            let parent = row
+                .path
+                .parent()
+                .and_then(Path::file_name)
+                .unwrap_or_default()
+                .to_string_lossy();
+            format!("{parent} {} ({})", l.t("构建产物", "build"), row.name())
+        }
+        Kind::Log => format!("{} {}", row.name(), l.t("日志", "logs")),
+        Kind::Installer => row.name(),
+        _ => {
+            let lower = path_str.to_lowercase();
+            let leaf = cache_leaf_suffix(&path_str, l);
+            if lower.contains("microsoft edge") {
+                format!("Microsoft Edge {leaf}")
+            } else if lower.contains("google/chrome") || lower.contains("google/chromecanary") {
+                format!("Google Chrome {leaf}")
+            } else if lower.contains("/arc/") || lower.ends_with("/arc") {
+                format!("Arc {leaf}")
+            } else if lower.contains("brave") {
+                format!("Brave {leaf}")
+            } else if lower.contains("firefox") {
+                format!("Firefox {leaf}")
+            } else if lower.contains("antigravity") {
+                format!("Antigravity {leaf}")
+            } else if lower.contains("claude") {
+                format!("Claude {leaf}")
+            } else if lower.contains("cursor") {
+                format!("Cursor {leaf}")
+            } else if lower.contains("ollama") {
+                format!("Ollama {}", l.t("模型缓存", "Cache"))
+            } else if lower.contains("cargo") {
+                format!("Cargo {}", l.t("构建缓存", "Cache"))
+            } else if lower.contains("homebrew") {
+                format!("Homebrew {}", l.t("下载缓存", "Cache"))
+            } else if lower.contains("/npm") || lower.contains("_cacache") {
+                format!("npm {}", l.t("包缓存", "Cache"))
+            } else if lower.contains("/pip") {
+                format!("pip {}", l.t("包缓存", "Cache"))
+            } else if lower.contains("/uv") {
+                format!("uv {}", l.t("包缓存", "Cache"))
+            } else if lower.contains("deriveddata") {
+                "Xcode DerivedData".into()
+            } else if let Some((_, tail)) = path_str.split_once("/Application Support/") {
+                tail.split('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| row.name(), |app| format!("{app} {leaf}"))
+            } else if let Some((_, tail)) = path_str.split_once("/Containers/") {
+                tail.split('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| row.name(), |cid| cid.to_string())
+            } else {
+                row.name()
+            }
+        }
+    };
+    let subtitle = if let Some(hold) = row.hold {
+        format!("{} · {short_path}", hold.reason(l))
+    } else if row.safety_tier() == SafetyTier::SafeCache {
+        format!(
+            "{cat_label} · {short_path} · {}",
+            l.t("可自动重建", "rebuildable")
+        )
+    } else if row.modified > 0 {
+        format!("{cat_label} · {short_path} · {}", now_date(row.modified))
+    } else {
+        format!("{cat_label} · {short_path}")
+    };
+    (title, subtitle)
+}
 
 fn visible_range(y: f64, height: f64, count: usize) -> std::ops::Range<usize> {
     let first = (y / ROW_HEIGHT).floor() as usize;
@@ -99,34 +205,134 @@ pub(in crate::ui::app) struct ScrollList {
     busy: bool,
 }
 
+/// Only transfer a small, flattened bitmap across threads. A monitor row can
+/// be rebound to another process while its old icon is still being fetched.
+struct PendingIcon {
+    token: isize,
+    views: Vec<objc2::rc::Weak<NSImageView>>,
+}
+
+pub(in crate::ui::app) struct IconLoader {
+    queue: dispatch2::DispatchRetained<DispatchQueue>,
+    pending: RefCell<HashMap<String, PendingIcon>>,
+    next: Cell<isize>,
+}
+
+impl Default for IconLoader {
+    fn default() -> Self {
+        Self {
+            queue: DispatchQueue::new("dev.tido.app.icons", None),
+            pending: RefCell::default(),
+            next: Cell::new(0),
+        }
+    }
+}
+
 impl Controller {
-    fn cached_app_icon(&self, path: &Path) -> Retained<NSImage> {
-        let key = format!("app:{}", path.to_string_lossy());
-        let mut cache = self.ivars().icon_cache.borrow_mut();
-        if let Some(img) = cache.get(&key, ICON_PX) {
-            return img.clone();
-        }
-        let img = NSWorkspace::sharedWorkspace().iconForFile(&ns(&path.to_string_lossy()));
-        cache.insert(&key, ICON_PX, img.clone(), ICON_COST);
-        img
+    pub(super) fn load_app_icon(&self, view: &NSImageView, path: &str) -> bool {
+        self.load_icon(view, format!("app:{path}"), "app")
     }
 
-    fn cached_social_icon(&self, name: &str) -> Option<Retained<NSImage>> {
-        let key = format!("social:{name}");
-        let mut cache = self.ivars().icon_cache.borrow_mut();
-        if let Some(img) = cache.get(&key, ICON_PX) {
-            return Some(img.clone());
+    // False means the monitor can retry a saturated queue on its next refresh.
+    fn load_icon(&self, view: &NSImageView, key: String, fallback: &str) -> bool {
+        let v = self.ivars();
+        view.setTag(0);
+        if let Some(hit) = v.icon_cache.borrow_mut().get(&key, ICON_PX).cloned() {
+            view.setImage(Some(&hit));
+            return true;
         }
-        drop(cache);
-        let img = social_app_icon(name)?;
-        self.ivars()
-            .icon_cache
-            .borrow_mut()
-            .insert(&key, ICON_PX, img.clone(), ICON_COST);
-        Some(img)
+        view.setImage(sf_symbol(fallback, 18., false).as_deref());
+        let loader = &v.icon_loader;
+        let mut pending = loader.pending.borrow_mut();
+        if let Some(request) = pending.get_mut(&key) {
+            request
+                .views
+                .retain(|old| old.load().is_some_and(|v| v.tag() == request.token));
+            view.setTag(request.token);
+            request.views.push(objc2::rc::Weak::new(view));
+            return true;
+        }
+        if pending.len() >= MAX_PENDING_ICONS || v.terminating.get() || v.quit_pending.get() {
+            return false;
+        }
+        let token = loader.next.get().wrapping_add(1).max(1);
+        loader.next.set(token);
+        view.setTag(token);
+        pending.insert(
+            key.clone(),
+            PendingIcon {
+                token,
+                views: vec![objc2::rc::Weak::new(view)],
+            },
+        );
+        // Only one lookup is in flight. Drop off-screen/rebound requests before
+        // starting more I/O, even if the user scrolls faster than icon services.
+        if pending.len() == 1 {
+            drop(pending);
+            self.fetch_icon(key, token);
+        }
+        true
     }
 
-    pub(super) fn detach_list(&self) {
+    fn fetch_icon(&self, key: String, token: isize) {
+        self.ivars().icon_loader.queue.exec_async(move || {
+            let bitmap = objc2::rc::autoreleasepool(|_| {
+                let raw = if let Some(name) = key.strip_prefix("social:") {
+                    social_app_icon(name)?
+                } else {
+                    NSWorkspace::sharedWorkspace().iconForFile(&ns(key.strip_prefix("app:")?))
+                };
+                let flat = crate::ui::widgets::rasterize_icon_bitmap(&raw, 32., 2.)?;
+                Some(flat.TIFFRepresentation()?.to_vec())
+            });
+            later(0, move |ctrl| {
+                let v = ctrl.ivars();
+                let mut pending = v.icon_loader.pending.borrow_mut();
+                if pending.get(&key).is_none_or(|r| r.token != token) {
+                    return;
+                }
+                let request = pending.remove(&key).unwrap();
+                if v.terminating.get() || v.quit_pending.get() {
+                    pending.clear();
+                    return;
+                }
+                pending.retain(|_, req| {
+                    req.views.retain(|old| {
+                        old.load()
+                            .is_some_and(|v| v.tag() == req.token && v.window().is_some())
+                    });
+                    !req.views.is_empty()
+                });
+                if let Some((key, next)) = pending.iter().min_by_key(|(_, r)| r.token) {
+                    ctrl.fetch_icon(key.clone(), next.token);
+                }
+                drop(pending);
+                let Some(bytes) = bitmap else { return };
+                let views: Vec<_> = request
+                    .views
+                    .iter()
+                    .filter_map(|v| v.load())
+                    .filter(|v| v.tag() == token && v.window().is_some())
+                    .collect();
+                if views.is_empty() {
+                    return;
+                }
+                let data = objc2_foundation::NSData::with_bytes(&bytes);
+                let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) else {
+                    return;
+                };
+                img.setSize(CGSize::new(32., 32.));
+                for view in views {
+                    view.setImage(Some(&img));
+                }
+                v.icon_cache
+                    .borrow_mut()
+                    .insert(&key, ICON_PX, img, ICON_COST);
+            });
+        });
+    }
+
+    pub(in crate::ui::app) fn detach_list(&self) {
         if let Some(list) = self.ivars().list.take() {
             // Only the active panel observes its own clip view.
             unsafe {
@@ -149,7 +355,7 @@ impl Controller {
     ) -> f64 {
         let mtm = self.mtm();
         let size = host.bounds().size;
-        let frame = rect(1., 35., size.width - 2., (size.height - 39.).max(40.));
+        let frame = rect(0., 33., size.width, (size.height - 33.).max(40.));
         let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
         scroll.setDrawsBackground(false);
         scroll.setHasHorizontalScroller(false);
@@ -157,7 +363,7 @@ impl Controller {
         scroll.setAutohidesScrollers(true);
         scroll.setVerticalLineScroll(ROW_HEIGHT);
         host.addSubview(&scroll);
-        let height = ROW_HEIGHT * indices.len() as f64;
+        let height = ROW_HEIGHT * indices.len() as f64 + DOC_BOTTOM_PAD;
         let doc = MistFlippedView::new(rect(0., 0., scroll.contentSize().width, height), mtm);
         doc.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         scroll.setDocumentView(Some(&doc));
@@ -221,7 +427,7 @@ impl Controller {
         let state = &mut panels.current;
         let bounds = list.clip.bounds();
         let height = bounds.size.height;
-        let limit = (ROW_HEIGHT * list.indices.len() as f64 - height).max(0.);
+        let limit = (ROW_HEIGHT * list.indices.len() as f64 + DOC_BOTTOM_PAD - height).max(0.);
         let y = bounds.origin.y.clamp(0., limit);
         *state.offset() = y;
         let visible = visible_range(y, height, list.indices.len());
@@ -243,13 +449,13 @@ impl Controller {
             let selected = state.selected.contains(&idx);
             let view = TidoInteractiveRow::new(
                 rect(
-                    4.,
+                    0.,
                     pos as f64 * ROW_HEIGHT + 1.,
-                    (width - 8.).max(1.),
+                    width.max(1.),
                     ROW_HEIGHT - 2.,
                 ),
                 selected,
-                7.0,
+                10.0,
                 false,
                 self.mtm(),
             );
@@ -268,11 +474,12 @@ impl Controller {
 
     fn populate_row(
         &self,
-        list: &NSView,
+        row_view: &TidoInteractiveRow,
         s: &State,
         data: &ScrollList,
         pos: usize,
     ) -> Option<Retained<NSButton>> {
+        let list: &NSView = row_view;
         let idx = data.indices[pos];
         let row = &s.report.as_ref().unwrap().rows[idx];
         let w = list.bounds().size.width;
@@ -287,7 +494,7 @@ impl Controller {
             line(list, 12., y, w - 24.)
         }
         let selected = s.selected.contains(&idx);
-        let mut x = if row.selectable() {
+        let x = if row.selectable() {
             let b = unsafe {
                 NSButton::checkboxWithTitle_target_action(
                     &ns(""),
@@ -304,35 +511,67 @@ impl Controller {
             list.addSubview(&b);
             checkbox = Some(b);
             if row.kind == Kind::App {
-                picture(
-                    list,
-                    Some(self.cached_app_icon(&row.path)),
-                    rect(40., center - 17., 34., 34.),
-                    None,
+                let view = NSImageView::initWithFrame(
+                    NSImageView::alloc(self.mtm()),
+                    rect(40., center - 16., 32., 32.),
                 );
-                82.
+                self.load_app_icon(&view, &row.path.to_string_lossy());
+                list.addSubview(&view);
+                80.
+            } else if s.mode == Mode::Smart {
+                let cat = SmartCategory::classify(row);
+                let (cr, cg, cb, ca) = cat.color_rgba();
+                let dot_col = NSColor::colorWithSRGBRed_green_blue_alpha(cr, cg, cb, ca);
+                add_color_dot(list, rect(41., center - 4., 8., 8.), 4.0, &dot_col);
+                58.
+            } else if matches!(
+                row.kind,
+                Kind::Cache
+                    | Kind::Log
+                    | Kind::Installer
+                    | Kind::Build
+                    | Kind::Package
+                    | Kind::Orphan
+            ) {
+                let (sym, tint) = match row.kind {
+                    Kind::Build => ("hammer", NSColor::systemTealColor()),
+                    Kind::Package => ("shippingbox", NSColor::systemBlueColor()),
+                    _ => ("archivebox", NSColor::secondaryLabelColor()),
+                };
+                make_glass_icon_well(
+                    list,
+                    rect(40., center - 13., 26., 26.),
+                    sym,
+                    12.0,
+                    false,
+                    &tint,
+                );
+                74.
             } else {
                 44.
             }
+        } else if row.can_recheck_build() && !s.review {
+            let button = self.icon(
+                list,
+                "lock.open",
+                l.t("复查并解锁此目录…", "Recheck and unlock this folder…"),
+                rect(9., center - 14., 28., 28.),
+                tag + ROW_RECHECK_BUILD,
+            );
+            button.setEnabled(!data.busy);
+            44.
         } else if row.kind == Kind::Social {
-            if let Some(img) = self.cached_social_icon(&row.id) {
-                picture(list, Some(img), rect(12., center - 17., 34., 34.), None);
-            } else {
-                let badge = panel(
-                    list,
-                    rect(12., center - 17., 34., 34.),
-                    SurfaceStyle::IconBadge,
-                );
-                symbol_in(
-                    &badge,
-                    "bubble.left.and.bubble.right",
-                    badge.bounds(),
-                    15.,
-                    false,
-                    &NSColor::controlAccentColor(),
-                );
-            }
-            56.
+            let view = NSImageView::initWithFrame(
+                NSImageView::alloc(self.mtm()),
+                rect(12., center - 16., 32., 32.),
+            );
+            self.load_icon(
+                &view,
+                format!("social:{}", row.id),
+                "bubble.left.and.bubble.right",
+            );
+            list.addSubview(&view);
+            54.
         } else if row.kind == Kind::Change {
             if row.id == "summary" {
                 let sym = MODES
@@ -409,77 +648,91 @@ impl Controller {
             && row.hold.is_none()
             && row.modified > 0
             && (now() as i64).saturating_sub(row.modified) < 7 * 86400;
+        let active_build = row.active_build && row.selectable();
+        let needs_review_pill = s.mode == Mode::Smart
+            && row.hold.is_none()
+            && row.safety_tier() == SafetyTier::ReviewRequired;
         let detail_base_x = x;
 
-        // Semantic status badge for Duplicate keeper, recent installers & Change snapshot headers
-        if row.kind == Kind::Original {
-            let (pill, pw) = make_pill(
+        let inline_badge: Option<(&str, ModuleTone, Retained<NSColor>, Option<&str>)> = if row.kind
+            == Kind::Original
+        {
+            Some((
                 l.t("保留", "Keep"),
-                SurfaceStyle::Pill {
-                    r: 0.16,
-                    g: 0.74,
-                    b: 0.36,
-                    alpha: 0.16,
-                },
-                &NSColor::systemGreenColor(),
-                CGPoint::new(x, center - 19.5),
-                self.mtm(),
-            );
-            list.addSubview(&pill);
-            x += pw + 8.;
+                ModuleTone::SuccessPill,
+                NSColor::systemGreenColor(),
+                None,
+            ))
+        } else if row.temporary_unlock() {
+            Some((
+                l.t("临时解锁", "Unlocked once"),
+                ModuleTone::Alert,
+                NSColor::systemOrangeColor(),
+                Some(l.t(
+                    "未能完整核对启动项，仅限本次移至废纸篓",
+                    "LaunchAgent check incomplete. Trash only for this cleanup.",
+                )),
+            ))
+        } else if row.can_recheck_build() {
+            Some((
+                l.t("点锁复查", "Click lock to recheck"),
+                ModuleTone::AccentPill,
+                NSColor::controlAccentColor(),
+                None,
+            ))
+        } else if active_build {
+            Some((
+                    l.t("活跃", "Active"),
+                    ModuleTone::Alert,
+                    NSColor::systemOrangeColor(),
+                    Some(l.t(
+                        "构建目录或其中的文件在近 7 天内有修改，全选会跳过，请单独核对勾选",
+                        "Build folder or files changed within 7 days. Select individually after review.",
+                    )),
+                ))
         } else if recent_installer {
-            let (pill, pw) = make_pill(
+            Some((
                 l.t("近期", "Recent"),
-                SurfaceStyle::Pill {
-                    r: 0.98,
-                    g: 0.58,
-                    b: 0.14,
-                    alpha: 0.16,
-                },
-                &NSColor::systemOrangeColor(),
-                CGPoint::new(x, center - 19.5),
-                self.mtm(),
-            );
-            pill.setToolTip(Some(&ns(l.t(
-                "近 7 天内下载或修改的安装包，请确认已完成安装",
-                "Downloaded or modified within 7 days; confirm installation before removing",
-            ))));
-            list.addSubview(&pill);
-            x += pw + 8.;
+                ModuleTone::Alert,
+                NSColor::systemOrangeColor(),
+                Some(l.t(
+                    "近 7 天内下载或修改的安装包，请确认已完成安装",
+                    "Downloaded or modified within 7 days; confirm installation before removing",
+                )),
+            ))
+        } else if needs_review_pill {
+            Some((
+                l.t("需核对", "Review"),
+                ModuleTone::Alert,
+                NSColor::systemOrangeColor(),
+                Some(l.t(
+                    "清理前请人工核对该路径内容",
+                    "Review contents before moving to Trash",
+                )),
+            ))
         } else if summary {
             let is_baseline = row.note.is_empty();
-            let (pill, pw) = make_pill(
+            Some((
                 if is_baseline {
                     l.t("基线", "Baseline")
                 } else {
                     l.t("对比", "Compare")
                 },
                 if is_baseline {
-                    SurfaceStyle::Pill {
-                        r: 0.5,
-                        g: 0.54,
-                        b: 0.60,
-                        alpha: 0.14,
-                    }
+                    ModuleTone::SoftPill
                 } else {
-                    SurfaceStyle::Pill {
-                        r: 0.0,
-                        g: 0.478,
-                        b: 1.0,
-                        alpha: 0.14,
-                    }
+                    ModuleTone::AccentPill
                 },
-                &*if is_baseline {
+                if is_baseline {
                     NSColor::secondaryLabelColor()
                 } else {
                     NSColor::controlAccentColor()
                 },
-                CGPoint::new(x, center - 19.5),
-                self.mtm(),
-            );
-            list.addSubview(&pill);
-            x += pw + 8.;
-        }
+                None,
+            ))
+        } else {
+            None
+        };
 
         let by_time = s.sort.field == sort::Field::Time;
         let (name, detail) = if summary {
@@ -498,6 +751,8 @@ impl Controller {
                 ),
                 format!("{since}  {date}"),
             )
+        } else if s.mode == Mode::Smart && !s.review {
+            smart_row_title_and_subtitle(row, &s.scope.home, l)
         } else {
             let kind = row.kind.label(l);
             let name = match row.kind {
@@ -536,6 +791,12 @@ impl Controller {
                 } else {
                     format!("{src_title}  ·  {}", row.path.display())
                 }
+            } else if row.kind == Kind::App
+                && let Some((univ_bytes, mas_protected)) = thin::parse_universal_note(&row.note)
+                && univ_bytes > 0
+            {
+                let badge = thin::universal_badge_text(univ_bytes, mas_protected, l == Lang::Zh);
+                format!("{badge}  ·  {}", row.path.display())
             } else if matches!(row.kind, Kind::Build | Kind::Installer | Kind::Log)
                 && !by_time
                 && row.modified > 0
@@ -547,51 +808,122 @@ impl Controller {
             (name, detail)
         };
 
-        let two_action_mode = s.mode == Mode::Social || s.review;
-        let tx = if two_action_mode { w - 224. } else { w - 252. };
-        let size_w = 130.;
-        let has_meter = matches!(s.mode, Mode::Space | Mode::Social);
-        let title_y = if has_meter {
-            center - 22.
+        let size_w = 132.;
+        let tx = if row.kind == Kind::Folder {
+            w - 36. - size_w
         } else {
-            center - 19.
+            w - 14. - size_w
+        };
+        let show_slim_btn = cfg!(target_arch = "aarch64")
+            && row.kind == Kind::App
+            && row.selectable()
+            && !s.review
+            && matches!(thin::parse_universal_note(&row.note), Some((b, false)) if b > 0);
+        let text_right = if show_slim_btn { tx - 66. } else { tx - 16. };
+        let space_dir = s.mode == Mode::Space && !s.space_large;
+        let has_meter = space_dir || s.mode == Mode::Social;
+        let title_y = if has_meter {
+            center - 20.
+        } else {
+            center - 17.5
         };
         let detail_y = if has_meter { center - 1. } else { center + 2. };
-        text(
-            list,
-            &name,
-            rect(x, title_y, (tx - x - 10.).max(60.), 19.),
-            13.,
-            true,
-            false,
-        );
+
+        // Title + optional inline status badge directly after the title text
+        let max_title_w = (text_right - x).max(60.);
+        if let Some((badge_txt, badge_tone, badge_fg, badge_tip)) = inline_badge {
+            let (pill, pw) = make_glass_pill(
+                badge_txt,
+                badge_tone,
+                &badge_fg,
+                CGPoint::new(0., 0.),
+                self.mtm(),
+            );
+            if let Some(tip) = badge_tip {
+                pill.setToolTip(Some(&ns(tip)));
+            }
+            let avail_title = (max_title_w - pw - 8.).max(50.);
+            let title_lbl = make_label(&name, 13.0, true, false, self.mtm());
+            title_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+            title_lbl.sizeToFit();
+            let actual_tw = title_lbl.frame().size.width.ceil().min(avail_title);
+            title_lbl.setFrame(rect(x, title_y, actual_tw + 2., 18.));
+            title_lbl.setToolTip(Some(&ns(&name)));
+            list.addSubview(&title_lbl);
+            pill.setFrame(rect((x + actual_tw + 8.).round(), title_y - 1., pw, 19.));
+            list.addSubview(&pill);
+        } else {
+            text(
+                list,
+                &name,
+                rect(x, title_y, max_title_w, 18.),
+                13.0,
+                true,
+                false,
+            );
+        }
 
         let show_date = by_time && !summary;
+        let show_space_delta = space_dir && !show_date && row.delta.unsigned_abs() >= 1_000_000;
         if show_date {
             let date = now_date(row.modified);
             digit_text(
                 list,
                 &date,
-                rect(tx, center + 2., size_w, 17.),
-                12.,
+                rect(tx, center + 2., size_w, 16.),
+                11.5,
                 false,
                 true,
             )
             .setAlignment(NSTextAlignment::Right);
+        } else if show_space_delta {
+            let delta_txt = format!(
+                "{}{}",
+                if row.delta < 0 { "−" } else { "+" },
+                size(row.delta.unsigned_abs())
+            );
+            let delta_lbl = digit_text(
+                list,
+                &delta_txt,
+                rect(tx, center + 2., size_w, 15.),
+                11.0,
+                false,
+                true,
+            );
+            delta_lbl.setAlignment(NSTextAlignment::Right);
+            delta_lbl.setTextColor(Some(&*if row.delta > 0 {
+                NSColor::systemOrangeColor()
+            } else {
+                NSColor::systemGreenColor()
+            }));
         }
-        let detail_x = if row.kind == Kind::Original || summary || recent_installer {
-            detail_base_x
-        } else {
-            x
-        };
         text(
             list,
             &detail,
-            rect(detail_x, detail_y, (tx - detail_x - 10.).max(60.), 17.),
-            12.,
+            rect(
+                detail_base_x,
+                detail_y,
+                (text_right - detail_base_x).max(60.),
+                16.,
+            ),
+            11.5,
             false,
             true,
         );
+        if show_slim_btn {
+            let slim_btn = self.action_toned(
+                list,
+                l.t("瘦身", "Slim"),
+                rect(tx - 60., center - 12., 52., 24.),
+                tag + ROW_SLIM_APP,
+                CapsuleTone::SoftAccent,
+            );
+            slim_btn.set_enabled(!data.busy);
+            slim_btn.setToolTip(Some(&ns(l.t(
+                "在副本上移除 Intel x86_64 切片并验证原签名，原应用移至废纸篓",
+                "Remove Intel x86_64 slice on a staged clone and verify signature; original goes to Trash",
+            ))));
+        }
 
         let value = if row.kind == Kind::Change {
             if row.delta == 0 {
@@ -603,7 +935,7 @@ impl Controller {
                     size(row.delta.unsigned_abs())
                 )
             }
-        } else if matches!(s.mode, Mode::Space | Mode::Social) {
+        } else if has_meter {
             format!(
                 "{:.1}%   {}",
                 100. * row.bytes as f64 / total,
@@ -612,34 +944,37 @@ impl Controller {
         } else {
             size(row.bytes)
         };
-        let amount_y = if show_date {
-            center - 19.
+        let amount_y = if show_date || show_space_delta {
+            center - 18.
         } else {
-            center - 10.
+            center - 9.5
         };
         let amount = digit_text(
             list,
             &value,
-            rect(tx, amount_y, size_w, 19.),
-            13.,
+            rect(tx, amount_y, size_w, 18.),
+            13.0,
             true,
-            true,
+            false,
         );
         amount.setAlignment(NSTextAlignment::Right);
-        if row.delta != 0 {
+        if row.kind == Kind::Change && row.delta != 0 {
             amount.setTextColor(Some(&*if row.delta > 0 {
                 NSColor::systemOrangeColor()
             } else {
                 NSColor::systemGreenColor()
             }))
-        } else if matches!(s.mode, Mode::Space | Mode::Social) {
-            amount.setTextColor(Some(&NSColor::labelColor()));
         }
 
         if has_meter {
             meter(
                 list,
-                rect(detail_x, center + 20., (tx - detail_x - 10.).max(60.), 3.5),
+                rect(
+                    detail_base_x,
+                    center + 18.,
+                    (tx - detail_base_x - 12.).max(60.),
+                    3.5,
+                ),
                 row.bytes as f64 / total,
             )
         }
@@ -648,7 +983,7 @@ impl Controller {
             if !data.busy {
                 self.hit(
                     list,
-                    rect(detail_x, y, (tx - detail_x).max(40.), step),
+                    rect(detail_base_x, y, (tx - detail_base_x).max(40.), step),
                     tag + ROW_ENTER,
                     l.t("打开目录", "Explore folder"),
                 );
@@ -656,87 +991,109 @@ impl Controller {
             let chevron = self.icon_chevron(
                 list,
                 l.t("进入目录", "Explore"),
-                rect(w - 38., center - 13., 24., 26.),
+                rect(w - 30., center - 13., 22., 26.),
                 tag + ROW_ENTER,
             );
             chevron.setEnabled(!data.busy);
-        } else if row.kind == Kind::App && row.selectable() && !s.review {
-            let btn = self.icon(
-                list,
-                "checklist",
-                l.t("核对应用与全部关联数据", "Review app and all related data"),
-                rect(w - 40., center - 13., 28., 26.),
-                tag + ROW_APP_BUNDLE,
-            );
-            btn.setEnabled(!data.busy);
-        } else if row.kind == Kind::Copy && !s.review {
-            let btn = self.icon(
-                list,
-                "pin",
-                l.t("保留此文件", "Keep this file"),
-                rect(w - 40., center - 13., 28., 26.),
-                tag + ROW_KEEP_COPY,
-            );
-            btn.setEnabled(!data.busy);
-        } else if row.selectable() && !s.review {
-            let btn = self.icon(
-                list,
-                "shield",
-                l.t("保护此路径并重新扫描", "Protect path and rescan"),
-                rect(w - 40., center - 13., 28., 26.),
-                tag + ROW_PROTECT,
-            );
-            btn.setEnabled(!data.busy);
         }
+
+        // Hover-only floating row actions pill (keeps list rows calm & spotless at rest)
+        let two_action_mode = s.mode == Mode::Social || s.review;
+        let has_third_action = (row.kind == Kind::App && row.selectable() && !s.review)
+            || (row.kind == Kind::Copy && !s.review)
+            || (row.selectable() && !s.review)
+            || row.kind == Kind::Change;
+        let n_acts = if has_third_action && !two_action_mode {
+            3
+        } else {
+            2
+        };
+        let act_w = n_acts as f64 * 28. + 8.;
+        let act_x = if show_slim_btn {
+            tx - 68. - act_w
+        } else {
+            tx - 8. - act_w
+        };
+        let hover_container =
+            FloatingPillView::new(rect(act_x, center - 14., act_w, 28.), 14., self.mtm());
+        let hs = hover_container.surface();
+
         if row.kind == Kind::Change {
             let inspect = self.icon(
-                list,
+                &hs,
                 "chart.pie",
                 l.t("在空间分析中下钻排查", "Inspect folder in Disk Usage"),
-                rect(w - 102., center - 13., 28., 26.),
+                rect(4., 1., 28., 26.),
                 tag + ROW_INSPECT_SPACE,
             );
             inspect.setEnabled(!data.busy);
             self.icon(
-                list,
+                &hs,
                 "folder",
                 l.t("在访达中显示", "Show in Finder"),
-                rect(w - 71., center - 13., 28., 26.),
+                rect(32., 1., 28., 26.),
                 tag + ROW_REVEAL,
             );
             let recheck = self.icon(
-                list,
+                &hs,
                 "arrow.clockwise",
                 if summary {
                     l.t("跳转原模块重扫此范围", "Rescan this scope in source module")
                 } else {
                     l.t("跳转原模块重扫并处理", "Jump to source module to rescan")
                 },
-                rect(w - 40., center - 13., 28., 26.),
+                rect(60., 1., 28., 26.),
                 tag + ROW_RECHECK_SOURCE,
             );
             recheck.setEnabled(!data.busy);
         } else {
-            let (info_x, finder_x) = if two_action_mode {
-                (w - 71., w - 40.)
-            } else {
-                (w - 102., w - 71.)
-            };
             self.icon(
-                list,
+                &hs,
                 "info.circle",
                 l.t("路径与影响", "Path and impact"),
-                rect(info_x, center - 13., 28., 26.),
+                rect(4., 1., 28., 26.),
                 tag + ROW_INFO,
             );
             self.icon(
-                list,
+                &hs,
                 "folder",
                 l.t("在访达中显示", "Show in Finder"),
-                rect(finder_x, center - 13., 28., 26.),
+                rect(32., 1., 28., 26.),
                 tag + ROW_REVEAL,
             );
+            if n_acts == 3 {
+                if row.kind == Kind::App && row.selectable() && !s.review {
+                    let btn = self.icon(
+                        &hs,
+                        "checklist",
+                        l.t("核对应用与全部关联数据", "Review app and all related data"),
+                        rect(60., 1., 28., 26.),
+                        tag + ROW_APP_BUNDLE,
+                    );
+                    btn.setEnabled(!data.busy);
+                } else if row.kind == Kind::Copy && !s.review {
+                    let btn = self.icon(
+                        &hs,
+                        "pin",
+                        l.t("保留此文件", "Keep this file"),
+                        rect(60., 1., 28., 26.),
+                        tag + ROW_KEEP_COPY,
+                    );
+                    btn.setEnabled(!data.busy);
+                } else if row.selectable() && !s.review {
+                    let btn = self.icon(
+                        &hs,
+                        "shield",
+                        l.t("保护此路径并重新扫描", "Protect path and rescan"),
+                        rect(60., 1., 28., 26.),
+                        tag + ROW_PROTECT,
+                    );
+                    btn.setEnabled(!data.busy);
+                }
+            }
         }
+        list.addSubview(&hover_container);
+        row_view.set_hover_accessory(&hover_container);
         checkbox
     }
 }
@@ -748,11 +1105,11 @@ mod tests {
     fn scrolling_keeps_partial_rows_and_bounds_view_count() {
         assert_eq!(visible_range(0., 360., 0), 0..0);
         assert_eq!(visible_range(0., 360., 2), 0..2);
-        assert_eq!(visible_range(0., 360., 100_000), 0..9);
-        assert_eq!(visible_range(600.5, 360., 100_000), 7..20);
+        assert_eq!(visible_range(0., 360., 100_000), 0..10);
+        assert_eq!(visible_range(540.5, 360., 100_000), 7..20);
         assert_eq!(
-            visible_range(6_000_000. - 360., 360., 100_000),
-            99_991..100_000
+            visible_range(5_400_000. - 360., 360., 100_000),
+            99_990..100_000
         );
     }
 }

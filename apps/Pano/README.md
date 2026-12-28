@@ -2,10 +2,28 @@
 
 100% 纯 Rust 编写的轻量级 macOS 原生经典启动台（Launchpad）——单进程常驻，支持全屏实时毛玻璃、120Hz 触控板翻页、自适应液态玻璃二级分组、iOS 风格长按晃动与双选项安全卸载。
 
+## 产品预览
+
+<table>
+  <tr>
+    <td align="center" width="58%">
+      <img src="docs/screenshots/01-launchpad-overview.jpg" alt="Pano 全屏毛玻璃启动台与 MistRipple 新图标" width="100%" />
+      <br />
+      <sub><b>全屏启动台</b>：无顶部黑边 · 实时毛玻璃与全新哑光陶瓷家族图标</sub>
+    </td>
+    <td align="center" width="42%">
+      <img src="docs/screenshots/02-settings-background-blur.png" alt="Pano 偏好设置：自定义背景与毛玻璃强度" width="100%" />
+      <br />
+      <sub><b>偏好设置</b>：自定义背景图 · 0–100% 毛玻璃强度滑块 · 网格密度与触发角</sub>
+    </td>
+  </tr>
+</table>
+
 ## 核心架构
 
 - **实时毛玻璃（默认）**：用 AppKit 的 `NSVisualEffectView` 实时模糊 Pano 后方的桌面和窗口。采用浅色玻璃和轻微灰色遮罩，深色系统外观下也保持浅色。应用名和文件夹名使用白色半粗体，配以紧贴字形的深色阴影。全屏毛玻璃延伸到顶端，菜单栏上方的同材质视图在搜索框前渐隐，不添加固定色带。不自动读取系统壁纸、不截图，也不需要屏幕录制权限。透明效果随系统辅助功能设置变化。
-- **自定义图片**：在「偏好设置 → 背景」选择图片，Pano 按屏幕比例居中裁切，覆盖到菜单栏。支持 JPEG、PNG、HEIC/HEIF、WebP、TIFF（最大 64 MB、1 亿像素、单边 32768 像素）。图片保存在 `~/Library/Application Support/Pano/background.image`，移动原图或切回实时毛玻璃后仍可复用。取消选择或导入失败不会替换原图。
+- **自定义图片**：在「偏好设置 → 背景」选择图片作为毛玻璃底图，Pano 按屏幕比例居中裁切，覆盖到菜单栏。支持 JPEG、PNG、HEIC/HEIF、WebP、TIFF（最大 64 MB、1 亿像素、单边 32768 像素）。图片保存在 `~/Library/Application Support/Pano/background.image`，移动原图或切回实时毛玻璃后仍可复用。取消选择或导入失败不会替换原图。
+- **毛玻璃强度**：在背景下方拖动滑块即时预览，0% 清晰、100% 最强（默认）。两种背景分别记忆，点击「恢复默认」只将当前背景调回 100%。实时模式调节原生毛玻璃与透明背景的混合比例；图片模式在后台生成多级模糊图，拖动时平滑过渡，不改动原图或前景图标、文字。
 - **纯原生零臃肿**：基于 `objc2` / AppKit / QuartzCore / CoreGraphics，无 Electron、WebView 或 `NSDockTilePlugIn` 冗余进程。
 - **单进程冷待机**：`LSUIElement` 后台常驻，点击程序坞（Dock）图标秒开/收起；保留底部 Dock 自然可用，顶部以同步淡入的 `MenuBarCoverWindow` 无缝隐藏状态栏。
 - **网格布局**：同一屏幕上切换布局优先调整行列间距和留白，应用图标、文件夹气泡和搜索结果沿用默认 7 × 5 的尺寸，仅在空间不足时缩小。展开的文件夹沿用主网格图标尺寸，放不下的行可以滚动查看。

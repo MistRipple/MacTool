@@ -6,24 +6,25 @@ use objc2::{
     DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSFont, NSFontWeightSemibold, NSPopUpButton, NSScreen,
-    NSTextAlignment, NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSAccessibility, NSBackingStoreType, NSBezelStyle, NSButton, NSButtonType, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSFont, NSFontWeightSemibold,
+    NSPopUpButton, NSScreen, NSSlider, NSTextAlignment, NSTextField, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CATransaction, CATransform3D};
 
 use crate::core::i18n::{self, AppLanguage, Lang};
-use crate::core::model::{AppSettings, BackgroundMode, HotCorner};
+use crate::core::model::{AppSettings, BackgroundMode, HotCorner, default_blur};
 use crate::core::theme::{self, ResolvedTheme};
 use crate::ui::{glass, tile_layer};
 
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
     SettingsChanged(AppSettings),
+    BlurChanged(u8),
     ChooseBackgroundImage,
     UseBackground(BackgroundMode),
     RestoreHiddenApps,
@@ -128,6 +129,10 @@ struct SettingsUiRefs {
     background_lbl: Retained<NSTextField>,
     background_popup: Retained<NSPopUpButton>,
     choose_image: Retained<NSButton>,
+    blur_lbl: Retained<NSTextField>,
+    blur_slider: Retained<NSSlider>,
+    blur_value: Retained<NSTextField>,
+    blur_reset: Retained<NSButton>,
     corner_lbl: Retained<NSTextField>,
     lang_lbl: Retained<NSTextField>,
     autostart_lbl: Retained<NSTextField>,
@@ -193,6 +198,16 @@ define_class!(
         #[unsafe(method(onChooseBackground:))]
         fn on_choose_background(&self, _sender: Option<&AnyObject>) {
             self.emit(SettingsEvent::ChooseBackgroundImage);
+        }
+
+        #[unsafe(method(onBlurChanged:))]
+        fn on_blur_changed(&self, sender: &NSSlider) {
+            self.change_blur(sender.doubleValue().round() as u8);
+        }
+
+        #[unsafe(method(onBlurReset:))]
+        fn on_blur_reset(&self, _sender: Option<&AnyObject>) {
+            self.change_blur(default_blur());
         }
 
         #[unsafe(method(onRestoreHidden:))]
@@ -390,6 +405,18 @@ impl SettingsWindowController {
                 .setStringValue(&NSString::from_str(lang.pick("网格布局：", "Grid Layout:")));
             ui.background_lbl
                 .setStringValue(&NSString::from_str(lang.pick("背景：", "Background:")));
+            ui.blur_lbl.setStringValue(&NSString::from_str(
+                lang.pick("毛玻璃强度：", "Blur Strength:"),
+            ));
+            ui.blur_slider
+                .setAccessibilityLabel(Some(&ui.blur_lbl.stringValue()));
+            ui.blur_reset
+                .setTitle(&NSString::from_str(lang.pick("恢复默认", "Default")));
+            ui.blur_slider
+                .setToolTip(Some(&NSString::from_str(lang.pick(
+                    "分别记住实时背景和自定义图片的毛玻璃强度",
+                    "Blur strength is saved separately for each background.",
+                ))));
             replace_popup_titles(
                 &ui.background_popup,
                 &[
@@ -491,6 +518,30 @@ impl SettingsWindowController {
             ui.choose_image.setTitle(&NSString::from_str(title));
             ui.choose_image.setEnabled(!loading);
             ui.background_popup.setEnabled(!loading);
+            ui.blur_slider.setEnabled(!loading);
+            let strength = self.ivars().settings.borrow().blur_strength();
+            ui.blur_reset
+                .setEnabled(!loading && strength != default_blur());
+        }
+    }
+
+    fn change_blur(&self, strength: u8) {
+        let state = self.ivars();
+        if state.loading_background.get() || state.settings.borrow().blur_strength() == strength {
+            return;
+        }
+        state.settings.borrow_mut().set_blur_strength(strength);
+        self.sync_blur(strength);
+        self.emit(SettingsEvent::BlurChanged(strength));
+    }
+
+    fn sync_blur(&self, strength: u8) {
+        if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+            ui.blur_slider.setDoubleValue(f64::from(strength));
+            ui.blur_value
+                .setStringValue(&NSString::from_str(&format!("{strength}%")));
+            ui.blur_reset
+                .setEnabled(!self.ivars().loading_background.get() && strength != default_blur());
         }
     }
 
@@ -551,7 +602,7 @@ impl SettingsWindowController {
 
     fn build_window(&self, mtm: MainThreadMarker) {
         let w = 474.0;
-        let h = 492.0;
+        let h = 528.0;
         let rect = CGRect::new(CGPoint::new(300.0, 300.0), CGSize::new(w, h));
         let ctrl_for_esc: Retained<SettingsWindowController> = self.retain();
         let window = SettingsPanelWindow::new(
@@ -603,7 +654,7 @@ impl SettingsWindowController {
         let ctrl_w = w - ctrl_x - margin_x; // 308.0
 
         // Row 1: Grid density
-        let cy1 = 418.0;
+        let cy1 = 454.0;
         let grid_lbl = add_label(
             &content,
             "网格布局：",
@@ -619,7 +670,7 @@ impl SettingsWindowController {
         );
         content.addSubview(&grid_popup);
 
-        let background_y = 382.0;
+        let background_y = 418.0;
         let button_width = 104.0;
         let background_lbl = add_label(
             &content,
@@ -652,6 +703,53 @@ impl SettingsWindowController {
             mtm,
         );
         content.addSubview(&choose_image);
+
+        let blur_y = 382.0;
+        let blur_lbl = add_label(
+            &content,
+            "毛玻璃强度：",
+            CGRect::new(
+                CGPoint::new(label_x, blur_y - 8.5),
+                CGSize::new(label_w, 17.0),
+            ),
+            mtm,
+        );
+        let blur_slider = unsafe {
+            NSSlider::sliderWithValue_minValue_maxValue_target_action(
+                f64::from(default_blur()),
+                0.0,
+                100.0,
+                Some(self),
+                Some(sel!(onBlurChanged:)),
+                mtm,
+            )
+        };
+        blur_slider.setContinuous(true);
+        blur_slider.setFrame(CGRect::new(
+            CGPoint::new(ctrl_x, blur_y - 11.0),
+            CGSize::new(ctrl_w - button_width - 58.0, 22.0),
+        ));
+        content.addSubview(&blur_slider);
+        let blur_value = add_label(
+            &content,
+            "",
+            CGRect::new(
+                CGPoint::new(ctrl_x + ctrl_w - button_width - 54.0, blur_y - 8.5),
+                CGSize::new(44.0, 17.0),
+            ),
+            mtm,
+        );
+        let blur_reset = make_push_button(
+            "恢复默认",
+            CGRect::new(
+                CGPoint::new(ctrl_x + ctrl_w - button_width, blur_y - 14.0),
+                CGSize::new(button_width, 28.0),
+            ),
+            self,
+            sel!(onBlurReset:),
+            mtm,
+        );
+        content.addSubview(&blur_reset);
 
         // Row 2: Multi-monitor Hot Corner activation
         let cy_corner = 346.0;
@@ -911,6 +1009,10 @@ impl SettingsWindowController {
             background_lbl,
             background_popup,
             choose_image,
+            blur_lbl,
+            blur_slider,
+            blur_value,
+            blur_reset,
             corner_lbl,
             lang_lbl,
             autostart_lbl,
@@ -941,6 +1043,7 @@ impl SettingsWindowController {
     }
 
     fn sync_controls(&self, s: &AppSettings, hidden_count: usize) {
+        self.sync_blur(s.blur_strength());
         if let Some(ref ui) = *self.ivars().ui.borrow() {
             let grid_idx = match (s.cols, s.rows) {
                 (6, 4) => 0,

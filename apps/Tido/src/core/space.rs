@@ -2,6 +2,8 @@
 //! Only the current directory is expanded into full UI rows.
 use super::*;
 use scan::{BulkReader, Pending, ReadStats, Scope, cloud};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -9,6 +11,8 @@ use std::sync::{Condvar, Mutex};
 
 const NAME_BUDGET: usize = 64 * 1024 * 1024;
 const SPACE_WORKERS: usize = 2;
+pub(crate) const LARGE_THRESHOLDS: [u64; 3] = [100_000_000, 500_000_000, 1_000_000_000];
+const LARGE_LIMIT: usize = 500;
 const DIR_FLAG: u32 = 1 << 31;
 const NAME_END_MASK: u32 = !DIR_FLAG;
 
@@ -61,6 +65,7 @@ pub(super) struct Tree {
     names: Vec<u8>,
     path: PathBuf,
     stack: Vec<u32>,
+    root_deltas: std::collections::HashMap<PathBuf, i64>,
 }
 
 impl Tree {
@@ -69,6 +74,7 @@ impl Tree {
             + self.names.capacity()
             + self.stack.capacity() * size_of::<u32>()
             + self.path.capacity()
+            + self.root_deltas.capacity() * (size_of::<PathBuf>() + size_of::<i64>())
     }
     fn name(&self, node: &Node) -> &std::ffi::OsStr {
         std::ffi::OsStr::from_bytes(&self.names[node.name_range()])
@@ -78,6 +84,7 @@ impl Tree {
     }
     fn rows(&self) -> Vec<Row> {
         let id = self.stack.last().copied().unwrap_or(0);
+        let at_root = self.stack.is_empty();
         let mut rows: Vec<_> = self
             .children(id)
             .map(|idx| {
@@ -91,6 +98,12 @@ impl Tree {
                 row.modified = n.modified;
                 if is_dir {
                     row.node = Some(idx)
+                }
+                if at_root
+                    && !self.root_deltas.is_empty()
+                    && let Some(&delta) = self.root_deltas.get(&row.path)
+                {
+                    row.delta = delta;
                 }
                 row
             })
@@ -139,6 +152,56 @@ impl Tree {
             })
             .collect()
     }
+    fn large_file_rows(
+        &self,
+        min_bytes: u64,
+        prog: &Progress,
+        counts: &mut [usize; LARGE_THRESHOLDS.len()],
+    ) -> Vec<Row> {
+        // Keep only the largest 500 leaves. This runs as part of the background
+        // space scan, so changing views does no disk I/O or large tree sort.
+        let mut largest: BinaryHeap<Reverse<(u64, i64, PathBuf)>> =
+            BinaryHeap::with_capacity(LARGE_LIMIT);
+        let mut stack = vec![(0u32, self.path.clone())];
+        while let Some((dir_id, dir_path)) = stack.pop() {
+            for child_id in self.children(dir_id) {
+                if prog.stop() {
+                    return Vec::new();
+                }
+                let node = &self.nodes[child_id as usize];
+                if node.bytes < min_bytes {
+                    continue;
+                }
+                let path = dir_path.join(self.name(node));
+                if node.is_dir() {
+                    stack.push((child_id, path));
+                } else {
+                    for (count, threshold) in counts.iter_mut().zip(LARGE_THRESHOLDS) {
+                        *count += usize::from(node.bytes >= threshold);
+                    }
+                    let candidate = Reverse((node.bytes, node.modified, path));
+                    if largest.len() < LARGE_LIMIT {
+                        largest.push(candidate);
+                    } else if largest
+                        .peek()
+                        .is_some_and(|smallest| candidate.0 > smallest.0)
+                    {
+                        largest.pop();
+                        largest.push(candidate);
+                    }
+                }
+            }
+        }
+        largest
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse((bytes, modified, path))| {
+                let mut row = Row::display(path, Kind::Large, bytes);
+                row.modified = modified;
+                row
+            })
+            .collect()
+    }
 }
 
 struct RawChild {
@@ -184,6 +247,7 @@ pub(super) fn build(scope: &Scope, prog: &Progress) -> Report {
         hardlinks: Vec::new(),
     });
     let wake = Condvar::new();
+    prog.set_detail("遍历目录结构", "Walking directory tree");
 
     std::thread::scope(|pool| {
         for _ in 0..SPACE_WORKERS {
@@ -330,6 +394,7 @@ pub(super) fn build(scope: &Scope, prog: &Progress) -> Report {
 
     // Parents are always pushed to `tree.nodes` before their directory enters `pending`,
     // so parent < descendant holds strictly even across parallel workers.
+    prog.set_detail("汇总目录占用", "Aggregating folder sizes");
     for idx in (0..tree.nodes.len()).rev() {
         if prog.stop() {
             return Report::default();
@@ -342,6 +407,16 @@ pub(super) fn build(scope: &Scope, prog: &Progress) -> Report {
     tree.names.shrink_to_fit();
     out.visited = prog.visited.load(Ordering::Relaxed);
     out.rows = tree.rows();
+    // Keep enough candidates for the UI's selectable size thresholds. The
+    // background index is the only phase allowed to touch the filesystem.
+    out.space_large_rows = tree.large_file_rows(
+        scope.minimum.min(LARGE_THRESHOLDS[0]),
+        prog,
+        &mut out.space_large_counts,
+    );
+    if prog.stop() {
+        return Report::default();
+    }
     out.space = Some(tree);
     out
 }
@@ -466,6 +541,57 @@ impl Report {
             self.rows = t.rows()
         }
     }
+    /// Attach per-entry size deltas against a prior snapshot of the same Space root.
+    pub fn apply_space_deltas(&mut self, previous: &std::collections::HashMap<PathBuf, u64>) {
+        if previous.is_empty() {
+            return;
+        }
+        if let Some(t) = self.space.as_mut() {
+            t.root_deltas.clear();
+            for row in &mut self.rows {
+                if let Some(&prev) = previous.get(&row.path) {
+                    let delta = (row.bytes as i64).saturating_sub(prev as i64);
+                    row.delta = delta;
+                    if delta != 0 {
+                        t.root_deltas.insert(row.path.clone(), delta);
+                    }
+                }
+            }
+        } else {
+            for row in &mut self.rows {
+                if let Some(&prev) = previous.get(&row.path) {
+                    row.delta = (row.bytes as i64).saturating_sub(prev as i64);
+                }
+            }
+        }
+    }
+    /// The top 500 large-file candidates are prepared by the background scan.
+    /// These display-only rows never become deletion plans.
+    pub fn show_space_large_files(&mut self, min_bytes: u64) -> bool {
+        if !self.has_space_index() {
+            return false;
+        }
+        self.rows = self
+            .space_large_rows
+            .iter()
+            .filter(|row| row.bytes >= min_bytes)
+            .cloned()
+            .collect();
+        true
+    }
+    pub fn space_large_count(&self, minimum: u64) -> Option<usize> {
+        LARGE_THRESHOLDS
+            .iter()
+            .position(|&v| v == minimum)
+            .map(|idx| self.space_large_counts[idx])
+    }
+    pub fn show_space_directory(&mut self) -> bool {
+        let Some(t) = self.space.as_ref() else {
+            return false;
+        };
+        self.rows = t.rows();
+        true
+    }
 }
 
 #[cfg(test)]
@@ -550,6 +676,98 @@ mod tests {
         assert!(report.go_to_depth(0));
         assert_eq!(report.space_path(), Some(root.as_path()));
         assert!(!report.can_go_back());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_file_preview_counts_all_matches_and_keeps_the_largest_read_only() {
+        let mut tree = Tree::default();
+        let mut root = Node::new(0, 0, 0..0, true);
+        root.children = 1..504;
+        tree.nodes.push(root);
+        for i in 0..503 {
+            let start = tree.names.len() as u32;
+            tree.names.extend_from_slice(i.to_string().as_bytes());
+            tree.nodes.push(Node::new(
+                if i == 502 {
+                    500_000_000
+                } else {
+                    100_000_000 + i as u64
+                },
+                0,
+                start..tree.names.len() as u32,
+                false,
+            ));
+        }
+        let mut r = Report::default();
+        r.space_large_rows = tree.large_file_rows(
+            LARGE_THRESHOLDS[0],
+            &Progress::default(),
+            &mut r.space_large_counts,
+        );
+        r.space = Some(tree);
+        assert!(r.show_space_large_files(LARGE_THRESHOLDS[0]));
+        assert_eq!(r.space_large_count(LARGE_THRESHOLDS[0]), Some(503));
+        assert_eq!(r.rows.len(), 500);
+        assert_eq!(r.rows.first().unwrap().bytes, 500_000_000);
+        assert_eq!(r.rows.last().unwrap().bytes, 100_000_003);
+        assert!(r.rows.iter().all(|row| !row.selectable()));
+        assert_eq!(r.space_large_count(LARGE_THRESHOLDS[2]), Some(0));
+        assert!(r.show_space_large_files(LARGE_THRESHOLDS[2]));
+        assert!(r.rows.is_empty());
+        assert!(r.show_space_large_files(LARGE_THRESHOLDS[1]));
+        assert_eq!(r.space_large_count(LARGE_THRESHOLDS[1]), Some(1));
+        assert_eq!(r.rows.len(), 1);
+        r.release_space_index();
+        assert!(!r.show_space_large_files(LARGE_THRESHOLDS[0]));
+        assert_eq!(r.rows.len(), 1);
+    }
+
+    #[test]
+    fn space_extracts_large_files_and_applies_deltas_without_rescan() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("tido-space-large-delta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Downloads")).unwrap();
+        let big = root.join("Downloads/big.mov");
+        fs::write(&big, vec![9u8; 64 * 1024]).unwrap();
+        fs::write(root.join("Downloads/small.txt"), b"tiny").unwrap();
+
+        let mut scope = Scope::local(root.clone(), Mode::Space);
+        scope.root = root.clone();
+        scope.minimum = 32 * 1024;
+        let mut report = build(&scope, &Progress::default());
+        fs::remove_file(&big).unwrap();
+
+        let dl_path = root.join("Downloads");
+        let prev_bytes = report
+            .rows
+            .iter()
+            .find(|r| r.path == dl_path)
+            .unwrap()
+            .bytes;
+        let mut prev = std::collections::HashMap::new();
+        prev.insert(dl_path.clone(), prev_bytes.saturating_sub(8192));
+        report.apply_space_deltas(&prev);
+        let dl_row = report.rows.iter().find(|r| r.path == dl_path).unwrap();
+        assert_eq!(dl_row.delta, 8192);
+
+        assert!(report.show_space_large_files(scope.minimum));
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].path, big);
+        assert!(!report.rows[0].selectable());
+        assert!(!cleanup::eligible(
+            &report.rows[0],
+            &scope,
+            &Progress::default()
+        ));
+
+        assert!(report.show_space_directory());
+        let restored_dl = report.rows.iter().find(|r| r.path == dl_path).unwrap();
+        assert_eq!(restored_dl.delta, 8192);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -140,6 +140,11 @@ pub(super) fn groups(mut files: Vec<Candidate>, prog: &Progress, out: &mut Repor
             break;
         }
         prog.total.store(count as u64, Ordering::Relaxed);
+        if limit == PREFIX {
+            prog.set_detail("计算前缀哈希", "Hashing file prefixes");
+        } else {
+            prog.set_detail("计算完整哈希", "Hashing full files");
+        }
         for r in files.iter_mut().filter(|r| needed(r)) {
             if prog.stop() {
                 return;
@@ -162,6 +167,7 @@ pub(super) fn groups(mut files: Vec<Candidate>, prog: &Progress, out: &mut Repor
         .sum();
     prog.checked.store(0, Ordering::Relaxed);
     prog.total.store(verify_pairs as u64, Ordering::Relaxed);
+    prog.set_detail("逐字节精确核验", "Verifying byte-for-byte");
     out.rows.reserve_exact(files.len());
     let mut group_id = 0usize;
     for group in files.chunk_by_mut(|a, b| a.stamp.len == b.stamp.len && a.digest == b.digest) {

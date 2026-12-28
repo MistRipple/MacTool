@@ -496,21 +496,10 @@ impl MenoUpdateProgressController {
             .contentView()
             .expect("progress window must have contentView");
 
-        // Left Retina app icon
-        if let Some(icon_img) = NSApplication::sharedApplication(mtm).applicationIconImage() {
-            let icon_view = NSImageView::imageViewWithImage(&icon_img, mtm);
-            icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            icon_view.setFrame(CGRect::new(
-                CGPoint::new(24.0, 74.0),
-                CGSize::new(56.0, 56.0),
-            ));
-            content.addSubview(&icon_view);
-        }
-
         // Status SF Symbol badge (shown on completion, e.g. green checkmark)
         let status_badge = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(96.0, 114.0), CGSize::new(18.0, 18.0)),
+            CGRect::new(CGPoint::new(24.0, 114.0), CGSize::new(18.0, 18.0)),
         );
         status_badge.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         status_badge.setHidden(true);
@@ -524,8 +513,8 @@ impl MenoUpdateProgressController {
         title_label.setTextColor(Some(&NSColor::labelColor()));
         title_label.setAlignment(NSTextAlignment::Left);
         title_label.setFrame(CGRect::new(
-            CGPoint::new(96.0, 112.0),
-            CGSize::new(324.0, 22.0),
+            CGPoint::new(24.0, 112.0),
+            CGSize::new(396.0, 22.0),
         ));
         content.addSubview(&title_label);
 
@@ -537,8 +526,8 @@ impl MenoUpdateProgressController {
         stage_label.setTextColor(Some(&NSColor::controlAccentColor()));
         stage_label.setAlignment(NSTextAlignment::Left);
         stage_label.setFrame(CGRect::new(
-            CGPoint::new(96.0, 91.0),
-            CGSize::new(324.0, 16.0),
+            CGPoint::new(24.0, 91.0),
+            CGSize::new(396.0, 16.0),
         ));
         stage_label.setHidden(!show_stage);
         content.addSubview(&stage_label);
@@ -546,7 +535,7 @@ impl MenoUpdateProgressController {
         // Single clean native progress bar
         let progress_bar = NSProgressIndicator::initWithFrame(
             NSProgressIndicator::alloc(mtm),
-            CGRect::new(CGPoint::new(96.0, 68.0), CGSize::new(324.0, 16.0)),
+            CGRect::new(CGPoint::new(24.0, 68.0), CGSize::new(396.0, 16.0)),
         );
         progress_bar.setStyle(NSProgressIndicatorStyle::Bar);
         progress_bar.setMinValue(0.0);
@@ -567,8 +556,8 @@ impl MenoUpdateProgressController {
         detail_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         detail_label.setAlignment(NSTextAlignment::Left);
         detail_label.setFrame(CGRect::new(
-            CGPoint::new(96.0, 46.0),
-            CGSize::new(324.0, 16.0),
+            CGPoint::new(24.0, 46.0),
+            CGSize::new(396.0, 16.0),
         ));
         content.addSubview(&detail_label);
 
@@ -764,8 +753,8 @@ impl MenoUpdateProgressController {
 
     fn show_green_checkmark(&self) {
         self.ivars().title_label.setFrame(CGRect::new(
-            CGPoint::new(119.0, 112.0),
-            CGSize::new(301.0, 22.0),
+            CGPoint::new(47.0, 112.0),
+            CGSize::new(373.0, 22.0),
         ));
         let sym = NSString::from_str("checkmark.circle.fill");
         if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)

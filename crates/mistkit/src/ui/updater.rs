@@ -8,11 +8,10 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
-    NSBackingStoreType, NSButton, NSColor, NSControlSize, NSFont, NSFontWeightRegular,
-    NSFontWeightSemibold, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTextAlignment,
-    NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowStyleMask,
+    NSAlertStyle, NSApplication, NSBackingStoreType, NSButton, NSColor, NSControlSize, NSFont,
+    NSFontWeightRegular, NSFontWeightSemibold, NSProgressIndicator, NSProgressIndicatorStyle,
+    NSScreen, NSTextAlignment, NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURLSessionDataTask};
@@ -256,14 +255,12 @@ fn prompt_for_update(
         manifest.notes.trim().to_string()
     };
 
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(NSAlertStyle::Informational);
-    alert.setMessageText(&NSString::from_str(&format!(
+    let title = format!(
         "{} · {} v{}",
         text("发现新版本", "Update Available"),
         config().name,
         manifest.version
-    )));
+    );
 
     let guidance = match origin {
         InstallOrigin::StandaloneWritable => text(
@@ -281,56 +278,68 @@ fn prompt_for_update(
     };
     let version = &manifest.version;
     let changes = text("更新内容", "Release notes");
-    alert.setInformativeText(&NSString::from_str(&format!(
+    let body = format!(
         "v{current_version} → v{version} ({size_mb:.1} MB)\n\n{changes}\n{notes}\n\n{guidance}"
-    )));
+    );
     match origin {
         InstallOrigin::StandaloneWritable => {
-            alert.addButtonWithTitle(&NSString::from_str(text(
-                "立即更新并重启",
-                "Update and Restart",
-            )));
-            alert.addButtonWithTitle(&NSString::from_str(text("前往发布页", "View Releases")));
-            alert.addButtonWithTitle(&NSString::from_str(text("稍后", "Later")));
-            let resp = alert.runModal();
-            if resp == NSAlertFirstButtonReturn {
-                download_and_apply_update(manifest, bundle_path, mtm);
-            } else {
-                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                if resp == NSAlertSecondButtonReturn {
+            match super::three_way_alert(
+                &title,
+                &body,
+                text("立即更新并重启", "Update and Restart"),
+                text("前往发布页", "View Releases"),
+                text("稍后", "Later"),
+                NSAlertStyle::Informational,
+                mtm,
+            ) {
+                super::ThreeWayChoice::First => {
+                    download_and_apply_update(manifest, bundle_path, mtm);
+                }
+                super::ThreeWayChoice::Second => {
+                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                     (config().open)(config().releases);
+                }
+                super::ThreeWayChoice::Cancel => {
+                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                 }
             }
         }
         InstallOrigin::Homebrew => {
-            alert.addButtonWithTitle(&NSString::from_str(text(
-                "复制 Homebrew 升级命令",
-                "Copy Homebrew Upgrade Command",
-            )));
-            alert.addButtonWithTitle(&NSString::from_str(text("直接应用内更新", "Update in App")));
-            alert.addButtonWithTitle(&NSString::from_str(text("稍后", "Later")));
-            let resp = alert.runModal();
-            if resp == NSAlertFirstButtonReturn {
-                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                copy_upgrade_command(mtm);
-            } else if resp == NSAlertSecondButtonReturn {
-                download_and_apply_update(manifest, bundle_path, mtm);
-            } else {
-                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+            match super::three_way_alert(
+                &title,
+                &body,
+                text("复制 Homebrew 升级命令", "Copy Homebrew Upgrade Command"),
+                text("直接应用内更新", "Update in App"),
+                text("稍后", "Later"),
+                NSAlertStyle::Informational,
+                mtm,
+            ) {
+                super::ThreeWayChoice::First => {
+                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                    copy_upgrade_command(mtm);
+                }
+                super::ThreeWayChoice::Second => {
+                    download_and_apply_update(manifest, bundle_path, mtm);
+                }
+                super::ThreeWayChoice::Cancel => {
+                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                }
             }
         }
         InstallOrigin::ReadOnly | InstallOrigin::Development => {
-            alert.addButtonWithTitle(&NSString::from_str(text("前往发布页", "View Releases")));
-            alert.addButtonWithTitle(&NSString::from_str(text(
-                "复制 Homebrew 命令",
-                "Copy Homebrew Command",
-            )));
-            alert.addButtonWithTitle(&NSString::from_str(text("稍后", "Later")));
-            let resp = alert.runModal();
+            let choice = super::three_way_alert(
+                &title,
+                &body,
+                text("前往发布页", "View Releases"),
+                text("复制 Homebrew 命令", "Copy Homebrew Command"),
+                text("稍后", "Later"),
+                NSAlertStyle::Informational,
+                mtm,
+            );
             UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-            if resp == NSAlertFirstButtonReturn {
+            if choice == super::ThreeWayChoice::First {
                 (config().open)(config().releases);
-            } else if resp == NSAlertSecondButtonReturn {
+            } else if choice == super::ThreeWayChoice::Second {
                 copy_upgrade_command(mtm);
             }
         }
@@ -648,26 +657,29 @@ fn download_and_apply_update(
 
 pub fn show_info_alert(title: &str, body: &str, mtm: MainThreadMarker) {
     (config().activate)(mtm);
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(NSAlertStyle::Informational);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str(text("好", "OK")));
-    let _ = alert.runModal();
+    super::show_alert(
+        title,
+        body,
+        NSAlertStyle::Informational,
+        text("好", "OK"),
+        mtm,
+    );
 }
 
 fn show_error_alert(title: &str, body: &str, with_releases: bool, mtm: MainThreadMarker) {
     (config().activate)(mtm);
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(body));
-    alert.addButtonWithTitle(&NSString::from_str(text("好", "OK")));
     if with_releases {
-        alert.addButtonWithTitle(&NSString::from_str(text("前往发布页", "View Releases")));
-    }
-    let resp = alert.runModal();
-    if with_releases && resp == NSAlertSecondButtonReturn {
-        (config().open)(config().releases);
+        if super::confirm_alert(
+            title,
+            body,
+            text("前往发布页", "View Releases"),
+            text("好", "OK"),
+            NSAlertStyle::Warning,
+            mtm,
+        ) {
+            (config().open)(config().releases);
+        }
+    } else {
+        super::show_alert(title, body, NSAlertStyle::Warning, text("好", "OK"), mtm);
     }
 }

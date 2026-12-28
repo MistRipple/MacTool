@@ -45,27 +45,7 @@ impl ZipoWindowController {
         );
 
         let cx = card_w * 0.5;
-        let content_top = ((card_h - 270.0) * 0.5).max(26.0);
-
-        // 84x84 Liquid Glass Zipo App Icon (or merged 52pt SF Symbol fallback)
-        let hero_icon = NSImageView::initWithFrame(
-            NSImageView::alloc(mtm),
-            CGRect::new(
-                CGPoint::new(cx - 42.0, content_top),
-                CGSize::new(84.0, 84.0),
-            ),
-        );
-        hero_icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-        if let Some(app_icon) = NSApplication::sharedApplication(mtm).applicationIconImage() {
-            hero_icon.setImage(Some(&app_icon));
-        } else if let Some(img) = sf_symbol(
-            "archivebox.fill",
-            52.0,
-            0.2,
-            Some(&NSColor::controlAccentColor()),
-        ) {
-            hero_icon.setImage(Some(&img));
-        }
+        let content_top = ((card_h - 172.0) * 0.5).max(32.0);
 
         let title = make_label(
             lang.pick(
@@ -73,7 +53,7 @@ impl ZipoWindowController {
                 "Drop Archives to Preview, or Files to Compress",
             ),
             CGRect::new(
-                CGPoint::new(28.0, content_top + 98.0),
+                CGPoint::new(28.0, content_top),
                 CGSize::new(card_w - 56.0, 26.0),
             ),
             &NSFont::systemFontOfSize_weight(18.0, 0.5),
@@ -86,7 +66,7 @@ impl ZipoWindowController {
                 "不解压直接浏览内容 · 智能防套娃解压 · 自动修复 Windows 中文乱码",
                 "Preview without extracting · Smart extract · Automatic Windows GBK filename repair",
             ),
-            CGRect::new(CGPoint::new(28.0, content_top + 128.0), CGSize::new(card_w - 56.0, 20.0)),
+            CGRect::new(CGPoint::new(28.0, content_top + 32.0), CGSize::new(card_w - 56.0, 20.0)),
             &NSFont::systemFontOfSize(12.5),
             &NSColor::secondaryLabelColor(),
             NSTextAlignment::Center,
@@ -104,7 +84,7 @@ impl ZipoWindowController {
         let total_chips_w: f64 =
             chips.iter().map(|(_, cw)| *cw).sum::<f64>() + chip_gap * ((chips.len() - 1) as f64);
         let mut chip_x = cx - total_chips_w * 0.5;
-        let chip_y = content_top + 162.0;
+        let chip_y = content_top + 68.0;
         for (label, cw) in chips {
             let chip = ZipoCardView::new(
                 CGRect::new(CGPoint::new(chip_x, chip_y), CGSize::new(cw, 24.0)),
@@ -127,7 +107,7 @@ impl ZipoWindowController {
         // 2 Balanced Core Action Buttons (clear primary + secondary hierarchy)
         let btn_w = 152.0;
         let btn_gap = 14.0;
-        let btn_y = content_top + 210.0;
+        let btn_y = content_top + 116.0;
         let open_btn = make_toolbar_button(
             lang.pick("打开压缩包…", "Open Archive…"),
             "folder",
@@ -161,7 +141,6 @@ impl ZipoWindowController {
             mtm,
         );
 
-        drop_card.addSubview(&hero_icon);
         drop_card.addSubview(&title);
         drop_card.addSubview(&subtitle);
         drop_card.addSubview(&open_btn);

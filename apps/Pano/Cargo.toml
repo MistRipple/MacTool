@@ -1,6 +1,6 @@
 [package]
 name = "pano"
-version = "0.1.19"
+version = "0.1.20"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -66,6 +66,7 @@ objc2-app-kit = { workspace = true, features = [
     "objc2-core-foundation",
     "objc2-core-graphics",
     "objc2-quartz-core",
+    "NSAccessibilityProtocols",
     "NSAlert",
     "NSAppearance",
     "NSApplication",
@@ -100,6 +101,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSSavePanel",
     "NSScreen",
     "NSShadow",
+    "NSSlider",
     "NSStringDrawing",
     "NSText",
     "NSTextField",
@@ -140,7 +142,9 @@ objc2-core-foundation = { workspace = true, features = [
 ] }
 objc2-core-graphics = { workspace = true, features = [
     "std",
+    "CGBitmapContext",
     "CGColor",
+    "CGColorSpace",
     "CGContext",
     "CGGeometry",
     "CGImage",

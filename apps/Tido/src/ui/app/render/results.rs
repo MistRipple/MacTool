@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::glass::FloatingPillView;
 
 impl Controller {
     pub(super) fn sort_controls(
@@ -26,158 +27,275 @@ impl Controller {
         if busy {
             tabs.setAlphaValue(0.55);
         }
-        let tip = match s.mode {
-            Mode::Changes => l.t(
-                "按变化量的绝对值或快照时间排序，再次点击反转顺序",
-                "Sort by absolute change or snapshot time. Click again to reverse.",
-            ),
-            Mode::Apps => l.t(
-                "按应用大小或修改时间排序，关联数据跟随应用。再次点击反转顺序",
-                "Sort by app size or modification time. Related files stay with their app. Click again to reverse.",
-            ),
-            Mode::Duplicates => l.t(
-                "按文件大小或修改时间分组排序，保留项置顶。再次点击反转顺序",
-                "Sort groups by file size or modification time. Kept files stay first. Click again to reverse.",
-            ),
-            _ => l.t(
-                "按磁盘占用或最后修改时间排序，再次点击反转顺序",
-                "Sort by disk usage or last modified time. Click again to reverse.",
-            ),
-        };
-        tabs.setToolTip(Some(&ns(tip)));
         host.addSubview(&tabs);
     }
 
     pub(super) fn render_dock(&self, dock_host: &NSView, s: &State, l: Lang, busy: bool) {
         clear_subviews(dock_host);
+        self.ivars().body.borrow_mut().clean_split_btn = None;
+        let m = self.mtm();
         let body_w = dock_host.bounds().size.width;
-        let dock = panel(
-            dock_host,
-            rect(0., 0., body_w, 56.),
-            SurfaceStyle::BottomDock,
-        );
-        line(&dock, 0., 0., body_w);
-
         let Some(r) = s.report.as_ref() else {
+            dock_host.setHidden(true);
             return;
         };
+        let delete_mode = s.delete_mode;
+        let pill_h = 46.;
+
         if !s.selected.is_empty() {
+            dock_host.setHidden(false);
             let total_bytes = s
                 .selected
                 .iter()
                 .fold(0u64, |acc, &i| acc.saturating_add(r.rows[i].bytes));
+            let over_limit = total_bytes > cleanup::MAX_BATCH_DELETE_BYTES;
             let bytes = size(total_bytes);
-            let (pill, pill_w) = make_pill(
-                &format!("{} {}", s.selected.len(), l.t("项已选", "selected")),
-                SurfaceStyle::Pill {
-                    r: 0.0,
-                    g: 0.478,
-                    b: 1.0,
-                    alpha: 0.14,
-                },
-                &NSColor::controlAccentColor(),
-                CGPoint::new(28., 18.5),
-                self.mtm(),
-            );
-            dock.addSubview(&pill);
-            let summary_txt = if total_bytes > cleanup::MAX_BATCH_DELETE_BYTES {
+            let sum_txt = if over_limit {
                 format!(
-                    "{} {bytes} · {}",
-                    l.t("预计释放", "Selected"),
-                    l.t("超出 100 GiB 单批上限", "Over 100 GiB batch limit")
+                    "{} {} {} · {} {bytes} ({})",
+                    l.t("已选", "Selected"),
+                    s.selected.len(),
+                    l.t("项", "items"),
+                    l.t("预计释放", "Est."),
+                    l.t("超出 100 GiB 上限", "Over 100 GiB limit")
+                )
+            } else if s.review {
+                format!(
+                    "{} {} {} · {} {bytes}",
+                    match delete_mode {
+                        cleanup::DeleteMode::Trash => l.t("待移废纸篓", "To Trash"),
+                        cleanup::DeleteMode::Permanent => l.t("待彻底清理", "To Delete"),
+                    },
+                    s.selected.len(),
+                    l.t("项", "items"),
+                    l.t("共", "total"),
                 )
             } else {
-                format!("{} {bytes}", l.t("预计释放", "Selected"))
+                format!(
+                    "{} {} {} · {} {bytes}  {}",
+                    l.t("已选", "Selected"),
+                    s.selected.len(),
+                    l.t("项", "items"),
+                    l.t("预计释放", "Est."),
+                    match delete_mode {
+                        cleanup::DeleteMode::Trash => l.t("(移至废纸篓)", "(to Trash)"),
+                        cleanup::DeleteMode::Permanent =>
+                            l.t("(彻底清理 · 不可恢复)", "(Permanent · Irreversible)"),
+                    }
+                )
             };
-            let sum_lbl = digit_text(
-                &dock,
-                &summary_txt,
-                rect(
-                    28. + pill_w + 10.,
-                    18.5,
-                    (body_w - 310. - pill_w).max(120.),
-                    19.,
-                ),
-                13.,
-                true,
-                false,
-            );
-            if total_bytes > cleanup::MAX_BATCH_DELETE_BYTES {
-                sum_lbl.setTextColor(Some(&NSColor::systemOrangeColor()));
+            let split_w = if l == Lang::Zh { 134.0 } else { 172.0 };
+            let all_safe = s
+                .selected
+                .iter()
+                .all(|&i| r.rows[i].safety_tier() == SafetyTier::SafeCache);
+            let btns_w = if s.review {
+                84. + 8. + split_w
+            } else if all_safe {
+                62. + 8. + 66. + 8. + split_w
+            } else {
+                72. + 8. + 114.
+            };
+            let lbl = make_mono_digit_label(&sum_txt, 12.5, true, false, m);
+            if over_limit {
+                lbl.setTextColor(Some(&NSColor::systemOrangeColor()));
             }
+            lbl.sizeToFit();
+            let max_lw = (body_w - 80. - btns_w - 50.).max(140.);
+            let lw = lbl.frame().size.width.ceil().min(max_lw);
+            let pill_w = (22. + lw + 18. + btns_w + 10.).clamp(320., body_w - 80.);
+            let pill_x = ((body_w - pill_w) * 0.5).round();
+            let container =
+                FloatingPillView::new(rect(pill_x, 6., pill_w, pill_h), pill_h * 0.5, m);
+            dock_host.addSubview(&container);
+            let surface = container.surface();
 
+            lbl.setFrame(rect(22., 14.5, lw + 2., 17.));
+            lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            surface.addSubview(&lbl);
+
+            let (clean_title, clean_tip) = match delete_mode {
+                cleanup::DeleteMode::Trash => (
+                    l.t("移至废纸篓", "Move to Trash"),
+                    l.t(
+                        "核对后移至废纸篓（可从废纸篓恢复）",
+                        "Confirm and move to Trash (recoverable)",
+                    ),
+                ),
+                cleanup::DeleteMode::Permanent => (
+                    l.t("彻底清理", "Delete Permanently"),
+                    l.t(
+                        "二次确认后永久删除（不可恢复）",
+                        "Confirm and delete permanently (irreversible)",
+                    ),
+                ),
+            };
+            let menu_tip = l.t("选择清理方式（废纸篓 / 彻底清理）", "Choose clean mode");
+
+            let mut bx = pill_w - 10.;
             if s.review {
+                bx -= split_w;
+                if s.trash_only() {
+                    let button = self.action_toned(
+                        &surface,
+                        clean_title,
+                        rect(bx, 8., split_w, 30.),
+                        TAG_TRASH,
+                        CapsuleTone::PrimaryAccent,
+                    );
+                    button.set_enabled(!busy);
+                    button.setToolTip(Some(&ns(&cleanup::SkipReason::TrashOnly.describe(l))));
+                    self.ivars().body.borrow_mut().clean_split_btn = None;
+                } else {
+                    let split = TidoSplitCleanButton::new(
+                        clean_title,
+                        clean_tip,
+                        menu_tip,
+                        rect(bx, 8., split_w, 30.),
+                        12.,
+                        TAG_TRASH,
+                        self,
+                        sel!(tidoClick:),
+                        sel!(tidoOpenCleanModeMenu:),
+                        m,
+                    );
+                    split.set_enabled(!busy);
+                    surface.addSubview(&split);
+                    self.ivars().body.borrow_mut().clean_split_btn = Some(split);
+                }
+                bx -= 8. + 84.;
                 let back = self.action_toned(
-                    &dock,
+                    &surface,
                     l.t("返回列表", "Back"),
-                    rect(body_w - 252., 13., 88., 30.),
+                    rect(bx, 8., 84., 30.),
                     TAG_REVIEW,
                     CapsuleTone::SoftNeutral,
                 );
-                let trash = self.action_toned(
-                    &dock,
-                    l.t("移至废纸篓…", "Move to Trash…"),
-                    rect(body_w - 154., 13., 126., 30.),
-                    TAG_TRASH,
-                    CapsuleTone::DestructiveRed,
-                );
                 back.set_enabled(!busy);
-                trash.set_enabled(!busy);
-            } else {
+            } else if all_safe {
+                bx -= split_w;
+                let split = TidoSplitCleanButton::new(
+                    clean_title,
+                    clean_tip,
+                    menu_tip,
+                    rect(bx, 8., split_w, 30.),
+                    12.,
+                    TAG_TRASH,
+                    self,
+                    sel!(tidoClick:),
+                    sel!(tidoOpenCleanModeMenu:),
+                    m,
+                );
+                split.set_enabled(!busy);
+                surface.addSubview(&split);
+                self.ivars().body.borrow_mut().clean_split_btn = Some(split);
+                bx -= 8. + 66.;
+                let rev = self.action_toned(
+                    &surface,
+                    l.t("核对", "Review"),
+                    rect(bx, 8., 66., 30.),
+                    TAG_REVIEW,
+                    CapsuleTone::SoftNeutral,
+                );
+                bx -= 8. + 62.;
                 let clear = self.action_toned(
-                    &dock,
-                    l.t("清空选择", "Deselect"),
-                    rect(body_w - 252., 13., 92., 30.),
+                    &surface,
+                    l.t("清空", "Clear"),
+                    rect(bx, 8., 62., 30.),
                     TAG_DESELECT,
                     CapsuleTone::SoftNeutral,
                 );
+                clear.set_enabled(!busy);
+                rev.set_enabled(!busy);
+            } else {
+                bx -= 114.;
                 let rev = self.action_toned(
-                    &dock,
+                    &surface,
                     l.t("核对所选 →", "Review →"),
-                    rect(body_w - 150., 13., 122., 30.),
+                    rect(bx, 8., 114., 30.),
                     TAG_REVIEW,
                     CapsuleTone::PrimaryAccent,
+                );
+                bx -= 8. + 72.;
+                let clear = self.action_toned(
+                    &surface,
+                    l.t("清空", "Clear"),
+                    rect(bx, 8., 72., 30.),
+                    TAG_DESELECT,
+                    CapsuleTone::SoftNeutral,
                 );
                 clear.set_enabled(!busy);
                 rev.set_enabled(!busy);
             }
-        } else {
-            symbol(&dock, "info.circle", 28., 19., 13.5, false);
-            let msg = match s.mode {
-                Mode::Apps => l.t(
-                    "勾选应用单独卸载，点击右侧清单图标可一并核对关联数据",
-                    "Check an app alone or click its checklist icon to include related data",
-                ),
-                Mode::Orphans => l.t(
-                    "疑似残留数据可能仍被外置或重装应用使用，清理前请先确认备份",
-                    "Possible leftovers may still be in use; verify backups before removing",
-                ),
-                Mode::Duplicates => l.t(
-                    "点击图钉可更换每组保留原件 · APFS 克隆副本共享块，删后未必释放全部估算空间",
-                    "Pin another file to keep it · APFS clones share blocks, so deleting a copy may free less",
-                ),
-                Mode::Space | Mode::Social => l.t(
-                    "只读分析 · 硬链接去重，APFS 共享块可能重复计量",
-                    "Read-only · Hard links counted once; APFS clones may share blocks",
-                ),
-                Mode::Changes => l.t(
-                    "点击右侧按钮可在空间分析中下钻排查、访达定位，或跳转原模块重扫后安全清理",
-                    "Inspect in Disk Usage, reveal in Finder, or jump to the source module to rescan",
-                ),
-                _ => l.t(
-                    "勾选任意项目后可进入核对清单 · 移至废纸篓不会自动清空",
-                    "Select items to review before Trash · Trash is never emptied automatically",
-                ),
-            };
+            return;
+        }
+
+        if s.mode == Mode::Space && s.space_large {
+            let shown = r.rows.len();
+            let count = r
+                .space_large_count(s.scope.minimum)
+                .map_or_else(|| shown.to_string(), |total| format!("{shown} / {total}"));
+            let hint = format!(
+                "{} · {count} · {}",
+                l.t("只读预览", "Read-only preview"),
+                l.t(
+                    "仅列出最大的 500 项，清理请进入「大型文件」",
+                    "Up to 500 largest files. Use Large Files to review for cleanup."
+                )
+            );
+            dock_host.setHidden(false);
             text(
-                &dock,
-                msg,
-                rect(50., 19., body_w - 78., 18.),
+                dock_host,
+                &hint,
+                rect(20., 16., body_w - 40., 20.),
                 12.,
                 false,
                 true,
-            );
+            )
+            .setAlignment(NSTextAlignment::Center);
+            return;
         }
+
+        // Unselected floating pill: show compact "勾选安全项" helper only on Smart when safe items exist.
+        if s.mode == Mode::Smart && !s.review {
+            let safe_cnt = s
+                .visible(l)
+                .into_iter()
+                .filter(|&i| r.rows[i].safety_tier() == SafetyTier::SafeCache)
+                .count();
+            if safe_cnt > 0 {
+                dock_host.setHidden(false);
+                let txt = format!(
+                    "{} {safe_cnt} {} · {}",
+                    l.t("当前含", "Found"),
+                    l.t("项安全缓存", "safe caches"),
+                    l.t("默认零预选", "none preselected")
+                );
+                let lbl = make_mono_digit_label(&txt, 12.0, false, true, m);
+                lbl.sizeToFit();
+                let lw = lbl.frame().size.width.ceil();
+                let btn_w = if l == Lang::Zh { 98. } else { 104. };
+                let pill_w = (22. + lw + 18. + btn_w + 10.).min(body_w - 80.);
+                let pill_x = ((body_w - pill_w) * 0.5).round();
+                let container =
+                    FloatingPillView::new(rect(pill_x, 6., pill_w, pill_h), pill_h * 0.5, m);
+                dock_host.addSubview(&container);
+                let surface = container.surface();
+                lbl.setFrame(rect(22., 15., lw + 2., 16.));
+                surface.addSubview(&lbl);
+                let btn = self.action_toned(
+                    &surface,
+                    l.t("勾选安全项", "Select Safe"),
+                    rect(pill_w - 10. - btn_w, 8., btn_w, 30.),
+                    TAG_SELECT_SAFE,
+                    CapsuleTone::SoftAccent,
+                );
+                btn.set_enabled(!busy);
+                return;
+            }
+        }
+
+        dock_host.setHidden(true);
     }
 
     pub(super) fn results(
@@ -198,24 +316,30 @@ impl Controller {
         let host_h = host.bounds().size.height;
         let r = s.report.as_ref().unwrap();
 
-        let dock_host = MistFlippedView::new(rect(0., host_h - 56., host_w, 56.), self.mtm());
+        let dock_host = MistFlippedView::new(rect(0., host_h - 68., host_w, 58.), self.mtm());
         host.addSubview(&dock_host);
 
         if sunburst {
+            dock_host.setFrame(rect(0., host_h - 54., host_w, 50.));
             self.render_sunburst(list, &dock_host, s, l, &indices, busy);
             v.body.borrow_mut().dock_host = Some(dock_host);
             return;
         } else if indices.is_empty() {
             let has_filter = !s.query.is_empty()
                 || s.kind_filter.is_some()
+                || s.smart_category.is_some()
+                || s.safety_filter != SafetyFilter::All
+                || s.min_size_bytes > 0
+                || s.min_age_days > 0
                 || s.large_filter != LargeFilter::All
-                || s.change_filter != ChangeFilter::All;
+                || s.change_filter != ChangeFilter::All
+                || s.apps_filter != AppsFilter::All;
             let sym_name = if !has_filter {
                 "checkmark.circle"
             } else {
                 "magnifyingglass"
             };
-            symbol(list, sym_name, w / 2. - 14., h / 2. - 46., 24., false);
+            symbol(list, sym_name, w / 2. - 14., h / 2. - 56., 24., false);
             let title = if !has_filter {
                 l.t("没有找到符合条件的项目", "No matching items in this scope")
             } else {
@@ -224,7 +348,7 @@ impl Controller {
             text(
                 list,
                 title,
-                rect(18., h / 2. - 10., w - 36., 22.),
+                rect(18., h / 2. - 20., w - 36., 22.),
                 14.5,
                 true,
                 true,
@@ -234,7 +358,7 @@ impl Controller {
                 let clear = self.action_toned(
                     list,
                     l.t("清除筛选", "Clear Filter"),
-                    rect(w / 2. - 58., h / 2. + 22., 116., 28.),
+                    rect(w / 2. - 58., h / 2. + 12., 116., 28.),
                     TAG_CLEAR_FILTER,
                     CapsuleTone::SoftAccent,
                 );
@@ -245,21 +369,24 @@ impl Controller {
             let selectable_indices: Vec<usize> = indices
                 .iter()
                 .copied()
-                .filter(|&i| {
-                    let row = &r.rows[i];
-                    row.selectable() && row.kind != Kind::Related
-                })
+                .filter(|&i| r.rows[i].selectable())
                 .collect();
-            let all_selected = s.all_visible_selectable_selected(&indices);
+            let bulk_count = selectable_indices
+                .iter()
+                .filter(|&&i| r.rows[i].bulk_selectable())
+                .count();
+            let all_selected = s.all_visible_selectable_selected(&selectable_indices);
             let total_rows = indices.len();
 
-            // Attach scroll view first so header columns align to the exact live viewport width
-            // (accounting for NSScrollView's vertical scroller and TidoInteractiveRow's 4pt inset).
+            // Attach borderless scroll list first so header aligns with live viewport width.
             let content_w = self.attach_list(list, s, indices, l, busy);
-            let row_origin_x = 5.; // scroll x=1 + TidoInteractiveRow x=4
-            let row_w = (content_w - 8.).max(1.);
+            let row_w = content_w.max(1.);
 
-            let has_selectable = !s.review && !selectable_indices.is_empty();
+            let has_selectable = !s.review
+                && (bulk_count != 0
+                    || selectable_indices
+                        .iter()
+                        .any(|&i| r.rows[i].temporary_unlock()));
             if has_selectable {
                 let selected_in_view = selectable_indices
                     .iter()
@@ -274,12 +401,12 @@ impl Controller {
                     )
                 };
                 chk.setTag(TAG_SELECT_ALL);
-                chk.setFrame(rect(row_origin_x + 12., 6., 22., 22.));
+                chk.setFrame(rect(12., 5., 22., 22.));
                 chk.setState(if all_selected { 1 } else { 0 });
-                chk.setEnabled(!busy);
+                chk.setEnabled(!busy && (bulk_count != 0 || all_selected));
                 chk.setToolTip(Some(&ns(l.t(
-                    "全选或取消全选当前列表",
-                    "Select or deselect all visible items",
+                    "全选会跳过活跃构建、临时解锁项和应用关联数据，请单独勾选",
+                    "Select All skips active builds, temporary unlocks and related app data. Select them individually.",
                 ))));
                 list.addSubview(&chk);
 
@@ -288,13 +415,14 @@ impl Controller {
                 let hdr_txt = format_select_header(
                     selected_in_view,
                     selectable_indices.len(),
+                    bulk_count,
                     total_selected,
                     l,
                 );
                 let hdr_lbl = digit_text(
                     list,
                     &hdr_txt,
-                    rect(row_origin_x + 44., 9., (row_w - 306.).max(140.), 16.),
+                    rect(40., 8., (row_w - 220.).max(140.), 16.),
                     11.5,
                     has_any_sel,
                     !has_any_sel,
@@ -311,16 +439,26 @@ impl Controller {
                 let left_hdr = if s.review {
                     format!(
                         "{}（{total_rows} {}）",
-                        l.t("待移至废纸篓清单", "Items to Move to Trash"),
+                        match s.delete_mode {
+                            cleanup::DeleteMode::Trash => {
+                                l.t("待移至废纸篓清单", "Items to Move to Trash")
+                            }
+                            cleanup::DeleteMode::Permanent => {
+                                l.t("待彻底清理清单", "Items to Delete Permanently")
+                            }
+                        },
                         l.t("项", "items")
                     )
+                } else if !selectable_indices.is_empty() {
+                    l.t("请逐项核对并勾选", "Review and select individually")
+                        .to_string()
                 } else {
                     l.t("名称与路径", "Name & Path").to_string()
                 };
                 let left_lbl = digit_text(
                     list,
                     &left_hdr,
-                    rect(row_origin_x + 12., 9., (row_w - 276.).max(140.), 16.),
+                    rect(12., 8., (row_w - 220.).max(140.), 16.),
                     11.5,
                     true,
                     true,
@@ -328,45 +466,39 @@ impl Controller {
                 left_lbl.setTextColor(Some(&NSColor::tertiaryLabelColor()));
             }
 
-            // Align Size header to exact right edge of row size value
-            let two_action_mode = s.mode == Mode::Social || s.review;
-            let size_tx = if two_action_mode {
-                row_w - 224.
-            } else {
-                row_w - 252.
+            // Quiet clickable sort label on the right (no noisy Actions column header)
+            let sort_txt = match (s.sort.field, s.sort.descending) {
+                (sort::Field::Size, true) => l.t("按体积降序 ▾", "Size ↓"),
+                (sort::Field::Size, false) => l.t("按体积升序 ▴", "Size ↑"),
+                (sort::Field::Time, true) => l.t("按时间降序 ▾", "Time ↓"),
+                (sort::Field::Time, false) => l.t("按时间升序 ▴", "Time ↑"),
             };
-            let size_col = make_colored_label(
-                if s.mode == Mode::Changes {
-                    l.t("变化量", "Delta")
-                } else {
-                    l.t("占用空间", "Size")
-                },
-                12.0,
-                true,
+            let sort_lbl = make_colored_label(
+                sort_txt,
+                11.5,
+                false,
                 &NSColor::tertiaryLabelColor(),
                 self.mtm(),
             );
-            size_col.setAlignment(NSTextAlignment::Right);
-            size_col.setFrame(rect((row_origin_x + size_tx).round(), 9., 130., 16.));
-            list.addSubview(&size_col);
+            sort_lbl.setAlignment(NSTextAlignment::Right);
+            sort_lbl.sizeToFit();
+            let sw = sort_lbl.frame().size.width.ceil() + 8.;
+            let sx = (row_w - 14. - sw).max(160.);
+            sort_lbl.setFrame(rect(sx, 8., sw, 16.));
+            list.addSubview(&sort_lbl);
+            let sort_tag = if s.sort.field == sort::Field::Time {
+                TAG_SORT_BASE + 1
+            } else {
+                TAG_SORT_BASE
+            };
+            self.hit(
+                list,
+                rect(sx - 4., 2., sw + 8., 28.),
+                sort_tag,
+                l.t("点击切换升降序", "Click to reverse sort order"),
+            );
 
-            // Center Actions header directly above the action icons for this mode
-            let (act_x, act_w) = if two_action_mode {
-                (row_w - 71., 59.)
-            } else {
-                (row_w - 102., 90.)
-            };
-            let act_col = make_colored_label(
-                l.t("操作", "Actions"),
-                12.0,
-                true,
-                &NSColor::tertiaryLabelColor(),
-                self.mtm(),
-            );
-            act_col.setAlignment(NSTextAlignment::Center);
-            act_col.setFrame(rect((row_origin_x + act_x).round(), 9., act_w, 16.));
-            list.addSubview(&act_col);
-            line(list, 0., 34., w);
+            line(list, 0., 32., w);
         }
 
         self.render_dock(&dock_host, s, l, busy);
@@ -388,9 +520,16 @@ impl Controller {
                 .count();
             let total_selected = s.selected.len();
             let has_any_sel = count > 0 || total_selected > count;
-            let all = total > 0 && count == total;
+            let all = s.all_visible_selectable_selected(&hdr.selectable_indices);
+            let bulk_count = s.report.as_ref().map_or(0, |r| {
+                hdr.selectable_indices
+                    .iter()
+                    .filter(|&&i| r.rows[i].bulk_selectable())
+                    .count()
+            });
             hdr.checkbox.setState(if all { 1 } else { 0 });
-            let txt = format_select_header(count, total, total_selected, l);
+            hdr.checkbox.setEnabled(!busy && (bulk_count != 0 || all));
+            let txt = format_select_header(count, total, bulk_count, total_selected, l);
             hdr.label.setStringValue(&ns(&txt));
             hdr.label.setToolTip(Some(&ns(&txt)));
             let weight = unsafe {
@@ -425,10 +564,22 @@ impl Controller {
 fn format_select_header(
     selected_in_view: usize,
     total_in_view: usize,
+    bulk_count: usize,
     total_selected: usize,
     l: Lang,
 ) -> String {
     let hidden = total_selected.saturating_sub(selected_in_view);
+    if bulk_count == 0 && selected_in_view == 0 {
+        let hint = l.t("请逐项勾选", "Select items individually");
+        return if hidden == 0 {
+            hint.to_owned()
+        } else {
+            format!(
+                "{hint} · {hidden} {}",
+                l.t("项在其他筛选中", "selected in other filters")
+            )
+        };
+    }
     if selected_in_view > 0 && hidden > 0 {
         format!(
             "{} {selected_in_view} / {total_in_view} {} · {} {hidden} {}",
@@ -445,7 +596,7 @@ fn format_select_header(
         )
     } else if hidden > 0 {
         format!(
-            "{}（{total_in_view} {}） · {} {hidden} {}",
+            "{}（{bulk_count} {}） · {} {hidden} {}",
             l.t("全选当前", "Select All"),
             l.t("项", "items"),
             l.t("另", "+"),
@@ -453,9 +604,25 @@ fn format_select_header(
         )
     } else {
         format!(
-            "{}（{total_in_view} {}）",
+            "{}（{bulk_count} {}）",
             l.t("全选当前", "Select All"),
             l.t("项", "items")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporary_unlock_header_stays_manual_in_both_languages() {
+        assert_eq!(format_select_header(0, 1, 0, 0, Lang::Zh), "请逐项勾选");
+        assert_eq!(
+            format_select_header(0, 1, 0, 0, Lang::En),
+            "Select items individually"
+        );
+        assert!(format_select_header(1, 1, 0, 1, Lang::Zh).contains("已选 1 / 1"));
+        assert!(format_select_header(1, 1, 0, 1, Lang::En).contains("Selected 1 / 1"));
     }
 }

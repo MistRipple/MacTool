@@ -71,6 +71,8 @@ pub struct AppDelegateIvars {
     pending_layout_error: RefCell<Option<String>>,
     pre_optimize_layout: RefCell<Option<LayoutData>>,
     settings: RefCell<AppSettings>,
+    background_image: RefCell<Option<crate::platform::background::DecodedImage>>,
+    blur_save_timer: RefCell<Option<Retained<NSTimer>>>,
     loading_background: Cell<bool>,
     saving_settings: Cell<bool>,
     quit_pending: Cell<bool>,
@@ -190,6 +192,9 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
+            if self.ivars().blur_save_timer.borrow().is_some() {
+                self.persist_settings(MainThreadMarker::from(self));
+            }
             if self.ivars().saving_settings.get() || self.ivars().loading_background.get() {
                 self.ivars().quit_pending.set(true);
                 NSApplicationTerminateReply::TerminateLater
@@ -290,6 +295,8 @@ impl PanoAppDelegate {
             pending_layout_error: RefCell::new(None),
             pre_optimize_layout: RefCell::new(None),
             settings: RefCell::new(settings),
+            background_image: RefCell::new(None),
+            blur_save_timer: RefCell::new(None),
             loading_background: Cell::new(false),
             saving_settings: Cell::new(false),
             quit_pending: Cell::new(false),
@@ -430,6 +437,7 @@ impl PanoAppDelegate {
         *self.ivars().menubar_cover.borrow_mut() = Some(menubar_cover);
         *self.ivars().launchpad_view.borrow_mut() = Some(launchpad_view);
         *self.ivars().window.borrow_mut() = Some(window);
+        self.render_background();
         if self.ivars().settings.borrow().background == BackgroundMode::Image {
             self.load_background(None, mtm);
         }
@@ -809,6 +817,7 @@ impl PanoAppDelegate {
         if let Some(window) = iv.window.take() {
             window.setContentView(None);
         }
+        iv.background_image.take();
         mistkit::memory::release_unused_pages();
     }
 }

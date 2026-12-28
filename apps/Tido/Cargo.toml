@@ -1,6 +1,6 @@
 [package]
 name = "tido"
-version = "1.0.3"
+version = "1.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -24,20 +24,26 @@ libc.workspace = true
 
 sha2.workspace = true
 objc2.workspace = true
+block2.workspace = true
 dispatch2.workspace = true
 objc2-foundation = { workspace = true, features = [
     "std",
     "objc2-core-foundation",
     "NSArray",
+    "NSAttributedString",
     "NSBundle",
     "NSData",
     "NSDictionary",
     "NSError",
     "NSFileManager",
+    "NSGeometry",
     "NSNotification",
     "NSObject",
+    "NSProcessInfo",
     "NSPropertyList",
+    "NSRange",
     "NSString",
+    "NSTimer",
     "NSURL",
     "NSUserDefaults",
     "NSValue",
@@ -45,24 +51,30 @@ objc2-foundation = { workspace = true, features = [
 objc2-app-kit = { workspace = true, features = [
     "std",
     "bitflags",
+    "block2",
     "objc2-core-foundation",
     "objc2-core-graphics",
     "objc2-quartz-core",
     "NSAlert",
     "NSAppearance",
     "NSApplication",
+    "NSAttributedString",
     "NSBezierPath",
+    "NSBitmapImageRep",
     "NSButton",
     "NSButtonCell",
     "NSCell",
     "NSClipView",
     "NSColor",
+    "NSColorSpace",
     "NSControl",
     "NSEvent",
     "NSFont",
     "NSFontDescriptor",
     "NSGraphics",
+    "NSGraphicsContext",
     "NSImage",
+    "NSImageRep",
     "NSImageView",
     "NSMenu",
     "NSMenuItem",
@@ -74,8 +86,13 @@ objc2-app-kit = { workspace = true, features = [
     "NSResponder",
     "NSRunningApplication",
     "NSSavePanel",
+    "NSScreen",
     "NSScrollView",
     "NSSearchField",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSStringDrawing",
     "NSText",
     "NSTextField",
     "NSTrackingArea",
@@ -84,10 +101,26 @@ objc2-app-kit = { workspace = true, features = [
     "NSWindow",
     "NSWorkspace",
 ] }
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "CGColor",
+    "CGContext",
+    "CGGeometry",
+] }
+objc2-quartz-core = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "CAGradientLayer",
+    "CALayer",
+    "CAShapeLayer",
+] }
 objc2-core-foundation = { workspace = true, features = [
     "std",
     "bitflags",
     "CFCGTypes",
+    "CFNumber",
 ] }
 
 [dev-dependencies]

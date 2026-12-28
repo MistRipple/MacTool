@@ -5,18 +5,19 @@ use objc2::rc::Retained;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
     NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSAppearanceNameVibrantLight, NSApplication, NSBitmapImageRep, NSColor, NSColorSpace, NSEvent,
-    NSEventModifierFlags, NSEventType, NSForegroundColorAttributeName, NSPopUpButton, NSTextField,
-    NSTextView, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSAppearanceNameVibrantLight, NSApplication, NSBitmapImageRep, NSButton, NSColor, NSColorSpace,
+    NSEvent, NSEventModifierFlags, NSEventType, NSForegroundColorAttributeName, NSPopUpButton,
+    NSSlider, NSTextField, NSTextView, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage};
-use objc2_foundation::{NSDate, NSRunLoop, NSString};
+use objc2_foundation::{NSDate, NSObjectProtocol, NSRunLoop, NSString};
 use objc2_quartz_core::{CALayer, CAMediaTiming, CATransaction, kCAGravityResizeAspectFill};
 use pano::core::i18n::{self, AppLanguage};
 use pano::core::model::{AppEntry, AppSettings, BackgroundMode, FolderItem, GridItem, LayoutData};
 use pano::core::theme::{self, ResolvedTheme};
-use pano::ui::glass::{PassThroughView, PassThroughVisualEffectView};
+use pano::ui::glass::{GlassStyle, PassThroughView, PassThroughVisualEffectView};
 use pano::ui::launchpad_view::{LaunchpadAction, PanoLaunchpadView};
 use pano::ui::settings_window::{SettingsEvent, SettingsWindowController};
 use pano::ui::tile_layer::rgba_tuple_cgcolor;
@@ -185,6 +186,39 @@ fn check_background_picker(mtm: MainThreadMarker) {
         mtm,
     );
     let content = controller.window().unwrap().contentView().unwrap();
+    let slider = content
+        .subviews()
+        .iter()
+        .find_map(|child| child.downcast::<NSSlider>().ok())
+        .unwrap();
+    let reset = content
+        .subviews()
+        .iter()
+        .filter_map(|child| child.downcast::<NSButton>().ok())
+        .find(|button| button.title().to_string() == "恢复默认")
+        .unwrap();
+    assert_eq!((slider.minValue(), slider.maxValue()), (0.0, 100.0));
+    assert!(slider.isContinuous());
+    assert_eq!(slider.doubleValue(), 100.0);
+    assert!(!reset.isEnabled());
+    let slide = |value: f64| {
+        slider.setDoubleValue(value);
+        assert!(unsafe { slider.sendAction_to(slider.action(), slider.target().as_deref()) });
+        let Some(SettingsEvent::BlurChanged(strength)) = events.borrow_mut().pop() else {
+            panic!("slider must preview changes immediately");
+        };
+        assert!(
+            content
+                .subviews()
+                .iter()
+                .filter_map(|child| child.downcast::<NSTextField>().ok())
+                .any(|label| label.stringValue().to_string() == format!("{strength}%"))
+        );
+        strength
+    };
+    settings.set_blur_strength(slide(29.8));
+    assert_eq!(settings.live_blur, 30);
+    assert!(reset.isEnabled());
     let popup = content
         .subviews()
         .iter()
@@ -210,7 +244,11 @@ fn check_background_picker(mtm: MainThreadMarker) {
     settings.background = BackgroundMode::Image;
     controller.sync_from_external(&settings, 0);
     assert_eq!(popup.indexOfSelectedItem(), 1);
+    assert_eq!(slider.doubleValue(), 100.0);
+    settings.set_blur_strength(slide(0.0));
+    settings.set_blur_strength(slide(100.0));
     controller.apply_language(i18n::Lang::En);
+    assert_eq!(reset.title().to_string(), "Default");
     assert_eq!(
         popup.titleOfSelectedItem().unwrap().to_string(),
         "Custom Image"
@@ -220,6 +258,19 @@ fn check_background_picker(mtm: MainThreadMarker) {
         events.borrow_mut().pop(),
         Some(SettingsEvent::UseBackground(BackgroundMode::Live))
     ));
+    settings.background = BackgroundMode::Live;
+    controller.sync_from_external(&settings, 0);
+    assert_eq!(slider.doubleValue(), 30.0);
+    unsafe { reset.performClick(None) };
+    assert!(matches!(
+        events.borrow_mut().pop(),
+        Some(SettingsEvent::BlurChanged(100))
+    ));
+    assert_eq!(slider.doubleValue(), 100.0);
+    assert!(!reset.isEnabled());
+    settings.background = BackgroundMode::Image;
+    controller.sync_from_external(&settings, 0);
+    assert_eq!(slider.doubleValue(), 100.0);
 }
 
 fn main() {
@@ -316,19 +367,46 @@ fn main() {
     let page_host = view.subviews().objectAtIndex(1);
     let pages = page_host.subviews().objectAtIndex(0);
     let glass = pages.subviews().firstObject();
+    let folder_host = view.subviews().objectAtIndex(4);
+    let panel = folder_host.subviews().firstObject();
+    let check_panel = |expected: GlassStyle| {
+        if let Some(class) = objc2::runtime::AnyClass::get(c"NSGlassEffectView") {
+            let current = folder_host.subviews().firstObject().unwrap();
+            assert!(std::ptr::eq(&*current, panel.as_deref().unwrap()));
+            assert!(current.isKindOfClass(class));
+            let style: isize = unsafe { objc2::msg_send![&*current, style] };
+            assert_eq!(style, expected as isize);
+        }
+    };
     let label = first_tile_label(&pages);
     let frame_before = label.frame();
     let live_text = check_white_bitmap(&label);
     check_canvas(&view, &strip, BackgroundMode::Live);
+    check_panel(GlassStyle::Clear);
     let bitmap = mistkit::thumbnail::from_file(
         std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/AppIcon.png")),
         256,
     )
     .unwrap()
     .into();
-    view.set_background_image(Some(&bitmap));
-    cover.set_background_image(Some(&bitmap));
+    let levels = [bitmap, live_text.clone()];
+    let mut previous = -1.0;
+    for strength in [0, 30, 65, 100] {
+        view.set_background(&[], strength);
+        cover.set_background(&[], strength);
+        assert_eq!(effect.alphaValue(), menu_effect.alphaValue());
+        assert_eq!(effect.alphaValue(), f64::from(strength) / 100.0);
+        assert!(effect.alphaValue() > previous);
+        previous = effect.alphaValue();
+        assert_eq!(backdrop.alphaValue(), 1.0);
+        assert!(std::ptr::eq(&*live_text, &*check_white_bitmap(&label)));
+        check_panel(GlassStyle::Clear);
+    }
+    assert_eq!(previous, 1.0);
+    view.set_background(&levels, 65);
+    cover.set_background(&levels, 65);
     check_canvas(&view, &strip, BackgroundMode::Image);
+    check_panel(GlassStyle::Regular);
     let image_text = check_white_bitmap(&label);
     assert!(!std::ptr::eq(&*live_text, &*image_text));
     assert_eq!(frame_before, label.frame());
@@ -339,9 +417,29 @@ fn main() {
     let main_contents = unsafe { body.contents() }.unwrap();
     let menu_contents = unsafe { top.contents() }.unwrap();
     assert!(std::ptr::eq(&*main_contents, &*menu_contents));
-    view.set_background_image(None);
-    cover.set_background_image(None);
+    for base in [&top, &body] {
+        let blend = unsafe { base.superlayer().unwrap().sublayers() }
+            .unwrap()
+            .objectAtIndex(1);
+        assert_eq!(blend.opacity(), 0.65);
+        assert_eq!(blend.frame(), base.frame());
+        assert!(!blend.isHidden());
+    }
+    for strength in [0, 100] {
+        view.set_background(&levels, strength);
+        cover.set_background(&levels, strength);
+        let expected = &levels[usize::from(strength == 100)];
+        for base in [&top, &body] {
+            let active = unsafe { Retained::cast_unchecked::<CGImage>(base.contents().unwrap()) };
+            assert!(std::ptr::eq(&*active, &**expected));
+        }
+        assert!(std::ptr::eq(&*image_text, &*check_white_bitmap(&label)));
+        check_panel(GlassStyle::Regular);
+    }
+    view.set_background(&[], 65);
+    cover.set_background(&[], 65);
     check_canvas(&view, &strip, BackgroundMode::Live);
+    check_panel(GlassStyle::Clear);
     let restored_text = check_white_bitmap(&label);
     assert!(std::ptr::eq(&*live_text, &*restored_text));
     assert!(std::ptr::eq(&*label, &*first_tile_label(&pages)));

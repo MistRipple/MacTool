@@ -288,7 +288,10 @@ impl BulkReader {
 
                 match parse_entry(record) {
                     Parsed::Entry(entry) => {
-                        if !excluded.is_empty() && excluded.contains(&entry.name_os()) {
+                        if excluded
+                            .iter()
+                            .any(|name| protected_name_eq(name, entry.name_os()))
+                        {
                             continue;
                         }
                         if !on_entry(entry, stats) {

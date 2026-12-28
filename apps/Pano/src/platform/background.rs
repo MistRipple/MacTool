@@ -3,8 +3,11 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use objc2::rc::Retained;
-use objc2_core_foundation::{CFData, CFNumber, CFString, CFType};
-use objc2_core_graphics::CGImage;
+use objc2_core_foundation::{CFData, CFNumber, CFString, CFType, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
+    CGImageAlphaInfo, CGInterpolationQuality, kCGColorSpaceSRGB,
+};
 use objc2_image_io::{
     CGImageSource, CGImageSourceStatus, kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
 };
@@ -14,13 +17,82 @@ use crate::core::storage;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PIXELS: i64 = 100_000_000;
 
-pub(crate) struct DecodedImage(Retained<CGImage>);
+pub(crate) struct DecodedImage(Vec<Retained<CGImage>>);
 
 unsafe impl Send for DecodedImage {}
 
 impl DecodedImage {
-    pub(crate) fn image(&self) -> &Retained<CGImage> {
+    pub(crate) fn levels(&self) -> &[Retained<CGImage>] {
         &self.0
+    }
+
+    fn with_blur_levels(original: Retained<CGImage>) -> Option<Self> {
+        let width = CGImage::width(Some(&original));
+        let height = CGImage::height(Some(&original));
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+        let mut levels = vec![original];
+        for edge in [1280, 905, 640, 453, 320, 226, 160, 113, 80, 57] {
+            let scale = f64::from(edge) / width.max(height) as f64;
+            let cols = (width as f64 * scale).round().max(1.0) as usize;
+            let rows = (height as f64 * scale).round().max(1.0) as usize;
+            let mut pixels = vec![[0u8; 4]; rows * cols];
+            let context = unsafe {
+                CGBitmapContextCreate(
+                    pixels.as_mut_ptr().cast(),
+                    cols,
+                    rows,
+                    8,
+                    cols * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0,
+                )
+            }?;
+            CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+            CGContext::draw_image(
+                Some(&context),
+                CGRect::new(CGPoint::ZERO, CGSize::new(cols as f64, rows as f64)),
+                Some(levels.last()?),
+            );
+            smooth(&mut pixels, cols);
+            levels.push(CGBitmapContextCreateImage(Some(&context))?.into());
+        }
+        Some(Self(levels))
+    }
+}
+
+fn smooth(pixels: &mut [[u8; 4]], width: usize) {
+    let mut scratch = vec![[0; 4]; pixels.len()];
+    let filter = |left: &[u8; 4], center: &[u8; 4], right: &[u8; 4]| {
+        std::array::from_fn(|channel| {
+            let sum = u16::from(left[channel])
+                + 2 * u16::from(center[channel])
+                + u16::from(right[channel]);
+            ((sum + 2) / 4) as u8
+        })
+    };
+    for _ in 0..2 {
+        for (row, output) in pixels
+            .chunks_exact(width)
+            .zip(scratch.chunks_exact_mut(width))
+        {
+            for (col, pixel) in output.iter_mut().enumerate() {
+                *pixel = filter(
+                    &row[col.saturating_sub(1)],
+                    &row[col],
+                    &row[(col + 1).min(width - 1)],
+                );
+            }
+        }
+        let last_row = pixels.len() - width;
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            let above = if index < width { index } else { index - width };
+            let below = if index >= last_row {
+                index
+            } else {
+                index + width
+            };
+            *pixel = filter(&scratch[above], &scratch[index], &scratch[below]);
+        }
     }
 }
 
@@ -90,13 +162,29 @@ fn decode(bytes: &[u8], max_edge: i32) -> Result<DecodedImage, ImageError> {
     if unsafe { source.status_at_index(index) } != CGImageSourceStatus::StatusComplete {
         return Err(ImageError::Invalid);
     }
-    Ok(DecodedImage(image.into()))
+    DecodedImage::with_blur_levels(image.into()).ok_or(ImageError::Invalid)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn smoothing_preserves_uniform_edges_and_reduces_contrast() {
+        let mut single_column = vec![[72, 83, 95, 128]; 12];
+        smooth(&mut single_column, 1);
+        assert_eq!(single_column, vec![[72, 83, 95, 128]; 12]);
+        let mut pixels = vec![[0, 0, 0, 255]; 81];
+        pixels[40] = [240, 128, 64, 255];
+        smooth(&mut pixels, 9);
+        let peak = pixels[40][0];
+        assert!(peak < 240 && peak > pixels[39][0] && pixels[39][0] > 0);
+        assert_eq!(pixels[39], pixels[31]);
+        assert!(pixels.iter().all(|pixel| pixel[3] == 255));
+        smooth(&mut pixels, 9);
+        assert!(pixels[40][0] < peak);
+    }
 
     #[test]
     fn import_keeps_a_valid_copy_and_rejects_bad_replacements() {
@@ -110,7 +198,8 @@ mod tests {
         )
         .unwrap();
         let imported = load_from(Some(&original), &stored, 256).unwrap();
-        assert_eq!(CGImage::width(Some(imported.image())), 256);
+        assert_eq!(CGImage::width(Some(&imported.levels()[0])), 256);
+        assert_eq!(CGImage::width(Some(imported.levels().last().unwrap())), 57);
         let valid = fs::read(&original).unwrap();
         fs::write(&original, b"not an image").unwrap();
         assert!(matches!(

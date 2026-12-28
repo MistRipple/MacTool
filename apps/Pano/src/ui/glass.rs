@@ -129,10 +129,16 @@ pub fn create_glass_effect_view(
         let raw: *mut NSView = msg_send![alloc, initWithFrame: frame];
         let view = Retained::from_raw(raw)?;
         let _: () = msg_send![&*view, setCornerRadius: corner_radius];
-        let _: () = msg_send![&*view, setStyle: style as isize];
+        set_glass_style(&view, style);
         let _: () = msg_send![&*view, setClipsToBounds: true];
         view.setWantsLayer(true);
         Some(view)
+    }
+}
+
+pub(super) fn set_glass_style(view: &NSView, style: GlassStyle) {
+    unsafe {
+        let _: () = msg_send![view, setStyle: style as isize];
     }
 }
 
