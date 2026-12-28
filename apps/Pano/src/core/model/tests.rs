@@ -523,6 +523,19 @@ fn settings_deserialize_old_schema_and_english_smart_organize() {
     assert_eq!(parsed.cols, 8);
     assert_eq!(parsed.rows, 5);
     assert_eq!(parsed.language, AppLanguage::Auto);
+    assert_eq!(parsed.background, BackgroundMode::Live);
+    assert!(!parsed.has_background_image);
+    let mut custom = parsed.clone();
+    custom.background = BackgroundMode::Image;
+    assert_eq!(custom.clone().sanitized(), parsed);
+    custom.has_background_image = true;
+    let json = serde_json::to_string(&custom).unwrap();
+    assert_eq!(
+        serde_json::from_str::<AppSettings>(&json)
+            .unwrap()
+            .sanitized(),
+        custom
+    );
 
     let apps = vec![
         AppEntry {

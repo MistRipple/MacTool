@@ -220,14 +220,17 @@ impl PanoLaunchpadView {
                 badge.setCornerRadius(11.0);
                 badge.setCornerCurve(unsafe { kCACornerCurveContinuous });
                 badge.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.08, 0.10, 0.15, 0.80)));
-                let lbl = tile_layer::make_label_layer(
-                    hint_text,
+                let lbl = TileLabel::new(
+                    hint_text.to_owned(),
                     CGRect::new(CGPoint::new(0.0, 2.0), CGSize::new(132.0, 18.0)),
                     11.5,
                     LabelWeight::Medium,
-                    scale,
+                    TileStyle {
+                        scale,
+                        theme: ResolvedTheme::Dark,
+                    },
                 );
-                badge.addSublayer(&lbl);
+                badge.addSublayer(&lbl.layer);
                 drag_root.addSublayer(&badge);
                 layers.drag_hint_layer = Some(badge);
             }

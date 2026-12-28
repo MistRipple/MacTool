@@ -1,17 +1,171 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSTextView};
+use objc2::{AnyThread, MainThreadMarker};
+use objc2_app_kit::{
+    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSAppearanceNameVibrantLight, NSApplication, NSBitmapImageRep, NSColor, NSColorSpace, NSEvent,
+    NSEventModifierFlags, NSEventType, NSForegroundColorAttributeName, NSPopUpButton, NSTextField,
+    NSTextView, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGColor, CGImage};
 use objc2_foundation::{NSDate, NSRunLoop, NSString};
-use objc2_quartz_core::{CAMediaTiming, CATransaction};
+use objc2_quartz_core::{CALayer, CAMediaTiming, CATransaction, kCAGravityResizeAspectFill};
 use pano::core::i18n::{self, AppLanguage};
-use pano::core::model::{AppEntry, AppSettings, FolderItem, GridItem, LayoutData};
+use pano::core::model::{AppEntry, AppSettings, BackgroundMode, FolderItem, GridItem, LayoutData};
 use pano::core::theme::{self, ResolvedTheme};
+use pano::ui::glass::{PassThroughView, PassThroughVisualEffectView};
 use pano::ui::launchpad_view::{LaunchpadAction, PanoLaunchpadView};
-use pano::ui::window::PanoWindow;
+use pano::ui::settings_window::{SettingsEvent, SettingsWindowController};
+use pano::ui::tile_layer::rgba_tuple_cgcolor;
+use pano::ui::window::{MenuBarCoverWindow, PanoWindow};
+
+fn backdrop_host(parent: &NSView) -> Retained<PassThroughView> {
+    let host = parent
+        .subviews()
+        .objectAtIndex(0)
+        .downcast::<PassThroughView>()
+        .unwrap();
+    assert!(host.hitTest(host.frame().origin).is_none());
+    assert!(host.layer().unwrap().masksToBounds());
+    let scrim = host
+        .subviews()
+        .lastObject()
+        .unwrap()
+        .downcast::<PassThroughView>()
+        .unwrap();
+    let surface = host.subviews().objectAtIndex(1);
+    assert_eq!(scrim.frame(), surface.frame());
+    assert!(surface.layer().unwrap().masksToBounds());
+    host
+}
+
+fn check_white_text(color: &NSColor) {
+    let rgb = color
+        .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+        .unwrap();
+    assert!(rgb.redComponent() > 0.95 && rgb.greenComponent() > 0.95 && rgb.blueComponent() > 0.95);
+    assert!(rgb.alphaComponent() >= 0.85);
+}
+
+fn check_canvas(view: &PanoLaunchpadView, strip: &NSView, mode: BackgroundMode) {
+    let (appearance, tint) = match mode {
+        BackgroundMode::Live => (unsafe { NSAppearanceNameAqua }, theme::LIVE_SCRIM_RGBA),
+        BackgroundMode::Image => (unsafe { NSAppearanceNameDarkAqua }, theme::IMAGE_SCRIM_RGBA),
+    };
+    for host in [&*backdrop_host(view), strip] {
+        let window = host.window().unwrap();
+        assert_eq!(&*window.effectiveAppearance().name(), appearance);
+        assert_eq!(&*host.effectiveAppearance().name(), appearance);
+        let scrim = host.subviews().lastObject().unwrap();
+        assert!(!scrim.isHidden());
+        let color = scrim.layer().unwrap().backgroundColor().unwrap();
+        assert!(CGColor::equal_to_color(
+            Some(&color),
+            Some(&rgba_tuple_cgcolor(tint))
+        ));
+    }
+    let fields: Vec<_> = view
+        .subviews()
+        .iter()
+        .filter_map(|child| child.downcast::<NSTextField>().ok())
+        .collect();
+    assert_eq!(fields.len(), 2);
+    let search = fields.iter().find(|field| !field.isHidden()).unwrap();
+    check_white_text(&search.textColor().unwrap());
+    let placeholder = search.placeholderAttributedString().unwrap();
+    let hint = unsafe {
+        placeholder.attribute_atIndex_effectiveRange(
+            NSForegroundColorAttributeName,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    check_white_text(&hint.unwrap().downcast::<NSColor>().unwrap());
+    let rename = fields.iter().find(|field| field.isHidden()).unwrap();
+    let color = rename.textColor().unwrap();
+    match mode {
+        BackgroundMode::Live => assert!(color.redComponent() < 0.25),
+        BackgroundMode::Image => assert!(color.redComponent() > 0.95),
+    }
+    let pill = view.subviews().objectAtIndex(2);
+    let overlay = pill.subviews().lastObject().unwrap();
+    let glyphs = unsafe { overlay.layer().unwrap().sublayers() }.unwrap();
+    assert_eq!(glyphs.len(), 3);
+    for glyph in glyphs.iter() {
+        check_white_bitmap(&glyph);
+    }
+}
+
+fn first_tile_label(strip: &NSView) -> Retained<CALayer> {
+    let root = strip.layer().unwrap();
+    let grid = unsafe { root.sublayers() }.unwrap().objectAtIndex(0);
+    let tile = unsafe { grid.sublayers() }.unwrap().objectAtIndex(0);
+    unsafe { tile.sublayers() }.unwrap().lastObject().unwrap()
+}
+
+fn check_white_bitmap(layer: &CALayer) -> Retained<CGImage> {
+    let image = unsafe { Retained::cast_unchecked::<CGImage>(layer.contents().unwrap()) };
+    let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+    let size = layer.bounds().size;
+    assert_eq!(layer.contentsScale(), 2.0);
+    assert_eq!(bitmap.pixelsWide(), (size.width * 2.0) as isize);
+    assert_eq!(bitmap.pixelsHigh(), (size.height * 2.0) as isize);
+    let mut white_pixels = 0;
+    for row in 0..bitmap.pixelsHigh() {
+        for column in 0..bitmap.pixelsWide() {
+            let color = bitmap.colorAtX_y(column, row).unwrap();
+            if color.alphaComponent() > 0.95
+                && color.redComponent() > 0.95
+                && color.greenComponent() > 0.95
+                && color.blueComponent() > 0.95
+            {
+                white_pixels += 1;
+            }
+        }
+    }
+    assert!(white_pixels > 20);
+    image
+}
+
+fn image_layer(host: &NSView) -> Retained<CALayer> {
+    let surface = host
+        .subviews()
+        .iter()
+        .find_map(|child| child.downcast::<PassThroughView>().ok())
+        .unwrap();
+    let layer = unsafe { surface.layer().unwrap().sublayers() }
+        .unwrap()
+        .objectAtIndex(0);
+    assert_eq!(&*layer.contentsGravity(), unsafe {
+        kCAGravityResizeAspectFill
+    });
+    layer
+}
+
+fn live_backdrop(parent: &NSView) -> Retained<PassThroughVisualEffectView> {
+    let effects: Vec<_> = parent
+        .subviews()
+        .iter()
+        .filter_map(|child| child.downcast::<PassThroughVisualEffectView>().ok())
+        .collect();
+    assert_eq!(effects.len(), 1);
+    let effect = &effects[0];
+    let name = effect.effectiveAppearance().name();
+    assert!(unsafe { &*name == NSAppearanceNameAqua || &*name == NSAppearanceNameVibrantLight });
+    assert_eq!(effect.material(), NSVisualEffectMaterial::FullScreenUI);
+    assert_eq!(
+        effect.blendingMode(),
+        NSVisualEffectBlendingMode::BehindWindow
+    );
+    assert_eq!(effect.state(), NSVisualEffectState::Active);
+    assert!(!effect.isHidden());
+    assert!(effect.hitTest(effect.frame().origin).is_none());
+    assert_eq!(effect.frame(), parent.bounds());
+    effect.clone()
+}
 
 fn key_event(window: &PanoWindow, text: &str, code: u16) -> Retained<NSEvent> {
     let chars = NSString::from_str(text);
@@ -19,6 +173,53 @@ fn key_event(window: &PanoWindow, text: &str, code: u16) -> Retained<NSEvent> {
         NSEventType::KeyDown, CGPoint::ZERO, NSEventModifierFlags::empty(), 0.0,
         window.windowNumber(), None, &chars, &chars, false, code,
     ).unwrap()
+}
+
+fn check_background_picker(mtm: MainThreadMarker) {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let sink = events.clone();
+    let mut settings = AppSettings::default();
+    let controller = SettingsWindowController::new(
+        settings.clone(),
+        move |event| sink.borrow_mut().push(event),
+        mtm,
+    );
+    let content = controller.window().unwrap().contentView().unwrap();
+    let popup = content
+        .subviews()
+        .iter()
+        .filter_map(|child| child.downcast::<NSPopUpButton>().ok())
+        .find(|popup| popup.numberOfItems() == 2)
+        .unwrap();
+    let select = |index| {
+        popup.selectItemAtIndex(index);
+        assert!(unsafe { popup.sendAction_to(popup.action(), popup.target().as_deref()) });
+    };
+    assert_eq!(popup.indexOfSelectedItem(), 0);
+    select(1);
+    assert!(matches!(
+        events.borrow_mut().pop(),
+        Some(SettingsEvent::UseBackground(BackgroundMode::Image))
+    ));
+    assert_eq!(
+        popup.indexOfSelectedItem(),
+        0,
+        "unconfirmed selection must not change the saved mode"
+    );
+    settings.has_background_image = true;
+    settings.background = BackgroundMode::Image;
+    controller.sync_from_external(&settings, 0);
+    assert_eq!(popup.indexOfSelectedItem(), 1);
+    controller.apply_language(i18n::Lang::En);
+    assert_eq!(
+        popup.titleOfSelectedItem().unwrap().to_string(),
+        "Custom Image"
+    );
+    select(0);
+    assert!(matches!(
+        events.borrow_mut().pop(),
+        Some(SettingsEvent::UseBackground(BackgroundMode::Live))
+    ));
 }
 
 fn main() {
@@ -36,6 +237,7 @@ fn main() {
     };
     i18n::set_active_language(settings.language);
     theme::set_resolved_theme(ResolvedTheme::Dark);
+    check_background_picker(mtm);
     let view = PanoLaunchpadView::new(
         frame,
         settings.clone(),
@@ -44,6 +246,42 @@ fn main() {
         mtm,
     );
     window.setContentView(Some(&view));
+    let cover = MenuBarCoverWindow::new(
+        CGRect::new(CGPoint::ZERO, CGSize::new(960.0, 32.0)),
+        || {},
+        mtm,
+    );
+    assert!(!window.isOpaque() && !cover.isOpaque());
+    assert_eq!((window.level(), cover.level()), (19, 26));
+    let cover_sync = cover.clone();
+    view.set_backdrop_sync_hook(move |progress, dim| cover_sync.set_visual_opacity(progress, dim));
+    let visible = CGRect::new(CGPoint::new(0.0, 60.0), CGSize::new(1280.0, 702.0));
+    view.set_display_metrics(1.0, cover.update_for_screen(frame, visible));
+    let backdrop = backdrop_host(&view);
+    let effect = live_backdrop(&backdrop);
+    let strip = backdrop_host(&cover.contentView().unwrap());
+    let menu_effect = live_backdrop(&strip);
+    assert!(effect.maskImage().is_none());
+    let notch_mask = menu_effect.maskImage().unwrap();
+    assert_eq!(notch_mask.size().height, strip.frame().size.height);
+    let top = image_layer(&strip);
+    let body = image_layer(&backdrop);
+    assert!(top.isHidden() && body.isHidden());
+    assert_eq!(top.frame(), frame);
+    assert_eq!(body.frame().origin.y, -strip.frame().size.height);
+    assert_eq!(body.frame().size, frame.size);
+    assert_eq!(strip.frame().size, CGSize::new(1280.0, 44.0));
+    assert_eq!(backdrop.frame(), frame);
+    assert_eq!(effect.frame(), frame);
+    let scrim = backdrop.subviews().lastObject().unwrap();
+    assert_eq!(scrim.frame().origin.y, strip.frame().size.height);
+    assert_eq!(scrim.frame().size.height, 756.0);
+    view.set_display_metrics(2.0, cover.update_for_screen(frame, frame));
+    let mask = menu_effect.maskImage().unwrap();
+    assert!(!std::ptr::eq(&*mask, &*notch_mask));
+    view.set_display_metrics(2.0, cover.update_for_screen(frame, frame));
+    assert!(std::ptr::eq(&*mask, &*menu_effect.maskImage().unwrap()));
+    assert_eq!(backdrop.frame(), frame);
 
     let apps: Vec<_> = ["Aster", "Birch"]
         .map(|name| AppEntry {
@@ -67,12 +305,58 @@ fn main() {
     view.set_data(apps, layout, settings);
     view.prepare_for_show();
     view.begin_open_animation(false);
+    assert_eq!((backdrop.alphaValue(), strip.alphaValue()), (0.0, 0.0));
 
     window.setAlphaValue(0.);
     window.setIgnoresMouseEvents(true);
     window.orderBack(None);
     window.display();
     NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.7));
+    assert_eq!((backdrop.alphaValue(), strip.alphaValue()), (1.0, 1.0));
+    let page_host = view.subviews().objectAtIndex(1);
+    let pages = page_host.subviews().objectAtIndex(0);
+    let glass = pages.subviews().firstObject();
+    let label = first_tile_label(&pages);
+    let frame_before = label.frame();
+    let live_text = check_white_bitmap(&label);
+    check_canvas(&view, &strip, BackgroundMode::Live);
+    let bitmap = mistkit::thumbnail::from_file(
+        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/AppIcon.png")),
+        256,
+    )
+    .unwrap()
+    .into();
+    view.set_background_image(Some(&bitmap));
+    cover.set_background_image(Some(&bitmap));
+    check_canvas(&view, &strip, BackgroundMode::Image);
+    let image_text = check_white_bitmap(&label);
+    assert!(!std::ptr::eq(&*live_text, &*image_text));
+    assert_eq!(frame_before, label.frame());
+    assert!(effect.isHidden() && menu_effect.isHidden());
+    assert!(!body.isHidden() && !top.isHidden());
+    assert_eq!(body.frame().origin.y, -strip.frame().size.height);
+    assert_eq!(body.frame().size, top.frame().size);
+    let main_contents = unsafe { body.contents() }.unwrap();
+    let menu_contents = unsafe { top.contents() }.unwrap();
+    assert!(std::ptr::eq(&*main_contents, &*menu_contents));
+    view.set_background_image(None);
+    cover.set_background_image(None);
+    check_canvas(&view, &strip, BackgroundMode::Live);
+    let restored_text = check_white_bitmap(&label);
+    assert!(std::ptr::eq(&*live_text, &*restored_text));
+    assert!(std::ptr::eq(&*label, &*first_tile_label(&pages)));
+    assert_eq!(frame_before, label.frame());
+    if let Some(glass) = glass {
+        let restored_glass = pages.subviews().firstObject().unwrap();
+        assert!(std::ptr::eq(&*glass, &*restored_glass));
+    }
+    assert!(unsafe { body.contents().is_none() && top.contents().is_none() });
+    assert!(top.isHidden() && body.isHidden() && !menu_effect.isHidden());
+    assert!(std::ptr::eq(&*effect, &*live_backdrop(&backdrop)));
+    assert!(std::ptr::eq(
+        &*page_host,
+        &*view.subviews().objectAtIndex(1)
+    ));
     // Icon centers in the top row of this window's 7 × 5 grid.
     let first_icon_x = 250.0;
     let second_icon_x = 380.0;
@@ -86,6 +370,12 @@ fn main() {
     // Both folder members match. Click Birch while Aster is the default selection.
     view.keyDown(&key_event(&window, "r", 15));
     CATransaction::flush();
+    let editor = window
+        .firstResponder()
+        .unwrap()
+        .downcast::<NSTextView>()
+        .unwrap();
+    check_white_text(&editor.textColor().unwrap());
     view.mouseDown(&mouse_event(NSEventType::LeftMouseDown, second_icon_x));
     view.mouseUp(&mouse_event(NSEventType::LeftMouseUp, second_icon_x));
     assert!(
@@ -309,6 +599,10 @@ fn main() {
         [folder.apps[0].clone()],
         "folder keyboard selection"
     );
+    view.begin_close_animation(|| {});
+    NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.7));
+    assert_eq!((backdrop.alphaValue(), strip.alphaValue()), (0.0, 0.0));
     window.orderOut(None);
+    println!("Full-screen blur, feathered menu, image crop and synchronized fades passed");
     println!("Animated grid and stale action checks passed");
 }

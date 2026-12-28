@@ -716,6 +716,14 @@ pub enum HotCorner {
     BottomRight,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundMode {
+    #[default]
+    Live,
+    Image,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppSettings {
     #[serde(default = "default_cols")]
@@ -728,6 +736,10 @@ pub struct AppSettings {
     pub hot_corner: HotCorner,
     #[serde(default)]
     pub language: AppLanguage,
+    #[serde(default)]
+    pub background: BackgroundMode,
+    #[serde(default)]
+    pub has_background_image: bool,
 }
 
 fn default_cols() -> usize {
@@ -748,6 +760,8 @@ impl Default for AppSettings {
             launch_at_login: true,
             hot_corner: HotCorner::None,
             language: AppLanguage::Auto,
+            background: BackgroundMode::Live,
+            has_background_image: false,
         }
     }
 }
@@ -760,6 +774,9 @@ impl AppSettings {
     pub fn sanitized(mut self) -> Self {
         self.cols = self.cols.clamp(5, 9);
         self.rows = self.rows.clamp(4, 7);
+        if !self.has_background_image {
+            self.background = BackgroundMode::Live;
+        }
         self
     }
 }

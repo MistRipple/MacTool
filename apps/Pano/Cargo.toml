@@ -18,7 +18,7 @@ name = "launchpad_interactions"
 harness = false
 
 [dependencies]
-mistkit = { workspace = true, features = ["transfer"] }
+mistkit = { workspace = true, features = ["transfer", "thumbnail"] }
 
 libc.workspace = true
 natord.workspace = true
@@ -82,6 +82,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSEvent",
     "NSFont",
     "NSFontDescriptor",
+    "NSGradient",
     "NSGraphics",
     "NSGraphicsContext",
     "NSImage",
@@ -126,24 +127,20 @@ objc2-image-io = { workspace = true, features = [
     "std",
     "objc2-core-graphics",
     "CGImageSource",
+    "CGImageProperties",
 ] }
 objc2-core-foundation = { workspace = true, features = [
     "std",
-    "bitflags",
-    "CFCGTypes",
     "CFBase",
+    "CFCGTypes",
     "CFData",
     "CFDictionary",
     "CFNumber",
     "CFString",
-    "CFURL",
 ] }
 objc2-core-graphics = { workspace = true, features = [
     "std",
-    "bitflags",
-    "CGBitmapContext",
     "CGColor",
-    "CGColorSpace",
     "CGContext",
     "CGGeometry",
     "CGImage",

@@ -17,9 +17,10 @@ use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSValue};
 use objc2_quartz_core::{
     CAAnimation, CABasicAnimation, CAGradientLayer, CAKeyframeAnimation, CALayer, CAMediaTiming,
     CAMediaTimingFunction, CATransform3D, NSValueCATransform3DAdditions, kCACornerCurveContinuous,
-    kCAFilterTrilinear, kCAGravityResize, kCAGravityResizeAspect, kCAGravityResizeAspectFill,
+    kCAFilterTrilinear, kCAGravityResize, kCAGravityResizeAspect,
 };
 
+use crate::core::theme::ResolvedTheme;
 use crate::ui::glass::{self, GlassStyle, PassThroughView};
 
 /// Snaps a coordinate/length to an exact physical display pixel boundary (`1.0 / scale`) so
@@ -38,8 +39,7 @@ pub fn snap_rect_px(r: CGRect, scale: f64) -> CGRect {
     )
 }
 
-/// `(font_x10, weight_id, max_w, scale_x10)`
-type LabelStyleKey = (u16, u8, u16, u16);
+type LabelStyleKey = (u16, u8, u16, u16, ResolvedTheme);
 type LabelCacheEntry = (LabelStyleKey, Retained<CGImage>, f64);
 
 struct LabelCache {
@@ -312,12 +312,64 @@ pub enum TileId {
     Folder(String),
 }
 
+#[derive(Clone, Copy)]
+pub struct TileStyle {
+    pub scale: f64,
+    pub theme: ResolvedTheme,
+}
+
+pub(super) fn foreground(theme: ResolvedTheme, alpha: f64) -> Retained<NSColor> {
+    match theme {
+        ResolvedTheme::Light => NSColor::colorWithSRGBRed_green_blue_alpha(0.10, 0.11, 0.14, alpha),
+        ResolvedTheme::Dark => NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha),
+    }
+}
+
+pub struct TileLabel {
+    pub layer: Retained<CALayer>,
+    text: String,
+    frame: CGRect,
+    font_size: f64,
+    weight: LabelWeight,
+}
+
+impl TileLabel {
+    pub(super) fn new(
+        text: String,
+        frame: CGRect,
+        font_size: f64,
+        weight: LabelWeight,
+        style: TileStyle,
+    ) -> Self {
+        let label = Self {
+            layer: CALayer::layer(),
+            text,
+            frame,
+            font_size,
+            weight,
+        };
+        label.redraw(style);
+        label
+    }
+
+    pub(super) fn redraw(&self, style: TileStyle) {
+        draw_label(
+            &self.layer,
+            &self.text,
+            self.frame,
+            self.font_size,
+            self.weight,
+            style,
+        );
+    }
+}
+
 /// Holds GPU layer + optional native `NSGlassEffectView` references for a single App or Folder tile.
 pub struct TileNode {
     pub id: TileId,
     pub root: Retained<CALayer>,
     pub icon_holder: Retained<CALayer>,
-    pub label_layer: Retained<CALayer>,
+    pub label: TileLabel,
     pub glass_view: Option<Retained<NSView>>,
     pub root_base_pos: CGPoint,
     pub glass_base_pos: Option<CGPoint>,
@@ -329,6 +381,11 @@ pub struct TileNode {
 }
 
 impl TileNode {
+    pub(super) fn refresh_style(&self, style: TileStyle) {
+        self.label.redraw(style);
+        style_merge_ring(&self.merge_ring, style.theme);
+    }
+
     pub fn set_pressed(&self, pressed: bool) {
         // Folder bubbles (`glass_view.is_some()`) should NEVER shrink before expanding —
         // they launch directly into the smooth Hero morph expansion!
@@ -579,16 +636,12 @@ impl TileNode {
     }
 }
 
-pub fn set_layer_cgimage(layer: &CALayer, cg: &Retained<objc2_core_graphics::CGImage>, fill: bool) {
+fn set_layer_cgimage(layer: &CALayer, cg: &Retained<CGImage>) {
     unsafe {
         let raw_ptr = &**cg as *const objc2_core_graphics::CGImage as *const AnyObject;
         let _: () = msg_send![layer, setContents: raw_ptr];
         layer.setMinificationFilter(kCAFilterTrilinear);
-        layer.setContentsGravity(if fill {
-            kCAGravityResizeAspectFill
-        } else {
-            kCAGravityResizeAspect
-        });
+        layer.setContentsGravity(kCAGravityResizeAspect);
     }
 }
 
@@ -612,12 +665,17 @@ pub fn rgba_tuple_cgcolor(c: (f64, f64, f64, f64)) -> Retained<CGColor> {
     rgba_cgcolor(c.0, c.1, c.2, c.3)
 }
 
-/// Shared vertical layout math for both App tiles and Folder tiles so icons, folders, and
-/// labels align on the exact same horizontal baselines with zero clipping at any grid density.
-pub fn tile_vertical_layout(cell_h: f64, icon_size: f64) -> (f64, f64, f64, f64) {
+pub(super) fn tile_label_metrics(icon_size: f64) -> (f64, f64, f64) {
     let font_size = (icon_size * 0.125).clamp(11.5, 14.5);
     let label_h = (font_size + 7.5).ceil();
     let label_gap = (icon_size * 0.085).clamp(5.0, 11.0);
+    (label_gap, label_h, font_size)
+}
+
+/// Shared vertical layout math for both App tiles and Folder tiles so icons, folders, and
+/// labels align on the exact same horizontal baselines with zero clipping at any grid density.
+pub fn tile_vertical_layout(cell_h: f64, icon_size: f64) -> (f64, f64, f64, f64) {
+    let (label_gap, label_h, font_size) = tile_label_metrics(icon_size);
     let total_h = icon_size + label_gap + label_h;
     let icon_y = ((cell_h - total_h) * 0.48).max(2.0);
     let label_y = icon_y + icon_size + label_gap;
@@ -631,10 +689,11 @@ pub fn build_app_tile_cg(
     cell: CGRect,
     icon_size: f64,
     icon_cg: Option<&Retained<CGImage>>,
-    label: &str,
+    label: String,
     uninstallable: bool,
-    scale: f64,
+    style: TileStyle,
 ) -> TileNode {
+    let scale = style.scale;
     let cell = snap_rect_px(cell, scale);
     let root = CALayer::layer();
     root.setFrame(cell);
@@ -662,7 +721,7 @@ pub fn build_app_tile_cg(
     let halo_layer = make_selection_halo(plate_rect);
     root.addSublayer(&halo_layer);
 
-    let merge_ring = make_merge_ring(icon_rect);
+    let merge_ring = make_merge_ring(icon_rect, style.theme);
     root.addSublayer(&merge_ring);
 
     let icon_holder = CALayer::layer();
@@ -712,15 +771,15 @@ pub fn build_app_tile_cg(
         CGPoint::new(snap_px((local_w - label_w) * 0.5, scale), label_y),
         CGSize::new(label_w, label_h),
     );
-    let label_layer = make_label_layer(label, label_rect, font_size, LabelWeight::Medium, scale);
-    root.addSublayer(&label_layer);
+    let label = TileLabel::new(label, label_rect, font_size, LabelWeight::Semibold, style);
+    root.addSublayer(&label.layer);
 
     let root_base_pos = root.position();
     TileNode {
         id: TileId::App(path.to_owned()),
         root,
         icon_holder,
-        label_layer,
+        label,
         glass_view: None,
         root_base_pos,
         glass_base_pos: None,
@@ -742,10 +801,11 @@ pub fn build_folder_tile(
     icon_size: f64,
     mini_icons: &[Retained<CGImage>],
     folder: &crate::core::model::FolderItem,
-    scale: f64,
+    style: TileStyle,
     host_view: Option<&NSView>,
     mtm: MainThreadMarker,
 ) -> TileNode {
+    let scale = style.scale;
     let cell = snap_rect_px(cell, scale);
     let root = CALayer::layer();
     root.setFrame(cell);
@@ -766,7 +826,7 @@ pub fn build_folder_tile(
     let halo_layer = make_selection_halo(plate_rect);
     root.addSublayer(&halo_layer);
 
-    let merge_ring = make_merge_ring(plate_rect);
+    let merge_ring = make_merge_ring(plate_rect, style.theme);
     root.addSublayer(&merge_ring);
 
     let icon_holder = CALayer::layer();
@@ -826,14 +886,14 @@ pub fn build_folder_tile(
         CGPoint::new(snap_px((local_w - label_w) * 0.5, scale), label_y),
         CGSize::new(label_w, label_h),
     );
-    let label_layer = make_label_layer(
-        &folder.name,
+    let label = TileLabel::new(
+        folder.name.clone(),
         label_rect,
         font_size,
-        LabelWeight::Medium,
-        scale,
+        LabelWeight::Semibold,
+        style,
     );
-    root.addSublayer(&label_layer);
+    root.addSublayer(&label.layer);
 
     let root_base_pos = root.position();
     let glass_base_pos = glass_view_out
@@ -844,7 +904,7 @@ pub fn build_folder_tile(
         id: TileId::Folder(folder.id.clone()),
         root,
         icon_holder,
-        label_layer,
+        label,
         glass_view: glass_view_out,
         root_base_pos,
         glass_base_pos,
@@ -902,7 +962,6 @@ pub fn build_liquid_glass_plate(
     plate.setMasksToBounds(true);
     plate.setContentsScale(scale);
 
-    // Sheer translucent glass body (lets blurred wallpaper color glow naturally through)
     let grad = CAGradientLayer::layer();
     grad.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), bounds.size));
     let c_top = rgba_cgcolor(1.0, 1.0, 1.0, light_alpha);
@@ -978,7 +1037,7 @@ pub fn build_drag_preview_layer(
         let img = CALayer::layer();
         img.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(size, size)));
         img.setContentsScale(scale);
-        set_layer_cgimage(&img, cg, false);
+        set_layer_cgimage(&img, cg);
         holder.addSublayer(&img);
     } else if let Some(minis) = folder_icons {
         let plate = build_liquid_glass_plate(
@@ -1001,7 +1060,7 @@ pub fn build_drag_preview_layer(
                 CGSize::new(mini_s, mini_s),
             ));
             ml.setContentsScale(scale);
-            set_layer_cgimage(&ml, cg, false);
+            set_layer_cgimage(&ml, cg);
             plate.addSublayer(&ml);
         }
         holder.addSublayer(&plate);
@@ -1038,14 +1097,15 @@ pub enum LabelWeight {
 
 /// Renders a crisp, Retina-sharp, shadow-backed SF Pro label into a tight 8-bit sRGB `CALayer`
 /// texture, reusing `LABEL_CACHE` so opening/switching folders does zero CoreText rasterization.
-pub fn make_label_layer(
+fn draw_label(
+    layer: &CALayer,
     text: &str,
     frame: CGRect,
     font_size: f64,
     weight: LabelWeight,
-    scale: f64,
-) -> Retained<CALayer> {
-    let s = scale.max(1.0);
+    style: TileStyle,
+) {
+    let s = style.scale.max(1.0);
     let max_w = frame.size.width.ceil().max(4.0);
     let h = frame.size.height.ceil().max(4.0);
     let weight_id: u8 = match weight {
@@ -1058,6 +1118,7 @@ pub fn make_label_layer(
         weight_id,
         max_w as u16,
         (s * 10.0).round() as u16,
+        style.theme,
     );
 
     if let Some((cg, cached_w)) = LABEL_CACHE.with(|c| c.borrow().get(text, style_key)) {
@@ -1068,11 +1129,10 @@ pub fn make_label_layer(
             ),
             CGSize::new(cached_w, h),
         );
-        let layer = CALayer::layer();
         layer.setFrame(tight_frame);
         layer.setContentsScale(s);
-        set_layer_cgimage_exact(&layer, &cg);
-        return layer;
+        set_layer_cgimage_exact(layer, &cg);
+        return;
     }
 
     let font = match weight {
@@ -1086,18 +1146,21 @@ pub fn make_label_layer(
             NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightSemibold })
         }
     };
-    let color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.99);
+    let color = NSColor::whiteColor();
     let para = NSMutableParagraphStyle::new();
     para.setAlignment(NSTextAlignment::Center);
     para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
 
     // Tight, crisp macOS Launchpad text shadow (preserves razor-sharp CJK strokes with zero dark smudge)
+    let (offset, blur, opacity) = match style.theme {
+        ResolvedTheme::Light => (-0.5, 1.4, 0.72),
+        ResolvedTheme::Dark => (-0.75, 1.6, 0.48),
+    };
     let shadow = NSShadow::new();
-    shadow.setShadowOffset(CGSize::new(0.0, -0.75));
-    shadow.setShadowBlurRadius(1.6);
-    shadow.setShadowColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.0, 0.0, 0.0, 0.48,
-    )));
+    shadow.setShadowOffset(CGSize::new(0.0, offset));
+    shadow.setShadowBlurRadius(blur);
+    let shadow_color = NSColor::blackColor().colorWithAlphaComponent(opacity);
+    shadow.setShadowColor(Some(&shadow_color));
 
     let keys: [&NSString; 4] = unsafe {
         [
@@ -1128,7 +1191,6 @@ pub fn make_label_layer(
         CGSize::new(w, h),
     );
 
-    let layer = CALayer::layer();
     layer.setFrame(tight_frame);
     layer.setContentsScale(s);
 
@@ -1142,12 +1204,11 @@ pub fn make_label_layer(
             );
         }
     }) {
-        set_layer_cgimage_exact(&layer, &cg);
+        set_layer_cgimage_exact(layer, &cg);
         LABEL_CACHE.with(|c| {
             c.borrow_mut().insert(text, style_key, cg, w);
         });
     }
-    layer
 }
 
 /// Renders drawing commands into a compact 8-bit sRGB `CGImage` at Retina `scale`, avoiding
@@ -1199,17 +1260,22 @@ fn render_srgb_bitmap(
 }
 
 /// Renders a crisp Retina glyph (magnifying glass, settings gear, or clear ×) into a `CALayer`.
-pub fn make_search_glyph_layer(kind: SearchGlyph, size: CGSize, scale: f64) -> Retained<CALayer> {
-    let layer = CALayer::layer();
+pub(super) fn draw_search_glyph(layer: &CALayer, kind: SearchGlyph, scale: f64) {
+    let edge = match kind {
+        SearchGlyph::Magnifier => 16.0,
+        SearchGlyph::Settings | SearchGlyph::Clear => 18.0,
+    };
+    let size = CGSize::new(edge, edge);
     layer.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), size));
     layer.setContentsScale(scale);
 
     if let Some(cg) = render_srgb_bitmap(size, scale, || {
         let cx = size.width * 0.5;
         let cy = size.height * 0.5;
+        let white = NSColor::whiteColor();
+        white.setStroke();
         match kind {
             SearchGlyph::Magnifier => {
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.90).setStroke();
                 let r = 4.4;
                 let lens = NSBezierPath::bezierPathWithOvalInRect(CGRect::new(
                     CGPoint::new(cx - r - 1.0, cy - r + 1.0),
@@ -1224,7 +1290,6 @@ pub fn make_search_glyph_layer(kind: SearchGlyph, size: CGSize, scale: f64) -> R
                 handle.stroke();
             }
             SearchGlyph::Settings => {
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.86).setStroke();
                 let outer = NSBezierPath::bezierPathWithOvalInRect(CGRect::new(
                     CGPoint::new(cx - 6.0, cy - 6.0),
                     CGSize::new(12.0, 12.0),
@@ -1249,13 +1314,12 @@ pub fn make_search_glyph_layer(kind: SearchGlyph, size: CGSize, scale: f64) -> R
                 }
             }
             SearchGlyph::Clear => {
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.24).setFill();
+                white.colorWithAlphaComponent(0.24).setFill();
                 let bg = NSBezierPath::bezierPathWithOvalInRect(CGRect::new(
                     CGPoint::new(cx - 7.0, cy - 7.0),
                     CGSize::new(14.0, 14.0),
                 ));
                 bg.fill();
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.90).setStroke();
                 let cross = NSBezierPath::bezierPath();
                 cross.moveToPoint(CGPoint::new(cx - 3.0, cy - 3.0));
                 cross.lineToPoint(CGPoint::new(cx + 3.0, cy + 3.0));
@@ -1266,9 +1330,8 @@ pub fn make_search_glyph_layer(kind: SearchGlyph, size: CGSize, scale: f64) -> R
             }
         }
     }) {
-        set_layer_cgimage(&layer, &cg, false);
+        set_layer_cgimage(layer, &cg);
     }
-    layer
 }
 
 #[derive(Clone, Copy)]
@@ -1336,12 +1399,12 @@ fn make_delete_badge_layer(frame: CGRect, scale: f64) -> Retained<CALayer> {
         created
     });
     if let Some(cg) = glyph {
-        set_layer_cgimage(&badge, &cg, false);
+        set_layer_cgimage(&badge, &cg);
     }
     badge
 }
 
-fn make_merge_ring(icon_rect: CGRect) -> Retained<CALayer> {
+fn make_merge_ring(icon_rect: CGRect, theme: ResolvedTheme) -> Retained<CALayer> {
     let pad = 8.0;
     let r = CGRect::new(
         CGPoint::new(icon_rect.origin.x - pad, icon_rect.origin.y - pad),
@@ -1354,9 +1417,13 @@ fn make_merge_ring(icon_rect: CGRect) -> Retained<CALayer> {
     ring.setFrame(r);
     ring.setCornerRadius(r.size.width * 0.24);
     ring.setCornerCurve(unsafe { kCACornerCurveContinuous });
-    ring.setBackgroundColor(Some(&rgba_cgcolor(1.0, 1.0, 1.0, 0.18)));
+    style_merge_ring(&ring, theme);
     ring.setBorderWidth(1.8);
-    ring.setBorderColor(Some(&rgba_cgcolor(1.0, 1.0, 1.0, 0.68)));
     ring.setOpacity(0.0);
     ring
+}
+
+fn style_merge_ring(ring: &CALayer, theme: ResolvedTheme) {
+    ring.setBackgroundColor(Some(&foreground(theme, 0.18).CGColor()));
+    ring.setBorderColor(Some(&foreground(theme, 0.68).CGColor()));
 }

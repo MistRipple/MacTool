@@ -117,11 +117,6 @@ impl PanoAppDelegate {
                             let app_path_str = path.to_string_lossy();
                             view.spawn_vanish_ghost_for_app(&app_path_str);
                         }
-                        delegate_ref
-                            .ivars()
-                            .wallpaper_cache
-                            .borrow_mut()
-                            .invalidate();
                         delegate_ref.load_apps_and_layout(false);
                         if report.related_skipped > 0 {
                             let lang = i18n::active_lang();

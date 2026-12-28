@@ -1,4 +1,5 @@
 pub mod app_delegate;
+mod backdrop;
 pub mod glass;
 pub mod launchpad_view;
 pub mod settings_window;
@@ -24,10 +25,12 @@ pub fn sync_system_appearance(mtm: MainThreadMarker) -> ResolvedTheme {
     theme::refresh_system_theme()
 }
 
-/// Returns the concrete `NSAppearance` matching the current macOS System Appearance (`Aqua` or
-/// `DarkAqua`) so Sheets attached to the dark-canvas `PanoWindow` still follow system Light/Dark!
 pub fn system_ns_appearance() -> Option<Retained<NSAppearance>> {
-    match theme::active_theme() {
+    ns_appearance(theme::active_theme())
+}
+
+fn ns_appearance(theme: ResolvedTheme) -> Option<Retained<NSAppearance>> {
+    match theme {
         ResolvedTheme::Light => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }),
         ResolvedTheme::Dark => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }),
     }

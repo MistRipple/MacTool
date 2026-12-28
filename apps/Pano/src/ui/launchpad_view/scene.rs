@@ -1,4 +1,13 @@
 use super::*;
+use objc2_app_kit::NSShadow;
+
+fn search_shadow() -> Retained<NSShadow> {
+    let shadow = NSShadow::new();
+    shadow.setShadowColor(Some(&NSColor::blackColor().colorWithAlphaComponent(0.6)));
+    shadow.setShadowOffset(CGSize::new(0.0, -0.5));
+    shadow.setShadowBlurRadius(1.4);
+    shadow
+}
 
 impl PanoLaunchpadView {
     pub(super) fn setup_scene_layers(&self, mtm: MainThreadMarker) {
@@ -8,30 +17,8 @@ impl PanoLaunchpadView {
         let bounds = self.bounds();
         let scale = self.ivars().state.borrow().backing_scale;
 
-        // Pure subview Z-stack (zero mixed addSublayer vs addSubview ambiguity on `self.layer()`):
-        // 1. fallback_blur_view (NSVisualEffectView FullScreenUI, hidden & zero-cost when wallpaper decoded)
-        // 2. backdrop_host_view (blurred desktop wallpaper backdrop_layer + adaptive scrim_layer)
-        // 3. pages_viewport_view (icon grid + Liquid Glass folder bubbles)
-        // 4. search_pill_host (top Liquid Glass search bar)
-        // 5. chrome_layers_view (search_results_layer, page_dots_layer, insertion_bar, folder_dim)
-        // 6. folder_host_view (expanded folder modal)
-        // 7. drag_host_view (topmost drag preview & vanish ghosts)
-        let fallback_blur_view = PassThroughVisualEffectView::new_fullscreen_backdrop(bounds, mtm);
-        self.addSubview(&fallback_blur_view);
-
-        let backdrop_host_view = PassThroughView::new(bounds, mtm);
-        let backdrop_layer = CALayer::layer();
-        backdrop_layer.setFrame(bounds);
-        backdrop_layer.setMasksToBounds(true);
-
-        let scrim_layer = CALayer::layer();
-        scrim_layer.setFrame(bounds);
-
-        if let Some(bl) = backdrop_host_view.layer() {
-            bl.addSublayer(&backdrop_layer);
-            bl.addSublayer(&scrim_layer);
-        }
-        self.addSubview(&backdrop_host_view);
+        let backdrop = Backdrop::new(bounds, mtm);
+        self.addSubview(&backdrop.host);
 
         // GPU view hierarchy for pages (hosts both App CALayers AND native NSGlassEffectView folders!)
         let pages_viewport_view = PassThroughView::new(bounds, mtm);
@@ -71,19 +58,12 @@ impl PanoLaunchpadView {
 
         let search_glyphs_overlay =
             PassThroughView::new(CGRect::new(CGPoint::new(0.0, 0.0), pill_rect.size), mtm);
-        let search_magnifier_layer = tile_layer::make_search_glyph_layer(
-            SearchGlyph::Magnifier,
-            CGSize::new(16.0, 16.0),
-            scale,
-        );
-        let search_settings_layer = tile_layer::make_search_glyph_layer(
-            SearchGlyph::Settings,
-            CGSize::new(18.0, 18.0),
-            scale,
-        );
-        search_settings_layer.setOpacity(0.78);
-        let search_clear_layer =
-            tile_layer::make_search_glyph_layer(SearchGlyph::Clear, CGSize::new(18.0, 18.0), scale);
+        search_glyphs_overlay.setShadow(Some(&search_shadow()));
+        let search_magnifier_layer = CALayer::layer();
+        let search_settings_layer = CALayer::layer();
+        search_settings_layer.setOpacity(SEARCH_BUTTON_OPACITY);
+        let search_clear_layer = CALayer::layer();
+        search_clear_layer.setOpacity(SEARCH_BUTTON_OPACITY);
         search_clear_layer.setHidden(true);
         if let Some(gl) = search_glyphs_overlay.layer() {
             gl.addSublayer(&search_magnifier_layer);
@@ -98,15 +78,12 @@ impl PanoLaunchpadView {
 
         let insertion_bar_layer = CALayer::layer();
         insertion_bar_layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
-        insertion_bar_layer
-            .setBackgroundColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.10)));
         insertion_bar_layer.setBorderWidth(1.5);
-        insertion_bar_layer.setBorderColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.42)));
         insertion_bar_layer.setHidden(true);
 
         let folder_dim_layer = CALayer::layer();
         folder_dim_layer.setFrame(bounds);
-        folder_dim_layer.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, 0.34)));
+        folder_dim_layer.setBackgroundColor(Some(&tile_layer::rgba_tuple_cgcolor(PANEL_DIM_RGBA)));
         folder_dim_layer.setOpacity(0.0);
         folder_dim_layer.setHidden(true);
 
@@ -175,10 +152,7 @@ impl PanoLaunchpadView {
         // Frosted drop placeholder squircle permanently mounted inside folder scroll layer
         let folder_drop_slot_layer = CALayer::layer();
         folder_drop_slot_layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
-        folder_drop_slot_layer
-            .setBackgroundColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.12)));
         folder_drop_slot_layer.setBorderWidth(1.5);
-        folder_drop_slot_layer.setBorderColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.48)));
         folder_drop_slot_layer.setHidden(true);
         folder_scroll_layer.addSublayer(&folder_drop_slot_layer);
 
@@ -194,21 +168,18 @@ impl PanoLaunchpadView {
         title_edit_pill_layer
             .setBackgroundColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.18)));
         title_edit_pill_layer.setBorderWidth(1.0);
-        title_edit_pill_layer.setBorderColor(Some(&tile_layer::rgba_cgcolor(1.0, 1.0, 1.0, 0.42)));
         title_edit_pill_layer.setHidden(true);
         if let Some(dl) = drag_host_view.layer() {
             dl.addSublayer(&title_edit_pill_layer);
         }
 
         *self.ivars().layers.borrow_mut() = Some(SceneLayers {
-            fallback_blur_view,
-            backdrop_host_view,
-            backdrop_layer,
-            scrim_layer,
+            backdrop,
             pages_viewport_view,
             pages_strip_view,
             chrome_layers_view,
             search_results_layer,
+            empty_search_label: None,
             search_pill_host,
             search_pill_glass,
             search_pill_layer,
@@ -219,7 +190,7 @@ impl PanoLaunchpadView {
             insertion_bar_layer,
             folder_dim_layer,
             folder_host_view,
-            folder_title_layer: None,
+            folder_title: None,
             folder_panel_glass,
             folder_content_view,
             folder_content_layer,
@@ -248,6 +219,8 @@ impl PanoLaunchpadView {
         sf.setDrawsBackground(false);
         sf.setFocusRingType(NSFocusRingType::None);
         sf.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        sf.setTextColor(Some(&NSColor::whiteColor()));
+        sf.setShadow(Some(&search_shadow()));
         if let Some(cell) = sf.cell() {
             cell.setUsesSingleLineMode(true);
             cell.setScrollable(true);
@@ -283,6 +256,6 @@ impl PanoLaunchpadView {
         }
         self.addSubview(&tf);
         *self.ivars().folder_title_field.borrow_mut() = Some(tf);
-        self.apply_language(i18n::active_lang());
+        self.sync_canvas_appearance();
     }
 }

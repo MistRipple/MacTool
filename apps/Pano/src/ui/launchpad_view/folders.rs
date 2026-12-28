@@ -129,7 +129,7 @@ impl PanoLaunchpadView {
             && let Some(ref layers) = *self.ivars().layers.borrow()
             && let Some(node) = layers.page_tiles(p).and_then(|pg| pg.get(idx))
         {
-            node.label_layer.setHidden(true);
+            node.label.layer.setHidden(true);
         }
 
         let tf_opt = self.ivars().folder_title_field.borrow().clone();
@@ -231,7 +231,7 @@ impl PanoLaunchpadView {
             if let Some(FolderRenameTarget::MainGridLabel { page, index, .. }) = target
                 && let Some(node) = layers.page_tiles(*page).and_then(|pg| pg.get(*index))
             {
-                node.label_layer.setHidden(false);
+                node.label.layer.setHidden(false);
             }
         }
     }

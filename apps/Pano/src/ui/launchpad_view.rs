@@ -21,7 +21,6 @@ use objc2_app_kit::{
     NSTextFieldDelegate, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGImage;
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotification, NSNumber, NSObjectProtocol, NSRange,
     NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
@@ -33,10 +32,15 @@ use objc2_quartz_core::{
 
 use crate::core::i18n::{self, AppLanguage, Lang};
 use crate::core::model::{AppEntry, AppSettings, GridItem, HotCorner, LayoutData};
-use crate::core::theme::FALLBACK_SCRIM_RGBA;
+use crate::core::theme::{PANEL_DIM_RGBA, ResolvedTheme};
 use crate::platform::icons::{self, IconCache};
-use crate::ui::glass::{self, GlassStyle, PassThroughView, PassThroughVisualEffectView};
-use crate::ui::tile_layer::{self, LabelWeight, SearchGlyph, TileId, TileNode};
+use crate::ui::backdrop::Backdrop;
+use crate::ui::glass::{self, GlassStyle, PassThroughView};
+use crate::ui::tile_layer::{
+    self, LabelWeight, SearchGlyph, TileId, TileLabel, TileNode, TileStyle,
+};
+
+const SEARCH_BUTTON_OPACITY: f32 = 0.9;
 
 #[derive(Debug, Clone)]
 pub enum LaunchpadAction {
@@ -189,14 +193,12 @@ enum FolderRenameTarget {
 }
 
 struct SceneLayers {
-    fallback_blur_view: Retained<PassThroughVisualEffectView>,
-    backdrop_host_view: Retained<PassThroughView>,
-    backdrop_layer: Retained<CALayer>,
-    scrim_layer: Retained<CALayer>,
+    backdrop: Backdrop,
     pages_viewport_view: Retained<PassThroughView>,
     pages_strip_view: Retained<PassThroughView>,
     chrome_layers_view: Retained<PassThroughView>,
     search_results_layer: Retained<CALayer>,
+    empty_search_label: Option<TileLabel>,
     search_pill_host: Retained<PassThroughView>,
     search_pill_glass: Option<Retained<NSView>>,
     search_pill_layer: Retained<CALayer>,
@@ -207,7 +209,7 @@ struct SceneLayers {
     insertion_bar_layer: Retained<CALayer>,
     folder_dim_layer: Retained<CALayer>,
     folder_host_view: Retained<PassThroughView>,
-    folder_title_layer: Option<Retained<CALayer>>,
+    folder_title: Option<TileLabel>,
     /// Permanently pooled `NSGlassEffectView` for the expanded folder modal (created ONCE,
     /// NEVER destroyed/recreated on open/close — eliminates the 30–60 ms switch hitch!).
     folder_panel_glass: Option<Retained<NSView>>,
@@ -234,8 +236,7 @@ struct ViewState {
     layout: LayoutData,
     settings: AppSettings,
     icon_cache: IconCache,
-    wallpaper_cg: Option<Retained<CGImage>>,
-    wallpaper_luminance: f64,
+    covered_height: f64,
     backing_scale: f64,
     grid_dirty: bool,
     last_grid_bounds: CGSize,
@@ -505,12 +506,9 @@ define_class!(
             if let Some(ref layers) = *self.ivars().layers.borrow() {
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
-                layers
-                    .search_settings_layer
-                    .setOpacity(if over_btn { 1.0 } else { 0.78 });
-                layers
-                    .search_clear_layer
-                    .setOpacity(if over_btn { 1.0 } else { 0.80 });
+                let opacity = if over_btn { 1.0 } else { SEARCH_BUTTON_OPACITY };
+                layers.search_settings_layer.setOpacity(opacity);
+                layers.search_clear_layer.setOpacity(opacity);
                 CATransaction::commit();
             }
         }
@@ -855,8 +853,7 @@ impl PanoLaunchpadView {
                 layout: LayoutData::default(),
                 settings,
                 icon_cache: IconCache::new(),
-                wallpaper_cg: None,
-                wallpaper_luminance: 0.35,
+                covered_height: 0.0,
                 backing_scale: 2.0,
                 grid_dirty: true,
                 last_grid_bounds: CGSize::new(0.0, 0.0),
@@ -921,10 +918,12 @@ impl PanoLaunchpadView {
 
     /// Updates search placeholder text live when the user switches UI language (zero grid rebuild!).
     pub fn apply_language(&self, lang: Lang) {
+        let Some(ref layers) = *self.ivars().layers.borrow() else {
+            return;
+        };
         if let Some(ref sf) = *self.ivars().search_field.borrow() {
-            sf.setTextColor(Some(&NSColor::whiteColor()));
             let ph_font = NSFont::systemFontOfSize(13.0);
-            let ph_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.78);
+            let ph_color = NSColor::whiteColor().colorWithAlphaComponent(0.9);
             let ph_keys: [&NSString; 2] =
                 unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
             let ph_vals: [&AnyObject; 2] = [ph_font.as_ref(), ph_color.as_ref()];
@@ -939,7 +938,7 @@ impl PanoLaunchpadView {
             sf.setPlaceholderAttributedString(Some(&attr_ph));
         }
         if let Some(ref tf) = *self.ivars().folder_title_field.borrow() {
-            tf.setTextColor(Some(&NSColor::whiteColor()));
+            tf.setTextColor(Some(&tile_layer::foreground(layers.backdrop.theme(), 1.0)));
         }
     }
 
@@ -1036,7 +1035,6 @@ impl PanoLaunchpadView {
                 st.open_folder_id.is_some(),
             )
         };
-        self.sync_backdrop_visuals();
         self.rebuild_grid();
         if should_animate {
             self.apply_main_flip_animations(prev_page, &prev_main, None, None, true);
@@ -1050,34 +1048,6 @@ impl PanoLaunchpadView {
                 self.apply_folder_flip_animations(&prev_folder, None, false);
             }
             self.sync_folder_overlay_anim();
-        }
-    }
-
-    pub fn set_wallpaper(
-        &self,
-        wallpaper_cg: Option<Retained<CGImage>>,
-        backing_scale: f64,
-        luminance: f64,
-    ) {
-        let changed = {
-            let mut st = self.ivars().state.borrow_mut();
-            let next_scale = backing_scale.max(1.0);
-            if (st.backing_scale - next_scale).abs() > 0.01 {
-                st.grid_dirty = true;
-            }
-            let same_cg = match (&st.wallpaper_cg, &wallpaper_cg) {
-                (Some(a), Some(b)) => std::ptr::eq(&**a as *const _, &**b as *const _),
-                (None, None) => true,
-                _ => false,
-            };
-            let same_lum = (st.wallpaper_luminance - luminance).abs() < 0.001;
-            st.wallpaper_cg = wallpaper_cg;
-            st.wallpaper_luminance = luminance;
-            st.backing_scale = next_scale;
-            !(same_cg && same_lum)
-        };
-        if changed || self.ivars().state.borrow().wallpaper_cg.is_none() {
-            self.sync_backdrop_visuals();
         }
     }
 

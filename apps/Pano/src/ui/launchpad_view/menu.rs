@@ -142,7 +142,7 @@ impl PanoLaunchpadView {
                     NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(grid_title));
                 self.add_menu_item(
                     &grid_sub,
-                    lang.pick("6 × 4（大图标）", "6 × 4 (Large Icons)"),
+                    lang.pick("6 × 4（宽松布局）", "6 × 4 (Spacious)"),
                     sel!(ctxGridPreset:),
                     0,
                     settings.cols == 6 && settings.rows == 4,

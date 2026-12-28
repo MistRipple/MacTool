@@ -9,13 +9,14 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSObjectProtocol;
 
+use crate::ui::tile_layer;
+
 /// Style values for macOS 26+ `NSGlassEffectView`.
 #[repr(isize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlassStyle {
     /// Standard frosted Liquid Glass (ideal for expanded modal panels).
     Regular = 0,
-    /// Ultra-sheer refractive Liquid Glass (ideal for folder tiles & search capsule over wallpaper).
     Clear = 1,
 }
 
@@ -57,14 +58,25 @@ impl PassThroughView {
         view.setWantsLayer(true);
         view
     }
+
+    pub(super) fn overlay(
+        frame: CGRect,
+        color: (f64, f64, f64, f64),
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let view = Self::new(frame, mtm);
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        if let Some(layer) = view.layer() {
+            layer.setBackgroundColor(Some(&tile_layer::rgba_tuple_cgcolor(color)));
+        }
+        view
+    }
 }
 
 define_class!(
-    /// Flipped `NSVisualEffectView` (`FullScreenUI` / `BehindWindow`) that renders Pano's
-    /// unified native macOS frosted-glass backdrop across all wallpaper types (static, dynamic,
-    /// animated video, solid color, multi-monitor) without reading any wallpaper files, while
-    /// returning `null` from `hitTest:` so clicks, right-clicks, scrolling, and drags always
-    /// pass straight through to `PanoLaunchpadView` / `MenuBarCoverView`.
     #[unsafe(super(NSVisualEffectView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = ()]
@@ -96,8 +108,6 @@ impl PassThroughVisualEffectView {
         view.setMaterial(NSVisualEffectMaterial::FullScreenUI);
         view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         view.setState(NSVisualEffectState::Active);
-        view.setHidden(true);
-        view.setAlphaValue(0.0);
         view
     }
 }

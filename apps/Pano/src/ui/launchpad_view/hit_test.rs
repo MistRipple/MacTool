@@ -94,7 +94,7 @@ fn tile_hit(frame: &Frame, slot: Slot, node: &TileNode, intent: Intent) -> Optio
         if !rect_contains(inset_rect(cell, dx, 6.), pt) {
             return None;
         }
-        if rect_contains(inset_rect(node.label_layer.frame(), 0., -2.), pt) {
+        if rect_contains(inset_rect(node.label.layer.frame(), 0., -2.), pt) {
             Part::Label
         } else {
             Part::Padding

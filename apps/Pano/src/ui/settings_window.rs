@@ -17,13 +17,15 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CATransaction, CATransform3D};
 
 use crate::core::i18n::{self, AppLanguage, Lang};
-use crate::core::model::{AppSettings, HotCorner};
+use crate::core::model::{AppSettings, BackgroundMode, HotCorner};
 use crate::core::theme::{self, ResolvedTheme};
 use crate::ui::{glass, tile_layer};
 
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
     SettingsChanged(AppSettings),
+    ChooseBackgroundImage,
+    UseBackground(BackgroundMode),
     RestoreHiddenApps,
     OptimizeLayout,
     UndoOptimizeLayout,
@@ -123,6 +125,9 @@ struct SettingsUiRefs {
     dividers: [Retained<NSView>; 2],
     title_lbl: Retained<NSTextField>,
     grid_lbl: Retained<NSTextField>,
+    background_lbl: Retained<NSTextField>,
+    background_popup: Retained<NSPopUpButton>,
+    choose_image: Retained<NSButton>,
     corner_lbl: Retained<NSTextField>,
     lang_lbl: Retained<NSTextField>,
     autostart_lbl: Retained<NSTextField>,
@@ -150,6 +155,7 @@ pub struct SettingsControllerIvars {
     window: RefCell<Option<Retained<SettingsPanelWindow>>>,
     ui: RefCell<Option<SettingsUiRefs>>,
     hidden_count: Cell<usize>,
+    loading_background: Cell<bool>,
     settings: RefCell<AppSettings>,
     on_event: RefCell<Option<SettingsEventCallback>>,
 }
@@ -168,6 +174,25 @@ define_class!(
             let updated = self.read_settings_from_controls();
             *self.ivars().settings.borrow_mut() = updated.clone();
             self.emit(SettingsEvent::SettingsChanged(updated));
+        }
+
+        #[unsafe(method(onBackgroundChanged:))]
+        fn on_background_changed(&self, sender: &NSPopUpButton) {
+            let mode = if sender.indexOfSelectedItem() == 1 {
+                BackgroundMode::Image
+            } else {
+                BackgroundMode::Live
+            };
+            let current = self.ivars().settings.borrow().background;
+            sender.selectItemAtIndex(isize::from(current == BackgroundMode::Image));
+            if mode != current {
+                self.emit(SettingsEvent::UseBackground(mode));
+            }
+        }
+
+        #[unsafe(method(onChooseBackground:))]
+        fn on_choose_background(&self, _sender: Option<&AnyObject>) {
+            self.emit(SettingsEvent::ChooseBackgroundImage);
         }
 
         #[unsafe(method(onRestoreHidden:))]
@@ -233,6 +258,7 @@ impl SettingsWindowController {
             window: RefCell::new(None),
             ui: RefCell::new(None),
             hidden_count: Cell::new(0),
+            loading_background: Cell::new(false),
             settings: RefCell::new(initial),
             on_event: RefCell::new(Some(Box::new(on_event))),
         });
@@ -362,6 +388,15 @@ impl SettingsWindowController {
                 .setStringValue(&NSString::from_str(lang.pick("偏好设置", "Settings")));
             ui.grid_lbl
                 .setStringValue(&NSString::from_str(lang.pick("网格布局：", "Grid Layout:")));
+            ui.background_lbl
+                .setStringValue(&NSString::from_str(lang.pick("背景：", "Background:")));
+            replace_popup_titles(
+                &ui.background_popup,
+                &[
+                    lang.pick("实时毛玻璃（默认）", "Live Blur (Default)"),
+                    lang.pick("自定义图片", "Custom Image"),
+                ],
+            );
             ui.corner_lbl.setStringValue(&NSString::from_str(
                 lang.pick("屏幕触发角：", "Hot Corner:"),
             ));
@@ -379,7 +414,7 @@ impl SettingsWindowController {
             replace_popup_titles(
                 &ui.grid_popup,
                 &[
-                    lang.pick("6 × 4（大图标）", "6 × 4 (Large Icons)"),
+                    lang.pick("6 × 4（宽松布局）", "6 × 4 (Spacious)"),
                     lang.pick("7 × 5（经典默认）", "7 × 5 (Classic Default)"),
                     lang.pick("8 × 5（宽屏推荐）", "8 × 5 (Widescreen)"),
                     lang.pick("8 × 6（高密度）", "8 × 6 (Compact)"),
@@ -439,6 +474,24 @@ impl SettingsWindowController {
             ui.tip_lbl.setStringValue(&NSString::from_str(&tip_text));
         }
         self.update_hidden_count(hidden_count);
+        self.set_loading_background(self.ivars().loading_background.get());
+    }
+
+    pub(super) fn set_loading_background(&self, loading: bool) {
+        self.ivars().loading_background.set(loading);
+        let lang = i18n::active_lang();
+        if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+            let title = if loading {
+                lang.pick("载入中…", "Loading…")
+            } else if self.ivars().settings.borrow().has_background_image {
+                lang.pick("更换图片…", "Change…")
+            } else {
+                lang.pick("选择图片…", "Choose…")
+            };
+            ui.choose_image.setTitle(&NSString::from_str(title));
+            ui.choose_image.setEnabled(!loading);
+            ui.background_popup.setEnabled(!loading);
+        }
     }
 
     pub fn is_visible(&self) -> bool {
@@ -498,7 +551,7 @@ impl SettingsWindowController {
 
     fn build_window(&self, mtm: MainThreadMarker) {
         let w = 474.0;
-        let h = 456.0;
+        let h = 492.0;
         let rect = CGRect::new(CGPoint::new(300.0, 300.0), CGSize::new(w, h));
         let ctrl_for_esc: Retained<SettingsWindowController> = self.retain();
         let window = SettingsPanelWindow::new(
@@ -550,7 +603,7 @@ impl SettingsWindowController {
         let ctrl_w = w - ctrl_x - margin_x; // 308.0
 
         // Row 1: Grid density
-        let cy1 = 382.0;
+        let cy1 = 418.0;
         let grid_lbl = add_label(
             &content,
             "网格布局：",
@@ -565,6 +618,40 @@ impl SettingsWindowController {
             mtm,
         );
         content.addSubview(&grid_popup);
+
+        let background_y = 382.0;
+        let button_width = 104.0;
+        let background_lbl = add_label(
+            &content,
+            "背景：",
+            CGRect::new(
+                CGPoint::new(label_x, background_y - 8.5),
+                CGSize::new(label_w, 17.0),
+            ),
+            mtm,
+        );
+        let background_popup = make_popup(
+            CGRect::new(
+                CGPoint::new(ctrl_x, background_y - 13.0),
+                CGSize::new(ctrl_w - button_width - 8.0, 26.0),
+            ),
+            &["Live Blur", "Custom Image"],
+            self,
+            sel!(onBackgroundChanged:),
+            mtm,
+        );
+        content.addSubview(&background_popup);
+        let choose_image = make_push_button(
+            "选择图片…",
+            CGRect::new(
+                CGPoint::new(ctrl_x + ctrl_w - button_width, background_y - 14.0),
+                CGSize::new(button_width, 28.0),
+            ),
+            self,
+            sel!(onChooseBackground:),
+            mtm,
+        );
+        content.addSubview(&choose_image);
 
         // Row 2: Multi-monitor Hot Corner activation
         let cy_corner = 346.0;
@@ -821,6 +908,9 @@ impl SettingsWindowController {
             dividers: [sep1, sep2],
             title_lbl,
             grid_lbl,
+            background_lbl,
+            background_popup,
+            choose_image,
             corner_lbl,
             lang_lbl,
             autostart_lbl,
@@ -860,6 +950,8 @@ impl SettingsWindowController {
                 _ => 1,
             };
             ui.grid_popup.selectItemAtIndex(grid_idx);
+            ui.background_popup
+                .selectItemAtIndex(isize::from(s.background == BackgroundMode::Image));
 
             let corner_idx = match s.hot_corner {
                 HotCorner::None => 0,

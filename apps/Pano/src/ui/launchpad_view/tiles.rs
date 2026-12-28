@@ -18,6 +18,37 @@ impl Drop for GridPage {
 }
 
 impl SceneLayers {
+    pub(super) fn tile_style(&self, scale: f64) -> TileStyle {
+        TileStyle {
+            scale,
+            theme: self.backdrop.theme(),
+        }
+    }
+
+    pub(super) fn refresh_tile_styles(&self, scale: f64) {
+        let style = self.tile_style(scale);
+        for node in self
+            .grid_pages
+            .values()
+            .flat_map(|page| &page.nodes)
+            .chain(&self.search_tiles)
+            .chain(self.folder_tiles.values())
+        {
+            node.refresh_style(style);
+        }
+        for label in self.folder_title.iter().chain(&self.empty_search_label) {
+            label.redraw(style);
+        }
+    }
+
+    fn color_page_dots(&self, current: usize) {
+        let theme = self.backdrop.theme();
+        for (index, dot) in self.dot_layers.iter().enumerate() {
+            let alpha = if index == current { 0.96 } else { 0.34 };
+            dot.setBackgroundColor(Some(&tile_layer::foreground(theme, alpha).CGColor()));
+        }
+    }
+
     fn page_ready(&self, state: &ViewState, index: usize) -> bool {
         self.grid_pages
             .get(&index)
@@ -110,24 +141,14 @@ impl PanoLaunchpadView {
             }
         }
         layers.dot_layers.clear();
-        for (i, dr) in self
-            .page_dot_rects(st.layout.pages.len())
-            .into_iter()
-            .enumerate()
-        {
+        for dr in self.page_dot_rects(st.layout.pages.len()) {
             let dot = CALayer::layer();
             dot.setFrame(dr);
             dot.setCornerRadius(dr.size.width * 0.5);
-            let active = i == st.current_page;
-            dot.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(
-                1.0,
-                1.0,
-                1.0,
-                if active { 0.96 } else { 0.34 },
-            )));
             layers.page_dots_layer.addSublayer(&dot);
             layers.dot_layers.push(dot);
         }
+        layers.color_page_dots(st.current_page);
 
         CATransaction::commit();
     }
@@ -196,6 +217,7 @@ impl PanoLaunchpadView {
         let mtm = MainThreadMarker::from(self);
         let gm = self.grid_metrics(st);
         let scale = st.backing_scale;
+        let style = layers.tile_style(scale);
         let items = &st.layout.pages[page_idx];
         let page_offset_x = page_idx as f64 * bounds.size.width;
         let page = layers.grid_pages.entry(page_idx).or_insert_with(|| {
@@ -224,9 +246,9 @@ impl PanoLaunchpadView {
                         cell,
                         gm.icon_size,
                         icon_cg.as_ref(),
-                        &name,
+                        name,
                         tile_layer::is_uninstallable_app(path),
-                        scale,
+                        style,
                     )
                 }
                 GridItem::Folder(folder) => {
@@ -242,7 +264,7 @@ impl PanoLaunchpadView {
                         gm.icon_size,
                         &minis,
                         folder,
-                        scale,
+                        style,
                         Some(&layers.pages_strip_view),
                         mtm,
                     )
@@ -332,27 +354,30 @@ impl PanoLaunchpadView {
             }
         }
         layers.search_tiles.clear();
+        layers.empty_search_label = None;
 
         layers.pages_viewport_view.setHidden(searching);
         layers.page_dots_layer.setHidden(searching);
         layers.search_results_layer.setHidden(!searching);
 
         if searching {
+            let style = layers.tile_style(scale);
             if results.is_empty() {
                 let b = self.bounds();
                 let empty_rect = CGRect::new(
                     CGPoint::new(0.0, b.size.height * 0.44),
                     CGSize::new(b.size.width, 32.0),
                 );
-                let msg = tile_layer::make_label_layer(
-                    i18n::t("未找到匹配的应用", "No matching apps"),
+                let msg = TileLabel::new(
+                    i18n::t("未找到匹配的应用", "No matching apps").to_owned(),
                     empty_rect,
                     18.0,
                     LabelWeight::Regular,
-                    scale,
+                    style,
                 );
-                msg.setOpacity(0.68);
-                layers.search_results_layer.addSublayer(&msg);
+                msg.layer.setOpacity(0.68);
+                layers.search_results_layer.addSublayer(&msg.layer);
+                layers.empty_search_label = Some(msg);
             } else {
                 let max_show = gm.cols * gm.rows;
                 for (idx, path) in results.iter().take(max_show).enumerate() {
@@ -368,9 +393,9 @@ impl PanoLaunchpadView {
                         cell,
                         gm.icon_size,
                         icon_cg.as_ref(),
-                        &name,
+                        name,
                         false,
-                        scale,
+                        style,
                     );
                     if st.selected_index == Some(idx) {
                         node.set_selected(true);
@@ -405,8 +430,8 @@ impl PanoLaunchpadView {
         CATransaction::setDisableActions(true);
 
         // Clear only lightweight tile & title CALayers — NEVER destroy the pooled NSGlassEffectView!
-        if let Some(old_title) = layers.folder_title_layer.take() {
-            old_title.removeFromSuperlayer();
+        if let Some(old_title) = layers.folder_title.take() {
+            old_title.layer.removeFromSuperlayer();
         }
         for (_, node) in std::mem::take(&mut layers.folder_tiles) {
             node.root.removeFromSuperlayer();
@@ -421,17 +446,17 @@ impl PanoLaunchpadView {
         {
             if !editing_title {
                 let title_font = (self.bounds().size.height * 0.021).clamp(22.0, 30.0);
-                let title_l = tile_layer::make_label_layer(
-                    &folder.name,
+                let title = TileLabel::new(
+                    folder.name.clone(),
                     fm.title_rect,
                     title_font,
                     LabelWeight::Medium,
-                    scale,
+                    layers.tile_style(scale),
                 );
                 if let Some(host_l) = layers.folder_host_view.layer() {
-                    host_l.addSublayer(&title_l);
+                    host_l.addSublayer(&title.layer);
                 }
-                layers.folder_title_layer = Some(title_l);
+                layers.folder_title = Some(title);
             }
 
             // Resize pooled NSGlassEffectView cleanly to the adaptive row-count card bounds
@@ -495,6 +520,7 @@ impl PanoLaunchpadView {
         let selected_idx = st.selected_index;
         let jiggle = st.jiggle_mode;
         let scale = st.backing_scale;
+        let style = layers.tile_style(scale);
         let Some(folder) = st
             .open_folder_id
             .as_ref()
@@ -540,9 +566,9 @@ impl PanoLaunchpadView {
                 cell,
                 fm.icon_size,
                 icon_cg.as_ref(),
-                &name,
+                name,
                 tile_layer::is_uninstallable_app(path),
-                scale,
+                style,
             );
             if selected_idx == Some(idx) {
                 node.set_selected(true);
@@ -692,14 +718,7 @@ impl PanoLaunchpadView {
         if let Some(ref layers) = *self.ivars().layers.borrow() {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
-            for (i, dot) in layers.dot_layers.iter().enumerate() {
-                dot.setBackgroundColor(Some(&tile_layer::rgba_cgcolor(
-                    1.0,
-                    1.0,
-                    1.0,
-                    if i == cur { 0.96 } else { 0.34 },
-                )));
-            }
+            layers.color_page_dots(cur);
             CATransaction::commit();
         }
     }
@@ -772,8 +791,10 @@ impl PanoLaunchpadView {
                 .folder_dim_layer
                 .setOpacity((dim_level * backdrop_op) as f32);
 
-            if let Some(ref title_l) = layers.folder_title_layer {
-                title_l.setOpacity(if title_op > 0.998 { 1.0 } else { title_op });
+            if let Some(ref title) = layers.folder_title {
+                title
+                    .layer
+                    .setOpacity(if title_op > 0.998 { 1.0 } else { title_op });
             }
             if let Some(fl) = layers.folder_host_view.layer() {
                 fl.setOpacity(panel_opacity);

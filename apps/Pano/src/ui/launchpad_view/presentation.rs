@@ -1,6 +1,77 @@
 use super::*;
+use objc2_core_graphics::CGImage;
+
+impl SceneLayers {
+    fn layout_backdrop(&self, mut bounds: CGRect, covered_height: f64) {
+        let screen = bounds.size;
+        let inset = covered_height.clamp(0.0, bounds.size.height);
+        bounds.origin.y += inset;
+        bounds.size.height -= inset;
+        self.backdrop.layout(bounds, screen);
+        self.folder_dim_layer.setFrame(bounds);
+    }
+}
 
 impl PanoLaunchpadView {
+    pub fn set_background_image(&self, image: Option<&Retained<CGImage>>) {
+        if let Some(layers) = self.ivars().layers.borrow().as_ref()
+            && layers.backdrop.set_image(image)
+        {
+            self.sync_canvas_appearance();
+            layers.refresh_tile_styles(self.ivars().state.borrow().backing_scale);
+            self.sync_page_dots();
+        }
+    }
+
+    pub(super) fn sync_canvas_appearance(&self) {
+        let Some(ref layers) = *self.ivars().layers.borrow() else {
+            return;
+        };
+        let theme = layers.backdrop.theme();
+        self.apply_language(i18n::active_lang());
+        self.sync_search_pill_visuals();
+        for (layer, fill, stroke) in [
+            (&layers.insertion_bar_layer, 0.10, 0.42),
+            (&layers.folder_drop_slot_layer, 0.12, 0.48),
+        ] {
+            layer.setBackgroundColor(Some(&tile_layer::foreground(theme, fill).CGColor()));
+            layer.setBorderColor(Some(&tile_layer::foreground(theme, stroke).CGColor()));
+        }
+        layers
+            .title_edit_pill_layer
+            .setBorderColor(Some(&tile_layer::foreground(theme, 0.42).CGColor()));
+        let scale = self.ivars().state.borrow().backing_scale;
+        for (layer, glyph) in [
+            (&layers.search_magnifier_layer, SearchGlyph::Magnifier),
+            (&layers.search_settings_layer, SearchGlyph::Settings),
+            (&layers.search_clear_layer, SearchGlyph::Clear),
+        ] {
+            tile_layer::draw_search_glyph(layer, glyph, scale);
+        }
+    }
+
+    pub fn set_display_metrics(&self, backing_scale: f64, covered_height: f64) {
+        let (scale_changed, inset_changed) = {
+            let mut state = self.ivars().state.borrow_mut();
+            let scale = backing_scale.max(1.0);
+            let scale_changed = (state.backing_scale - scale).abs() > 0.01;
+            let inset_changed = state.covered_height != covered_height;
+            state.backing_scale = scale;
+            state.covered_height = covered_height;
+            state.grid_dirty |= scale_changed;
+            (scale_changed, inset_changed)
+        };
+        if scale_changed {
+            self.sync_canvas_appearance();
+            self.relayout_all_layers();
+        } else if inset_changed && let Some(layers) = self.ivars().layers.borrow().as_ref() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layers.layout_backdrop(self.bounds(), covered_height);
+            CATransaction::commit();
+        }
+    }
+
     /// Starts silky 120Hz critically-damped spring Launchpad entrance (blurred backdrop wash +
     /// organic zoom 1.17 -> 1.0). When `reverse_if_visible` is true (rapid Dock double-toggle
     /// mid-close), seamlessly reverses from current position & velocity with zero jump!
@@ -54,7 +125,6 @@ impl PanoLaunchpadView {
             )
         };
         // Unified Plan A ("Quiet Fluid") optical curves driven by the critically-damped spring `p`:
-        // - Opening: wallpaper washes in slightly ahead of icons gliding softly `1.10x -> 1.0x`
         // - Closing: calm immediate retreat `1.0x -> 1.06x` dissolving smoothly into the desktop
         let opening = target >= 0.5;
         let backdrop_op = if opening {
@@ -102,15 +172,10 @@ impl PanoLaunchpadView {
         let dots_opacity = (grid_reveal * (1.0 - folder_anim)) as f32;
         let dim_level = folder_anim.max(settings_anim * 0.78);
 
-        let has_wallpaper = self.ivars().state.borrow().wallpaper_cg.is_some();
         if let Some(ref layers) = *self.ivars().layers.borrow() {
-            if !has_wallpaper {
-                layers.fallback_blur_view.setAlphaValue(backdrop_op);
-            }
             CATransaction::begin();
             CATransaction::setDisableActions(true);
-            layers.backdrop_layer.setOpacity(backdrop_op as f32);
-            layers.scrim_layer.setOpacity(backdrop_op as f32);
+            layers.backdrop.host.setAlphaValue(backdrop_op);
             layers.search_results_layer.setOpacity(grid_reveal as f32);
             layers.page_dots_layer.setOpacity(dots_opacity);
             if let Some(vl) = layers.pages_viewport_view.layer() {
@@ -151,39 +216,6 @@ impl PanoLaunchpadView {
         }
     }
 
-    // ---- Scene Graph Construction & Sync (GPU-only updates!) ----
-
-    pub(super) fn sync_backdrop_visuals(&self) {
-        let st = self.ivars().state.borrow();
-        let Some(ref layers) = *self.ivars().layers.borrow() else {
-            return;
-        };
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        if let Some(ref cg) = st.wallpaper_cg {
-            layers.fallback_blur_view.setHidden(true);
-            layers.fallback_blur_view.setAlphaValue(0.0);
-            tile_layer::set_layer_cgimage(&layers.backdrop_layer, cg, true);
-            layers.backdrop_layer.setHidden(false);
-            let scrim_a = crate::ui::window::wallpaper_scrim_alpha(st.wallpaper_luminance);
-            layers
-                .scrim_layer
-                .setBackgroundColor(Some(&tile_layer::rgba_cgcolor(0.0, 0.0, 0.0, scrim_a)));
-        } else {
-            // Native macOS FullScreenUI frosted blur + balanced dark contrast veil so Pano NEVER
-            // renders transparent icons floating over underlying windows!
-            layers.backdrop_layer.setHidden(true);
-            layers.fallback_blur_view.setHidden(false);
-            layers
-                .fallback_blur_view
-                .setAlphaValue(layers.scrim_layer.opacity() as f64);
-            layers
-                .scrim_layer
-                .setBackgroundColor(Some(&tile_layer::rgba_tuple_cgcolor(FALLBACK_SCRIM_RGBA)));
-        }
-        CATransaction::commit();
-    }
-
     pub(super) fn relayout_all_layers(&self) {
         let bounds = self.bounds();
         let pill = self.search_pill_rect();
@@ -200,15 +232,11 @@ impl PanoLaunchpadView {
             if let Some(pl) = layers.search_pill_host.layer() {
                 pl.setTransform(id_xform);
             }
-            layers.fallback_blur_view.setFrame(bounds);
-            layers.backdrop_host_view.setFrame(bounds);
-            layers.backdrop_layer.setFrame(bounds);
-            layers.scrim_layer.setFrame(bounds);
+            layers.layout_backdrop(bounds, self.ivars().state.borrow().covered_height);
             layers.pages_viewport_view.setFrame(bounds);
             layers.chrome_layers_view.setFrame(bounds);
             layers.search_results_layer.setFrame(bounds);
             layers.page_dots_layer.setFrame(bounds);
-            layers.folder_dim_layer.setFrame(bounds);
             layers.folder_host_view.setFrame(bounds);
             layers.drag_host_view.setFrame(bounds);
 
@@ -273,14 +301,11 @@ impl PanoLaunchpadView {
         if let Some(ref layers) = *self.ivars().layers.borrow() {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
+            let theme = layers.backdrop.theme();
+            let alpha = if focused { 0.48 } else { 0.26 };
             layers
                 .search_pill_layer
-                .setBorderColor(Some(&tile_layer::rgba_cgcolor(
-                    1.0,
-                    1.0,
-                    1.0,
-                    if focused { 0.48 } else { 0.26 },
-                )));
+                .setBorderColor(Some(&tile_layer::foreground(theme, alpha).CGColor()));
             layers.search_settings_layer.setHidden(has_query);
             layers.search_clear_layer.setHidden(!has_query);
             CATransaction::commit();

@@ -29,6 +29,7 @@ impl PanoAppDelegate {
         let can_undo = self.ivars().pre_optimize_layout.borrow().is_some();
         if let Some(ref ctrl) = *self.ivars().settings_ctrl.borrow() {
             ctrl.show(&current, hidden_count, can_undo, mtm);
+            ctrl.set_loading_background(self.ivars().loading_background.get());
         }
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
             view.set_settings_open(true);
@@ -50,6 +51,8 @@ impl PanoAppDelegate {
     pub(super) fn handle_settings_event(&self, ev: SettingsEvent, mtm: MainThreadMarker) {
         match ev {
             SettingsEvent::SettingsChanged(next) => self.apply_settings(next, mtm),
+            SettingsEvent::ChooseBackgroundImage => self.choose_background_image(mtm),
+            SettingsEvent::UseBackground(mode) => self.use_background(mode, mtm),
             SettingsEvent::RestoreHiddenApps => {
                 if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
                     let mut layout = view.snapshot_layout();
@@ -82,6 +85,54 @@ impl PanoAppDelegate {
                     self.close_settings();
                 }
             }
+        }
+    }
+
+    pub(super) fn persist_settings(&self, mtm: MainThreadMarker) {
+        if self.ivars().saving_settings.replace(true) {
+            return;
+        }
+        let owner = self.retain();
+        let snapshot = self.ivars().settings.borrow().clone();
+        mistkit::app::background(
+            mtm,
+            move || {
+                let result = storage::save_settings(&snapshot);
+                (snapshot, result)
+            },
+            move |(snapshot, result), mtm| {
+                let state = owner.ivars();
+                state.saving_settings.set(false);
+                if snapshot != *state.settings.borrow() {
+                    owner.persist_settings(mtm);
+                } else if let Err(error) = result {
+                    owner.settings_warning(
+                        i18n::t("无法保存偏好设置", "Could Not Save Settings"),
+                        &error.to_string(),
+                        mtm,
+                    );
+                }
+                owner.finish_pending_quit(mtm);
+            },
+        );
+    }
+
+    pub(super) fn finish_pending_quit(&self, mtm: MainThreadMarker) {
+        let state = self.ivars();
+        if !state.saving_settings.get()
+            && !state.loading_background.get()
+            && state.quit_pending.replace(false)
+        {
+            NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(true);
+        }
+    }
+
+    pub(super) fn settings_warning(&self, title: &str, detail: &str, mtm: MainThreadMarker) {
+        let state = self.ivars();
+        if state.is_launchpad_open.get() && !state.modal_open.get() && !state.quit_pending.get() {
+            self.show_info_sheet(NSAlertStyle::Warning, title, detail, mtm);
+        } else {
+            eprintln!("Pano: {title}: {detail}");
         }
     }
 

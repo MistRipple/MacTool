@@ -29,11 +29,11 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSDesktopFolderUsageDescription</key>
-	<string>Pano 需要读取桌面壁纸及导出/导入布局备份文件。</string>
+	<string>Pano 需要读取您选择的背景图片，或读写您选择的布局备份文件。</string>
 	<key>NSDocumentsFolderUsageDescription</key>
-	<string>Pano 需要读写您选择的布局备份文件。</string>
+	<string>Pano 需要读取您选择的背景图片，或读写您选择的布局备份文件。</string>
 	<key>NSDownloadsFolderUsageDescription</key>
-	<string>Pano 需要读写您选择的布局备份文件。</string>
+	<string>Pano 需要读取您选择的背景图片，或读写您选择的布局备份文件。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>

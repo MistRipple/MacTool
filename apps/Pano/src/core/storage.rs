@@ -178,15 +178,17 @@ fn timestamp() -> u128 {
 }
 
 fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let serialized = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    write_atomic(path, &serialized)
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let serialized = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
     let tmp = path.with_file_name(format!(".pano-{}-{}.tmp", std::process::id(), timestamp()));
     let mut file = File::create_new(&tmp)?;
-    let result = file
-        .write_all(&serialized)
-        .and_then(|()| fs::rename(&tmp, path));
+    let result = file.write_all(bytes).and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }

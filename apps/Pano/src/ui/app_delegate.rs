@@ -1,3 +1,4 @@
+mod background;
 mod catalog;
 mod hot_corner;
 mod layout;
@@ -18,12 +19,11 @@ use objc2::{
     DeclaredClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen,
-    NSWindow, NSWorkspace,
+    NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn,
+    NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationTerminateReply, NSAutoresizingMaskOptions, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSMenu, NSMenuItem,
+    NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen, NSWindow, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -32,14 +32,15 @@ use objc2_foundation::{
 };
 
 use crate::core::i18n::{self, Lang};
-use crate::core::model::{AppEntry, AppSettings, HotCorner, LayoutData, OptimizeMode};
+use crate::core::model::{
+    AppEntry, AppSettings, BackgroundMode, HotCorner, LayoutData, OptimizeMode,
+};
 use crate::core::theme::{self, ResolvedTheme};
 use crate::core::{legacy_import, scanner, storage};
 use crate::platform::app_watcher::AppDirWatcher;
 use crate::platform::autostart;
 use crate::platform::hot_corner::{CornerAction, HotCornerMonitor, SHARED_CORNER_DWELL_SECS};
 use crate::platform::uninstall;
-use crate::platform::wallpaper::WallpaperCache;
 use crate::ui::launchpad_view::{LaunchpadAction, PanoLaunchpadView};
 use crate::ui::screen_for_mouse;
 use crate::ui::settings_window::{SettingsEvent, SettingsWindowController};
@@ -61,7 +62,6 @@ pub struct AppDelegateIvars {
     menubar_cover: RefCell<Option<Retained<MenuBarCoverWindow>>>,
     launchpad_view: RefCell<Option<Retained<PanoLaunchpadView>>>,
     settings_ctrl: RefCell<Option<Retained<SettingsWindowController>>>,
-    wallpaper_cache: RefCell<WallpaperCache>,
     last_page: Cell<usize>,
     release_timer: RefCell<Option<Retained<NSTimer>>>,
     pressure: std::cell::OnceCell<mistkit::memory::PressureWatch>,
@@ -71,6 +71,9 @@ pub struct AppDelegateIvars {
     pending_layout_error: RefCell<Option<String>>,
     pre_optimize_layout: RefCell<Option<LayoutData>>,
     settings: RefCell<AppSettings>,
+    loading_background: Cell<bool>,
+    saving_settings: Cell<bool>,
+    quit_pending: Cell<bool>,
     hot_corner_monitor: RefCell<HotCornerMonitor>,
     corner_global_monitor: RefCell<Option<Retained<AnyObject>>>,
     corner_local_monitor: RefCell<Option<Retained<AnyObject>>>,
@@ -178,7 +181,21 @@ define_class!(
                 .hot_corner_monitor
                 .borrow_mut()
                 .refresh_screens(mtm);
-            self.ivars().wallpaper_cache.borrow_mut().invalidate();
+            if self.ivars().is_launchpad_open.get()
+                && let Some(screen) = self.ivars().window.borrow().as_ref().and_then(|win| win.screen())
+            {
+                self.update_display(&screen);
+            }
+        }
+
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
+            if self.ivars().saving_settings.get() || self.ivars().loading_background.get() {
+                self.ivars().quit_pending.set(true);
+                NSApplicationTerminateReply::TerminateLater
+            } else {
+                NSApplicationTerminateReply::TerminateNow
+            }
         }
 
         #[unsafe(method(applicationWillTerminate:))]
@@ -264,7 +281,6 @@ impl PanoAppDelegate {
             menubar_cover: RefCell::new(None),
             launchpad_view: RefCell::new(None),
             settings_ctrl: RefCell::new(None),
-            wallpaper_cache: RefCell::new(WallpaperCache::new()),
             last_page: Cell::new(0),
             release_timer: RefCell::new(None),
             pressure: std::cell::OnceCell::new(),
@@ -274,6 +290,9 @@ impl PanoAppDelegate {
             pending_layout_error: RefCell::new(None),
             pre_optimize_layout: RefCell::new(None),
             settings: RefCell::new(settings),
+            loading_background: Cell::new(false),
+            saving_settings: Cell::new(false),
+            quit_pending: Cell::new(false),
             hot_corner_monitor: RefCell::new(HotCornerMonitor::new()),
             corner_global_monitor: RefCell::new(None),
             corner_local_monitor: RefCell::new(None),
@@ -347,12 +366,6 @@ impl PanoAppDelegate {
             .unwrap_or_else(|| CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1440.0, 900.0)));
 
         let window = PanoWindow::new(frame, mtm);
-        // Classic macOS Launchpad wallpaper canvas stays in DarkAqua so Liquid Glass tiles,
-        // search bar, and blurred wallpaper remain vibrant and un-washed-out even in Light Mode,
-        // while Settings, HUD, menus, and Sheets follow macOS Light/Dark Mode automatically.
-        if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-            window.setAppearance(Some(&dark));
-        }
 
         let content_bounds = CGRect::new(CGPoint::new(0.0, 0.0), frame.size);
         let delegate_ref = objc2::rc::Weak::new(self);
@@ -417,6 +430,9 @@ impl PanoAppDelegate {
         *self.ivars().menubar_cover.borrow_mut() = Some(menubar_cover);
         *self.ivars().launchpad_view.borrow_mut() = Some(launchpad_view);
         *self.ivars().window.borrow_mut() = Some(window);
+        if self.ivars().settings.borrow().background == BackgroundMode::Image {
+            self.load_background(None, mtm);
+        }
     }
 
     fn handle_launchpad_action(&self, action: LaunchpadAction, mtm: MainThreadMarker) {
@@ -441,7 +457,6 @@ impl PanoAppDelegate {
                 }
             }
             LaunchpadAction::RefreshApps => {
-                self.ivars().wallpaper_cache.borrow_mut().invalidate();
                 if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
                     view.clear_icon_cache();
                 }
@@ -502,7 +517,9 @@ impl PanoAppDelegate {
         let next = next.sanitized();
         let prev = self.ivars().settings.borrow().clone();
         *self.ivars().settings.borrow_mut() = next.clone();
-        let _ = storage::save_settings(&next);
+        if prev != next {
+            self.persist_settings(mtm);
+        }
 
         if prev.launch_at_login != next.launch_at_login {
             let _ = autostart::set_autostart_enabled(next.launch_at_login);
@@ -559,40 +576,23 @@ impl PanoAppDelegate {
         }
     }
 
-    fn start_wallpaper(&self, mtm: MainThreadMarker) {
-        let Some(job) = self.ivars().wallpaper_cache.borrow_mut().begin() else {
-            return;
+    fn update_display(&self, screen: &NSScreen) -> bool {
+        let iv = self.ivars();
+        let Some(window) = iv.window.borrow().clone() else {
+            return false;
         };
-        let weak = objc2::rc::Weak::new(self);
-        mistkit::app::background(
-            mtm,
-            move || job.run(),
-            move |result, mtm| {
-                let Some(owner) = weak.load() else {
-                    return;
-                };
-                let iv = owner.ivars();
-                let ready = iv.wallpaper_cache.borrow_mut().finish(result);
-                if ready
-                    && iv.is_launchpad_open.get()
-                    && let Some(screen) = iv.window.borrow().as_ref().and_then(|w| w.screen())
-                {
-                    let (image, light) = iv.wallpaper_cache.borrow().current();
-                    if let Some(cover) = iv.menubar_cover.borrow().as_ref() {
-                        cover.update_for_screen(
-                            screen.frame(),
-                            screen.visibleFrame(),
-                            image.as_ref(),
-                            light,
-                        );
-                    }
-                    if let Some(view) = iv.launchpad_view.borrow().as_ref() {
-                        view.set_wallpaper(image, screen.backingScaleFactor(), light);
-                    }
-                }
-                owner.start_wallpaper(mtm);
-            },
-        );
+        let frame = screen.frame();
+        let frame_changed = window.frame() != frame;
+        if frame_changed {
+            window.setFrame_display(frame, false);
+        }
+        let covered_height = iv.menubar_cover.borrow().as_ref().map_or(0.0, |cover| {
+            cover.update_for_screen(frame, screen.visibleFrame())
+        });
+        if let Some(view) = iv.launchpad_view.borrow().as_ref() {
+            view.set_display_metrics(screen.backingScaleFactor(), covered_height);
+        }
+        frame_changed
     }
 
     fn show_launchpad(&self, mtm: MainThreadMarker) {
@@ -602,14 +602,9 @@ impl PanoAppDelegate {
         if let Some(timer) = self.ivars().release_timer.take() {
             timer.invalidate();
         }
-        let (wallpaper, luminance) = self.ivars().wallpaper_cache.borrow_mut().prepare(&screen);
-        self.start_wallpaper(mtm);
         self.sync_installed_apps_if_changed(mtm);
         self.ensure_window_ready(mtm);
-        let scale = screen.backingScaleFactor();
 
-        let frame = screen.frame();
-        let visible_frame = screen.visibleFrame();
         let epoch = self.ivars().anim_gen.get().wrapping_add(1);
         self.ivars().anim_gen.set(epoch);
         self.ivars().is_launchpad_open.set(true);
@@ -620,27 +615,9 @@ impl PanoAppDelegate {
             .borrow()
             .as_ref()
             .is_some_and(|w| w.isVisible());
-        let mut frame_changed = false;
-        if let Some(ref win) = *self.ivars().window.borrow() {
-            let cur = win.frame();
-            frame_changed = (cur.origin.x - frame.origin.x).abs() > 0.5
-                || (cur.origin.y - frame.origin.y).abs() > 0.5
-                || (cur.size.width - frame.size.width).abs() > 0.5
-                || (cur.size.height - frame.size.height).abs() > 0.5;
-            if frame_changed {
-                win.setFrame_display(frame, false);
-            }
-            win.setAlphaValue(1.0);
-        }
+        let frame_changed = self.update_display(&screen);
         let reverse_in_place = was_visible && !frame_changed;
-        if let Some(ref cover) = *self.ivars().menubar_cover.borrow() {
-            cover.update_for_screen(frame, visible_frame, wallpaper.as_ref(), luminance);
-            if !reverse_in_place {
-                cover.set_visual_opacity(0.0, 0.0);
-            }
-        }
         if let Some(ref view) = *self.ivars().launchpad_view.borrow() {
-            view.set_wallpaper(wallpaper, scale, luminance);
             view.prepare_for_show();
             // Prepare frame 0 synchronously (or smoothly reverse if interrupted mid-close on same screen!).
             view.begin_open_animation(reverse_in_place);
@@ -808,12 +785,9 @@ impl PanoAppDelegate {
         let iv = self.ivars();
         if iv.release_timer.borrow().is_some() {
             self.release_hidden_grid();
-        } else {
-            iv.wallpaper_cache.borrow_mut().invalidate();
-            if let Some(view) = iv.launchpad_view.borrow().as_ref() {
-                view.clear_icon_cache();
-                view.discard_offscreen_pages();
-            }
+        } else if let Some(view) = iv.launchpad_view.borrow().as_ref() {
+            view.clear_icon_cache();
+            view.discard_offscreen_pages();
         }
     }
 
@@ -835,7 +809,6 @@ impl PanoAppDelegate {
         if let Some(window) = iv.window.take() {
             window.setContentView(None);
         }
-        iv.wallpaper_cache.borrow_mut().invalidate();
         mistkit::memory::release_unused_pages();
     }
 }

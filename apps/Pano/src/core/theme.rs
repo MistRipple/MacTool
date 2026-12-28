@@ -45,21 +45,9 @@ pub const LIGHT_CHROME: ChromePalette = ChromePalette {
     card_divider: (0.0, 0.0, 0.0, 0.09),
 };
 
-/// Shared adaptive contrast veil alpha over a decoded blurred desktop wallpaper so the
-/// Launchpad canvas stays vibrant and luminous (zero milky washout) while keeping white
-/// labels crisp even over bright daylight wallpapers.
-#[inline]
-pub fn wallpaper_scrim_alpha(luminance: f64) -> f64 {
-    if luminance > 0.56 {
-        ((luminance - 0.50) * 0.45).clamp(0.06, 0.24)
-    } else {
-        0.04
-    }
-}
-
-/// Shared fallback dark scrim painted above `FullScreenUI` live blur ONLY when a wallpaper
-/// file cannot be decoded (e.g. `.mov` aerial video or TCC-protected path).
-pub const FALLBACK_SCRIM_RGBA: (f64, f64, f64, f64) = (0.04, 0.05, 0.09, 0.36);
+pub const LIVE_SCRIM_RGBA: (f64, f64, f64, f64) = (0.12, 0.12, 0.14, 0.10);
+pub const IMAGE_SCRIM_RGBA: (f64, f64, f64, f64) = (0.04, 0.05, 0.09, 0.20);
+pub const PANEL_DIM_RGBA: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.34);
 
 const THEME_UNSET: u8 = 0;
 const THEME_LIGHT: u8 = 1;
@@ -110,10 +98,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolved_theme_palettes_and_scrim_ranges_are_sane() {
+    fn resolved_theme_palettes_are_sane() {
         assert!(!ResolvedTheme::Light.is_dark());
         assert!(ResolvedTheme::Dark.is_dark());
-        assert!(wallpaper_scrim_alpha(0.95) > wallpaper_scrim_alpha(0.2));
         assert!(DARK_CHROME.card_border.0 > 0.9);
         assert!(LIGHT_CHROME.card_border.0 < 0.1);
     }
