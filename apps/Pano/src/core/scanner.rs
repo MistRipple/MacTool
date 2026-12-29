@@ -327,6 +327,7 @@ fn inspect_app_bundle(path: &Path) -> Option<AppEntry> {
     let is_utility = path_str.contains("/Utilities/") || canonical_str.contains("/Utilities/");
 
     Some(AppEntry {
+        resolved_icon_path: (canonical_str != path_str).then_some(canonical_str),
         path: path_str,
         bundle_id,
         display_name: final_display,

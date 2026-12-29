@@ -72,7 +72,7 @@ pub struct AppDelegateIvars {
     pre_optimize_layout: RefCell<Option<LayoutData>>,
     settings: RefCell<AppSettings>,
     background_image: RefCell<Option<crate::platform::background::DecodedImage>>,
-    blur_save_timer: RefCell<Option<Retained<NSTimer>>>,
+    settings_save_timer: RefCell<Option<Retained<NSTimer>>>,
     loading_background: Cell<bool>,
     saving_settings: Cell<bool>,
     quit_pending: Cell<bool>,
@@ -192,7 +192,7 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
-            if self.ivars().blur_save_timer.borrow().is_some() {
+            if self.ivars().settings_save_timer.borrow().is_some() {
                 self.persist_settings(MainThreadMarker::from(self));
             }
             if self.ivars().saving_settings.get() || self.ivars().loading_background.get() {
@@ -296,7 +296,7 @@ impl PanoAppDelegate {
             pre_optimize_layout: RefCell::new(None),
             settings: RefCell::new(settings),
             background_image: RefCell::new(None),
-            blur_save_timer: RefCell::new(None),
+            settings_save_timer: RefCell::new(None),
             loading_background: Cell::new(false),
             saving_settings: Cell::new(false),
             quit_pending: Cell::new(false),

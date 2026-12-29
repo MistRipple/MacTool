@@ -4,7 +4,7 @@ mod keyboard;
 mod pointer;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Instant;
 
 use block2::RcBlock;
@@ -152,7 +152,7 @@ struct DragState {
     spring_opened_at: Option<Instant>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct GridMetrics {
     grid_rect: CGRect,
     cell_w: f64,
@@ -231,6 +231,12 @@ struct SceneLayers {
     dot_layers: Vec<Retained<CALayer>>,
 }
 
+enum IconRefresh {
+    Idle,
+    Preview,
+    Rendering,
+}
+
 struct ViewState {
     apps: HashMap<String, AppEntry>,
     layout: LayoutData,
@@ -239,6 +245,7 @@ struct ViewState {
     covered_height: f64,
     backing_scale: f64,
     grid_dirty: bool,
+    icon_refresh: IconRefresh,
     last_grid_bounds: CGSize,
     last_grid_scale: f64,
 
@@ -856,6 +863,7 @@ impl PanoLaunchpadView {
                 covered_height: 0.0,
                 backing_scale: 2.0,
                 grid_dirty: true,
+                icon_refresh: IconRefresh::Idle,
                 last_grid_bounds: CGSize::new(0.0, 0.0),
                 last_grid_scale: 0.0,
                 present_progress: 0.0,
@@ -944,10 +952,24 @@ impl PanoLaunchpadView {
 
     // ---- Public API called by PanoAppDelegate ----
 
-    /// Updates non-grid settings (e.g. `hot_corner`, `launch_at_login`) without dirtying or
-    /// rebuilding any grid layers or `NSGlassEffectView` tiles.
     pub fn update_settings_only(&self, settings: AppSettings) {
-        self.ivars().state.borrow_mut().settings = settings;
+        let mut state = self.ivars().state.borrow_mut();
+        if state.settings.icon_scale == settings.icon_scale {
+            state.settings = settings;
+            return;
+        }
+        let before = self.grid_metrics(&state);
+        state.settings = settings;
+        let after = self.grid_metrics(&state);
+        if before == after {
+            return;
+        }
+        state.icon_refresh = IconRefresh::Preview;
+        if let Some(id) = state.open_folder_id.as_deref() {
+            state.folder_origin_rect = self.find_folder_plate_rect(&state, id);
+        }
+        drop(state);
+        self.resize_tiles(&after);
     }
 
     pub fn set_settings_sync_hook<F: Fn(f64, bool) + 'static>(&self, hook: F) {
@@ -999,10 +1021,10 @@ impl PanoLaunchpadView {
             for a in apps_slice {
                 st.apps.insert(a.path.clone(), a.clone());
             }
-            let valid_paths: HashSet<&str> = st.apps.keys().map(|k| k.as_str()).collect();
-            st.icon_cache.retain_paths(&valid_paths);
+            st.icon_cache.sync_apps(&st.apps);
             st.layout = layout;
             st.settings = settings;
+            st.icon_refresh = IconRefresh::Idle;
             st.grid_dirty = true;
             let max_p = st.layout.pages.len().saturating_sub(1);
             st.current_page = st.current_page.min(max_p);

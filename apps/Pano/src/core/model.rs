@@ -13,8 +13,8 @@ use crate::core::i18n::{AppLanguage, Lang};
 /// Metadata for a discovered macOS `.app` bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppEntry {
-    /// Canonical filesystem path to the `.app` bundle (primary key).
     pub path: String,
+    pub resolved_icon_path: Option<String>,
     /// `CFBundleIdentifier` (or fallback derived from path).
     pub bundle_id: String,
     /// Localized macOS display name (e.g. "备忘录", "Safari浏览器").
@@ -730,6 +730,8 @@ pub struct AppSettings {
     pub cols: usize,
     #[serde(default = "default_rows")]
     pub rows: usize,
+    #[serde(default = "default_icon_scale")]
+    pub icon_scale: u8,
     #[serde(default = "default_true")]
     pub launch_at_login: bool,
     #[serde(default)]
@@ -744,6 +746,13 @@ pub struct AppSettings {
     pub live_blur: u8,
     #[serde(default = "default_blur")]
     pub image_blur: u8,
+}
+
+pub const MIN_ICON_SCALE: u8 = 75;
+pub const MAX_ICON_SCALE: u8 = 125;
+
+pub const fn default_icon_scale() -> u8 {
+    100
 }
 
 pub const fn default_blur() -> u8 {
@@ -765,6 +774,7 @@ impl Default for AppSettings {
         Self {
             cols: default_cols(),
             rows: default_rows(),
+            icon_scale: default_icon_scale(),
             launch_at_login: true,
             hot_corner: HotCorner::None,
             language: AppLanguage::Auto,
@@ -799,6 +809,7 @@ impl AppSettings {
     pub fn sanitized(mut self) -> Self {
         self.cols = self.cols.clamp(5, 9);
         self.rows = self.rows.clamp(4, 7);
+        self.icon_scale = self.icon_scale.clamp(MIN_ICON_SCALE, MAX_ICON_SCALE);
         self.live_blur = self.live_blur.min(100);
         self.image_blur = self.image_blur.min(100);
         if !self.has_background_image {

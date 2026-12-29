@@ -4,6 +4,7 @@ fn sample_apps() -> Vec<AppEntry> {
     vec![
         AppEntry {
             path: "/Applications/Safari.app".into(),
+            resolved_icon_path: None,
             bundle_id: "com.apple.Safari".into(),
             display_name: "Safari浏览器".into(),
             english_name: "Safari".into(),
@@ -12,6 +13,7 @@ fn sample_apps() -> Vec<AppEntry> {
         },
         AppEntry {
             path: "/Applications/Visual Studio Code.app".into(),
+            resolved_icon_path: None,
             bundle_id: "com.microsoft.VSCode".into(),
             display_name: "Visual Studio Code".into(),
             english_name: "Visual Studio Code".into(),
@@ -20,6 +22,7 @@ fn sample_apps() -> Vec<AppEntry> {
         },
         AppEntry {
             path: "/System/Applications/Utilities/Terminal.app".into(),
+            resolved_icon_path: None,
             bundle_id: "com.apple.Terminal".into(),
             display_name: "终端".into(),
             english_name: "Terminal".into(),
@@ -95,6 +98,7 @@ fn grid_density_roundtrip_preserves_all_items_without_overflow() {
     let apps: Vec<AppEntry> = (0..60)
         .map(|i| AppEntry {
             path: format!("/Applications/App{i:02}.app"),
+            resolved_icon_path: None,
             bundle_id: format!("dev.test.app{i:02}"),
             display_name: format!("App {i:02}"),
             english_name: format!("App {i:02}"),
@@ -130,6 +134,7 @@ fn smart_auto_organize_and_compact_preserve_all_apps() {
     let apps = vec![
         AppEntry {
             path: "/Applications/Google Chrome.app".into(),
+            resolved_icon_path: None,
             bundle_id: "com.google.Chrome".into(),
             display_name: "Google Chrome".into(),
             english_name: "Google Chrome".into(),
@@ -138,6 +143,7 @@ fn smart_auto_organize_and_compact_preserve_all_apps() {
         },
         AppEntry {
             path: "/Applications/Microsoft Edge.app".into(),
+            resolved_icon_path: None,
             bundle_id: "com.microsoft.edgemac".into(),
             display_name: "Microsoft Edge".into(),
             english_name: "Microsoft Edge".into(),
@@ -146,6 +152,7 @@ fn smart_auto_organize_and_compact_preserve_all_apps() {
         },
         AppEntry {
             path: "/Applications/Visual Studio Code.app".into(),
+            resolved_icon_path: None,
             bundle_id: "com.microsoft.VSCode".into(),
             display_name: "Visual Studio Code".into(),
             english_name: "Visual Studio Code".into(),
@@ -154,6 +161,7 @@ fn smart_auto_organize_and_compact_preserve_all_apps() {
         },
         AppEntry {
             path: "/System/Applications/Utilities/Terminal.app".into(),
+            resolved_icon_path: None,
             bundle_id: "com.apple.Terminal".into(),
             display_name: "终端".into(),
             english_name: "Terminal".into(),
@@ -162,6 +170,7 @@ fn smart_auto_organize_and_compact_preserve_all_apps() {
         },
         AppEntry {
             path: "/Applications/Blender.app".into(),
+            resolved_icon_path: None,
             bundle_id: "org.blenderfoundation.blender".into(),
             display_name: "Blender".into(),
             english_name: "Blender".into(),
@@ -191,6 +200,7 @@ fn smart_auto_organize_and_compact_preserve_all_apps() {
 fn smart_auto_organize_curated_categories_order_and_routing() {
     let mk = |path: &str, bid: &str, disp: &str, eng: &str, util: bool| AppEntry {
         path: path.into(),
+        resolved_icon_path: None,
         bundle_id: bid.into(),
         display_name: disp.into(),
         english_name: eng.into(),
@@ -517,6 +527,26 @@ fn pull_out_of_folder_to_main_slot_and_between_folders() {
 }
 
 #[test]
+fn icon_scale_migrates_and_persists_without_changing_grid_or_blur() {
+    let mut settings: AppSettings = serde_json::from_str(
+        r#"{"cols":8,"rows":6,"background":"image","has_background_image":true,"image_blur":79}"#,
+    )
+    .unwrap();
+    assert_eq!(settings.icon_scale, 100);
+    assert_eq!(settings.icon_scale, AppSettings::default().icon_scale);
+    for (input, expected) in [(0, 75), (75, 75), (113, 113), (125, 125), (255, 125)] {
+        settings.icon_scale = input;
+        let encoded = serde_json::to_string(&settings).unwrap();
+        let loaded = serde_json::from_str::<AppSettings>(&encoded)
+            .unwrap()
+            .sanitized();
+        assert_eq!(loaded.icon_scale, expected);
+        assert_eq!(loaded.per_page(), 48);
+        assert_eq!(loaded.blur_strength(), 79);
+    }
+}
+
+#[test]
 fn blur_defaults_migrate_and_persist_independently() {
     let mut settings: AppSettings = serde_json::from_str(
         r#"{"background":"image","has_background_image":true,"language":"zh"}"#,
@@ -564,6 +594,7 @@ fn settings_deserialize_old_schema_and_english_smart_organize() {
     let apps = vec![
         AppEntry {
             path: "/Applications/Google Chrome.app".into(),
+            resolved_icon_path: None,
             bundle_id: "com.google.Chrome".into(),
             display_name: "Google Chrome".into(),
             english_name: "Google Chrome".into(),
@@ -572,6 +603,7 @@ fn settings_deserialize_old_schema_and_english_smart_organize() {
         },
         AppEntry {
             path: "/Applications/Safari.app".into(),
+            resolved_icon_path: None,
             bundle_id: "com.apple.Safari".into(),
             display_name: "Safari".into(),
             english_name: "Safari".into(),

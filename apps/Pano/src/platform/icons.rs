@@ -1,6 +1,6 @@
+use crate::core::model::AppEntry;
 use mistkit::memory::ImageCache;
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::HashMap;
 
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
@@ -17,6 +17,7 @@ use objc2_foundation::{NSArray, NSFileManager, NSString, NSURL};
 /// screen — zero `CALayer` bilinear downsampling softness, zero retained `NSImage` wrapper bloat).
 pub struct IconCache {
     cg_cache: ImageCache<Retained<CGImage>>,
+    resolved_paths: HashMap<String, String>,
 }
 
 impl Default for IconCache {
@@ -29,6 +30,7 @@ impl IconCache {
     pub fn new() -> Self {
         Self {
             cg_cache: ImageCache::new(12 * 1024 * 1024),
+            resolved_paths: HashMap::new(),
         }
     }
 
@@ -42,13 +44,7 @@ impl IconCache {
         }
 
         let retained = autoreleasepool(|_| {
-            // Resolve symlinks (e.g. `/Applications/Safari.app` -> Cryptex real bundle) so macOS
-            // never overlays a black alias arrow onto system apps.
-            let resolved_path = std::fs::canonicalize(Path::new(path))
-                .ok()
-                .and_then(|p| p.to_str().map(|s| s.to_string()));
-            let lookup_path = resolved_path.as_deref().unwrap_or(path);
-
+            let lookup_path = self.resolved_paths.get(path).map_or(path, String::as_str);
             let ws = NSWorkspace::sharedWorkspace();
             let ns_path = NSString::from_str(lookup_path);
             let img = ws.iconForFile(&ns_path);
@@ -61,8 +57,18 @@ impl IconCache {
         Some(retained)
     }
 
-    pub fn retain_paths(&mut self, valid_paths: &HashSet<&str>) {
-        self.cg_cache.retain_keys(|path| valid_paths.contains(path));
+    pub fn sync_apps(&mut self, apps: &HashMap<String, AppEntry>) {
+        self.cg_cache.retain_keys(|path| {
+            apps.get(path)
+                .is_some_and(|app| app.resolved_icon_path.as_ref() == self.resolved_paths.get(path))
+        });
+        self.resolved_paths = apps
+            .values()
+            .filter_map(|app| {
+                let resolved = app.resolved_icon_path.as_ref()?;
+                Some((app.path.clone(), resolved.clone()))
+            })
+            .collect();
     }
 
     pub fn clear(&mut self) {

@@ -100,11 +100,21 @@ fn check_canvas(view: &PanoLaunchpadView, strip: &NSView, mode: BackgroundMode) 
     }
 }
 
-fn first_tile_label(strip: &NSView) -> Retained<CALayer> {
+fn first_tile(strip: &NSView) -> Retained<CALayer> {
     let root = strip.layer().unwrap();
     let grid = unsafe { root.sublayers() }.unwrap().objectAtIndex(0);
-    let tile = unsafe { grid.sublayers() }.unwrap().objectAtIndex(0);
-    unsafe { tile.sublayers() }.unwrap().lastObject().unwrap()
+    unsafe { grid.sublayers() }.unwrap().objectAtIndex(0)
+}
+
+fn first_tile_label(strip: &NSView) -> Retained<CALayer> {
+    unsafe { first_tile(strip).sublayers() }
+        .unwrap()
+        .lastObject()
+        .unwrap()
+}
+
+fn tile_icon(tile: &CALayer) -> Retained<CALayer> {
+    unsafe { tile.sublayers() }.unwrap().objectAtIndex(2)
 }
 
 fn check_white_bitmap(layer: &CALayer) -> Retained<CGImage> {
@@ -186,17 +196,31 @@ fn check_background_picker(mtm: MainThreadMarker) {
         mtm,
     );
     let content = controller.window().unwrap().contentView().unwrap();
-    let slider = content
-        .subviews()
-        .iter()
-        .find_map(|child| child.downcast::<NSSlider>().ok())
-        .unwrap();
-    let reset = content
-        .subviews()
-        .iter()
-        .filter_map(|child| child.downcast::<NSButton>().ok())
-        .find(|button| button.title().to_string() == "恢复默认")
-        .unwrap();
+    let slider_for = |action| {
+        content
+            .subviews()
+            .iter()
+            .filter_map(|child| child.downcast::<NSSlider>().ok())
+            .find(|slider| slider.action() == Some(action))
+            .unwrap()
+    };
+    let button_for = |action| {
+        content
+            .subviews()
+            .iter()
+            .filter_map(|child| child.downcast::<NSButton>().ok())
+            .find(|button| button.action() == Some(action))
+            .unwrap()
+    };
+    let slider = slider_for(objc2::sel!(onBlurChanged:));
+    let reset = button_for(objc2::sel!(onBlurReset:));
+    let size = slider_for(objc2::sel!(onIconScaleChanged:));
+    let size_reset = button_for(objc2::sel!(onIconScaleReset:));
+    assert_eq!((size.minValue(), size.maxValue()), (75.0, 125.0));
+    assert!(size.isContinuous());
+    assert_eq!(size.doubleValue(), 100.0);
+    assert!(!size_reset.isEnabled());
+    assert!(size.frame().origin.y > slider.frame().origin.y);
     assert_eq!((slider.minValue(), slider.maxValue()), (0.0, 100.0));
     assert!(slider.isContinuous());
     assert_eq!(slider.doubleValue(), 100.0);
@@ -219,6 +243,17 @@ fn check_background_picker(mtm: MainThreadMarker) {
     settings.set_blur_strength(slide(29.8));
     assert_eq!(settings.live_blur, 30);
     assert!(reset.isEnabled());
+    for (value, expected) in [(75.0, 75), (125.0, 125), (111.8, 112)] {
+        size.setDoubleValue(value);
+        assert!(unsafe { size.sendAction_to(size.action(), size.target().as_deref()) });
+        assert!(matches!(
+            events.borrow_mut().pop(),
+            Some(SettingsEvent::IconScaleChanged(percent)) if percent == expected
+        ));
+        assert_eq!(slider.doubleValue(), 30.0);
+        assert!(size_reset.isEnabled());
+        settings.icon_scale = expected;
+    }
     let popup = content
         .subviews()
         .iter()
@@ -244,11 +279,13 @@ fn check_background_picker(mtm: MainThreadMarker) {
     settings.background = BackgroundMode::Image;
     controller.sync_from_external(&settings, 0);
     assert_eq!(popup.indexOfSelectedItem(), 1);
+    assert_eq!(size.doubleValue(), 112.0);
     assert_eq!(slider.doubleValue(), 100.0);
     settings.set_blur_strength(slide(0.0));
     settings.set_blur_strength(slide(100.0));
     controller.apply_language(i18n::Lang::En);
     assert_eq!(reset.title().to_string(), "Default");
+    assert_eq!(size_reset.title().to_string(), "Default");
     assert_eq!(
         popup.titleOfSelectedItem().unwrap().to_string(),
         "Custom Image"
@@ -268,6 +305,15 @@ fn check_background_picker(mtm: MainThreadMarker) {
     ));
     assert_eq!(slider.doubleValue(), 100.0);
     assert!(!reset.isEnabled());
+    assert_eq!(size.doubleValue(), 112.0);
+    unsafe { size_reset.performClick(None) };
+    assert!(matches!(
+        events.borrow_mut().pop(),
+        Some(SettingsEvent::IconScaleChanged(100))
+    ));
+    assert_eq!(size.doubleValue(), 100.0);
+    assert!(!size_reset.isEnabled());
+    settings.icon_scale = 100;
     settings.background = BackgroundMode::Image;
     controller.sync_from_external(&settings, 0);
     assert_eq!(slider.doubleValue(), 100.0);
@@ -337,6 +383,7 @@ fn main() {
     let apps: Vec<_> = ["Aster", "Birch"]
         .map(|name| AppEntry {
             path: format!("/pano-test-fixtures/{name}.app"),
+            resolved_icon_path: None,
             bundle_id: format!("dev.test.{name}"),
             display_name: name.into(),
             english_name: name.into(),
@@ -353,7 +400,7 @@ fn main() {
         })]],
         ..LayoutData::default()
     };
-    view.set_data(apps, layout, settings);
+    view.set_data(apps, layout, settings.clone());
     view.prepare_for_show();
     view.begin_open_animation(false);
     assert_eq!((backdrop.alphaValue(), strip.alphaValue()), (0.0, 0.0));
@@ -410,6 +457,30 @@ fn main() {
     let image_text = check_white_bitmap(&label);
     assert!(!std::ptr::eq(&*live_text, &*image_text));
     assert_eq!(frame_before, label.frame());
+    let resize = |icon_scale| {
+        view.update_settings_only(AppSettings {
+            icon_scale,
+            ..settings.clone()
+        });
+    };
+    let folder_tile = first_tile(&pages);
+    let before = view.snapshot_layout().pages;
+    for (percent, expected) in [(75, 34.5), (125, 57.0), (100, 46.0)] {
+        resize(percent);
+        assert_eq!(tile_icon(&folder_tile).bounds().size.width, expected);
+        assert!(std::ptr::eq(&*folder_tile, &*first_tile(&pages)));
+        if let Some(glass) = &glass {
+            assert_eq!(glass.frame().size.width, expected);
+            assert!(std::ptr::eq(
+                &**glass,
+                &*pages.subviews().firstObject().unwrap()
+            ));
+        }
+        assert_eq!(view.snapshot_layout().pages, before);
+        check_panel(GlassStyle::Regular);
+    }
+    view.finish_icon_scale_preview();
+    assert_eq!(frame_before, label.frame());
     assert!(effect.isHidden() && menu_effect.isHidden());
     assert!(!body.isHidden() && !top.isHidden());
     assert_eq!(body.frame().origin.y, -strip.frame().size.height);
@@ -465,8 +536,34 @@ fn main() {
         ).unwrap()
     };
     let mouse_event = |kind, x| event_at(kind, x, 155.);
+    let jiggling = |layer: &CALayer| {
+        layer
+            .animationKeys()
+            .is_some_and(|keys| keys.containsObject(&NSString::from_str("pano.jiggle")))
+    };
+    view.mouseDown(&mouse_event(NSEventType::LeftMouseDown, first_icon_x));
+    NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.65));
+    view.mouseUp(&mouse_event(NSEventType::LeftMouseUp, first_icon_x));
+    assert!(jiggling(&folder_tile));
+    for percent in [125, 75, 100] {
+        resize(percent);
+        assert!(jiggling(&folder_tile));
+        if let Some(glass) = pages.subviews().firstObject() {
+            assert!(jiggling(&glass.layer().unwrap()));
+            assert_eq!(glass.frame().size, tile_icon(&folder_tile).bounds().size);
+        }
+    }
+    view.finish_icon_scale_preview();
+    view.keyDown(&key_event(&window, "\u{1b}", 53));
+    assert!(!jiggling(&folder_tile));
     // Both folder members match. Click Birch while Aster is the default selection.
     view.keyDown(&key_event(&window, "r", 15));
+    resize(125);
+    let chrome = view.subviews().objectAtIndex(3).layer().unwrap();
+    let results = unsafe { chrome.sublayers() }.unwrap().objectAtIndex(0);
+    let result = unsafe { results.sublayers() }.unwrap().objectAtIndex(0);
+    assert_eq!(tile_icon(&result).bounds().size.width, 65.0);
+    view.finish_icon_scale_preview();
     CATransaction::flush();
     let editor = window
         .firstResponder()
@@ -491,6 +588,18 @@ fn main() {
         menu.performActionForItemAtIndex(index);
     };
     choose_folder_action("打开文件夹");
+    resize(75);
+    if let Some(panel) = &panel {
+        let content: Retained<NSView> = unsafe { objc2::msg_send![&**panel, contentView] };
+        let scroll = unsafe { content.layer().unwrap().sublayers() }
+            .unwrap()
+            .objectAtIndex(0);
+        let app = unsafe { scroll.sublayers() }.unwrap().objectAtIndex(1);
+        assert_eq!(tile_icon(&app).bounds().size.width, 39.0);
+    }
+    check_panel(GlassStyle::Clear);
+    resize(100);
+    view.finish_icon_scale_preview();
     view.keyDown(&key_event(&window, "\u{1b}", 53));
     assert!(
         actions.borrow().is_empty(),
@@ -556,6 +665,7 @@ fn main() {
     };
     let apps = ["Other", "App Store", "Navicat"].map(|name| AppEntry {
         path: format!("/pano-test-fixtures/{name}.app"),
+        resolved_icon_path: None,
         bundle_id: format!("test.{name}"),
         display_name: name.into(),
         english_name: name.into(),
@@ -592,6 +702,38 @@ fn main() {
     };
     view.set_data(&apps, layout(&[0, 1, 2]), settings.clone());
     view.prepare_for_show();
+    let icon = tile_icon(&first_tile(&pages));
+    let image_width = || {
+        let image = unsafe { Retained::cast_unchecked::<CGImage>(icon.contents().unwrap()) };
+        CGImage::width(Some(&image))
+    };
+    view.update_settings_only(AppSettings {
+        icon_scale: 75,
+        ..settings.clone()
+    });
+    view.finish_icon_scale_preview();
+    view.update_settings_only(AppSettings {
+        icon_scale: 120,
+        ..settings.clone()
+    });
+    NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+    assert_eq!(image_width(), 104);
+    for (percent, side) in [(125, 65.0), (75, 39.0), (100, 52.0)] {
+        let previous = image_width();
+        view.update_settings_only(AppSettings {
+            icon_scale: percent,
+            ..settings.clone()
+        });
+        assert_eq!(icon.bounds().size.width, side);
+        view.finish_icon_scale_preview();
+        assert_eq!(image_width(), previous);
+        let expected = (side * 2.0) as usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while image_width() != expected && std::time::Instant::now() < deadline {
+            NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.02));
+        }
+        assert_eq!(image_width(), expected);
+    }
     NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.35));
     // Slow the layer clock to sample the beginning of a real reflow regardless of CI load.
     let host = view.layer().unwrap();

@@ -127,18 +127,7 @@ impl PanoAppDelegate {
             view.update_settings_only(iv.settings.borrow().clone());
         }
         self.render_background();
-        if let Some(timer) = iv.blur_save_timer.take() {
-            timer.invalidate();
-        }
-        let owner = objc2::rc::Weak::new(self);
-        let save = RcBlock::new(move |_: NonNull<NSTimer>| {
-            if let Some(owner) = owner.load() {
-                owner.persist_settings(MainThreadMarker::from(&*owner));
-            }
-        });
-        let timer =
-            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.2, false, &save) };
-        iv.blur_save_timer.replace(Some(timer));
+        self.schedule_settings_save();
     }
 
     fn display_background(&self, image: Option<DecodedImage>, mtm: MainThreadMarker) {

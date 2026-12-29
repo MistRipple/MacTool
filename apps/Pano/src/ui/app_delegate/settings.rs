@@ -51,6 +51,14 @@ impl PanoAppDelegate {
     pub(super) fn handle_settings_event(&self, ev: SettingsEvent, mtm: MainThreadMarker) {
         match ev {
             SettingsEvent::SettingsChanged(next) => self.apply_settings(next, mtm),
+            SettingsEvent::IconScaleChanged(percent) => {
+                let state = self.ivars();
+                state.settings.borrow_mut().icon_scale = percent;
+                if let Some(view) = state.launchpad_view.borrow().as_ref() {
+                    view.update_settings_only(state.settings.borrow().clone());
+                }
+                self.schedule_settings_save();
+            }
             SettingsEvent::BlurChanged(strength) => self.preview_blur(strength),
             SettingsEvent::ChooseBackgroundImage => self.choose_background_image(mtm),
             SettingsEvent::UseBackground(mode) => self.use_background(mode, mtm),
@@ -89,9 +97,27 @@ impl PanoAppDelegate {
         }
     }
 
-    pub(super) fn persist_settings(&self, mtm: MainThreadMarker) {
-        if let Some(timer) = self.ivars().blur_save_timer.take() {
+    pub(super) fn schedule_settings_save(&self) {
+        if let Some(timer) = self.ivars().settings_save_timer.take() {
             timer.invalidate();
+        }
+        let owner = objc2::rc::Weak::new(self);
+        let save = RcBlock::new(move |_: NonNull<NSTimer>| {
+            if let Some(owner) = owner.load() {
+                owner.persist_settings(MainThreadMarker::from(&*owner));
+            }
+        });
+        let timer =
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.2, false, &save) };
+        self.ivars().settings_save_timer.replace(Some(timer));
+    }
+
+    pub(super) fn persist_settings(&self, mtm: MainThreadMarker) {
+        if let Some(timer) = self.ivars().settings_save_timer.take() {
+            timer.invalidate();
+            if let Some(view) = self.ivars().launchpad_view.borrow().as_ref() {
+                view.finish_icon_scale_preview();
+            }
         }
         if self.ivars().saving_settings.replace(true) {
             return;
@@ -107,6 +133,10 @@ impl PanoAppDelegate {
             move |(snapshot, result), mtm| {
                 let state = owner.ivars();
                 state.saving_settings.set(false);
+                if state.settings_save_timer.borrow().is_some() {
+                    owner.finish_pending_quit(mtm);
+                    return;
+                }
                 if snapshot != *state.settings.borrow() {
                     owner.persist_settings(mtm);
                 } else if let Err(error) = result {

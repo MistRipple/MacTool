@@ -369,6 +369,7 @@ pub struct TileNode {
     pub id: TileId,
     pub root: Retained<CALayer>,
     pub icon_holder: Retained<CALayer>,
+    pub(super) raster_size: f64,
     pub label: TileLabel,
     pub glass_view: Option<Retained<NSView>>,
     pub root_base_pos: CGPoint,
@@ -682,6 +683,102 @@ pub fn tile_vertical_layout(cell_h: f64, icon_size: f64) -> (f64, f64, f64, f64)
     (icon_y, label_y, label_h, font_size)
 }
 
+struct TileFrames {
+    cell: CGRect,
+    icon: CGRect,
+    plate: CGRect,
+    label: CGRect,
+    font_size: f64,
+}
+
+impl TileFrames {
+    fn new(cell: CGRect, icon_size: f64, scale: f64) -> Self {
+        let cell = snap_rect_px(cell, scale);
+        let icon_size = icon_size.round();
+        let (icon_y, label_y, label_h, font_size) =
+            tile_vertical_layout(cell.size.height, icon_size);
+        let centered = |top: f64, width: f64, height: f64| {
+            CGRect::new(
+                CGPoint::new(
+                    snap_px((cell.size.width - width) * 0.5, scale),
+                    snap_px(top, scale),
+                ),
+                CGSize::new(width, height),
+            )
+        };
+        let side = snap_px(icon_size * 0.88, scale);
+        let label_w = (cell.size.width - 12.0).floor().max(36.0);
+        Self {
+            cell,
+            icon: centered(icon_y, icon_size, icon_size),
+            plate: centered(icon_y + (icon_size - side) * 0.5, side, side),
+            label: centered(label_y, label_w, label_h),
+            font_size,
+        }
+    }
+
+    fn glass_frame(&self, page_offset: f64) -> CGRect {
+        CGRect::new(
+            CGPoint::new(
+                page_offset + self.cell.origin.x + self.plate.origin.x,
+                self.cell.origin.y + self.plate.origin.y,
+            ),
+            self.plate.size,
+        )
+    }
+
+    fn badge(&self) -> (CGRect, CGRect) {
+        let offset = (self.icon.size.width - self.plate.size.width) * 0.5 - 6.0;
+        let local = CGRect::new(CGPoint::new(offset, offset), CGSize::new(24.0, 24.0));
+        let mut hit = local;
+        hit.origin.x += self.icon.origin.x;
+        hit.origin.y += self.icon.origin.y;
+        (local, hit)
+    }
+}
+
+impl TileNode {
+    pub(super) fn resize(&mut self, cell: CGRect, page_offset: f64, size: f64, style: TileStyle) {
+        let frames = TileFrames::new(cell, size, style.scale);
+        let folder = matches!(self.id, TileId::Folder(_));
+        let holder = if folder { frames.plate } else { frames.icon };
+        self.root.setFrame(frames.cell);
+        self.root_base_pos = self.root.position();
+        self.icon_holder
+            .setBounds(CGRect::new(CGPoint::ZERO, holder.size));
+        self.icon_holder.setPosition(CGPoint::new(
+            holder.origin.x + holder.size.width * 0.5,
+            holder.origin.y + holder.size.height * 0.5,
+        ));
+        layout_halo(&self.halo_layer, frames.plate);
+        layout_ring(&self.merge_ring, holder, 8.0);
+        if let Some(badge) = &self.delete_badge {
+            let (local, hit) = frames.badge();
+            badge.setFrame(local);
+            self.delete_badge_rect = Some(hit);
+        }
+        if let Some(glass) = &self.glass_view {
+            let side = frames.plate.size.width;
+            glass.setFrame(frames.glass_frame(page_offset));
+            glass::set_glass_corner_radius(glass, side * 0.225);
+            self.glass_base_pos = glass.layer().map(|layer| layer.position());
+            layout_mini_icons(&self.mini_layers, side, style.scale);
+            self.set_selected(self.halo_layer.opacity() > 0.0);
+        } else if folder
+            && let Some(plate) =
+                unsafe { self.icon_holder.sublayers() }.and_then(|layers| layers.firstObject())
+        {
+            let side = frames.plate.size.width;
+            let ratio = side / plate.bounds().size.width;
+            plate.setPosition(CGPoint::new(side * 0.5, side * 0.5));
+            plate.setTransform(CATransform3D::new_scale(ratio, ratio, 1.0));
+        }
+        self.label.frame = frames.label;
+        self.label.font_size = frames.font_size;
+        self.label.redraw(style);
+    }
+}
+
 /// Builds a GPU-backed App tile layer using a pre-cached `CGImage` icon + subtle drop shadow
 /// + cached Retina label + optional hidden iOS-style uninstall `×` badge for jiggle mode.
 pub fn build_app_tile_cg(
@@ -694,89 +791,53 @@ pub fn build_app_tile_cg(
     style: TileStyle,
 ) -> TileNode {
     let scale = style.scale;
-    let cell = snap_rect_px(cell, scale);
+    let frames = TileFrames::new(cell, icon_size, scale);
     let root = CALayer::layer();
-    root.setFrame(cell);
+    root.setFrame(frames.cell);
 
-    let local_w = cell.size.width;
-    let local_h = cell.size.height;
-    let icon_size = icon_size.round();
-    let (icon_y, label_y, label_h, font_size) = tile_vertical_layout(local_h, icon_size);
-    let icon_x = snap_px((local_w - icon_size) * 0.5, scale);
-    let icon_y = snap_px(icon_y, scale);
-    let label_y = snap_px(label_y, scale);
-    let icon_rect = CGRect::new(
-        CGPoint::new(icon_x, icon_y),
-        CGSize::new(icon_size, icon_size),
-    );
-    let plate_size = snap_px(icon_size * 0.88, scale);
-    let plate_rect = CGRect::new(
-        CGPoint::new(
-            snap_px((local_w - plate_size) * 0.5, scale),
-            snap_px(icon_y + (icon_size - plate_size) * 0.5, scale),
-        ),
-        CGSize::new(plate_size, plate_size),
-    );
-
-    let halo_layer = make_selection_halo(plate_rect);
+    let halo_layer = make_selection_halo(frames.plate);
     root.addSublayer(&halo_layer);
 
-    let merge_ring = make_merge_ring(icon_rect, style.theme);
+    let merge_ring = make_merge_ring(frames.icon, style.theme);
     root.addSublayer(&merge_ring);
 
     let icon_holder = CALayer::layer();
-    icon_holder.setFrame(icon_rect);
+    icon_holder.setFrame(frames.icon);
     icon_holder.setShadowColor(Some(&rgba_cgcolor(0.0, 0.0, 0.0, 0.34)));
     icon_holder.setShadowOpacity(1.0);
     icon_holder.setShadowOffset(CGSize::new(0.0, 4.0));
     icon_holder.setShadowRadius(7.0);
 
-    let icon_img = CALayer::layer();
-    icon_img.setFrame(CGRect::new(
-        CGPoint::new(0.0, 0.0),
-        CGSize::new(icon_size, icon_size),
-    ));
-    icon_img.setContentsScale(scale);
+    icon_holder.setContentsScale(scale);
     if let Some(cg) = icon_cg {
-        set_layer_cgimage_exact(&icon_img, cg);
+        set_layer_cgimage_exact(&icon_holder, cg);
     }
-    icon_holder.addSublayer(&icon_img);
 
     let (delete_badge, delete_badge_rect) = if uninstallable {
-        let badge_s = 24.0;
-        let local_bx = (icon_size - plate_size) * 0.5 - 6.0;
-        let local_by = (icon_size - plate_size) * 0.5 - 6.0;
-        let badge = make_delete_badge_layer(
-            CGRect::new(
-                CGPoint::new(local_bx, local_by),
-                CGSize::new(badge_s, badge_s),
-            ),
-            scale,
-        );
+        let (local, hit) = frames.badge();
+        let badge = make_delete_badge_layer(local, scale);
         badge.setHidden(true);
         icon_holder.addSublayer(&badge);
-        let cell_badge_rect = CGRect::new(
-            CGPoint::new(icon_x + local_bx, icon_y + local_by),
-            CGSize::new(badge_s, badge_s),
-        );
-        (Some(badge), Some(cell_badge_rect))
+        (Some(badge), Some(hit))
     } else {
         (None, None)
     };
 
     root.addSublayer(&icon_holder);
 
-    let label_w = (local_w - 12.0).floor().max(36.0);
-    let label_rect = CGRect::new(
-        CGPoint::new(snap_px((local_w - label_w) * 0.5, scale), label_y),
-        CGSize::new(label_w, label_h),
+    let label = TileLabel::new(
+        label,
+        frames.label,
+        frames.font_size,
+        LabelWeight::Semibold,
+        style,
     );
-    let label = TileLabel::new(label, label_rect, font_size, LabelWeight::Semibold, style);
     root.addSublayer(&label.layer);
 
     let root_base_pos = root.position();
     TileNode {
         id: TileId::App(path.to_owned()),
+        raster_size: icon_size,
         root,
         icon_holder,
         label,
@@ -806,22 +867,11 @@ pub fn build_folder_tile(
     mtm: MainThreadMarker,
 ) -> TileNode {
     let scale = style.scale;
-    let cell = snap_rect_px(cell, scale);
+    let frames = TileFrames::new(cell, icon_size, scale);
     let root = CALayer::layer();
-    root.setFrame(cell);
-
-    let local_w = cell.size.width;
-    let local_h = cell.size.height;
-    let icon_size = icon_size.round();
-    let (icon_y, label_y, label_h, font_size) = tile_vertical_layout(local_h, icon_size);
-    let plate_size = snap_px(icon_size * 0.88, scale);
-    let plate_x = snap_px((local_w - plate_size) * 0.5, scale);
-    let plate_y = snap_px(icon_y + (icon_size - plate_size) * 0.5, scale);
-    let label_y = snap_px(label_y, scale);
-    let plate_rect = CGRect::new(
-        CGPoint::new(plate_x, plate_y),
-        CGSize::new(plate_size, plate_size),
-    );
+    root.setFrame(frames.cell);
+    let plate_rect = frames.plate;
+    let plate_size = plate_rect.size.width;
 
     let halo_layer = make_selection_halo(plate_rect);
     root.addSublayer(&halo_layer);
@@ -837,19 +887,17 @@ pub fn build_folder_tile(
 
     // Try native macOS 26/27 NSGlassEffectView (genuine Apple Liquid Glass!)
     if let Some(host) = host_view {
-        let view_frame = CGRect::new(
-            CGPoint::new(
-                page_offset_x + cell.origin.x + plate_x,
-                cell.origin.y + plate_y,
-            ),
-            CGSize::new(plate_size, plate_size),
-        );
+        let view_frame = frames.glass_frame(page_offset_x);
         if let Some(gv) =
             glass::create_glass_effect_view(view_frame, plate_size * 0.225, GlassStyle::Clear, mtm)
         {
             let content = PassThroughView::new(
                 CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(plate_size, plate_size)),
                 mtm,
+            );
+            content.setAutoresizingMask(
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+                    | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
             );
             if let Some(content_layer) = content.layer() {
                 mini_layers =
@@ -881,15 +929,10 @@ pub fn build_folder_tile(
 
     root.addSublayer(&icon_holder);
 
-    let label_w = (local_w - 12.0).floor().max(36.0);
-    let label_rect = CGRect::new(
-        CGPoint::new(snap_px((local_w - label_w) * 0.5, scale), label_y),
-        CGSize::new(label_w, label_h),
-    );
     let label = TileLabel::new(
         folder.name.clone(),
-        label_rect,
-        font_size,
+        frames.label,
+        frames.font_size,
         LabelWeight::Semibold,
         style,
     );
@@ -902,6 +945,7 @@ pub fn build_folder_tile(
         .map(|l| l.position());
     TileNode {
         id: TileId::Folder(folder.id.clone()),
+        raster_size: 0.0,
         root,
         icon_holder,
         label,
@@ -922,28 +966,34 @@ fn add_mini_icons_to_layer(
     mini_icons: &[Retained<CGImage>],
     scale: f64,
 ) -> Vec<Retained<CALayer>> {
+    let mut out = Vec::with_capacity(mini_icons.len().min(9));
+    for image in mini_icons.iter().take(9) {
+        let layer = CALayer::layer();
+        layer.setContentsScale(scale);
+        set_layer_cgimage_exact(&layer, image);
+        parent.addSublayer(&layer);
+        out.push(layer);
+    }
+    layout_mini_icons(&out, plate_size, scale);
+    out
+}
+
+fn layout_mini_icons(layers: &[Retained<CALayer>], plate_size: f64, scale: f64) {
     let pad = snap_px(plate_size * 0.12, scale);
     let gap = snap_px(plate_size * 0.062, scale);
     let inner = plate_size - pad * 2.0;
     let mini_s = snap_px((inner - gap * 2.0) / 3.0, scale);
-    let mut out = Vec::with_capacity(mini_icons.len().min(9));
-    for (idx, cg) in mini_icons.iter().take(9).enumerate() {
+    for (idx, layer) in layers.iter().enumerate() {
         let col = idx % 3;
         let row = idx / 3;
-        let ml = CALayer::layer();
-        ml.setFrame(CGRect::new(
+        layer.setFrame(CGRect::new(
             CGPoint::new(
                 snap_px(pad + col as f64 * (mini_s + gap), scale),
                 snap_px(pad + row as f64 * (mini_s + gap), scale),
             ),
             CGSize::new(mini_s, mini_s),
         ));
-        ml.setContentsScale(scale);
-        set_layer_cgimage_exact(&ml, cg);
-        parent.addSublayer(&ml);
-        out.push(ml);
     }
-    out
 }
 
 /// Creates a macOS Liquid Glass continuous-squircle layer with translucent glass body
@@ -1344,17 +1394,8 @@ pub enum SearchGlyph {
 /// Tight, concentric macOS squircle selection cushion hugging only the icon plate
 /// (matching native Launchpad / LaunchOS focus style instead of a bulky full-cell box).
 fn make_selection_halo(plate_rect: CGRect) -> Retained<CALayer> {
-    let pad = (plate_rect.size.width * 0.11).clamp(8.0, 12.0);
-    let r = CGRect::new(
-        CGPoint::new(plate_rect.origin.x - pad, plate_rect.origin.y - pad),
-        CGSize::new(
-            plate_rect.size.width + pad * 2.0,
-            plate_rect.size.height + pad * 2.0,
-        ),
-    );
     let halo = CALayer::layer();
-    halo.setFrame(r);
-    halo.setCornerRadius(r.size.width * 0.24);
+    layout_halo(&halo, plate_rect);
     halo.setCornerCurve(unsafe { kCACornerCurveContinuous });
     halo.setBackgroundColor(Some(&rgba_cgcolor(0.0, 0.0, 0.0, 0.26)));
     halo.setBorderWidth(1.0);
@@ -1404,18 +1445,25 @@ fn make_delete_badge_layer(frame: CGRect, scale: f64) -> Retained<CALayer> {
     badge
 }
 
-fn make_merge_ring(icon_rect: CGRect, theme: ResolvedTheme) -> Retained<CALayer> {
-    let pad = 8.0;
-    let r = CGRect::new(
+fn layout_halo(halo: &CALayer, plate: CGRect) {
+    layout_ring(halo, plate, (plate.size.width * 0.11).clamp(8.0, 12.0));
+}
+
+fn layout_ring(ring: &CALayer, icon_rect: CGRect, pad: f64) {
+    let frame = CGRect::new(
         CGPoint::new(icon_rect.origin.x - pad, icon_rect.origin.y - pad),
         CGSize::new(
             icon_rect.size.width + pad * 2.0,
             icon_rect.size.height + pad * 2.0,
         ),
     );
+    ring.setFrame(frame);
+    ring.setCornerRadius(frame.size.width * 0.24);
+}
+
+fn make_merge_ring(icon_rect: CGRect, theme: ResolvedTheme) -> Retained<CALayer> {
     let ring = CALayer::layer();
-    ring.setFrame(r);
-    ring.setCornerRadius(r.size.width * 0.24);
+    layout_ring(&ring, icon_rect, 8.0);
     ring.setCornerCurve(unsafe { kCACornerCurveContinuous });
     style_merge_ring(&ring, theme);
     ring.setBorderWidth(1.8);

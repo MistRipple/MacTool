@@ -426,6 +426,7 @@ impl PanoLaunchpadView {
         if present_moved {
             self.prepare_adjacent_tiles();
         }
+        still_running |= self.refresh_scaled_icons();
         if !still_running && let Some(timer) = self.ivars().anim_timer.borrow_mut().take() {
             timer.invalidate();
         }

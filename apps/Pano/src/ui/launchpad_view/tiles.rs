@@ -87,6 +87,94 @@ fn visible_pages(offset: f64, count: usize) -> std::ops::Range<usize> {
 }
 
 impl PanoLaunchpadView {
+    pub(super) fn resize_tiles(&self, grid: &GridMetrics) {
+        let width = self.bounds().size.width;
+        let state = self.ivars().state.borrow();
+        let has_folder = state.open_folder_id.is_some();
+        let mut scene = self.ivars().layers.borrow_mut();
+        let Some(layers) = scene.as_mut() else { return };
+        let style = layers.tile_style(state.backing_scale);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        let resize = |nodes: &mut [TileNode], page: usize| {
+            let offset = page as f64 * width;
+            for (index, node) in nodes.iter_mut().enumerate() {
+                node.resize(Self::cell_rect(grid, index), offset, grid.icon_size, style);
+                if state.jiggle_mode && node.glass_view.is_some() {
+                    node.set_jiggle(true, page * 40 + index);
+                }
+            }
+        };
+        for (&page, tiles) in &mut layers.grid_pages {
+            resize(&mut tiles.nodes, page);
+        }
+        resize(&mut layers.search_tiles, 0);
+        drop(scene);
+        drop(state);
+        if has_folder {
+            self.update_folder_overlay_layers(true);
+            self.sync_folder_overlay_layers_only();
+        }
+        CATransaction::commit();
+    }
+
+    pub fn finish_icon_scale_preview(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        if !matches!(state.icon_refresh, IconRefresh::Preview) {
+            return;
+        }
+        state.icon_refresh = IconRefresh::Rendering;
+        if state.present_target >= 0.5 {
+            drop(state);
+            self.ensure_anim_timer();
+        }
+    }
+
+    pub(super) fn refresh_scaled_icons(&self) -> bool {
+        let mut state = self.ivars().state.borrow_mut();
+        if !matches!(state.icon_refresh, IconRefresh::Rendering) || state.present_target < 0.5 {
+            return false;
+        }
+        let mut scene = self.ivars().layers.borrow_mut();
+        let Some(layers) = scene.as_mut() else {
+            return false;
+        };
+        let size = self.grid_metrics(&state).icon_size;
+        let target = size * state.backing_scale;
+        let deadline = Instant::now() + std::time::Duration::from_millis(2);
+        let mut pages: Vec<_> = layers.grid_pages.iter_mut().collect();
+        pages.sort_unstable_by_key(|(index, _)| index.abs_diff(state.current_page));
+        let mut more = false;
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        for node in layers
+            .folder_tiles
+            .values_mut()
+            .chain(&mut layers.search_tiles)
+            .chain(pages.into_iter().flat_map(|(_, page)| &mut page.nodes))
+        {
+            let TileId::App(path) = &node.id else {
+                continue;
+            };
+            if node.raster_size == size {
+                continue;
+            }
+            if let Some(icon) = state.icon_cache.cgimage_for_app(path, target) {
+                tile_layer::set_layer_cgimage_exact(&node.icon_holder, &icon);
+            }
+            node.raster_size = size;
+            if Instant::now() >= deadline {
+                more = true;
+                break;
+            }
+        }
+        if !more {
+            state.icon_refresh = IconRefresh::Idle;
+        }
+        CATransaction::commit();
+        more
+    }
+
     /// Replace grid geometry and the currently visible page layers in a single transaction.
     pub(super) fn rebuild_grid(&self) {
         autoreleasepool(|_| self.rebuild_grid_inner());
@@ -410,6 +498,10 @@ impl PanoLaunchpadView {
     }
 
     pub(super) fn rebuild_folder_overlay_layers(&self) {
+        self.update_folder_overlay_layers(false);
+    }
+
+    fn update_folder_overlay_layers(&self, resizing: bool) {
         let mut st = self.ivars().state.borrow_mut();
         let scale = st.backing_scale;
         let editing_title = st.editing_folder_title;
@@ -433,8 +525,10 @@ impl PanoLaunchpadView {
         if let Some(old_title) = layers.folder_title.take() {
             old_title.layer.removeFromSuperlayer();
         }
-        for (_, node) in std::mem::take(&mut layers.folder_tiles) {
-            node.root.removeFromSuperlayer();
+        if !resizing {
+            for (_, node) in std::mem::take(&mut layers.folder_tiles) {
+                node.root.removeFromSuperlayer();
+            }
         }
         layers.folder_drop_slot_layer.setHidden(true);
 
@@ -500,11 +594,29 @@ impl PanoLaunchpadView {
                 .folder_scroll_layer
                 .setPosition(CGPoint::new(0.0, tile_layer::snap_px(-scroll_y, scale)));
 
+            if resizing {
+                let style = layers.tile_style(scale);
+                for (&index, node) in &mut layers.folder_tiles {
+                    node.resize(Self::folder_cell(&fm, index), 0.0, fm.icon_size, style);
+                }
+            }
             Self::mount_folder_rows(&mut st, layers, &fm);
             Self::sync_folder_edge_fade_mask(layers, &fm, scroll_y);
         }
 
         CATransaction::commit();
+    }
+
+    fn folder_cell(fm: &FolderOverlayMetrics, index: usize) -> CGRect {
+        CGRect::new(
+            CGPoint::new(
+                fm.grid_rect.origin.x - fm.panel_rect.origin.x
+                    + (index % fm.cols) as f64 * fm.cell_w,
+                fm.grid_rect.origin.y - fm.panel_rect.origin.y
+                    + (index / fm.cols) as f64 * fm.cell_h,
+            ),
+            CGSize::new(fm.cell_w, fm.cell_h),
+        )
     }
 
     fn mount_folder_rows(st: &mut ViewState, layers: &mut SceneLayers, fm: &FolderOverlayMetrics) {
@@ -546,15 +658,7 @@ impl PanoLaunchpadView {
                 continue;
             }
             let path = &folder.apps[idx];
-            let col = idx % fm.cols;
-            let row = idx / fm.cols;
-            let cell = CGRect::new(
-                CGPoint::new(
-                    (fm.grid_rect.origin.x - fm.panel_rect.origin.x) + col as f64 * fm.cell_w,
-                    (fm.grid_rect.origin.y - fm.panel_rect.origin.y) + row as f64 * fm.cell_h,
-                ),
-                CGSize::new(fm.cell_w, fm.cell_h),
-            );
+            let cell = Self::folder_cell(fm, idx);
             let name = st
                 .apps
                 .get(path)

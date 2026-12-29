@@ -17,13 +17,17 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CATransaction, CATransform3D};
 
 use crate::core::i18n::{self, AppLanguage, Lang};
-use crate::core::model::{AppSettings, BackgroundMode, HotCorner, default_blur};
+use crate::core::model::{
+    AppSettings, BackgroundMode, HotCorner, MAX_ICON_SCALE, MIN_ICON_SCALE, default_blur,
+    default_icon_scale,
+};
 use crate::core::theme::{self, ResolvedTheme};
 use crate::ui::{glass, tile_layer};
 
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
     SettingsChanged(AppSettings),
+    IconScaleChanged(u8),
     BlurChanged(u8),
     ChooseBackgroundImage,
     UseBackground(BackgroundMode),
@@ -121,6 +125,33 @@ impl SettingsPanelWindow {
 
 type SettingsEventCallback = Box<dyn Fn(SettingsEvent)>;
 
+struct PercentRow {
+    label: Retained<NSTextField>,
+    slider: Retained<NSSlider>,
+    value: Retained<NSTextField>,
+    reset: Retained<NSButton>,
+    default: u8,
+}
+
+impl PercentRow {
+    fn localize(&self, lang: Lang, label: &str, tip: &str) {
+        self.label.setStringValue(&NSString::from_str(label));
+        self.slider
+            .setAccessibilityLabel(Some(&self.label.stringValue()));
+        self.slider.setToolTip(Some(&NSString::from_str(tip)));
+        self.reset
+            .setTitle(&NSString::from_str(lang.pick("恢复默认", "Default")));
+    }
+
+    fn sync(&self, value: u8, enabled: bool) {
+        self.slider.setDoubleValue(f64::from(value));
+        self.slider.setEnabled(enabled);
+        self.value
+            .setStringValue(&NSString::from_str(&format!("{value}%")));
+        self.reset.setEnabled(enabled && value != self.default);
+    }
+}
+
 struct SettingsUiRefs {
     content: Retained<NSVisualEffectView>,
     dividers: [Retained<NSView>; 2],
@@ -129,10 +160,8 @@ struct SettingsUiRefs {
     background_lbl: Retained<NSTextField>,
     background_popup: Retained<NSPopUpButton>,
     choose_image: Retained<NSButton>,
-    blur_lbl: Retained<NSTextField>,
-    blur_slider: Retained<NSSlider>,
-    blur_value: Retained<NSTextField>,
-    blur_reset: Retained<NSButton>,
+    icon_scale: PercentRow,
+    blur: PercentRow,
     corner_lbl: Retained<NSTextField>,
     lang_lbl: Retained<NSTextField>,
     autostart_lbl: Retained<NSTextField>,
@@ -198,6 +227,16 @@ define_class!(
         #[unsafe(method(onChooseBackground:))]
         fn on_choose_background(&self, _sender: Option<&AnyObject>) {
             self.emit(SettingsEvent::ChooseBackgroundImage);
+        }
+
+        #[unsafe(method(onIconScaleChanged:))]
+        fn on_icon_scale_changed(&self, sender: &NSSlider) {
+            self.change_icon_scale(sender.doubleValue().round() as u8);
+        }
+
+        #[unsafe(method(onIconScaleReset:))]
+        fn on_icon_scale_reset(&self, _sender: Option<&AnyObject>) {
+            self.change_icon_scale(default_icon_scale());
         }
 
         #[unsafe(method(onBlurChanged:))]
@@ -403,20 +442,24 @@ impl SettingsWindowController {
                 .setStringValue(&NSString::from_str(lang.pick("偏好设置", "Settings")));
             ui.grid_lbl
                 .setStringValue(&NSString::from_str(lang.pick("网格布局：", "Grid Layout:")));
+            ui.icon_scale.localize(
+                lang,
+                lang.pick("图标大小：", "Icon Size:"),
+                lang.pick(
+                    "同步缩放应用图标和文件夹。空间不足时自动限制大小。",
+                    "Resize app icons and folders together, up to the available grid space.",
+                ),
+            );
             ui.background_lbl
                 .setStringValue(&NSString::from_str(lang.pick("背景：", "Background:")));
-            ui.blur_lbl.setStringValue(&NSString::from_str(
+            ui.blur.localize(
+                lang,
                 lang.pick("毛玻璃强度：", "Blur Strength:"),
-            ));
-            ui.blur_slider
-                .setAccessibilityLabel(Some(&ui.blur_lbl.stringValue()));
-            ui.blur_reset
-                .setTitle(&NSString::from_str(lang.pick("恢复默认", "Default")));
-            ui.blur_slider
-                .setToolTip(Some(&NSString::from_str(lang.pick(
+                lang.pick(
                     "分别记住实时背景和自定义图片的毛玻璃强度",
                     "Blur strength is saved separately for each background.",
-                ))));
+                ),
+            );
             replace_popup_titles(
                 &ui.background_popup,
                 &[
@@ -518,11 +561,22 @@ impl SettingsWindowController {
             ui.choose_image.setTitle(&NSString::from_str(title));
             ui.choose_image.setEnabled(!loading);
             ui.background_popup.setEnabled(!loading);
-            ui.blur_slider.setEnabled(!loading);
-            let strength = self.ivars().settings.borrow().blur_strength();
-            ui.blur_reset
-                .setEnabled(!loading && strength != default_blur());
+            ui.blur
+                .sync(self.ivars().settings.borrow().blur_strength(), !loading);
         }
+    }
+
+    fn change_icon_scale(&self, percent: u8) {
+        let state = self.ivars();
+        let percent = percent.clamp(MIN_ICON_SCALE, MAX_ICON_SCALE);
+        if state.settings.borrow().icon_scale == percent {
+            return;
+        }
+        state.settings.borrow_mut().icon_scale = percent;
+        if let Some(ui) = state.ui.borrow().as_ref() {
+            ui.icon_scale.sync(percent, true);
+        }
+        self.emit(SettingsEvent::IconScaleChanged(percent));
     }
 
     fn change_blur(&self, strength: u8) {
@@ -531,18 +585,10 @@ impl SettingsWindowController {
             return;
         }
         state.settings.borrow_mut().set_blur_strength(strength);
-        self.sync_blur(strength);
-        self.emit(SettingsEvent::BlurChanged(strength));
-    }
-
-    fn sync_blur(&self, strength: u8) {
-        if let Some(ui) = self.ivars().ui.borrow().as_ref() {
-            ui.blur_slider.setDoubleValue(f64::from(strength));
-            ui.blur_value
-                .setStringValue(&NSString::from_str(&format!("{strength}%")));
-            ui.blur_reset
-                .setEnabled(!self.ivars().loading_background.get() && strength != default_blur());
+        if let Some(ui) = state.ui.borrow().as_ref() {
+            ui.blur.sync(strength, true);
         }
+        self.emit(SettingsEvent::BlurChanged(strength));
     }
 
     pub fn is_visible(&self) -> bool {
@@ -602,7 +648,7 @@ impl SettingsWindowController {
 
     fn build_window(&self, mtm: MainThreadMarker) {
         let w = 474.0;
-        let h = 528.0;
+        let h = 564.0;
         let rect = CGRect::new(CGPoint::new(300.0, 300.0), CGSize::new(w, h));
         let ctrl_for_esc: Retained<SettingsWindowController> = self.retain();
         let window = SettingsPanelWindow::new(
@@ -654,7 +700,7 @@ impl SettingsWindowController {
         let ctrl_w = w - ctrl_x - margin_x; // 308.0
 
         // Row 1: Grid density
-        let cy1 = 454.0;
+        let cy1 = 490.0;
         let grid_lbl = add_label(
             &content,
             "网格布局：",
@@ -672,6 +718,68 @@ impl SettingsWindowController {
 
         let background_y = 418.0;
         let button_width = 104.0;
+        let percent_row = |center: f64, min: u8, max: u8, default: u8, change, reset| {
+            let label = add_label(
+                &content,
+                "",
+                CGRect::new(
+                    CGPoint::new(label_x, center - 8.5),
+                    CGSize::new(label_w, 17.0),
+                ),
+                mtm,
+            );
+            let slider = unsafe {
+                NSSlider::sliderWithValue_minValue_maxValue_target_action(
+                    f64::from(default),
+                    f64::from(min),
+                    f64::from(max),
+                    Some(self),
+                    Some(change),
+                    mtm,
+                )
+            };
+            slider.setContinuous(true);
+            slider.setFrame(CGRect::new(
+                CGPoint::new(ctrl_x, center - 11.0),
+                CGSize::new(ctrl_w - button_width - 58.0, 22.0),
+            ));
+            content.addSubview(&slider);
+            let value = add_label(
+                &content,
+                "",
+                CGRect::new(
+                    CGPoint::new(ctrl_x + ctrl_w - button_width - 54.0, center - 8.5),
+                    CGSize::new(44.0, 17.0),
+                ),
+                mtm,
+            );
+            let reset = make_push_button(
+                "恢复默认",
+                CGRect::new(
+                    CGPoint::new(ctrl_x + ctrl_w - button_width, center - 14.0),
+                    CGSize::new(button_width, 28.0),
+                ),
+                self,
+                reset,
+                mtm,
+            );
+            content.addSubview(&reset);
+            PercentRow {
+                label,
+                slider,
+                value,
+                reset,
+                default,
+            }
+        };
+        let icon_scale = percent_row(
+            454.0,
+            MIN_ICON_SCALE,
+            MAX_ICON_SCALE,
+            default_icon_scale(),
+            sel!(onIconScaleChanged:),
+            sel!(onIconScaleReset:),
+        );
         let background_lbl = add_label(
             &content,
             "背景：",
@@ -704,52 +812,14 @@ impl SettingsWindowController {
         );
         content.addSubview(&choose_image);
 
-        let blur_y = 382.0;
-        let blur_lbl = add_label(
-            &content,
-            "毛玻璃强度：",
-            CGRect::new(
-                CGPoint::new(label_x, blur_y - 8.5),
-                CGSize::new(label_w, 17.0),
-            ),
-            mtm,
-        );
-        let blur_slider = unsafe {
-            NSSlider::sliderWithValue_minValue_maxValue_target_action(
-                f64::from(default_blur()),
-                0.0,
-                100.0,
-                Some(self),
-                Some(sel!(onBlurChanged:)),
-                mtm,
-            )
-        };
-        blur_slider.setContinuous(true);
-        blur_slider.setFrame(CGRect::new(
-            CGPoint::new(ctrl_x, blur_y - 11.0),
-            CGSize::new(ctrl_w - button_width - 58.0, 22.0),
-        ));
-        content.addSubview(&blur_slider);
-        let blur_value = add_label(
-            &content,
-            "",
-            CGRect::new(
-                CGPoint::new(ctrl_x + ctrl_w - button_width - 54.0, blur_y - 8.5),
-                CGSize::new(44.0, 17.0),
-            ),
-            mtm,
-        );
-        let blur_reset = make_push_button(
-            "恢复默认",
-            CGRect::new(
-                CGPoint::new(ctrl_x + ctrl_w - button_width, blur_y - 14.0),
-                CGSize::new(button_width, 28.0),
-            ),
-            self,
+        let blur = percent_row(
+            382.0,
+            0,
+            100,
+            default_blur(),
+            sel!(onBlurChanged:),
             sel!(onBlurReset:),
-            mtm,
         );
-        content.addSubview(&blur_reset);
 
         // Row 2: Multi-monitor Hot Corner activation
         let cy_corner = 346.0;
@@ -1009,10 +1079,8 @@ impl SettingsWindowController {
             background_lbl,
             background_popup,
             choose_image,
-            blur_lbl,
-            blur_slider,
-            blur_value,
-            blur_reset,
+            icon_scale,
+            blur,
             corner_lbl,
             lang_lbl,
             autostart_lbl,
@@ -1043,8 +1111,10 @@ impl SettingsWindowController {
     }
 
     fn sync_controls(&self, s: &AppSettings, hidden_count: usize) {
-        self.sync_blur(s.blur_strength());
         if let Some(ref ui) = *self.ivars().ui.borrow() {
+            ui.icon_scale.sync(s.icon_scale, true);
+            ui.blur
+                .sync(s.blur_strength(), !self.ivars().loading_background.get());
             let grid_idx = match (s.cols, s.rows) {
                 (6, 4) => 0,
                 (7, 5) => 1,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::model::{MAX_ICON_SCALE, MIN_ICON_SCALE};
 
 fn search_pill(size: CGSize) -> CGRect {
     let width = (size.width * 0.125)
@@ -58,10 +59,15 @@ impl PanoLaunchpadView {
     }
 
     pub(super) fn grid_metrics(&self, st: &ViewState) -> GridMetrics {
-        Self::grid_for_size(self.bounds().size, st.settings.cols, st.settings.rows)
+        Self::grid_for_size(
+            self.bounds().size,
+            st.settings.cols,
+            st.settings.rows,
+            st.settings.icon_scale,
+        )
     }
 
-    fn grid_for_size(size: CGSize, cols: usize, rows: usize) -> GridMetrics {
+    fn grid_for_size(size: CGSize, cols: usize, rows: usize, icon_scale: u8) -> GridMetrics {
         let cols = cols.clamp(5, 9);
         let rows = rows.clamp(4, 7);
         let pill = search_pill(size);
@@ -72,9 +78,11 @@ impl PanoLaunchpadView {
 
         let classic_cell_w = preferred_cell_width(size.width, 7);
         let classic_cell_h = grid_h / 5.0;
-        let preferred_icon = ((classic_cell_w - 20.0).min(classic_cell_h - 32.0) * 0.57)
+        let classic_icon = ((classic_cell_w - 20.0).min(classic_cell_h - 32.0) * 0.57)
             .clamp(52.0, 110.0)
             .round();
+        let percent = icon_scale.clamp(MIN_ICON_SCALE, MAX_ICON_SCALE);
+        let preferred_icon = (classic_icon * f64::from(percent) / 100.0).round();
         let label_space = label_and_padding(preferred_icon);
 
         let min_top = (pill_bottom + 12.0).ceil();
@@ -90,10 +98,13 @@ impl PanoLaunchpadView {
             .min((max_bottom - min_top) / rows as f64)
             .floor()
             .max(1.0);
-        let icon_size = preferred_icon
+        let mut icon_size = preferred_icon
             .min(cell_w - column_padding)
-            .min(cell_h - label_space)
+            .min(cell_h - label_and_padding(1.0))
             .max(1.0);
+        while icon_size > 1.0 && icon_size + label_and_padding(icon_size) > cell_h {
+            icon_size -= 1.0;
+        }
         let grid_w_exact = cell_w * cols as f64;
         let grid_h_exact = cell_h * rows as f64;
         let side_exact = ((size.width - grid_w_exact) * 0.5).round();
@@ -257,7 +268,7 @@ mod tests {
         ] {
             let size = CGSize::new(width, height);
             let [spacious, classic, wide, compact] = [(6, 4), (7, 5), (8, 5), (8, 6)]
-                .map(|(cols, rows)| PanoLaunchpadView::grid_for_size(size, cols, rows));
+                .map(|(cols, rows)| PanoLaunchpadView::grid_for_size(size, cols, rows, 100));
             for grid in [spacious, classic, wide, compact] {
                 assert_eq!(grid.icon_size, expected, "{width} × {height}");
             }
@@ -269,14 +280,36 @@ mod tests {
     #[test]
     fn grid_uses_outer_margins_before_shrinking_icons() {
         let size = CGSize::new(640.0, 680.0);
-        let compact = PanoLaunchpadView::grid_for_size(size, 8, 6);
+        let compact = PanoLaunchpadView::grid_for_size(size, 8, 6, 100);
         assert_eq!(compact.icon_size, 52.0);
         assert!(compact.cell_w > preferred_cell_width(size.width, 8));
         assert!(compact.grid_rect.origin.y < 106.0);
-        let narrow = PanoLaunchpadView::grid_for_size(CGSize::new(560.0, 680.0), 8, 6);
-        let short = PanoLaunchpadView::grid_for_size(CGSize::new(640.0, 600.0), 8, 6);
+        let narrow = PanoLaunchpadView::grid_for_size(CGSize::new(560.0, 680.0), 8, 6, 100);
+        let short = PanoLaunchpadView::grid_for_size(CGSize::new(640.0, 600.0), 8, 6, 100);
         assert!(narrow.icon_size < compact.icon_size);
         assert!(short.icon_size < compact.icon_size);
+    }
+
+    #[test]
+    fn icon_scale_changes_size_not_capacity_and_never_reverses_when_space_runs_out() {
+        for (cols, rows) in [(6, 4), (7, 5), (8, 5), (8, 6)] {
+            let size = CGSize::new(1440.0, 900.0);
+            for (percent, expected) in [(75, 45.0), (100, 60.0), (125, 75.0)] {
+                let grid = PanoLaunchpadView::grid_for_size(size, cols, rows, percent);
+                assert_eq!((grid.cols, grid.rows), (cols, rows));
+                assert_eq!(grid.icon_size, expected);
+            }
+        }
+        for size in [CGSize::new(640.0, 680.0), CGSize::new(1280.0, 720.0)] {
+            let mut last = 0.0;
+            for percent in MIN_ICON_SCALE..=MAX_ICON_SCALE {
+                let grid = PanoLaunchpadView::grid_for_size(size, 8, 6, percent);
+                assert!(grid.icon_size >= last);
+                assert!(grid.icon_size + label_and_padding(grid.icon_size) <= grid.cell_h);
+                assert!(grid.icon_size + 16.0 <= grid.cell_w);
+                last = grid.icon_size;
+            }
+        }
     }
 
     #[test]
@@ -286,7 +319,7 @@ mod tests {
             let pill = search_pill(size);
             for cols in 5..=9 {
                 for rows in 4..=7 {
-                    let grid = PanoLaunchpadView::grid_for_size(size, cols, rows);
+                    let grid = PanoLaunchpadView::grid_for_size(size, cols, rows, MAX_ICON_SCALE);
                     assert!(grid.grid_rect.origin.y > pill.origin.y + pill.size.height);
                     let last = PanoLaunchpadView::cell_rect(&grid, cols * rows - 1);
                     assert!(last.origin.x + grid.cell_w <= width);
