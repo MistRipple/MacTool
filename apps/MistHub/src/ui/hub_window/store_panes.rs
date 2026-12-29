@@ -1,6 +1,149 @@
 use super::*;
 
+pub(super) struct StoreLiveLayout {
+    scroll: Retained<NSScrollView>,
+    doc: Retained<MistFlippedView>,
+    left_anchored: Vec<(Retained<NSView>, f64)>,
+    right_anchored: Vec<(Retained<NSView>, f64)>,
+    banner: Option<Retained<MistCardView>>,
+    spotlight_hdr_left: Option<Retained<NSTextField>>,
+    spotlight_hdr_right: Option<Retained<NSTextField>>,
+    spotlight_cards: Vec<Retained<MistCardView>>,
+    spotlight_y: f64,
+    more_hdr_left: Option<Retained<NSTextField>>,
+    more_hdr_right: Option<Retained<NSTextField>>,
+    more_hdr_y: f64,
+    empty_card: Option<Retained<MistCardView>>,
+    empty_y: f64,
+    grid_indices: Vec<usize>,
+    grid_start_y: f64,
+    last_compact: bool,
+    last_content_h: f64,
+}
+
 impl HubWindowController {
+    pub(super) fn relayout_store_pane(&self, mtm: MainThreadMarker) -> bool {
+        let (pane_w, win_h, pad_x, card_w) = self.content_metrics();
+        let scroll_y = 60.0;
+        let scroll_h = (win_h - scroll_y).max(120.0);
+
+        let grid_update: Option<(Vec<(usize, CGRect)>, bool)> = {
+            let mut layout_guard = self.ivars().store_layout.borrow_mut();
+            let Some(st) = layout_guard.as_mut() else {
+                return false;
+            };
+
+            for (view, offset) in &st.left_anchored {
+                let mut f = view.frame();
+                f.origin.x = pad_x + *offset;
+                view.setFrame(f);
+            }
+            for (view, offset_from_right) in &st.right_anchored {
+                let mut f = view.frame();
+                f.origin.x = pane_w - pad_x - *offset_from_right;
+                view.setFrame(f);
+            }
+
+            st.scroll.setFrame(CGRect::new(
+                CGPoint::new(0.0, scroll_y),
+                CGSize::new(pane_w, scroll_h),
+            ));
+
+            if let Some(ref banner) = st.banner {
+                let mut f = banner.frame();
+                f.origin.x = pad_x;
+                f.size.width = card_w;
+                banner.setFrame(f);
+            }
+
+            if let Some(ref lbl) = st.spotlight_hdr_left {
+                let mut f = lbl.frame();
+                f.origin.x = pad_x + 2.0;
+                lbl.setFrame(f);
+            }
+            if let Some(ref lbl) = st.spotlight_hdr_right {
+                let mut f = lbl.frame();
+                let sync_w = (card_w - 210.0).max(240.0);
+                f.origin.x = pad_x + card_w - sync_w - 2.0;
+                f.size.width = sync_w;
+                lbl.setFrame(f);
+            }
+
+            if !st.spotlight_cards.is_empty() {
+                let spot_count = st.spotlight_cards.len();
+                let spot_gap = 12.0;
+                let spot_w = ((card_w - spot_gap * (spot_count.saturating_sub(1)) as f64)
+                    / spot_count as f64)
+                    .floor();
+                let spot_h = 166.0;
+                for (slot_i, spot) in st.spotlight_cards.iter().enumerate() {
+                    let sx = pad_x + slot_i as f64 * (spot_w + spot_gap);
+                    spot.setFrame(CGRect::new(
+                        CGPoint::new(sx, st.spotlight_y),
+                        CGSize::new(spot_w, spot_h),
+                    ));
+                }
+            }
+
+            if let Some(ref lbl) = st.more_hdr_left {
+                let mut f = lbl.frame();
+                f.origin.x = pad_x + 2.0;
+                f.origin.y = st.more_hdr_y;
+                lbl.setFrame(f);
+            }
+            if let Some(ref lbl) = st.more_hdr_right {
+                let mut f = lbl.frame();
+                let hint_w = (card_w - 190.0).max(200.0);
+                f.origin.x = pad_x + card_w - hint_w - 2.0;
+                f.origin.y = st.more_hdr_y + 2.0;
+                f.size.width = hint_w;
+                lbl.setFrame(f);
+            }
+
+            if let Some(ref empty) = st.empty_card {
+                empty.setFrame(CGRect::new(
+                    CGPoint::new(pad_x, st.empty_y),
+                    CGSize::new(card_w, 176.0),
+                ));
+            }
+
+            let update = if !st.grid_indices.is_empty() {
+                let catalog = self.ivars().catalog.borrow();
+                let active_tasks = self.ivars().active_tasks.borrow();
+                let (entries, end_y, _cols, compact) = catalog_view::compute_grid_entries(
+                    &st.grid_indices,
+                    &catalog,
+                    &active_tasks,
+                    pad_x,
+                    card_w,
+                    st.grid_start_y,
+                );
+                let force_remount = compact != st.last_compact;
+                st.last_compact = compact;
+                st.last_content_h = end_y + 12.0;
+                Some((entries, force_remount))
+            } else {
+                None
+            };
+
+            let needs_scroll = st.last_content_h > scroll_h + 1.0;
+            let total_h = if needs_scroll {
+                st.last_content_h
+            } else {
+                scroll_h
+            };
+            st.doc
+                .setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, total_h)));
+            st.scroll.setHasVerticalScroller(needs_scroll);
+            update
+        };
+
+        if let Some((entries, force_remount)) = grid_update {
+            self.relayout_catalog_entries(entries, force_remount, mtm);
+        }
+        true
+    }
+
     pub(super) fn build_store_pane(
         &self,
         host: &MistFlippedView,
@@ -12,6 +155,9 @@ impl HubWindowController {
         let (pane_w, win_h, pad_x, card_w) = self.content_metrics();
         let (_, updatable_count) = self.count_summary();
         let query = self.ivars().search_query.borrow().trim().to_string();
+
+        let mut left_anchored: Vec<(Retained<NSView>, f64)> = Vec::new();
+        let mut right_anchored: Vec<(Retained<NSView>, f64)> = Vec::new();
 
         // Direction B Top Workspace Header: Title + Inline Category Pills on left, Refresh + Search on right
         let is_explore_scope = matches!(filter, StoreFilter::All | StoreFilter::Category(_));
@@ -33,6 +179,10 @@ impl HubWindowController {
             CGSize::new(title_w + 4.0, 28.0),
         ));
         host.addSubview(&header_title);
+        left_anchored.push((
+            Retained::into_super(Retained::into_super(header_title)),
+            0.0,
+        ));
 
         // Inline Category Filter Pills right next to the page title (zero extra row!)
         if is_explore_scope && query.is_empty() {
@@ -74,6 +224,7 @@ impl HubWindowController {
                 }
                 pill.addSubview(&hit);
                 host.addSubview(&pill);
+                left_anchored.push((Retained::into_super(pill), cx - pad_x));
                 cx += pw + 4.0;
             }
         }
@@ -82,7 +233,7 @@ impl HubWindowController {
         let mut rx = pane_w - pad_x - SEARCH_FIELD_W - 8.0;
         let refresh_w = 84.0;
         rx -= refresh_w;
-        self.mount_three_state_capsule(
+        let refresh_slot = self.mount_three_state_capsule(
             host,
             "refresh_all",
             lang.pick("检查更新", "Refresh"),
@@ -95,6 +246,7 @@ impl HubWindowController {
             objc2::sel!(hubRefreshAll:),
             mtm,
         );
+        right_anchored.push((Retained::into_super(refresh_slot), pane_w - pad_x - rx));
 
         if updatable_count > 0 {
             let upd_w = 104.0;
@@ -105,7 +257,7 @@ impl HubWindowController {
                     Lang::En => format!("Update ({updatable_count})"),
                 },
                 CGRect::new(CGPoint::new(rx, 21.0), CGSize::new(upd_w, 28.0)),
-                CapsuleTone::PrimaryAccent,
+                CapsuleTone::UpdateAmber,
                 12.0,
                 0,
                 target,
@@ -113,6 +265,7 @@ impl HubWindowController {
                 mtm,
             );
             host.addSubview(&upd_btn);
+            right_anchored.push((Retained::into_super(upd_btn), pane_w - pad_x - rx));
         }
 
         let scroll_y = 60.0;
@@ -157,6 +310,16 @@ impl HubWindowController {
         );
         let mut cur_y = 10.0;
         let mut entries = Vec::new();
+        let mut banner_ref: Option<Retained<MistCardView>> = None;
+        let mut spotlight_hdr_left: Option<Retained<NSTextField>> = None;
+        let mut spotlight_hdr_right: Option<Retained<NSTextField>> = None;
+        let mut spotlight_cards: Vec<Retained<MistCardView>> = Vec::new();
+        let mut spotlight_y = 0.0;
+        let mut more_hdr_left: Option<Retained<NSTextField>> = None;
+        let mut more_hdr_right: Option<Retained<NSTextField>> = None;
+        let mut more_hdr_y = 0.0;
+        let mut empty_card_ref: Option<Retained<MistCardView>> = None;
+        let mut empty_y = 0.0;
 
         if let Some(m) = self_upd {
             let banner = self.build_self_update_banner(&m, card_w, mtm);
@@ -165,6 +328,7 @@ impl HubWindowController {
                 CGSize::new(card_w, 48.0),
             ));
             doc.addSubview(&banner);
+            banner_ref = Some(banner);
             cur_y += 60.0;
         }
 
@@ -177,6 +341,7 @@ impl HubWindowController {
                 CGSize::new(200.0, 20.0),
             ));
             doc.addSubview(&sec_lbl);
+            spotlight_hdr_left = Some(sec_lbl);
 
             let sync_idle = if self.ivars().synced_registry.get() {
                 match lang {
@@ -222,6 +387,7 @@ impl HubWindowController {
             ));
             self.register_feedback_subtitle("refresh_all", &sync_note, sync_idle, sync_loading);
             doc.addSubview(&sync_note);
+            spotlight_hdr_right = Some(sync_note);
             cur_y += 28.0;
 
             let spot_count = featured_indices.len().min(3);
@@ -230,6 +396,7 @@ impl HubWindowController {
                 / spot_count as f64)
                 .floor();
             let spot_h = 166.0;
+            spotlight_y = cur_y;
             for (slot_i, &idx) in featured_indices[..spot_count].iter().enumerate() {
                 let spec = &catalog[idx];
                 let spot = self.build_spotlight_card(
@@ -248,6 +415,7 @@ impl HubWindowController {
                     CGSize::new(spot_w, spot_h),
                 ));
                 doc.addSubview(&spot);
+                spotlight_cards.push(spot);
             }
             cur_y += spot_h + 22.0;
 
@@ -255,12 +423,14 @@ impl HubWindowController {
             grid_indices.extend_from_slice(&explore_indices);
 
             if !grid_indices.is_empty() {
+                more_hdr_y = cur_y;
                 let more_lbl = make_bold_title(lang.pick("探索更多", "Explore More"), 14.5, mtm);
                 more_lbl.setFrame(CGRect::new(
                     CGPoint::new(pad_x + 2.0, cur_y),
                     CGSize::new(180.0, 20.0),
                 ));
                 doc.addSubview(&more_lbl);
+                more_hdr_left = Some(more_lbl);
 
                 let hint_lbl = make_colored_label(
                     lang.pick(
@@ -279,6 +449,7 @@ impl HubWindowController {
                     CGSize::new(hint_w, 16.0),
                 ));
                 doc.addSubview(&hint_lbl);
+                more_hdr_right = Some(hint_lbl);
                 cur_y += 28.0;
             }
         } else {
@@ -286,9 +457,12 @@ impl HubWindowController {
             grid_indices.extend_from_slice(&explore_indices);
         }
 
+        let grid_start_y = cur_y;
+        let mut last_compact = true;
         if total_visible == 0 {
+            empty_y = cur_y + 6.0;
             let empty_card = MistCardView::new(
-                CGRect::new(CGPoint::new(pad_x, cur_y + 6.0), CGSize::new(card_w, 176.0)),
+                CGRect::new(CGPoint::new(pad_x, empty_y), CGSize::new(card_w, 176.0)),
                 SurfaceStyle::ElevatedCard,
                 false,
                 mtm,
@@ -364,6 +538,10 @@ impl HubWindowController {
                 ),
             );
             iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            iv.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewMinXMargin
+                    | NSAutoresizingMaskOptions::ViewMaxXMargin,
+            );
             if let Some(img) = sf_symbol(sym, 24.0, false) {
                 iv.setImage(Some(&img));
                 iv.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
@@ -376,6 +554,7 @@ impl HubWindowController {
                 CGPoint::new(28.0, 60.0),
                 CGSize::new(card_w - 56.0, 22.0),
             ));
+            title_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             empty_card.addSubview(&title_lbl);
 
             let sub_lbl = make_wrapped_label(
@@ -386,6 +565,7 @@ impl HubWindowController {
                 mtm,
             );
             sub_lbl.setAlignment(NSTextAlignment::Center);
+            sub_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             empty_card.addSubview(&sub_lbl);
 
             if let Some(action_title) = btn_title {
@@ -402,53 +582,52 @@ impl HubWindowController {
                     btn_sel,
                     mtm,
                 );
+                go_btn.setAutoresizingMask(
+                    NSAutoresizingMaskOptions::ViewMinXMargin
+                        | NSAutoresizingMaskOptions::ViewMaxXMargin,
+                );
                 empty_card.addSubview(&go_btn);
             }
             doc.addSubview(&empty_card);
+            empty_card_ref = Some(empty_card);
             cur_y += 186.0;
         } else if !grid_indices.is_empty() {
-            let use_two_cols = card_w >= 640.0;
-            if use_two_cols {
-                let col_gap = 11.0;
-                let row_gap = 10.0;
-                let col_w = ((card_w - col_gap) * 0.5).floor();
-                for pair in grid_indices.chunks(2) {
-                    let row_h = pair
-                        .iter()
-                        .map(|&idx| {
-                            catalog_view::card_height_for_width(
-                                col_w,
-                                active_tasks.contains_key(&catalog[idx].id),
-                            )
-                        })
-                        .fold(0.0_f64, f64::max);
-                    for (col_i, &idx) in pair.iter().enumerate() {
-                        let x = pad_x + col_i as f64 * (col_w + col_gap);
-                        entries.push((
-                            idx,
-                            CGRect::new(CGPoint::new(x, cur_y), CGSize::new(col_w, row_h)),
-                        ));
-                    }
-                    cur_y += row_h + row_gap;
-                }
-            } else {
-                for idx in grid_indices {
-                    let spec = &catalog[idx];
-                    let h = catalog_view::card_height_for_width(
-                        card_w,
-                        active_tasks.contains_key(&spec.id),
-                    );
-                    entries.push((
-                        idx,
-                        CGRect::new(CGPoint::new(pad_x, cur_y), CGSize::new(card_w, h)),
-                    ));
-                    cur_y += h + 14.0;
-                }
-            }
+            let (computed, end_y, _cols, compact) = catalog_view::compute_grid_entries(
+                &grid_indices,
+                &catalog,
+                &active_tasks,
+                pad_x,
+                card_w,
+                cur_y,
+            );
+            entries = computed;
+            cur_y = end_y;
+            last_compact = compact;
         }
 
-        self.finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, cur_y + 12.0);
+        let content_h = cur_y + 12.0;
+        self.finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, content_h);
         host.addSubview(&scroll);
+        *self.ivars().store_layout.borrow_mut() = Some(StoreLiveLayout {
+            scroll: scroll.clone(),
+            doc: doc.clone(),
+            left_anchored,
+            right_anchored,
+            banner: banner_ref,
+            spotlight_hdr_left,
+            spotlight_hdr_right,
+            spotlight_cards,
+            spotlight_y,
+            more_hdr_left,
+            more_hdr_right,
+            more_hdr_y,
+            empty_card: empty_card_ref,
+            empty_y,
+            grid_indices,
+            grid_start_y,
+            last_compact,
+            last_content_h: content_h,
+        });
         self.attach_catalog_view(&scroll, doc, entries, mtm);
     }
 
@@ -522,6 +701,7 @@ impl HubWindowController {
             CGPoint::new(card_w - bw - 14.0, 16.0),
             CGSize::new(bw, 20.0),
         ));
+        badge.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         card.addSubview(&badge);
 
         // Middle: crisp name + 2-line wrapped description
@@ -531,6 +711,7 @@ impl HubWindowController {
             CGPoint::new(15.0, 72.0),
             CGSize::new(card_w - 30.0, 20.0),
         ));
+        name_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         card.addSubview(&name_lbl);
 
         let desc = make_wrapped_label(
@@ -546,6 +727,7 @@ impl HubWindowController {
         if let Some(cell) = desc.cell() {
             cell.setTruncatesLastVisibleLine(true);
         }
+        desc.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         card.addSubview(&desc);
 
         // Transparent detail-open hit zone across upper body
@@ -558,6 +740,7 @@ impl HubWindowController {
             detail_hit.setTarget(Some(target));
             detail_hit.setAction(Some(objc2::sel!(hubOpenAppDetail:)));
         }
+        detail_hit.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         card.addSubview(&detail_hit);
 
         // Footer: author + metric on left, crisp capsule CTA (or live progress) on right
@@ -576,6 +759,7 @@ impl HubWindowController {
             bar.setStyle(NSProgressIndicatorStyle::Bar);
             bar.setMinValue(0.0);
             bar.setMaxValue(100.0);
+            bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             match &task.stage {
                 InstallStage::Downloading {
                     received, total, ..
@@ -596,6 +780,7 @@ impl HubWindowController {
                 CGPoint::new(15.0, card_h - 20.0),
                 CGSize::new(card_w - 96.0, 14.0),
             ));
+            prog_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             card.addSubview(&prog_lbl);
 
             let cancel_btn = MistCapsuleButton::new(
@@ -616,6 +801,7 @@ impl HubWindowController {
                 mtm,
             );
             cancel_btn.set_enabled(can_cancel);
+            cancel_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             card.addSubview(&cancel_btn);
 
             self.ivars().live_progress_views.borrow_mut().insert(
@@ -648,6 +834,7 @@ impl HubWindowController {
                 CGPoint::new(15.0, card_h - 29.0),
                 CGSize::new((card_w - 104.0).max(80.0), 15.0),
             ));
+            foot_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             card.addSubview(&foot_lbl);
 
             let host_supported = spec.is_supported_on_host();
@@ -671,6 +858,7 @@ impl HubWindowController {
                     mtm,
                 );
                 btn.set_enabled(false);
+                btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
                 if let Some(reason) = spec.unsupported_reason(lang) {
                     btn.setToolTip(Some(&NSString::from_str(&reason)));
                 }
@@ -683,11 +871,9 @@ impl HubWindowController {
                     AppStatus::NotInstalled => {
                         (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 62.0)
                     }
-                    AppStatus::UpdateAvailable { .. } if host_supported => (
-                        lang.pick("更新", "Update"),
-                        CapsuleTone::PrimaryAccent,
-                        64.0,
-                    ),
+                    AppStatus::UpdateAvailable { .. } if host_supported => {
+                        (lang.pick("更新", "Update"), CapsuleTone::UpdateAmber, 64.0)
+                    }
                     AppStatus::Unknown
                     | AppStatus::UpToDate
                     | AppStatus::UpdateAvailable { .. }
@@ -702,7 +888,7 @@ impl HubWindowController {
                     }
                 };
                 let install_key = format!("install_done:{}", spec.id);
-                self.mount_three_state_capsule(
+                let slot = self.mount_three_state_capsule(
                     &card,
                     &install_key,
                     primary_title,
@@ -718,6 +904,7 @@ impl HubWindowController {
                     objc2::sel!(hubPrimaryAppAction:),
                     mtm,
                 );
+                slot.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             }
         }
 
@@ -790,6 +977,7 @@ impl HubWindowController {
                 mtm,
             );
             btn.set_enabled(can_cancel);
+            btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             card.addSubview(&btn);
         } else {
             let more_sz = if compact { 22.0 } else { 26.0 };
@@ -808,6 +996,7 @@ impl HubWindowController {
                 mtm,
             );
             more_btn.setEnabled(!is_busy);
+            more_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             card.addSubview(&more_btn);
 
             rx -= if compact { 5.0 } else { 8.0 };
@@ -838,6 +1027,7 @@ impl HubWindowController {
                     mtm,
                 );
                 btn.set_enabled(false);
+                btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
                 if let Some(reason) = spec.unsupported_reason(lang) {
                     btn.setToolTip(Some(&NSString::from_str(&reason)));
                 }
@@ -856,7 +1046,7 @@ impl HubWindowController {
                     ),
                     AppStatus::UpdateAvailable { .. } if host_supported => (
                         lang.pick("更新", "Update"),
-                        CapsuleTone::PrimaryAccent,
+                        CapsuleTone::UpdateAmber,
                         if compact { 62.0 } else { 74.0 },
                     ),
                     AppStatus::Unknown
@@ -882,7 +1072,7 @@ impl HubWindowController {
                 let primary_frame =
                     CGRect::new(CGPoint::new(rx, cta_y), CGSize::new(primary_w, cta_h));
                 let install_key = format!("install_done:{}", spec.id);
-                self.mount_three_state_capsule(
+                let slot = self.mount_three_state_capsule(
                     &card,
                     &install_key,
                     primary_title,
@@ -895,6 +1085,7 @@ impl HubWindowController {
                     objc2::sel!(hubPrimaryAppAction:),
                     mtm,
                 );
+                slot.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             }
         }
 
@@ -981,6 +1172,7 @@ impl HubWindowController {
                             CGPoint::new(badge_x, name_y + 2.5),
                             CGSize::new(badge_avail, 15.0),
                         ));
+                        ver_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                         card.addSubview(&ver_lbl);
                     }
                 }
@@ -1008,6 +1200,7 @@ impl HubWindowController {
                         CGPoint::new(badge_x, name_y + 2.5),
                         CGSize::new(badge_avail, 15.0),
                     ));
+                    ver_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                     card.addSubview(&ver_lbl);
                 }
             }
@@ -1026,6 +1219,7 @@ impl HubWindowController {
             CGPoint::new(text_x, if compact { 36.0 } else { 44.0 }),
             CGSize::new(text_max_w, 17.0),
         ));
+        tagline.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         card.addSubview(&tagline);
 
         // Line 3: Calm compact metadata leading with Author + Origin
@@ -1073,6 +1267,7 @@ impl HubWindowController {
             CGPoint::new(text_x, if compact { 56.0 } else { 65.0 }),
             CGSize::new(text_max_w, 15.0),
         ));
+        meta_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         card.addSubview(&meta_lbl);
 
         // Transparent hit zone on the left info area to open App Detail View
@@ -1089,6 +1284,7 @@ impl HubWindowController {
             detail_hit.setTarget(Some(target));
             detail_hit.setAction(Some(objc2::sel!(hubOpenAppDetail:)));
         }
+        detail_hit.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         card.addSubview(&detail_hit);
 
         // Bottom Inset Strip for Download Progress
@@ -1104,6 +1300,7 @@ impl HubWindowController {
                 false,
                 mtm,
             );
+            inset.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             let bar = NSProgressIndicator::initWithFrame(
                 NSProgressIndicator::alloc(mtm),
                 CGRect::new(
@@ -1114,6 +1311,7 @@ impl HubWindowController {
             bar.setStyle(NSProgressIndicatorStyle::Bar);
             bar.setMinValue(0.0);
             bar.setMaxValue(100.0);
+            bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             match &task.stage {
                 InstallStage::Downloading {
                     received, total, ..
@@ -1133,6 +1331,7 @@ impl HubWindowController {
                 CGPoint::new(10.0, 24.0),
                 CGSize::new(card_w - inset_pad * 2.0 - 20.0, 15.0),
             ));
+            prog_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             inset.addSubview(&prog_lbl);
             card.addSubview(&inset);
 
@@ -1188,7 +1387,7 @@ impl HubWindowController {
                     Lang::En => format!("Update All ({updatable_count})"),
                 },
                 CGRect::new(CGPoint::new(rx, 26.0), CGSize::new(upd_w, 28.0)),
-                CapsuleTone::PrimaryAccent,
+                CapsuleTone::UpdateAmber,
                 12.0,
                 0,
                 target,

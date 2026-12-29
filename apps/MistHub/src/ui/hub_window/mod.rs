@@ -29,12 +29,12 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAlertStyle, NSAnimatablePropertyContainer, NSAnimationContext, NSApplication,
-    NSBackingStoreType, NSButton, NSColor, NSControlStateValueOn, NSControlTextEditingDelegate,
-    NSFocusRingType, NSFont, NSFontWeightBold, NSImageScaling, NSImageView, NSLineBreakMode,
-    NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle, NSSearchField, NSSearchFieldDelegate,
-    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSControlStateValueOn,
+    NSControlTextEditingDelegate, NSFocusRingType, NSFont, NSFontWeightBold, NSImageScaling,
+    NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
+    NSOpenPanel, NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle,
+    NSSearchField, NSSearchFieldDelegate, NSTextAlignment, NSTextField, NSTextFieldDelegate,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
@@ -77,8 +77,8 @@ use crate::ui::widgets::{
     create_window_glass_backdrop, make_apple_segmented_tabs, make_bold_title, make_colored_label,
     make_floating_toast, make_inline_form_field, make_inline_picker_button, make_inline_row_button,
     make_label, make_mono_wrapped_label, make_pill, make_symbol_button,
-    make_transparent_hit_button, make_wrapped_label, popup_menu_inside_window,
-    set_glass_content_view, sf_symbol, show_alert, three_way_alert,
+    make_transparent_hit_button, make_wrapped_label, popup_menu_inside_window, sf_symbol,
+    show_alert, three_way_alert,
 };
 use crate::ui::{
     cached_github_avatar_image, clear_app_icon_cache, invalidate_github_avatar_cache,
@@ -93,7 +93,7 @@ const WINDOW_CORNER_R: f64 = 18.0;
 const SIDEBAR_W: f64 = 76.0; // Slim Liquid Glass icon rail (symmetrically frames macOS traffic lights)
 const SIDEBAR_NAV_TOP: f64 = 46.0;
 const SEARCH_FIELD_W: f64 = 204.0;
-const MAX_CARD_W: f64 = 960.0;
+const MAX_CARD_W: f64 = 1320.0;
 
 static ACTIVE_TASK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -172,7 +172,7 @@ type FeedbackSubtitleEntry = (Retained<NSTextField>, String, String);
 
 pub struct HubWindowIvars {
     window: Retained<NSWindow>,
-    root_view: Retained<MistFlippedView>,
+    rail_glass: Retained<NSView>,
     rail_tint: Retained<MistCardView>,
     rail_divider: Retained<MistCardView>,
     content_canvas: Retained<MistCardView>,
@@ -214,10 +214,15 @@ pub struct HubWindowIvars {
     detail_carousel_step: Cell<f64>,
     screenshots: RefCell<screenshots::Screenshots>,
     catalog_view: RefCell<Option<catalog_view::CatalogView>>,
+    store_layout: RefCell<Option<store_panes::StoreLiveLayout>>,
     active_scroll_view: RefCell<Option<Retained<NSScrollView>>>,
+    active_scroll_content_h: Cell<f64>,
     active_scroll_key: RefCell<String>,
     pending_scroll_y: Cell<Option<f64>>,
     resize_gen: Cell<u64>,
+    last_built_pane_w: Cell<f64>,
+    last_resize_rebuild: Cell<std::time::Instant>,
+    pending_width_rebuild: Cell<bool>,
     inline_feedback: RefCell<HashMap<String, InlineFeedbackState>>,
     feedback_slots: RefCell<HashMap<String, Vec<Retained<InlineFeedbackSlot>>>>,
     feedback_subtitles: RefCell<HashMap<String, Vec<FeedbackSubtitleEntry>>>,
@@ -239,38 +244,12 @@ define_class!(
     unsafe impl NSWindowDelegate for HubWindowController {
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _notification: &NSNotification) {
-            if self.ivars().active_tab.get() == NavTab::Submit
-                && self.ivars().dev_subtab.get() == DevSubTab::SubmitNew
-            {
-                let _ = self.capture_submit_draft();
-            }
-            self.sync_layout_frames();
-            // Coalesce rapid live-resize frames (~28ms GCD debounce) so dragging the window
-            // doesn't rebuild the entire AppKit view tree 60 times/sec.
-            let next_gen = self.ivars().resize_gen.get().wrapping_add(1);
-            self.ivars().resize_gen.set(next_gen);
-            if let Ok(when) = DispatchTime::try_from(Duration::from_millis(28)) {
-                let _ = DispatchQueue::main().after(when, move || {
-                    ACTIVE_CONTROLLER.with(|cell| {
-                        if let Some(ref ctrl) = *cell.borrow()
-                            && ctrl.ivars().resize_gen.get() == next_gen
-                        {
-                            ctrl.rebuild_ui();
-                        }
-                    });
-                });
-            } else {
-                self.rebuild_ui();
-            }
+            self.handle_live_window_resize(false);
         }
 
         #[unsafe(method(windowDidEndLiveResize:))]
         fn window_did_end_live_resize(&self, _notification: &NSNotification) {
-            self.ivars()
-                .resize_gen
-                .set(self.ivars().resize_gen.get().wrapping_add(1));
-            self.sync_layout_frames();
-            self.rebuild_ui();
+            self.handle_live_window_resize(true);
         }
     }
 
@@ -291,8 +270,18 @@ define_class!(
         }
 
         #[unsafe(method(hubCatalogScrolled:))]
-        fn catalog_scrolled(&self,_note:&NSNotification){
+        fn catalog_scrolled(&self, _note: &NSNotification) {
             self.update_cards(MainThreadMarker::from(self));
+        }
+
+        #[unsafe(method(hubBrewListScrolled:))]
+        fn brew_list_scrolled(&self, _note: &NSNotification) {
+            self.update_brew_list_rows(MainThreadMarker::from(self));
+        }
+
+        #[unsafe(method(hubUninstallListScrolled:))]
+        fn uninstall_list_scrolled(&self, _note: &NSNotification) {
+            self.update_uninstall_list_rows(MainThreadMarker::from(self));
         }
 
         #[unsafe(method(hubSearchChanged:))]
@@ -1133,13 +1122,23 @@ impl HubWindowController {
         window.center();
 
         let win_rect = CGRect::new(CGPoint::ZERO, CGSize::new(DEFAULT_WIN_W, DEFAULT_WIN_H));
-        let window_backdrop = create_window_glass_backdrop(win_rect, WINDOW_CORNER_R, mtm);
         let root = MistFlippedView::new(win_rect, mtm);
-        set_glass_content_view(&window_backdrop, &root);
+        root.setWantsLayer(true);
+        if let Some(layer) = root.layer() {
+            layer.setCornerRadius(WINDOW_CORNER_R);
+            layer.setMasksToBounds(true);
+        }
 
-        // Direction B · 2-Plane Architecture:
-        // Left 76pt = calibrated translucent native Liquid Glass icon rail;
-        // Right = crisp porcelain (Light) / true deep obsidian (Dark) edge-to-edge workspace.
+        // Direction B · 2-Plane Architecture (Scoped 76pt Liquid Glass):
+        // Only the left 76pt rail runs live NSGlassEffectView optics (avoiding full-window
+        // glass compositing overhead under the opaque right workspace during live resize).
+        let rail_glass = create_window_glass_backdrop(
+            CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W, DEFAULT_WIN_H)),
+            0.0,
+            mtm,
+        );
+        root.addSubview(&rail_glass);
+
         let rail_tint = MistCardView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W, DEFAULT_WIN_H)),
             SurfaceStyle::SlimGlassRailTint,
@@ -1210,7 +1209,7 @@ impl HubWindowController {
         toast_host.setHidden(true);
         root.addSubview(&toast_host);
 
-        window.setContentView(Some(&window_backdrop));
+        window.setContentView(Some(&root));
 
         let lang = load_language_pref();
         let saved_session = load_github_session();
@@ -1225,7 +1224,7 @@ impl HubWindowController {
         let has_saved_session = saved_session.is_some();
         let this = mtm.alloc::<Self>().set_ivars(HubWindowIvars {
             window,
-            root_view: root,
+            rail_glass,
             rail_tint,
             rail_divider,
             content_canvas,
@@ -1283,10 +1282,19 @@ impl HubWindowController {
             detail_carousel_step: Cell::new(400.0),
             screenshots: RefCell::default(),
             catalog_view: RefCell::default(),
+            store_layout: RefCell::new(None),
             active_scroll_view: RefCell::new(None),
+            active_scroll_content_h: Cell::new(0.0),
             active_scroll_key: RefCell::new(String::new()),
             pending_scroll_y: Cell::new(None),
             resize_gen: Cell::new(0),
+            last_built_pane_w: Cell::new(DEFAULT_WIN_W - SIDEBAR_W),
+            last_resize_rebuild: Cell::new(
+                std::time::Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now),
+            ),
+            pending_width_rebuild: Cell::new(false),
             inline_feedback: RefCell::new(HashMap::new()),
             feedback_slots: RefCell::new(HashMap::new()),
             feedback_subtitles: RefCell::new(HashMap::new()),

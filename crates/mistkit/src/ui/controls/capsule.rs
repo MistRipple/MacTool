@@ -1,8 +1,10 @@
 use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapsuleTone {
-    /// Vivid Apple Blue fill + crisp white semibold text (Get / Update / Primary CTA).
+    /// Vivid Apple Blue fill + crisp white semibold text (Get / Install / Primary CTA).
     PrimaryAccent,
+    /// Warm macOS burnt-amber fill + crisp white semibold text (Update / Upgrade CTA).
+    UpdateAmber,
     /// Soft translucent Apple Blue tint + blue semibold text (Open / Secondary action).
     SoftAccent,
     /// Soft neutral tinted pill + label text (Compact actions like Refresh / Restart / Copy).
@@ -180,6 +182,29 @@ impl MistCapsuleButton {
                 NSColor::whiteColor().colorWithAlphaComponent(if enabled { 1.0 } else { 0.85 }),
                 None,
             ),
+            CapsuleTone::UpdateAmber => {
+                let amber = if dark {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.90, 0.48, 0.08, 1.0)
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.88, 0.44, 0.04, 1.0)
+                };
+                let amber_hover = if dark {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.55, 0.14, 1.0)
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.79, 0.39, 0.02, 1.0)
+                };
+                (
+                    if !enabled {
+                        amber.colorWithAlphaComponent(0.45)
+                    } else if hovered {
+                        amber_hover
+                    } else {
+                        amber
+                    },
+                    NSColor::whiteColor().colorWithAlphaComponent(if enabled { 1.0 } else { 0.85 }),
+                    None,
+                )
+            }
             CapsuleTone::SoftAccent => (
                 apple_blue.colorWithAlphaComponent(if !enabled {
                     if dark { 0.14 } else { 0.10 }

@@ -65,13 +65,14 @@ impl HubWindowController {
         target: &AnyObject,
         action: objc2::runtime::Sel,
         mtm: MainThreadMarker,
-    ) {
+    ) -> Retained<InlineFeedbackSlot> {
         let state = self.feedback_state(key);
         let slot = InlineFeedbackSlot::new_capsule(
             idle_title, frame, tone, font_size, tag, enabled, &state, target, action, mtm,
         );
         parent.addSubview(&slot);
         self.register_feedback_slot(key, &slot);
+        slot
     }
 
     fn apply_feedback_visuals(&self, key: &str, state: &InlineFeedbackState) {

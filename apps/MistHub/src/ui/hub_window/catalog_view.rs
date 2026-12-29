@@ -14,6 +14,67 @@ pub(super) fn card_height_for_width(card_w: f64, running: bool) -> f64 {
     }
 }
 
+pub(super) fn grid_columns_for_width(card_w: f64) -> usize {
+    if card_w >= 1020.0 {
+        3
+    } else if card_w >= 640.0 {
+        2
+    } else {
+        1
+    }
+}
+
+pub(super) fn compute_grid_entries(
+    grid_indices: &[usize],
+    catalog: &[ManagedAppSpec],
+    active_tasks: &HashMap<String, ActiveTaskState>,
+    pad_x: f64,
+    card_w: f64,
+    start_y: f64,
+) -> (Vec<(usize, CGRect)>, f64, usize, bool) {
+    let cols = grid_columns_for_width(card_w);
+    let mut entries = Vec::with_capacity(grid_indices.len());
+    let mut cur_y = start_y;
+    let col_w = if cols > 1 {
+        let col_gap = 11.0;
+        ((card_w - col_gap * (cols - 1) as f64) / cols as f64).floor()
+    } else {
+        card_w
+    };
+    let compact = col_w < 540.0;
+    if cols > 1 {
+        let col_gap = 11.0;
+        let row_gap = 10.0;
+        for row_slice in grid_indices.chunks(cols) {
+            let row_h = row_slice
+                .iter()
+                .map(|&idx| {
+                    card_height_for_width(col_w, active_tasks.contains_key(&catalog[idx].id))
+                })
+                .fold(0.0_f64, f64::max);
+            for (col_i, &idx) in row_slice.iter().enumerate() {
+                let x = pad_x + col_i as f64 * (col_w + col_gap);
+                entries.push((
+                    idx,
+                    CGRect::new(CGPoint::new(x, cur_y), CGSize::new(col_w, row_h)),
+                ));
+            }
+            cur_y += row_h + row_gap;
+        }
+    } else {
+        for &idx in grid_indices {
+            let spec = &catalog[idx];
+            let h = card_height_for_width(card_w, active_tasks.contains_key(&spec.id));
+            entries.push((
+                idx,
+                CGRect::new(CGPoint::new(pad_x, cur_y), CGSize::new(card_w, h)),
+            ));
+            cur_y += h + 14.0;
+        }
+    }
+    (entries, cur_y, cols, compact)
+}
+
 // Keep catalog indices independent of filter position: AppKit button tags always address
 // the underlying catalog. Sections and variable-height progress cards share one sorted array.
 pub(super) struct CatalogView {
@@ -68,6 +129,36 @@ impl HubWindowController {
                 Some(objc2_app_kit::NSViewBoundsDidChangeNotification),
                 Some(&clip),
             );
+        }
+        self.update_cards(mtm);
+    }
+
+    pub(super) fn relayout_catalog_entries(
+        &self,
+        new_entries: Vec<(usize, CGRect)>,
+        force_remount: bool,
+        mtm: MainThreadMarker,
+    ) {
+        let v = self.ivars();
+        if let Ok(mut guard) = v.catalog_view.try_borrow_mut()
+            && let Some(view) = guard.as_mut()
+        {
+            view.entries = new_entries;
+            if force_remount {
+                for (_, (id, card)) in view.mounted.drain() {
+                    v.live_progress_views.borrow_mut().remove(&id);
+                    v.feedback_slots
+                        .borrow_mut()
+                        .remove(&format!("install_done:{id}"));
+                    card.removeFromSuperview();
+                }
+            } else {
+                for (&pos, (_, card)) in view.mounted.iter() {
+                    if let Some((_, rect)) = view.entries.get(pos) {
+                        card.setFrame(*rect);
+                    }
+                }
+            }
         }
         self.update_cards(mtm);
     }
@@ -166,5 +257,13 @@ mod tests {
         );
         assert_eq!(range.start, 0);
         assert!(range.end >= 8 && range.end <= 18);
+    }
+
+    #[test]
+    fn grid_columns_scale_across_width_breakpoints() {
+        assert_eq!(grid_columns_for_width(580.0), 1);
+        assert_eq!(grid_columns_for_width(856.0), 2);
+        assert_eq!(grid_columns_for_width(1020.0), 3);
+        assert_eq!(grid_columns_for_width(1320.0), 3);
     }
 }

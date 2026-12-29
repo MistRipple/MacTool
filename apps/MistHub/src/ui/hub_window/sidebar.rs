@@ -161,13 +161,24 @@ impl HubWindowController {
             y += tile_h + 7.0;
         }
 
-        // Bottom utility anchors: Developer Hub, Settings, and Avatar / Profile Badge
+        // Bottom utility anchors wrapped in a single bottom-pinned container so vertical
+        // window resizing slides them natively at 120Hz via ViewMinYMargin with zero rebuilds.
         let (_, win_h) = self.current_win_size();
         let nav_h = (win_h - SIDEBAR_NAV_TOP).max(380.0);
+        let av_sz = 30.0;
+        let util_sz = 36.0;
+        let bottom_h = util_sz * 2.0 + 6.0 + 10.0 + av_sz + 14.0;
+        let bottom_group = MistFlippedView::new(
+            CGRect::new(
+                CGPoint::new(0.0, nav_h - bottom_h),
+                CGSize::new(SIDEBAR_W, bottom_h),
+            ),
+            mtm,
+        );
+        bottom_group.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
 
         // Avatar badge pinned at the very bottom (never MistHub's desktop AppIcon)
-        let av_sz = 30.0;
-        let av_y = nav_h - av_sz - 14.0;
+        let av_y = bottom_h - av_sz - 14.0;
         let av_x = ((SIDEBAR_W - av_sz) * 0.5).floor();
         let session_opt = self.ivars().github_session.borrow().clone();
 
@@ -235,10 +246,9 @@ impl HubWindowController {
             av_hit.setAction(Some(objc2::sel!(hubClickSidebarFooter:)));
         }
         av_host.addSubview(&av_hit);
-        host.addSubview(&av_host);
+        bottom_group.addSubview(&av_host);
 
         // Compact icon triggers for Settings & Developer Hub cleanly above avatar
-        let util_sz = 36.0;
         let util_x = ((SIDEBAR_W - util_sz) * 0.5).floor();
         let util_items = [
             (
@@ -253,7 +263,7 @@ impl HubWindowController {
                 active_tab == NavTab::Submit,
                 "chevron.left.forwardslash.chevron.right",
                 lang.pick("开发者中心（提交 Rust 工具）", "Developer Hub"),
-                av_y - (util_sz + 6.0) * 2.0 - 4.0,
+                0.0,
             ),
         ];
 
@@ -296,7 +306,8 @@ impl HubWindowController {
                 hit.setAction(Some(objc2::sel!(hubSelectNav:)));
             }
             btn_host.addSubview(&hit);
-            host.addSubview(&btn_host);
+            bottom_group.addSubview(&btn_host);
         }
+        host.addSubview(&bottom_group);
     }
 }

@@ -28,9 +28,27 @@ use misthub::core::updater::MISTHUB_BUNDLE_ID;
 use mistkit::app_inventory::{self, InstalledAppEntry, RemoveMode};
 
 use super::mgmt_ui::{
-    ResidualSectionSelectors, make_small_spinner, measure_btn_w, render_residual_section, user_home,
+    ResidualSectionSelectors, SplitLayoutRefs, VirtualList, make_small_spinner, measure_btn_w,
+    render_residual_section, split_card_widths, user_home,
 };
 use super::*;
+
+pub(super) enum BrewVirtualRow {
+    SectionHeader {
+        title: String,
+        accent: bool,
+    },
+    Row {
+        tag: isize,
+        title: String,
+        sub: String,
+        badge: String,
+        badge_hi: bool,
+        kind: BrewKind,
+        icon_path: Option<PathBuf>,
+        selected: bool,
+    },
+}
 
 const QUICK_QUERIES: [&str; 6] = [
     "claude", "raycast", "ffmpeg", "ripgrep", "ghostty", "ollama",
@@ -159,6 +177,8 @@ pub(super) struct BrewPaneState {
     pub body_host: Option<Retained<MistFlippedView>>,
     pub list_scroll_y: f64,
     pub list_scroll_view: Option<Retained<NSScrollView>>,
+    pub virtual_list: Option<VirtualList<BrewVirtualRow>>,
+    pub split_layout: Option<SplitLayoutRefs>,
 }
 
 fn pkg_key(kind: BrewKind, name: &str) -> String {
@@ -1801,10 +1821,57 @@ impl HubWindowController {
     // Native MistHub Rendering
     // -----------------------------------------------------------------------
 
+    pub(super) fn detach_brew_list(&self) {
+        let observer: &AnyObject = self;
+        if let Ok(mut st) = self.ivars().brew.try_borrow_mut() {
+            if let Some(mut vl) = st.virtual_list.take() {
+                vl.detach(observer);
+            }
+            st.split_layout = None;
+        }
+    }
+
+    pub(super) fn update_brew_list_rows(&self, mtm: MainThreadMarker) {
+        let target: &AnyObject = self;
+        let Ok(mut st) = self.ivars().brew.try_borrow_mut() else {
+            return;
+        };
+        if let Some(ref mut vl) = st.virtual_list {
+            vl.sync_visible(|item, y, h, w| build_brew_virtual_row(item, y, h, w, target, mtm));
+        }
+    }
+
+    pub(super) fn relayout_brew_pane(&self, mtm: MainThreadMarker) -> bool {
+        let (pane_w, win_h, pad_x, card_w) = self.split_pane_metrics();
+        let body_y = 104.0;
+        let body_h = (win_h - body_y - 18.0).max(260.0);
+        let target: &AnyObject = self;
+        let Ok(mut st) = self.ivars().brew.try_borrow_mut() else {
+            return false;
+        };
+        let Some(ref split) = st.split_layout else {
+            return false;
+        };
+        if let Some(ref bh) = st.body_host {
+            bh.setFrame(CGRect::new(
+                CGPoint::new(0.0, body_y),
+                CGSize::new(pane_w, body_h),
+            ));
+        }
+        let (left_w, list_scroll_h) = split.relayout(pad_x, card_w, body_h);
+        if let Some(ref mut vl) = st.virtual_list {
+            vl.relayout(left_w, list_scroll_h, |item, y, h, w| {
+                build_brew_virtual_row(item, y, h, w, target, mtm)
+            });
+        }
+        true
+    }
+
     pub(super) fn build_brew_pane(&self, host: &MistFlippedView, mtm: MainThreadMarker) {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
-        let (pane_w, win_h, pad_x, card_w) = self.content_metrics();
+        let (pane_w, win_h, pad_x, card_w) = self.split_pane_metrics();
+        self.detach_brew_list();
 
         {
             let mut st = self.ivars().brew.borrow_mut();
@@ -1877,6 +1944,7 @@ impl HubWindowController {
                     objc2::sel!(hubBrewCancel:),
                     mtm,
                 );
+                cancel_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
                 host.addSubview(&cancel_btn);
             } else {
                 let more_w = 28.0;
@@ -1894,6 +1962,7 @@ impl HubWindowController {
                     objc2::sel!(hubBrewCleanupMenu:),
                     mtm,
                 );
+                more_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
                 self.ivars().brew.borrow_mut().cleanup_btn = Some(more_btn.clone());
                 host.addSubview(&more_btn);
                 rx -= 6.0;
@@ -1911,6 +1980,7 @@ impl HubWindowController {
                     objc2::sel!(hubBrewUpdateIndex:),
                     mtm,
                 );
+                chk_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
                 host.addSubview(&chk_btn);
                 rx -= 8.0;
 
@@ -1927,13 +1997,14 @@ impl HubWindowController {
                     let up_btn = MistCapsuleButton::new(
                         &up_title,
                         CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(up_w, 28.0)),
-                        CapsuleTone::PrimaryAccent,
+                        CapsuleTone::UpdateAmber,
                         12.0,
                         0,
                         target,
                         objc2::sel!(hubBrewUpgradeAll:),
                         mtm,
                     );
+                    up_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
                     host.addSubview(&up_btn);
                 }
             }
@@ -1948,6 +2019,7 @@ impl HubWindowController {
                 objc2::sel!(hubBrewReload:),
                 mtm,
             );
+            refresh_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             host.addSubview(&refresh_btn);
             rx -= 36.0;
         }
@@ -1982,6 +2054,7 @@ impl HubWindowController {
                     CGPoint::new(status_x + 22.0, 30.5),
                     CGSize::new((status_w - 22.0).max(40.0), 16.0),
                 ));
+                st_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                 host.addSubview(&st_lbl);
                 self.ivars().brew.borrow_mut().live_status_lbl = Some(st_lbl);
             } else if let Some(ref snap) = snapshot_opt {
@@ -2056,6 +2129,7 @@ impl HubWindowController {
                     CGPoint::new(status_x + 13.0, 30.5),
                     CGSize::new((status_w - 13.0).max(40.0), 16.0),
                 ));
+                sl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                 host.addSubview(&sl);
             }
         }
@@ -2212,6 +2286,7 @@ impl HubWindowController {
             objc2::sel!(hubBrewFilterMenu:),
             mtm,
         );
+        f_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         self.ivars().brew.borrow_mut().filter_btn = Some(f_btn.clone());
         host.addSubview(&f_btn);
         srx -= 8.0;
@@ -2232,6 +2307,7 @@ impl HubWindowController {
                 mtm,
             );
             go_btn.set_enabled(!busy);
+            go_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             host.addSubview(&go_btn);
             srx -= 8.0;
 
@@ -2252,6 +2328,7 @@ impl HubWindowController {
                 sf.setTarget(Some(target));
                 sf.setAction(Some(objc2::sel!(hubBrewDiscoverSearch:)));
             }
+            sf.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             host.addSubview(&sf);
             self.ivars().brew.borrow_mut().discover_search_field = Some(sf);
         } else {
@@ -2271,6 +2348,7 @@ impl HubWindowController {
                 sf.setTarget(Some(target));
                 sf.setAction(Some(objc2::sel!(hubBrewLocalSearch:)));
             }
+            sf.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             host.addSubview(&sf);
             self.ivars().brew.borrow_mut().local_search_field = Some(sf);
         }
@@ -2282,6 +2360,10 @@ impl HubWindowController {
             CGRect::new(CGPoint::new(0.0, body_y), CGSize::new(pane_w, body_h)),
             mtm,
         );
+        body_host.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
         host.addSubview(&body_host);
         self.ivars().brew.borrow_mut().body_host = Some(body_host.clone());
         self.render_brew_body(&body_host, pad_x, card_w, body_h, mtm);
@@ -2291,8 +2373,9 @@ impl HubWindowController {
         let Some(body_host) = self.ivars().brew.borrow().body_host.clone() else {
             return false;
         };
-        let (_, win_h, pad_x, card_w) = self.content_metrics();
+        let (_, win_h, pad_x, card_w) = self.split_pane_metrics();
         let body_h = (win_h - 104.0 - 18.0).max(260.0);
+        self.detach_brew_list();
         clear_subviews(&body_host);
         self.render_brew_body(&body_host, pad_x, card_w, body_h, mtm);
         true
@@ -2379,9 +2462,7 @@ impl HubWindowController {
             return;
         }
 
-        let gap = 14.0;
-        let left_w = ((card_w - gap) * 0.42).clamp(250.0, 340.0).floor();
-        let right_w = (card_w - gap - left_w).max(280.0);
+        let (left_w, right_w, gap) = split_card_widths(card_w);
         let right_x = pad_x + left_w + gap;
 
         let left_card = MistCardView::new(
@@ -2413,12 +2494,17 @@ impl HubWindowController {
         list_scroll.setHasVerticalScroller(true);
         list_scroll.setAutohidesScrollers(true);
         list_scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        list_scroll.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
         let list_doc = MistFlippedView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(left_w, body_h - 12.0)),
             mtm,
         );
 
         let mut list_keys: Vec<String> = Vec::new();
+        let mut virtual_items: Vec<(f64, f64, BrewVirtualRow)> = Vec::new();
         let mut row_y = 6.0;
         let row_h = 54.0;
 
@@ -2477,18 +2563,14 @@ impl HubWindowController {
                             Lang::Zh => format!("可更新 ({outdated_in_view})"),
                             Lang::En => format!("UPDATES ({outdated_in_view})"),
                         };
-                        let hdr = make_colored_label(
-                            &hdr_txt,
-                            11.0,
-                            true,
-                            &NSColor::controlAccentColor(),
-                            mtm,
-                        );
-                        hdr.setFrame(CGRect::new(
-                            CGPoint::new(16.0, row_y + 2.0),
-                            CGSize::new(left_w - 32.0, 15.0),
+                        virtual_items.push((
+                            row_y,
+                            22.0,
+                            BrewVirtualRow::SectionHeader {
+                                title: hdr_txt,
+                                accent: true,
+                            },
                         ));
-                        list_doc.addSubview(&hdr);
                         row_y += 22.0;
                     } else if show_sections && !pkg.outdated && !rendered_rest_hdr {
                         rendered_rest_hdr = true;
@@ -2497,18 +2579,14 @@ impl HubWindowController {
                             Lang::Zh => format!("其他已安装 ({rest_n})"),
                             Lang::En => format!("INSTALLED ({rest_n})"),
                         };
-                        let hdr = make_colored_label(
-                            &hdr_txt,
-                            11.0,
-                            true,
-                            &NSColor::tertiaryLabelColor(),
-                            mtm,
-                        );
-                        hdr.setFrame(CGRect::new(
-                            CGPoint::new(16.0, row_y + 6.0),
-                            CGSize::new(left_w - 32.0, 15.0),
+                        virtual_items.push((
+                            row_y + 4.0,
+                            22.0,
+                            BrewVirtualRow::SectionHeader {
+                                title: hdr_txt,
+                                accent: false,
+                            },
                         ));
-                        list_doc.addSubview(&hdr);
                         row_y += 26.0;
                     }
 
@@ -2545,21 +2623,20 @@ impl HubWindowController {
                     } else {
                         pkg.installed_version.clone()
                     };
-                    self.add_brew_list_row(
-                        &list_doc,
+                    virtual_items.push((
                         row_y,
-                        left_w,
                         row_h,
-                        i as isize,
-                        &pkg.display_name,
-                        &sub,
-                        badge.0,
-                        badge.1,
-                        pkg.kind,
-                        pkg.app_path.as_deref(),
-                        is_sel,
-                        mtm,
-                    );
+                        BrewVirtualRow::Row {
+                            tag: i as isize,
+                            title: pkg.display_name.clone(),
+                            sub,
+                            badge: badge.0.to_string(),
+                            badge_hi: badge.1,
+                            kind: pkg.kind,
+                            icon_path: pkg.app_path.clone(),
+                            selected: is_sel,
+                        },
+                    ));
                     row_y += row_h + 4.0;
                 }
                 if items.is_empty() {
@@ -2578,6 +2655,7 @@ impl HubWindowController {
                         CGPoint::new(16.0, 60.0),
                         CGSize::new(left_w - 32.0, 20.0),
                     ));
+                    lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                     list_doc.addSubview(&lbl);
                 }
             }
@@ -2617,24 +2695,23 @@ impl HubWindowController {
                         format!("{} · {}", item.name, item.version)
                     };
                     let icon_path = match &item.install_state {
-                        BrewInstallState::LocalApp(p) => Some(p.as_path()),
-                        _ => item.app_path.as_deref(),
+                        BrewInstallState::LocalApp(p) => Some(p.clone()),
+                        _ => item.app_path.clone(),
                     };
-                    self.add_brew_list_row(
-                        &list_doc,
+                    virtual_items.push((
                         row_y,
-                        left_w,
                         row_h,
-                        i as isize,
-                        &item.display_name,
-                        &sub,
-                        badge,
-                        hi,
-                        item.kind,
-                        icon_path,
-                        is_sel,
-                        mtm,
-                    );
+                        BrewVirtualRow::Row {
+                            tag: i as isize,
+                            title: item.display_name.clone(),
+                            sub,
+                            badge: badge.to_string(),
+                            badge_hi: hi,
+                            kind: item.kind,
+                            icon_path,
+                            selected: is_sel,
+                        },
+                    ));
                     row_y += row_h + 4.0;
                 }
                 if items.is_empty() {
@@ -2657,6 +2734,7 @@ impl HubWindowController {
                         mtm,
                     );
                     lbl.setAlignment(NSTextAlignment::Center);
+                    lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                     list_doc.addSubview(&lbl);
 
                     let mut qx = 18.0;
@@ -2723,21 +2801,20 @@ impl HubWindowController {
                         .pid
                         .map(|pid| format!("PID {pid} · {}", svc.service_name))
                         .unwrap_or_else(|| svc.service_name.clone());
-                    self.add_brew_list_row(
-                        &list_doc,
+                    virtual_items.push((
                         row_y,
-                        left_w,
                         row_h,
-                        i as isize,
-                        &svc.name,
-                        &sub,
-                        badge,
-                        hi,
-                        BrewKind::Formula,
-                        None,
-                        is_sel,
-                        mtm,
-                    );
+                        BrewVirtualRow::Row {
+                            tag: i as isize,
+                            title: svc.name.clone(),
+                            sub,
+                            badge: badge.to_string(),
+                            badge_hi: hi,
+                            kind: BrewKind::Formula,
+                            icon_path: None,
+                            selected: is_sel,
+                        },
+                    ));
                     row_y += row_h + 4.0;
                 }
                 if items.is_empty() {
@@ -2756,12 +2833,14 @@ impl HubWindowController {
                         CGPoint::new(16.0, 60.0),
                         CGSize::new(left_w - 32.0, 20.0),
                     ));
+                    lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                     list_doc.addSubview(&lbl);
                 }
             }
         }
 
-        let doc_h = (row_y + 8.0).max(body_h - 12.0);
+        let content_h = row_y + 8.0;
+        let doc_h = content_h.max(body_h - 12.0);
         list_doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(left_w, doc_h)));
         list_scroll.setDocumentView(Some(&list_doc));
         let saved_scroll = self.ivars().brew.borrow().list_scroll_y;
@@ -2774,11 +2853,28 @@ impl HubWindowController {
         }
         left_card.addSubview(&list_scroll);
 
+        let mut vlist = if !virtual_items.is_empty() {
+            let mut vl = VirtualList::attach(
+                list_scroll.clone(),
+                list_doc.clone(),
+                virtual_items,
+                content_h,
+                left_w,
+                target,
+                objc2::sel!(hubBrewListScrolled:),
+            );
+            vl.sync_visible(|item, y, h, w| build_brew_virtual_row(item, y, h, w, target, mtm));
+            Some(vl)
+        } else {
+            None
+        };
+
         {
             let mut st = self.ivars().brew.borrow_mut();
             st.selected_key = selected_key.clone();
             st.list_keys = list_keys;
             st.list_scroll_view = Some(list_scroll);
+            st.virtual_list = vlist.take();
         }
 
         // Right Detail Pane
@@ -2814,138 +2910,15 @@ impl HubWindowController {
                     .map(BrewDetailTarget::Service),
             });
 
-        self.render_brew_detail(&right_card, right_w, body_h, detail_target, busy, mtm);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn add_brew_list_row(
-        &self,
-        doc: &MistFlippedView,
-        y: f64,
-        w: f64,
-        h: f64,
-        tag: isize,
-        title: &str,
-        subtitle: &str,
-        badge: &str,
-        highlight_badge: bool,
-        kind: BrewKind,
-        app_path: Option<&Path>,
-        selected: bool,
-        mtm: MainThreadMarker,
-    ) {
-        let target: &AnyObject = self;
-        let row_w = w - 16.0;
-        let row = MistFlippedView::new(
-            CGRect::new(CGPoint::new(8.0, y), CGSize::new(row_w, h)),
-            mtm,
-        );
-        if selected {
-            let bg = MistCardView::new(
-                CGRect::new(CGPoint::ZERO, CGSize::new(row_w, h)),
-                SurfaceStyle::Pill {
-                    r: 0.0,
-                    g: 0.478,
-                    b: 1.0,
-                    alpha: 0.14,
-                },
-                false,
-                mtm,
-            );
-            row.addSubview(&bg);
-        } else {
-            let sep = MistCardView::new(
-                CGRect::new(
-                    CGPoint::new(52.0, h - 0.5),
-                    CGSize::new((row_w - 62.0).max(40.0), 0.5),
-                ),
-                SurfaceStyle::Hairline,
-                false,
-                mtm,
-            );
-            row.addSubview(&sep);
-        }
-
-        let iv = NSImageView::initWithFrame(
-            NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(10.0, 11.0), CGSize::new(32.0, 32.0)),
-        );
-        iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-        if let Some(p) = app_path
-            && let Some(img) = resolve_app_icon(&format!("brew:{title}"), Some(p))
-        {
-            iv.setImage(Some(&img));
-        } else if let Some(sym) = sf_symbol(
-            if kind == BrewKind::Cask {
-                "shippingbox"
-            } else {
-                "terminal"
-            },
-            18.0,
-            false,
-        ) {
-            iv.setImage(Some(&sym));
-            iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-        }
-        row.addSubview(&iv);
-
-        let badge_color = if highlight_badge {
-            NSColor::controlAccentColor()
-        } else {
-            NSColor::secondaryLabelColor()
-        };
-        let (pill, pw) = make_pill(
-            badge,
-            if highlight_badge {
-                SurfaceStyle::Pill {
-                    r: 0.0,
-                    g: 0.478,
-                    b: 1.0,
-                    alpha: 0.16,
-                }
-            } else {
-                SurfaceStyle::Pill {
-                    r: 0.5,
-                    g: 0.5,
-                    b: 0.55,
-                    alpha: 0.14,
-                }
-            },
-            &badge_color,
-            CGPoint::ZERO,
-            mtm,
-        );
-        pill.setFrameOrigin(CGPoint::new((w - 16.0 - pw - 10.0).max(120.0), 17.5));
-        row.addSubview(&pill);
-
-        let text_w = (w - 16.0 - 52.0 - pw - 18.0).max(80.0);
-        let tl = make_bold_title(title, 13.0, mtm);
-        tl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        tl.setFrame(CGRect::new(
-            CGPoint::new(50.0, 10.0),
-            CGSize::new(text_w, 17.0),
-        ));
-        row.addSubview(&tl);
-
-        let sl = make_colored_label(subtitle, 11.0, false, &NSColor::secondaryLabelColor(), mtm);
-        sl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        sl.setFrame(CGRect::new(
-            CGPoint::new(50.0, 29.0),
-            CGSize::new(text_w, 15.0),
-        ));
-        row.addSubview(&sl);
-
-        let hit = make_transparent_hit_button(
-            CGRect::new(CGPoint::ZERO, CGSize::new(w - 16.0, h)),
-            tag,
-            mtm,
-        );
-        unsafe {
-            hit.setTarget(Some(target));
-            hit.setAction(Some(objc2::sel!(hubBrewSelectRow:)));
-        }
-        row.addSubview(&hit);
-        doc.addSubview(&row);
+        let detail_refs =
+            self.render_brew_detail(&right_card, right_w, body_h, detail_target, busy, mtm);
+        self.ivars().brew.borrow_mut().split_layout = Some(SplitLayoutRefs {
+            left_card,
+            right_card,
+            detail_scroll: detail_refs.as_ref().map(|r| r.0.clone()),
+            detail_doc: detail_refs.as_ref().map(|r| r.1.clone()),
+            detail_doc_min_h: detail_refs.as_ref().map_or(0.0, |r| r.2),
+        });
     }
 
     fn render_brew_detail(
@@ -2956,7 +2929,7 @@ impl HubWindowController {
         target_opt: Option<BrewDetailTarget<'_>>,
         busy: bool,
         mtm: MainThreadMarker,
-    ) {
+    ) -> Option<(Retained<NSScrollView>, Retained<MistFlippedView>, f64)> {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
         let home = user_home();
@@ -2984,8 +2957,13 @@ impl HubWindowController {
                 CGPoint::new(20.0, (h - 20.0) * 0.5),
                 CGSize::new(w - 40.0, 20.0),
             ));
+            empty.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewMinYMargin
+                    | NSAutoresizingMaskOptions::ViewMaxYMargin,
+            );
             card.addSubview(&empty);
-            return;
+            return None;
         };
 
         let footer_h = 56.0;
@@ -2998,6 +2976,10 @@ impl HubWindowController {
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
         scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        scroll.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
 
         let doc = MistFlippedView::new(CGRect::new(CGPoint::ZERO, CGSize::new(w, scroll_h)), mtm);
         let pad = 20.0;
@@ -3042,7 +3024,7 @@ impl HubWindowController {
                 if pkg.outdated {
                     bar_actions.push((
                         lang.pick("立即升级", "Upgrade").to_string(),
-                        CapsuleTone::PrimaryAccent,
+                        CapsuleTone::UpdateAmber,
                         BrewActionItem::Upgrade {
                             name: pkg.name.clone(),
                             kind: pkg.kind,
@@ -3201,7 +3183,7 @@ impl HubWindowController {
                         if *outdated {
                             bar_actions.push((
                                 lang.pick("立即升级", "Upgrade").to_string(),
-                                CapsuleTone::PrimaryAccent,
+                                CapsuleTone::UpdateAmber,
                                 BrewActionItem::Upgrade {
                                     name: item.name.clone(),
                                     kind: item.kind,
@@ -3479,6 +3461,7 @@ impl HubWindowController {
                 mtm,
             );
             mbtn.setEnabled(!busy);
+            mbtn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             doc.addSubview(&mbtn);
             hrx -= 6.0;
             Some(mbtn)
@@ -3499,6 +3482,7 @@ impl HubWindowController {
                 objc2::sel!(hubBrewRevealPath:),
                 mtm,
             );
+            rev_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             doc.addSubview(&rev_btn);
             hrx -= 8.0;
         }
@@ -3556,6 +3540,7 @@ impl HubWindowController {
             CGPoint::new(title_x, y + 26.0),
             CGSize::new(hdr_avail, 16.0),
         ));
+        sub_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         doc.addSubview(&sub_lbl);
         y += 60.0;
 
@@ -3574,6 +3559,7 @@ impl HubWindowController {
                 .ceil()
                 .max(18.0);
             dl.setFrame(CGRect::new(CGPoint::new(pad, y), CGSize::new(inner_w, dh)));
+            dl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             doc.addSubview(&dl);
             y += dh + 14.0;
         }
@@ -3588,6 +3574,7 @@ impl HubWindowController {
                 false,
                 mtm,
             );
+            tbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             for (i, (k, v)) in meta_rows.iter().enumerate() {
                 let ry = 2.0 + (i as f64) * row_h;
                 let kl = make_colored_label(k, 12.0, false, &NSColor::secondaryLabelColor(), mtm);
@@ -3605,6 +3592,7 @@ impl HubWindowController {
                     CGSize::new((inner_w - 128.0).max(80.0), 17.0),
                 ));
                 vl.setToolTip(Some(&NSString::from_str(v)));
+                vl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                 tbl.addSubview(&vl);
 
                 if i + 1 < meta_rows.len() {
@@ -3617,6 +3605,7 @@ impl HubWindowController {
                         false,
                         mtm,
                     );
+                    sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                     tbl.addSubview(&sep);
                 }
             }
@@ -3739,28 +3728,39 @@ impl HubWindowController {
                 false,
                 mtm,
             );
+            cv_box.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             cv_lbl.setFrame(CGRect::new(
                 CGPoint::new(12.0, 10.0),
                 CGSize::new(inner_w - 24.0, ch),
             ));
+            cv_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             cv_box.addSubview(&cv_lbl);
             doc.addSubview(&cv_box);
             y += ch + 30.0;
         }
 
-        let total_h = (y + 8.0).max(scroll_h);
+        let min_doc_h = y + 8.0;
+        let total_h = min_doc_h.max(scroll_h);
         doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(w, total_h)));
         scroll.setDocumentView(Some(&doc));
         card.addSubview(&scroll);
 
-        // Unified 56pt Pinned Bottom Action Bar (exact visual parity with App Uninstaller!)
+        // Unified 56pt Pinned Bottom Action Bar wrapped in bottom-anchored container for 120Hz live resize
+        let footer_bar = MistFlippedView::new(
+            CGRect::new(CGPoint::new(0.0, scroll_h), CGSize::new(w, footer_h)),
+            mtm,
+        );
+        footer_bar.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
         let bar_sep = MistCardView::new(
-            CGRect::new(CGPoint::new(0.0, scroll_h), CGSize::new(w, 1.0)),
+            CGRect::new(CGPoint::ZERO, CGSize::new(w, 1.0)),
             SurfaceStyle::Hairline,
             false,
             mtm,
         );
-        card.addSubview(&bar_sep);
+        bar_sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        footer_bar.addSubview(&bar_sep);
 
         let remove_mode = self.ivars().brew.borrow().remove_mode;
         let mut bx = w - pad;
@@ -3794,10 +3794,7 @@ impl HubWindowController {
                     act_label,
                     act_tip,
                     menu_tip,
-                    CGRect::new(
-                        CGPoint::new(bx, scroll_h + 13.0),
-                        CGSize::new(split_w, 30.0),
-                    ),
+                    CGRect::new(CGPoint::new(bx, 13.0), CGSize::new(split_w, 30.0)),
                     12.0,
                     0,
                     target,
@@ -3806,7 +3803,8 @@ impl HubWindowController {
                     mtm,
                 );
                 split_btn.set_enabled(!busy);
-                card.addSubview(&split_btn);
+                split_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+                footer_bar.addSubview(&split_btn);
                 mode_anchor = Some(split_btn);
                 bx -= 8.0;
 
@@ -3830,7 +3828,7 @@ impl HubWindowController {
                 bx -= uw;
                 let u_btn = MistCapsuleButton::new(
                     u_lbl,
-                    CGRect::new(CGPoint::new(bx, scroll_h + 13.0), CGSize::new(uw, 30.0)),
+                    CGRect::new(CGPoint::new(bx, 13.0), CGSize::new(uw, 30.0)),
                     CapsuleTone::DestructiveRed,
                     12.5,
                     0,
@@ -3839,7 +3837,8 @@ impl HubWindowController {
                     mtm,
                 );
                 u_btn.set_enabled(!busy);
-                card.addSubview(&u_btn);
+                u_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+                footer_bar.addSubview(&u_btn);
                 bx -= 8.0;
             }
         }
@@ -3853,7 +3852,7 @@ impl HubWindowController {
             bx -= bw;
             let btn = MistCapsuleButton::new(
                 &label,
-                CGRect::new(CGPoint::new(bx, scroll_h + 13.0), CGSize::new(bw, 30.0)),
+                CGRect::new(CGPoint::new(bx, 13.0), CGSize::new(bw, 30.0)),
                 tone,
                 12.5,
                 idx as isize,
@@ -3862,7 +3861,8 @@ impl HubWindowController {
                 mtm,
             );
             btn.set_enabled(!busy);
-            card.addSubview(&btn);
+            btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            footer_bar.addSubview(&btn);
             bx -= 8.0;
             stored_actions.push((idx, act));
         }
@@ -3880,10 +3880,12 @@ impl HubWindowController {
         let sum_lbl = make_colored_label(&bar_summary, 12.0, true, &sum_color, mtm);
         sum_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         sum_lbl.setFrame(CGRect::new(
-            CGPoint::new(pad, scroll_h + 19.0),
+            CGPoint::new(pad, 19.0),
             CGSize::new((bx - pad - 6.0).max(80.0), 18.0),
         ));
-        card.addSubview(&sum_lbl);
+        sum_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        footer_bar.addSubview(&sum_lbl);
+        card.addSubview(&footer_bar);
 
         {
             let mut st = self.ivars().brew.borrow_mut();
@@ -3897,6 +3899,167 @@ impl HubWindowController {
             st.uninstall_target = uninstall_target;
             st.mode_menu_anchor = mode_anchor;
             st.residual_paths_in_view = res_paths_in_view;
+        }
+        Some((scroll, doc, min_doc_h))
+    }
+}
+
+fn build_brew_virtual_row(
+    item: &BrewVirtualRow,
+    y: f64,
+    h: f64,
+    w: f64,
+    target: &AnyObject,
+    mtm: MainThreadMarker,
+) -> Retained<MistFlippedView> {
+    match item {
+        BrewVirtualRow::SectionHeader { title, accent } => {
+            let wrap =
+                MistFlippedView::new(CGRect::new(CGPoint::new(0.0, y), CGSize::new(w, h)), mtm);
+            wrap.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            let color = if *accent {
+                NSColor::controlAccentColor()
+            } else {
+                NSColor::tertiaryLabelColor()
+            };
+            let hdr = make_colored_label(title, 11.0, true, &color, mtm);
+            hdr.setFrame(CGRect::new(
+                CGPoint::new(16.0, 2.0),
+                CGSize::new((w - 32.0).max(80.0), 15.0),
+            ));
+            hdr.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            wrap.addSubview(&hdr);
+            wrap
+        }
+        BrewVirtualRow::Row {
+            tag,
+            title,
+            sub,
+            badge,
+            badge_hi,
+            kind,
+            icon_path,
+            selected,
+        } => {
+            let row_w = (w - 16.0).max(160.0);
+            let row = MistFlippedView::new(
+                CGRect::new(CGPoint::new(8.0, y), CGSize::new(row_w, h)),
+                mtm,
+            );
+            row.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+
+            if *selected {
+                let bg = MistCardView::new(
+                    CGRect::new(CGPoint::ZERO, CGSize::new(row_w, h)),
+                    SurfaceStyle::Pill {
+                        r: 0.0,
+                        g: 0.478,
+                        b: 1.0,
+                        alpha: 0.14,
+                    },
+                    false,
+                    mtm,
+                );
+                bg.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+                row.addSubview(&bg);
+            } else {
+                let sep = MistCardView::new(
+                    CGRect::new(
+                        CGPoint::new(52.0, h - 0.5),
+                        CGSize::new((row_w - 62.0).max(40.0), 0.5),
+                    ),
+                    SurfaceStyle::Hairline,
+                    false,
+                    mtm,
+                );
+                sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+                row.addSubview(&sep);
+            }
+
+            let iv = NSImageView::initWithFrame(
+                NSImageView::alloc(mtm),
+                CGRect::new(CGPoint::new(10.0, 11.0), CGSize::new(32.0, 32.0)),
+            );
+            iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            if let Some(p) = icon_path.as_deref()
+                && let Some(img) = resolve_app_icon(&format!("brew:{title}"), Some(p))
+            {
+                iv.setImage(Some(&img));
+            } else if let Some(sym) = sf_symbol(
+                if *kind == BrewKind::Cask {
+                    "shippingbox"
+                } else {
+                    "terminal"
+                },
+                18.0,
+                false,
+            ) {
+                iv.setImage(Some(&sym));
+                iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            }
+            row.addSubview(&iv);
+
+            let badge_color = if *badge_hi {
+                NSColor::controlAccentColor()
+            } else {
+                NSColor::secondaryLabelColor()
+            };
+            let (pill, pw) = make_pill(
+                badge,
+                if *badge_hi {
+                    SurfaceStyle::Pill {
+                        r: 0.0,
+                        g: 0.478,
+                        b: 1.0,
+                        alpha: 0.16,
+                    }
+                } else {
+                    SurfaceStyle::Pill {
+                        r: 0.5,
+                        g: 0.5,
+                        b: 0.55,
+                        alpha: 0.14,
+                    }
+                },
+                &badge_color,
+                CGPoint::ZERO,
+                mtm,
+            );
+            pill.setFrameOrigin(CGPoint::new((row_w - pw - 10.0).max(120.0), 17.5));
+            pill.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            row.addSubview(&pill);
+
+            let text_w = (row_w - 52.0 - pw - 18.0).max(80.0);
+            let tl = make_bold_title(title, 13.0, mtm);
+            tl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            tl.setFrame(CGRect::new(
+                CGPoint::new(50.0, 10.0),
+                CGSize::new(text_w, 17.0),
+            ));
+            tl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            row.addSubview(&tl);
+
+            let sl = make_colored_label(sub, 11.0, false, &NSColor::secondaryLabelColor(), mtm);
+            sl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            sl.setFrame(CGRect::new(
+                CGPoint::new(50.0, 29.0),
+                CGSize::new(text_w, 15.0),
+            ));
+            sl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            row.addSubview(&sl);
+
+            let hit = make_transparent_hit_button(
+                CGRect::new(CGPoint::ZERO, CGSize::new(row_w, h)),
+                *tag,
+                mtm,
+            );
+            unsafe {
+                hit.setTarget(Some(target));
+                hit.setAction(Some(objc2::sel!(hubBrewSelectRow:)));
+            }
+            hit.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            row.addSubview(&hit);
+            row
         }
     }
 }

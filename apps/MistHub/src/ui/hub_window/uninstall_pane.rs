@@ -25,10 +25,21 @@ use misthub::core::updater::MISTHUB_BUNDLE_ID;
 use mistkit::app_inventory::{self, AppInventoryReport, InstalledAppEntry, RemoveMode};
 
 use super::mgmt_ui::{
-    ResidualSectionSelectors, compact_home_path, make_small_spinner, measure_btn_w,
-    render_residual_section, user_home,
+    ResidualSectionSelectors, SplitLayoutRefs, VirtualList, compact_home_path, make_small_spinner,
+    measure_btn_w, render_residual_section, split_card_widths, user_home,
 };
 use super::*;
+
+pub(super) struct UninstallVirtualRow {
+    pub tag: isize,
+    pub name: String,
+    pub sub: String,
+    pub size_str: String,
+    pub bundle_id: String,
+    pub path: PathBuf,
+    pub selected: bool,
+    pub show_sep: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum UninstallFilter {
@@ -68,9 +79,56 @@ pub(super) struct UninstallPaneState {
     pub body_host: Option<Retained<MistFlippedView>>,
     pub list_scroll_y: f64,
     pub list_scroll_view: Option<Retained<NSScrollView>>,
+    pub virtual_list: Option<VirtualList<UninstallVirtualRow>>,
+    pub split_layout: Option<SplitLayoutRefs>,
 }
 
 impl HubWindowController {
+    pub(super) fn detach_uninstall_list(&self) {
+        let observer: &AnyObject = self;
+        if let Ok(mut st) = self.ivars().uninstall.try_borrow_mut() {
+            if let Some(mut vl) = st.virtual_list.take() {
+                vl.detach(observer);
+            }
+            st.split_layout = None;
+        }
+    }
+
+    pub(super) fn update_uninstall_list_rows(&self, mtm: MainThreadMarker) {
+        let target: &AnyObject = self;
+        let Ok(mut st) = self.ivars().uninstall.try_borrow_mut() else {
+            return;
+        };
+        if let Some(ref mut vl) = st.virtual_list {
+            vl.sync_visible(|item, y, h, w| build_uninstall_row(item, y, h, w, target, mtm));
+        }
+    }
+
+    pub(super) fn relayout_uninstall_pane(&self, mtm: MainThreadMarker) -> bool {
+        let (pane_w, win_h, pad_x, card_w) = self.split_pane_metrics();
+        let body_y = 104.0;
+        let body_h = (win_h - body_y - 18.0).max(260.0);
+        let target: &AnyObject = self;
+        let Ok(mut st) = self.ivars().uninstall.try_borrow_mut() else {
+            return false;
+        };
+        let Some(ref split) = st.split_layout else {
+            return false;
+        };
+        if let Some(ref bh) = st.body_host {
+            bh.setFrame(CGRect::new(
+                CGPoint::new(0.0, body_y),
+                CGSize::new(pane_w, body_h),
+            ));
+        }
+        let (left_w, list_scroll_h) = split.relayout(pad_x, card_w, body_h);
+        if let Some(ref mut vl) = st.virtual_list {
+            vl.relayout(left_w, list_scroll_h, |item, y, h, w| {
+                build_uninstall_row(item, y, h, w, target, mtm)
+            });
+        }
+        true
+    }
     pub(super) fn uninstall_app_count(&self) -> usize {
         self.ivars()
             .uninstall
@@ -738,7 +796,8 @@ impl HubWindowController {
     pub(super) fn build_uninstall_pane(&self, host: &MistFlippedView, mtm: MainThreadMarker) {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
-        let (pane_w, win_h, pad_x, card_w) = self.content_metrics();
+        let (pane_w, win_h, pad_x, card_w) = self.split_pane_metrics();
+        self.detach_uninstall_list();
 
         {
             let mut st = self.ivars().uninstall.borrow_mut();
@@ -788,6 +847,7 @@ impl HubWindowController {
                 objc2::sel!(hubUninstallCancel:),
                 mtm,
             );
+            cancel_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             host.addSubview(&cancel_btn);
         } else {
             let scan_title = lang.pick("重新扫描", "Rescan");
@@ -804,6 +864,7 @@ impl HubWindowController {
                 mtm,
             );
             scan_btn.set_enabled(!busy);
+            scan_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             host.addSubview(&scan_btn);
         }
 
@@ -832,6 +893,7 @@ impl HubWindowController {
                     CGPoint::new(status_x + 22.0, 30.5),
                     CGSize::new((status_w - 22.0).max(40.0), 16.0),
                 ));
+                lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                 host.addSubview(&lbl);
                 self.ivars().uninstall.borrow_mut().live_status_lbl = Some(lbl);
             } else if let Some(ref rep) = report_opt {
@@ -864,6 +926,7 @@ impl HubWindowController {
                     CGPoint::new(status_x + 13.0, 30.5),
                     CGSize::new((status_w - 13.0).max(40.0), 16.0),
                 ));
+                sl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                 host.addSubview(&sl);
             }
         }
@@ -912,6 +975,7 @@ impl HubWindowController {
             objc2::sel!(hubUninstallSortMenu:),
             mtm,
         );
+        sort_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         self.ivars().uninstall.borrow_mut().sort_btn = Some(sort_btn.clone());
         host.addSubview(&sort_btn);
         srx -= 8.0;
@@ -933,6 +997,7 @@ impl HubWindowController {
             sf.setTarget(Some(target));
             sf.setAction(Some(objc2::sel!(hubUninstallSearch:)));
         }
+        sf.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         host.addSubview(&sf);
 
         // 3. Master-Detail Body inside dedicated body_host so search typing never drops focus
@@ -941,6 +1006,10 @@ impl HubWindowController {
         let body_host = MistFlippedView::new(
             CGRect::new(CGPoint::new(0.0, body_y), CGSize::new(pane_w, body_h)),
             mtm,
+        );
+        body_host.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         host.addSubview(&body_host);
         self.ivars().uninstall.borrow_mut().body_host = Some(body_host.clone());
@@ -951,8 +1020,9 @@ impl HubWindowController {
         let Some(body_host) = self.ivars().uninstall.borrow().body_host.clone() else {
             return false;
         };
-        let (_, win_h, pad_x, card_w) = self.content_metrics();
+        let (_, win_h, pad_x, card_w) = self.split_pane_metrics();
         let body_h = (win_h - 104.0 - 18.0).max(260.0);
+        self.detach_uninstall_list();
         clear_subviews(&body_host);
         self.render_uninstall_body(&body_host, pad_x, card_w, body_h, mtm);
         true
@@ -1049,9 +1119,7 @@ impl HubWindowController {
             return;
         };
 
-        let gap = 14.0;
-        let left_w = ((card_w - gap) * 0.42).clamp(250.0, 340.0).floor();
-        let right_w = (card_w - gap - left_w).max(280.0);
+        let (left_w, right_w, gap) = split_card_widths(card_w);
         let right_x = pad_x + left_w + gap;
 
         let left_card = MistCardView::new(
@@ -1123,85 +1191,30 @@ impl HubWindowController {
         list_scroll.setHasVerticalScroller(true);
         list_scroll.setAutohidesScrollers(true);
         list_scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        list_scroll.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
         let list_doc = MistFlippedView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(left_w, body_h - 12.0)),
             mtm,
         );
 
         let mut list_paths = Vec::with_capacity(apps.len());
+        let mut virtual_items: Vec<(f64, f64, UninstallVirtualRow)> =
+            Vec::with_capacity(apps.len());
         let mut ly = 6.0;
         let row_h = 56.0;
         for (i, app) in apps.iter().enumerate() {
             let is_sel = selected_path.as_ref() == Some(&app.path);
             list_paths.push(app.path.clone());
 
-            let row_w = left_w - 16.0;
-            let row = MistFlippedView::new(
-                CGRect::new(CGPoint::new(8.0, ly), CGSize::new(row_w, row_h)),
-                mtm,
-            );
-            if is_sel {
-                let bg = MistCardView::new(
-                    CGRect::new(CGPoint::ZERO, CGSize::new(row_w, row_h)),
-                    SurfaceStyle::Pill {
-                        r: 0.0,
-                        g: 0.478,
-                        b: 1.0,
-                        alpha: 0.14,
-                    },
-                    false,
-                    mtm,
-                );
-                row.addSubview(&bg);
-            } else if i + 1 < apps.len() {
-                let sep = MistCardView::new(
-                    CGRect::new(
-                        CGPoint::new(50.0, row_h - 0.5),
-                        CGSize::new((row_w - 60.0).max(40.0), 0.5),
-                    ),
-                    SurfaceStyle::Hairline,
-                    false,
-                    mtm,
-                );
-                row.addSubview(&sep);
-            }
-
-            let iv = NSImageView::initWithFrame(
-                NSImageView::alloc(mtm),
-                CGRect::new(CGPoint::new(10.0, 12.0), CGSize::new(32.0, 32.0)),
-            );
-            iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            if let Some(img) =
-                resolve_app_icon(&format!("uninst:{}", app.bundle_id), Some(&app.path))
-            {
-                iv.setImage(Some(&img));
-            }
-            row.addSubview(&iv);
-
             let sz_str = format_file_size(app.total_bytes());
-            let sz_lbl =
-                make_colored_label(&sz_str, 11.5, true, &NSColor::secondaryLabelColor(), mtm);
-            sz_lbl.setAlignment(NSTextAlignment::Right);
-            sz_lbl.setFrame(CGRect::new(
-                CGPoint::new(left_w - 16.0 - 78.0, 12.0),
-                CGSize::new(68.0, 16.0),
-            ));
-            row.addSubview(&sz_lbl);
-
-            let text_w = (left_w - 16.0 - 50.0 - 80.0).max(80.0);
             let name_txt = if app.is_running {
                 format!("{} · {}", app.name, lang.pick("运行中", "Running"))
             } else {
                 app.name.clone()
             };
-            let nl = make_bold_title(&name_txt, 13.0, mtm);
-            nl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-            nl.setFrame(CGRect::new(
-                CGPoint::new(50.0, 10.0),
-                CGSize::new(text_w, 17.0),
-            ));
-            row.addSubview(&nl);
-
             let sub_txt = if !app.residuals.is_empty() {
                 match lang {
                     Lang::Zh => format!(
@@ -1222,26 +1235,21 @@ impl HubWindowController {
             } else {
                 format!("v{} · {}", app.version, app.bundle_id)
             };
-            let sl =
-                make_colored_label(&sub_txt, 11.0, false, &NSColor::secondaryLabelColor(), mtm);
-            sl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-            sl.setFrame(CGRect::new(
-                CGPoint::new(50.0, 30.0),
-                CGSize::new(left_w - 16.0 - 60.0, 15.0),
-            ));
-            row.addSubview(&sl);
 
-            let hit = make_transparent_hit_button(
-                CGRect::new(CGPoint::ZERO, CGSize::new(left_w - 16.0, row_h)),
-                i as isize,
-                mtm,
-            );
-            unsafe {
-                hit.setTarget(Some(target));
-                hit.setAction(Some(objc2::sel!(hubUninstallSelectApp:)));
-            }
-            row.addSubview(&hit);
-            list_doc.addSubview(&row);
+            virtual_items.push((
+                ly,
+                row_h,
+                UninstallVirtualRow {
+                    tag: i as isize,
+                    name: name_txt,
+                    sub: sub_txt,
+                    size_str: sz_str,
+                    bundle_id: app.bundle_id.clone(),
+                    path: app.path.clone(),
+                    selected: is_sel,
+                    show_sep: i + 1 < apps.len(),
+                },
+            ));
             ly += row_h + 4.0;
         }
         if apps.is_empty() {
@@ -1257,10 +1265,12 @@ impl HubWindowController {
                 CGPoint::new(16.0, 60.0),
                 CGSize::new(left_w - 32.0, 20.0),
             ));
+            lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             list_doc.addSubview(&lbl);
         }
 
-        let doc_h = (ly + 8.0).max(body_h - 12.0);
+        let content_h = ly + 8.0;
+        let doc_h = content_h.max(body_h - 12.0);
         list_doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(left_w, doc_h)));
         list_scroll.setDocumentView(Some(&list_doc));
         let saved_y = self.ivars().uninstall.borrow().list_scroll_y;
@@ -1273,10 +1283,27 @@ impl HubWindowController {
         }
         left_card.addSubview(&list_scroll);
 
+        let mut vlist = if !virtual_items.is_empty() {
+            let mut vl = VirtualList::attach(
+                list_scroll.clone(),
+                list_doc.clone(),
+                virtual_items,
+                content_h,
+                left_w,
+                target,
+                objc2::sel!(hubUninstallListScrolled:),
+            );
+            vl.sync_visible(|item, y, h, w| build_uninstall_row(item, y, h, w, target, mtm));
+            Some(vl)
+        } else {
+            None
+        };
+
         {
             let mut st = self.ivars().uninstall.borrow_mut();
             st.list_paths = list_paths;
             st.list_scroll_view = Some(list_scroll);
+            st.virtual_list = vlist.take();
         }
 
         // Right Detail & Residual Inspector
@@ -1300,7 +1327,19 @@ impl HubWindowController {
                 CGPoint::new(20.0, (body_h - 20.0) * 0.5),
                 CGSize::new(right_w - 40.0, 20.0),
             ));
+            lbl.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewMinYMargin
+                    | NSAutoresizingMaskOptions::ViewMaxYMargin,
+            );
             right_card.addSubview(&lbl);
+            self.ivars().uninstall.borrow_mut().split_layout = Some(SplitLayoutRefs {
+                left_card,
+                right_card,
+                detail_scroll: None,
+                detail_doc: None,
+                detail_doc_min_h: 0.0,
+            });
             return;
         };
 
@@ -1319,6 +1358,10 @@ impl HubWindowController {
         d_scroll.setHasVerticalScroller(true);
         d_scroll.setAutohidesScrollers(true);
         d_scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        d_scroll.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
         let d_doc = MistFlippedView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(right_w, scroll_h)),
             mtm,
@@ -1356,6 +1399,7 @@ impl HubWindowController {
             objc2::sel!(hubUninstallRevealApp:),
             mtm,
         );
+        rev_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         d_doc.addSubview(&rev_btn);
 
         let hdr_w = (right_w - pad - rev_w - (pad + 60.0) - 10.0).max(120.0);
@@ -1405,6 +1449,7 @@ impl HubWindowController {
             CGPoint::new(pad + 60.0, dy + 26.0),
             CGSize::new(hdr_w, 16.0),
         ));
+        ml.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         d_doc.addSubview(&ml);
         dy += 60.0;
 
@@ -1449,6 +1494,7 @@ impl HubWindowController {
             false,
             mtm,
         );
+        app_box.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         let app_cb = NSButton::initWithFrame(
             NSButton::alloc(mtm),
             CGRect::new(CGPoint::new(12.0, 12.0), CGSize::new(20.0, 20.0)),
@@ -1479,6 +1525,7 @@ impl HubWindowController {
             CGPoint::new(inner_w - 92.0, 13.0),
             CGSize::new(78.0, 17.0),
         ));
+        app_sz.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         app_box.addSubview(&app_sz);
 
         let app_p_str = compact_home_path(&app.path, &home);
@@ -1489,6 +1536,7 @@ impl HubWindowController {
             CGSize::new((inner_w - 134.0).max(100.0), 17.0),
         ));
         app_pl.setToolTip(Some(&NSString::from_str(&app.path.to_string_lossy())));
+        app_pl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         app_box.addSubview(&app_pl);
         d_doc.addSubview(&app_box);
         dy += 58.0;
@@ -1515,19 +1563,28 @@ impl HubWindowController {
         dy = res_out.next_y;
         self.ivars().uninstall.borrow_mut().residual_paths_in_view = res_out.paths_in_view;
 
-        let d_total_h = (dy + 8.0).max(scroll_h);
+        let d_min_h = dy + 8.0;
+        let d_total_h = d_min_h.max(scroll_h);
         d_doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(right_w, d_total_h)));
         d_scroll.setDocumentView(Some(&d_doc));
         right_card.addSubview(&d_scroll);
 
-        // Pinned Bottom Action Bar (Selection Summary + Split Trash / Permanent Action)
+        // Pinned Bottom Action Bar wrapped in a bottom-anchored container for 120Hz live resize
+        let footer_bar = MistFlippedView::new(
+            CGRect::new(CGPoint::new(0.0, scroll_h), CGSize::new(right_w, footer_h)),
+            mtm,
+        );
+        footer_bar.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
         let sep = MistCardView::new(
-            CGRect::new(CGPoint::new(0.0, scroll_h), CGSize::new(right_w, 1.0)),
+            CGRect::new(CGPoint::ZERO, CGSize::new(right_w, 1.0)),
             SurfaceStyle::Hairline,
             false,
             mtm,
         );
-        right_card.addSubview(&sep);
+        sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        footer_bar.addSubview(&sep);
 
         let sel_count = usize::from(include_app)
             + app
@@ -1593,20 +1650,18 @@ impl HubWindowController {
         let sum_lbl = make_colored_label(&sum_text, 12.0, true, &sum_color, mtm);
         sum_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         sum_lbl.setFrame(CGRect::new(
-            CGPoint::new(pad, scroll_h + 19.0),
+            CGPoint::new(pad, 19.0),
             CGSize::new((split_x - pad - 12.0).max(100.0), 18.0),
         ));
-        right_card.addSubview(&sum_lbl);
+        sum_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        footer_bar.addSubview(&sum_lbl);
 
         // Unified Red Split Action Pill (left action + right chevron mode dropdown)
         let split_btn = MistSplitActionButton::new(
             act_label,
             act_tip,
             menu_tip,
-            CGRect::new(
-                CGPoint::new(split_x, scroll_h + 13.0),
-                CGSize::new(split_w, 30.0),
-            ),
+            CGRect::new(CGPoint::new(split_x, 13.0), CGSize::new(split_w, 30.0)),
             12.5,
             0,
             target,
@@ -1615,7 +1670,119 @@ impl HubWindowController {
             mtm,
         );
         split_btn.set_enabled(!busy && sel_count > 0);
-        self.ivars().uninstall.borrow_mut().mode_menu_anchor = Some(split_btn.clone());
-        right_card.addSubview(&split_btn);
+        split_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+        footer_bar.addSubview(&split_btn);
+        right_card.addSubview(&footer_bar);
+
+        let mut st = self.ivars().uninstall.borrow_mut();
+        st.mode_menu_anchor = Some(split_btn);
+        st.split_layout = Some(SplitLayoutRefs {
+            left_card,
+            right_card,
+            detail_scroll: Some(d_scroll),
+            detail_doc: Some(d_doc),
+            detail_doc_min_h: d_min_h,
+        });
     }
+}
+
+fn build_uninstall_row(
+    item: &UninstallVirtualRow,
+    y: f64,
+    h: f64,
+    left_w: f64,
+    target: &AnyObject,
+    mtm: MainThreadMarker,
+) -> Retained<MistFlippedView> {
+    let row_w = (left_w - 16.0).max(160.0);
+    let row = MistFlippedView::new(
+        CGRect::new(CGPoint::new(8.0, y), CGSize::new(row_w, h)),
+        mtm,
+    );
+    row.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+
+    if item.selected {
+        let bg = MistCardView::new(
+            CGRect::new(CGPoint::ZERO, CGSize::new(row_w, h)),
+            SurfaceStyle::Pill {
+                r: 0.0,
+                g: 0.478,
+                b: 1.0,
+                alpha: 0.14,
+            },
+            false,
+            mtm,
+        );
+        bg.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        row.addSubview(&bg);
+    } else if item.show_sep {
+        let sep = MistCardView::new(
+            CGRect::new(
+                CGPoint::new(50.0, h - 0.5),
+                CGSize::new((row_w - 60.0).max(40.0), 0.5),
+            ),
+            SurfaceStyle::Hairline,
+            false,
+            mtm,
+        );
+        sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        row.addSubview(&sep);
+    }
+
+    let iv = NSImageView::initWithFrame(
+        NSImageView::alloc(mtm),
+        CGRect::new(CGPoint::new(10.0, 12.0), CGSize::new(32.0, 32.0)),
+    );
+    iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    if let Some(img) = resolve_app_icon(&format!("uninst:{}", item.bundle_id), Some(&item.path)) {
+        iv.setImage(Some(&img));
+    }
+    row.addSubview(&iv);
+
+    let sz_lbl = make_colored_label(
+        &item.size_str,
+        11.5,
+        true,
+        &NSColor::secondaryLabelColor(),
+        mtm,
+    );
+    sz_lbl.setAlignment(NSTextAlignment::Right);
+    sz_lbl.setFrame(CGRect::new(
+        CGPoint::new(row_w - 78.0, 12.0),
+        CGSize::new(68.0, 16.0),
+    ));
+    sz_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+    row.addSubview(&sz_lbl);
+
+    let text_w = (row_w - 50.0 - 80.0).max(80.0);
+    let nl = make_bold_title(&item.name, 13.0, mtm);
+    nl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    nl.setFrame(CGRect::new(
+        CGPoint::new(50.0, 10.0),
+        CGSize::new(text_w, 17.0),
+    ));
+    nl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    row.addSubview(&nl);
+
+    let sl = make_colored_label(&item.sub, 11.0, false, &NSColor::secondaryLabelColor(), mtm);
+    sl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    sl.setFrame(CGRect::new(
+        CGPoint::new(50.0, 30.0),
+        CGSize::new((row_w - 60.0).max(80.0), 15.0),
+    ));
+    sl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    row.addSubview(&sl);
+
+    let hit = make_transparent_hit_button(
+        CGRect::new(CGPoint::ZERO, CGSize::new(row_w, h)),
+        item.tag,
+        mtm,
+    );
+    unsafe {
+        hit.setTarget(Some(target));
+        hit.setAction(Some(objc2::sel!(hubUninstallSelectApp:)));
+    }
+    hit.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    row.addSubview(&hit);
+    row
 }

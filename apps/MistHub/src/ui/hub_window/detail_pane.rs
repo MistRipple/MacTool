@@ -597,11 +597,9 @@ impl HubWindowController {
                     AppStatus::NotInstalled => {
                         (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 76.0)
                     }
-                    AppStatus::UpdateAvailable { .. } if host_supported => (
-                        lang.pick("更新", "Update"),
-                        CapsuleTone::PrimaryAccent,
-                        76.0,
-                    ),
+                    AppStatus::UpdateAvailable { .. } if host_supported => {
+                        (lang.pick("更新", "Update"), CapsuleTone::UpdateAmber, 76.0)
+                    }
                     AppStatus::Unknown
                     | AppStatus::UpToDate
                     | AppStatus::UpdateAvailable { .. }

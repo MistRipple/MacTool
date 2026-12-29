@@ -804,6 +804,7 @@ impl HubWindowController {
             CGPoint::new(16.0, 15.0),
             CGSize::new((card_w - btn_w - 42.0).max(120.0), 18.0),
         ));
+        txt.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         banner.addSubview(&txt);
 
         let btn = MistCapsuleButton::new(
@@ -812,7 +813,7 @@ impl HubWindowController {
                 CGPoint::new(card_w - btn_w - 14.0, 10.0),
                 CGSize::new(btn_w, 28.0),
             ),
-            CapsuleTone::PrimaryAccent,
+            CapsuleTone::UpdateAmber,
             12.0,
             0,
             target,
@@ -820,6 +821,7 @@ impl HubWindowController {
             mtm,
         );
         btn.set_enabled(phase == SelfUpdatePhase::Idle);
+        btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         banner.addSubview(&btn);
         banner
     }
