@@ -1,3 +1,4 @@
+pub mod brew;
 pub mod catalog;
 pub mod updater;
 

@@ -10,12 +10,51 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::core::Progress;
-use crate::platform;
+use crate::core::Lang;
+
+#[derive(Default)]
+pub struct BrewProgress {
+    cancelled: AtomicBool,
+    detail: Mutex<(String, String)>,
+}
+
+impl BrewProgress {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn stop(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_detail(&self, zh: impl Into<String>, en: impl Into<String>) {
+        if let Ok(mut d) = self.detail.lock() {
+            *d = (zh.into(), en.into());
+        }
+    }
+
+    pub fn detail(&self, lang: Lang) -> String {
+        self.detail
+            .lock()
+            .map(|d| match lang {
+                Lang::Zh => d.0.clone(),
+                Lang::En => d.1.clone(),
+            })
+            .unwrap_or_default()
+    }
+}
 
 pub const OFFICIAL_INSTALL_CMD: &str = "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"";
 
@@ -761,7 +800,7 @@ fn count_lines_fast(path: &Path) -> usize {
 }
 
 /// Symlink-safe recursive disk allocation size inside Cellar/Caskroom.
-fn dir_alloc_bytes(root: &Path, prog: &Progress) -> u64 {
+fn dir_alloc_bytes(root: &Path, prog: &BrewProgress) -> u64 {
     let Ok(meta) = fs::symlink_metadata(root) else {
         return 0;
     };
@@ -803,7 +842,7 @@ fn dir_alloc_bytes(root: &Path, prog: &Progress) -> u64 {
 }
 
 /// Collect a complete on-demand snapshot of installed Homebrew state.
-pub fn load_snapshot(home: &Path, prog: &Progress) -> Result<BrewSnapshot, String> {
+pub fn load_snapshot(home: &Path, prog: &BrewProgress) -> Result<BrewSnapshot, String> {
     let env = detect(home).ok_or_else(|| "Homebrew not installed".to_owned())?;
     let bin = env.bin.to_string_lossy().into_owned();
     let env_vars = brew_env_vars(&env, false);
@@ -811,7 +850,9 @@ pub fn load_snapshot(home: &Path, prog: &Progress) -> Result<BrewSnapshot, Strin
 
     prog.set_detail("检测 Homebrew 版本…", "Checking Homebrew version…");
     let ver_out =
-        platform::run_cmd_bounded(&bin, &["--version"], Duration::from_secs(5), Some(prog))?;
+        mistkit::process::run_bounded(&bin, &["--version"], Duration::from_secs(5), || {
+            prog.stop()
+        })?;
     let brew_version = String::from_utf8_lossy(&ver_out.stdout)
         .lines()
         .next()
@@ -823,12 +864,12 @@ pub fn load_snapshot(home: &Path, prog: &Progress) -> Result<BrewSnapshot, Strin
         .to_owned();
 
     prog.set_detail("读取已安装软件包…", "Loading installed packages…");
-    let info_out = platform::run_cmd_streaming_env(
+    let info_out = mistkit::process::run_streaming_env(
         &bin,
         &["info", "--json=v2", "--installed"],
         &env_refs,
         Duration::from_secs(30),
-        Some(prog),
+        || prog.stop(),
         |_| {},
     )?;
     if !info_out.status.success() {
@@ -860,12 +901,12 @@ pub fn load_snapshot(home: &Path, prog: &Progress) -> Result<BrewSnapshot, Strin
         return Err("cancelled".into());
     }
     prog.set_detail("检查服务与可清理项…", "Checking services and cleanup…");
-    let services = platform::run_cmd_streaming_env(
+    let services = mistkit::process::run_streaming_env(
         &bin,
         &["services", "info", "--all", "--json"],
         &env_refs,
         Duration::from_secs(12),
-        Some(prog),
+        || prog.stop(),
         |_| {},
     )
     .ok()
@@ -873,12 +914,12 @@ pub fn load_snapshot(home: &Path, prog: &Progress) -> Result<BrewSnapshot, Strin
     .map(|o| parse_services_json(&String::from_utf8_lossy(&o.stdout)))
     .unwrap_or_default();
 
-    let (cleanup_item_count, cleanup_reclaimable_bytes) = platform::run_cmd_streaming_env(
+    let (cleanup_item_count, cleanup_reclaimable_bytes) = mistkit::process::run_streaming_env(
         &bin,
         &["cleanup", "--dry-run"],
         &env_refs,
         Duration::from_secs(15),
-        Some(prog),
+        || prog.stop(),
         |_| {},
     )
     .ok()
@@ -890,12 +931,12 @@ pub fn load_snapshot(home: &Path, prog: &Progress) -> Result<BrewSnapshot, Strin
     })
     .unwrap_or((0, 0));
 
-    let autoremove_names = platform::run_cmd_streaming_env(
+    let autoremove_names = mistkit::process::run_streaming_env(
         &bin,
         &["autoremove", "--dry-run"],
         &env_refs,
         Duration::from_secs(12),
-        Some(prog),
+        || prog.stop(),
         |_| {},
     )
     .ok()
@@ -981,7 +1022,7 @@ pub fn search_catalog(
     env: &BrewEnv,
     installed: &[BrewPackage],
     raw_query: &str,
-    prog: &Progress,
+    prog: &BrewProgress,
 ) -> Result<Vec<BrewCatalogItem>, String> {
     let query = raw_query.trim();
     if query.is_empty() {
@@ -996,20 +1037,20 @@ pub fn search_catalog(
         if let Some(hit) = search_local_name_index(&env.api_cache_dir, query, 16, 12) {
             hit
         } else {
-            let f_out = platform::run_cmd_streaming_env(
+            let f_out = mistkit::process::run_streaming_env(
                 &bin,
                 &["search", "--formula", query],
                 &env_refs,
                 Duration::from_secs(15),
-                Some(prog),
+                || prog.stop(),
                 |_| {},
             )?;
-            let c_out = platform::run_cmd_streaming_env(
+            let c_out = mistkit::process::run_streaming_env(
                 &bin,
                 &["search", "--cask", query],
                 &env_refs,
                 Duration::from_secs(15),
-                Some(prog),
+                || prog.stop(),
                 |_| {},
             )?;
             (
@@ -1029,12 +1070,12 @@ pub fn search_catalog(
         prog.set_detail("读取 Formula 详情…", "Loading formula details…");
         let mut args: Vec<&str> = vec!["info", "--json=v2", "--formula"];
         args.extend(formula_names.iter().map(String::as_str));
-        if let Ok(out) = platform::run_cmd_streaming_env(
+        if let Ok(out) = mistkit::process::run_streaming_env(
             &bin,
             &args,
             &env_refs,
             Duration::from_secs(20),
-            Some(prog),
+            || prog.stop(),
             |_| {},
         ) && out.status.success()
             && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
@@ -1128,12 +1169,12 @@ pub fn search_catalog(
         prog.set_detail("读取 Cask 详情…", "Loading cask details…");
         let mut args: Vec<&str> = vec!["info", "--json=v2", "--cask"];
         args.extend(cask_names.iter().map(String::as_str));
-        if let Ok(out) = platform::run_cmd_streaming_env(
+        if let Ok(out) = mistkit::process::run_streaming_env(
             &bin,
             &args,
             &env_refs,
             Duration::from_secs(20),
-            Some(prog),
+            || prog.stop(),
             |_| {},
         ) && out.status.success()
             && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
@@ -1248,7 +1289,7 @@ fn clean_stream_detail(line: &str) -> Option<String> {
 }
 
 /// Run a mutating Homebrew command with live progress updates and zero-`sudo` safety.
-pub fn execute_op(env: &BrewEnv, op: &BrewOp, prog: &Progress) -> BrewOpOutcome {
+pub fn execute_op(env: &BrewEnv, op: &BrewOp, prog: &BrewProgress) -> BrewOpOutcome {
     let terminal_cmd = terminal_command_for(op);
     let allow_auto_update = matches!(op, BrewOp::Update);
     let (args, timeout, ok_zh, ok_en, fail_zh, fail_en): (
@@ -1372,12 +1413,18 @@ pub fn execute_op(env: &BrewEnv, op: &BrewOp, prog: &Progress) -> BrewOpOutcome 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
     prog.set_detail(&terminal_cmd, &terminal_cmd);
-    let res =
-        platform::run_cmd_streaming_env(&bin, &arg_refs, &env_refs, timeout, Some(prog), |line| {
+    let res = mistkit::process::run_streaming_env(
+        &bin,
+        &arg_refs,
+        &env_refs,
+        timeout,
+        || prog.stop(),
+        |line| {
             if let Some(detail) = clean_stream_detail(line) {
                 prog.set_detail(&detail, &detail);
             }
-        });
+        },
+    );
 
     match res {
         Ok(out) if out.status.success() => {

@@ -119,10 +119,10 @@ impl HubWindowController {
         let reg_idle = if self.ivars().synced_registry.get() {
             match lang {
                 Lang::Zh => {
-                    format!("MistRipple/misthub-registry · 已同步 {reg_cnt} 款纯 Rust 应用")
+                    format!("MistRipple/misthub-registry · 已同步 {reg_cnt} 款 Rust 应用")
                 }
                 Lang::En => {
-                    format!("MistRipple/misthub-registry · {reg_cnt} pure-Rust apps synced")
+                    format!("MistRipple/misthub-registry · {reg_cnt} Rust apps synced")
                 }
             }
         } else {
@@ -625,8 +625,8 @@ impl HubWindowController {
             SelfUpdatePhase::Idle => format!(
                 "Build {build} · {}",
                 lang.pick(
-                    "零后台常驻 · 纯 Rust 原生 macOS 应用商店",
-                    "Zero-residency · Pure-Rust macOS Native App Store"
+                    "零后台常驻 · MistRipple 自研纯 Rust 原生应用商店",
+                    "Zero-residency · MistRipple Pure-Rust Native App Store"
                 )
             ),
         };

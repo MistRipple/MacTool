@@ -57,6 +57,11 @@ define_class!(
             // Zero-residency lifecycle: quit cleanly when closed unless an install is actively running.
             !has_active_tasks()
         }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            mistkit::process::stop_all();
+        }
     }
 
     impl MistHubAppDelegate {
@@ -105,6 +110,22 @@ define_class!(
             if let Some(ref ctrl) = *self.ivars().hub_ctrl.borrow() {
                 ctrl.show();
                 ctrl.switch_tab(NavTab::Updates);
+            }
+        }
+
+        #[unsafe(method(menuShowHomebrew:))]
+        fn act_homebrew(&self, _sender: Option<&AnyObject>) {
+            if let Some(ref ctrl) = *self.ivars().hub_ctrl.borrow() {
+                ctrl.show();
+                ctrl.switch_tab(NavTab::Homebrew);
+            }
+        }
+
+        #[unsafe(method(menuShowUninstall:))]
+        fn act_uninstall(&self, _sender: Option<&AnyObject>) {
+            if let Some(ref ctrl) = *self.ivars().hub_ctrl.borrow() {
+                ctrl.show();
+                ctrl.switch_tab(NavTab::Uninstall);
             }
         }
 
@@ -247,6 +268,8 @@ impl MistHubAppDelegate {
                 ("编程开发", objc2::sel!(menuShowDeveloper:), "4"),
                 ("已安装", objc2::sel!(menuShowInstalled:), "5"),
                 ("软件更新", objc2::sel!(menuShowUpdates:), "6"),
+                ("Homebrew", objc2::sel!(menuShowHomebrew:), "7"),
+                ("应用卸载", objc2::sel!(menuShowUninstall:), "8"),
             ] {
                 let item = NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm),

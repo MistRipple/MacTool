@@ -11,6 +11,8 @@ impl HubWindowController {
         let (installed_count, updatable_count) = self.count_summary();
         let has_self_update = self.ivars().install_queue.borrow().manifest().is_some();
         let total_updates = updatable_count + usize::from(has_self_update);
+        let brew_outdated = self.brew_outdated_badge();
+        let uninstall_count = self.uninstall_app_count();
 
         let catalog = self.ivars().catalog.borrow();
         let sys_count = catalog
@@ -90,6 +92,20 @@ impl HubWindowController {
                         label: lang.pick("软件更新", "Updates"),
                         badge: (total_updates > 0).then(|| (total_updates.to_string(), true)),
                     },
+                    NavItem {
+                        tag: 8,
+                        tab: NavTab::Homebrew,
+                        sym: "shippingbox",
+                        label: "Homebrew",
+                        badge: (brew_outdated > 0).then(|| (brew_outdated.to_string(), true)),
+                    },
+                    NavItem {
+                        tag: 9,
+                        tab: NavTab::Uninstall,
+                        sym: "trash",
+                        label: lang.pick("应用卸载", "Uninstall"),
+                        badge: (uninstall_count > 0).then(|| (uninstall_count.to_string(), false)),
+                    },
                 ],
             ),
             (
@@ -113,7 +129,7 @@ impl HubWindowController {
             ),
         ];
 
-        let mut y = 6.0;
+        let mut y = 4.0;
         for (sec_title, items) in sections {
             let sec_lbl =
                 make_colored_label(sec_title, 10.5, true, &NSColor::tertiaryLabelColor(), mtm);
@@ -122,12 +138,12 @@ impl HubWindowController {
                 CGSize::new(SIDEBAR_W - 36.0, 14.0),
             ));
             host.addSubview(&sec_lbl);
-            y += 19.0;
+            y += 17.0;
 
             for item in items {
                 let selected = active_tab == item.tab;
                 let row = MistCardView::new(
-                    CGRect::new(CGPoint::new(12.0, y), CGSize::new(SIDEBAR_W - 24.0, 32.0)),
+                    CGRect::new(CGPoint::new(12.0, y), CGSize::new(SIDEBAR_W - 24.0, 29.0)),
                     SurfaceStyle::NavRow { selected },
                     false,
                     mtm,
@@ -136,7 +152,7 @@ impl HubWindowController {
                 // Clean Mac App Store monochrome / Apple-Blue SF Symbol (no loud colored boxes)
                 let iv = NSImageView::initWithFrame(
                     NSImageView::alloc(mtm),
-                    CGRect::new(CGPoint::new(10.0, 7.0), CGSize::new(18.0, 18.0)),
+                    CGRect::new(CGPoint::new(10.0, 5.5), CGSize::new(18.0, 18.0)),
                 );
                 iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
                 if let Some(img) = sf_symbol(item.sym, 14.0, selected) {
@@ -148,7 +164,7 @@ impl HubWindowController {
 
                 let lbl = make_label(item.label, 13.0, selected, false, mtm);
                 lbl.setFrame(CGRect::new(
-                    CGPoint::new(36.0, 7.0),
+                    CGPoint::new(36.0, 5.5),
                     CGSize::new(128.0, 18.0),
                 ));
                 row.addSubview(&lbl);
@@ -168,7 +184,7 @@ impl HubWindowController {
                             mtm,
                         );
                         pill.setFrame(CGRect::new(
-                            CGPoint::new(SIDEBAR_W - 24.0 - pw - 8.0, 6.5),
+                            CGPoint::new(SIDEBAR_W - 24.0 - pw - 8.0, 5.0),
                             CGSize::new(pw, 19.0),
                         ));
                         row.addSubview(&pill);
@@ -182,7 +198,7 @@ impl HubWindowController {
                         );
                         cnt.setAlignment(NSTextAlignment::Right);
                         cnt.setFrame(CGRect::new(
-                            CGPoint::new(SIDEBAR_W - 24.0 - 34.0, 8.0),
+                            CGPoint::new(SIDEBAR_W - 24.0 - 34.0, 6.5),
                             CGSize::new(24.0, 16.0),
                         ));
                         row.addSubview(&cnt);
@@ -190,7 +206,7 @@ impl HubWindowController {
                 }
 
                 let hit = make_transparent_hit_button(
-                    CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W - 24.0, 32.0)),
+                    CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W - 24.0, 29.0)),
                     item.tag,
                     mtm,
                 );
@@ -201,9 +217,9 @@ impl HubWindowController {
                 row.addSubview(&hit);
 
                 host.addSubview(&row);
-                y += 33.0;
+                y += 30.0;
             }
-            y += 14.0;
+            y += 10.0;
         }
 
         // Mac App Store bottom-left Smart Footer:
@@ -273,8 +289,8 @@ impl HubWindowController {
 
             let brand_sub = make_label(
                 &match lang {
-                    Lang::Zh => format!("纯 Rust 应用商店 · v{cur_ver}"),
-                    Lang::En => format!("Pure-Rust Store · v{cur_ver}"),
+                    Lang::Zh => format!("Rust 应用商店 · v{cur_ver}"),
+                    Lang::En => format!("Rust App Store · v{cur_ver}"),
                 },
                 10.5,
                 false,

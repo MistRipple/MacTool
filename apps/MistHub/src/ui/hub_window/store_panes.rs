@@ -124,7 +124,7 @@ impl HubWindowController {
             cur_y += 194.0;
 
             let sec_lbl = make_bold_title(
-                lang.pick("精选纯 Rust 原生应用", "Curated Pure-Rust Essentials"),
+                lang.pick("精选 Rust 桌面应用", "Curated Rust Essentials"),
                 15.0,
                 mtm,
             );
@@ -203,8 +203,8 @@ impl HubWindowController {
                     "arrow.triangle.2.circlepath",
                     lang.pick("正在同步公开软件注册表…", "Syncing Public App Registry…"),
                     lang.pick(
-                        "正在从 MistRipple/misthub-registry 拉取最新纯 Rust 应用目录，请稍候片刻。",
-                        "Fetching the latest pure-Rust macOS catalog from MistRipple/misthub-registry…",
+                        "正在从 MistRipple/misthub-registry 拉取最新 Rust 应用目录，请稍候片刻。",
+                        "Fetching the latest Rust macOS catalog from MistRipple/misthub-registry…",
                     ),
                     None,
                     0isize,
@@ -227,8 +227,8 @@ impl HubWindowController {
                     "chevron.left.forwardslash.chevron.right",
                     lang.pick("编程开发分类虚位以待", "Developer Tools Coming Soon"),
                     lang.pick(
-                        "MistHub 只收录纯 Rust 打造的 macOS 原生应用（已完整打通 .zip 与 .dmg 静默校验安装）。欢迎开发者提交编辑器、终端与开发效率神器！",
-                        "MistHub exclusively curates pure-Rust native macOS apps (.zip & .dmg verified). Built a Rust dev tool? Submit it to be featured!",
+                        "MistHub 收录以 Rust 为核心的 macOS 桌面应用（不限前端框架，支持 .zip / .dmg 自动芯片匹配与验签安装）。欢迎提交编辑器、终端与开发效率神器！",
+                        "MistHub curates Rust-powered macOS apps (.zip & .dmg verified with auto chip matching). Built a Rust dev tool? Submit it to be featured!",
                     ),
                     Some(lang.pick("查看开发者上架指南", "Open Submission Guide")),
                     6isize,
@@ -239,8 +239,8 @@ impl HubWindowController {
                     "square.grid.2x2",
                     lang.pick("还没有安装任何已收录工具", "No Listed Tools Installed Yet"),
                     lang.pick(
-                        "前往「精选探索」即可一键安装经过校验的纯 Rust macOS 原生工具。",
-                        "Open Discover to install verified pure-Rust macOS utilities.",
+                        "前往「精选探索」即可一键安装经过校验的 Rust macOS 桌面工具。",
+                        "Open Discover to install verified Rust macOS apps.",
                     ),
                     Some(lang.pick("前往精选探索", "Browse Discover")),
                     0isize,
@@ -325,13 +325,13 @@ impl HubWindowController {
 
         // Frosted Apple editorial eyebrow badge
         let badge = MistCardView::new(
-            CGRect::new(CGPoint::new(24.0, 20.0), CGSize::new(212.0, 20.0)),
+            CGRect::new(CGPoint::new(24.0, 20.0), CGSize::new(192.0, 20.0)),
             SurfaceStyle::HeroEyebrowPill,
             false,
             mtm,
         );
         let eyebrow = make_colored_label(
-            "PURE RUST · MACOS NATIVE STORE",
+            "RUST · MACOS APP STORE",
             10.0,
             true,
             &NSColor::controlAccentColor(),
@@ -340,26 +340,29 @@ impl HubWindowController {
         eyebrow.setAlignment(NSTextAlignment::Center);
         eyebrow.setFrame(CGRect::new(
             CGPoint::new(6.0, 3.0),
-            CGSize::new(200.0, 14.0),
+            CGSize::new(180.0, 14.0),
         ));
         badge.addSubview(&eyebrow);
         hero.addSubview(&badge);
 
         let headline = make_bold_title(
-            lang.pick("纯 Rust 原生，轻如系统自带", "Pure Rust. Native Speed."),
+            lang.pick(
+                "Rust 驱动，精选高效 macOS 工具",
+                "Rust-Powered macOS Essentials",
+            ),
             23.0,
             mtm,
         );
         headline.setFrame(CGRect::new(
             CGPoint::new(24.0, 46.0),
-            CGSize::new(420.0, 30.0),
+            CGSize::new(430.0, 30.0),
         ));
         hero.addSubview(&headline);
 
         let desc = make_wrapped_label(
             lang.pick(
-                "只收录纯 Rust 打造的 macOS 必备工具 — 零 Electron 臃肿、零多余后台，全程 Ed25519 验签保护。",
-                "Exclusively curating pure-Rust macOS essentials—zero Electron bloat, Ed25519 verified .zip & .dmg installs.",
+                "汇聚 Rust 核心驱动的优质 macOS 桌面应用（官方自研坚持纯 Rust 原生）— 自动匹配芯片，全程验签保护。",
+                "Curating Rust-powered macOS apps (100% pure-Rust native for official tools) with automatic chip matching and signature verification.",
             ),
             12.5,
             true,
@@ -392,20 +395,37 @@ impl HubWindowController {
         );
         hero.addSubview(&cta2);
 
-        // Right-side floating Apple editorial icon triad (dynamically populated from catalog)
+        // Right-side floating Apple editorial icon triad (2 official + top-starred community when present)
         let slots: [(f64, f64, f64); 3] = [
             (card_w - 224.0, 26.0, 66.0),
             (card_w - 144.0, 82.0, 68.0),
             (card_w - 92.0, 18.0, 58.0),
         ];
-        let featured_ids: Vec<String> = self
-            .ivars()
-            .catalog
-            .borrow()
-            .iter()
-            .take(3)
-            .map(|s| s.id.clone())
-            .collect();
+        let featured_ids: Vec<String> = {
+            let catalog = self.ivars().catalog.borrow();
+            let mut ids: Vec<String> = catalog
+                .iter()
+                .filter(|s| matches!(s.trust_tier, AppTrustTier::Official))
+                .take(2)
+                .map(|s| s.id.clone())
+                .collect();
+            if let Some(top_comm) = catalog
+                .iter()
+                .filter(|s| matches!(s.trust_tier, AppTrustTier::Community))
+                .max_by_key(|s| s.github_stars.unwrap_or(0))
+            {
+                ids.push(top_comm.id.clone());
+            }
+            for s in catalog.iter() {
+                if ids.len() >= 3 {
+                    break;
+                }
+                if !ids.contains(&s.id) {
+                    ids.push(s.id.clone());
+                }
+            }
+            ids
+        };
         let local_map = self.ivars().local_apps.borrow();
         for (idx, app_id) in featured_ids.iter().enumerate() {
             let (x, y, sz) = slots[idx];
@@ -550,16 +570,18 @@ impl HubWindowController {
                 }
             }
             AppStatus::NotInstalled => {
-                let ver_lbl = make_colored_label(
-                    &format!("v{latest_ver}"),
-                    11.5,
-                    false,
-                    &NSColor::tertiaryLabelColor(),
-                    mtm,
-                );
+                let ver_text = match spec.release_date_ymd() {
+                    Some(d) => match lang {
+                        Lang::Zh => format!("v{latest_ver} · {d} 更新"),
+                        Lang::En => format!("v{latest_ver} · {d}"),
+                    },
+                    None => format!("v{latest_ver}"),
+                };
+                let ver_lbl =
+                    make_colored_label(&ver_text, 11.5, false, &NSColor::tertiaryLabelColor(), mtm);
                 ver_lbl.setFrame(CGRect::new(
                     CGPoint::new(badge_x, 22.0),
-                    CGSize::new(120.0, 16.0),
+                    CGSize::new(220.0, 16.0),
                 ));
                 card.addSubview(&ver_lbl);
             }

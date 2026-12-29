@@ -94,16 +94,14 @@ enum NavSection {
     Clean,
     Space,
     Apps,
-    Brew,
     Optimize,
     Monitor,
     Settings,
 }
-const NAV_SECTIONS: [NavSection; 7] = [
+const NAV_SECTIONS: [NavSection; 6] = [
     NavSection::Clean,
     NavSection::Space,
     NavSection::Apps,
-    NavSection::Brew,
     NavSection::Optimize,
     NavSection::Monitor,
     NavSection::Settings,
@@ -114,7 +112,6 @@ impl NavSection {
             Mode::Smart | Mode::Dev | Mode::Social => Self::Clean,
             Mode::Space | Mode::Large | Mode::Duplicates | Mode::Changes => Self::Space,
             Mode::Apps | Mode::Orphans => Self::Apps,
-            Mode::Brew => Self::Brew,
             Mode::Optimize => Self::Optimize,
             Mode::Monitor => Self::Monitor,
             Mode::Settings => Self::Settings,
@@ -128,7 +125,6 @@ impl NavSection {
             Self::Clean => &[Mode::Smart, Mode::Dev, Mode::Social],
             Self::Space => &[Mode::Space, Mode::Large, Mode::Duplicates, Mode::Changes],
             Self::Apps => &[Mode::Apps, Mode::Orphans],
-            Self::Brew => &[Mode::Brew],
             Self::Optimize => &[Mode::Optimize],
             Self::Monitor => &[Mode::Monitor],
             Self::Settings => &[Mode::Settings],
@@ -151,7 +147,6 @@ impl NavSection {
             Self::Clean => l.t("清理", "Clean"),
             Self::Space => l.t("空间", "Space"),
             Self::Apps => l.t("应用", "Apps"),
-            Self::Brew => "Brew",
             Self::Optimize => l.t("优化", "Optimize"),
             Self::Monitor => l.t("监控", "Monitor"),
             Self::Settings => l.t("设置", "Settings"),
@@ -314,7 +309,6 @@ fn parse_launch_mode(s: &str) -> Option<Mode> {
         "changes" => Some(Mode::Changes),
         "optimize" => Some(Mode::Optimize),
         "monitor" => Some(Mode::Monitor),
-        "brew" => Some(Mode::Brew),
         "settings" => Some(Mode::Settings),
         _ => None,
     }
@@ -1003,20 +997,13 @@ enum JobKind {
     OptimizeApply,
     QuickLook,
     Slim,
-    BrewScan,
-    BrewMutate,
 }
 
 impl JobKind {
     fn is_mutating(self) -> bool {
         matches!(
             self,
-            Self::Clean
-                | Self::ClearHistory
-                | Self::OptimizeApply
-                | Self::QuickLook
-                | Self::Slim
-                | Self::BrewMutate
+            Self::Clean | Self::ClearHistory | Self::OptimizeApply | Self::QuickLook | Self::Slim
         )
     }
 }
@@ -1131,8 +1118,6 @@ fn format_progress_status(kind: JobKind, p: &Progress, l: Lang) -> (String, Opti
             JobKind::QuickLook => l.t("QuickLook 刷新", "QuickLook refresh"),
             JobKind::Slim => l.t("正在瘦身", "Slimming"),
             JobKind::Protect => l.t("正在验证保护路径", "Checking protected paths"),
-            JobKind::BrewScan => l.t("正在读取 Homebrew", "Reading Homebrew"),
-            JobKind::BrewMutate => l.t("正在执行 Homebrew 操作", "Running Homebrew"),
             JobKind::Scan => l.t("正在扫描", "Scanning"),
         };
         let mut status = if kind == JobKind::OptimizeScan && total > 0 {
@@ -1169,9 +1154,7 @@ fn format_progress_status(kind: JobKind, p: &Progress, l: Lang) -> (String, Opti
                 | JobKind::ClearHistory
                 | JobKind::Scan
                 | JobKind::OptimizeScan
-                | JobKind::QuickLook
-                | JobKind::BrewScan
-                | JobKind::BrewMutate => {}
+                | JobKind::QuickLook => {}
             }
         }
         if !detail.is_empty() {
@@ -1247,77 +1230,6 @@ struct BodyViews {
     monitor_pause_btn: Option<Retained<MistCapsuleButton>>,
     monitor_headline_lbl: Option<Retained<NSTextField>>,
     monitor_sub_lbl: Option<Retained<NSTextField>>,
-    brew_live_host: Option<Retained<MistFlippedView>>,
-    brew_detail_host: Option<Retained<MistFlippedView>>,
-    brew_list_rows: Vec<(String, Retained<super::glass::GlassModuleView>)>,
-    brew_quick_queries: Vec<String>,
-    brew_clip: Option<Retained<NSClipView>>,
-    brew_cleanup_btn: Option<Retained<MistCapsuleButton>>,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum BrewTab {
-    #[default]
-    Installed,
-    Outdated,
-    Discover,
-    Services,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum BrewFilter {
-    #[default]
-    All,
-    Formula,
-    Cask,
-    Leaves,
-    Orphan,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum BrewDiscoverFilter {
-    #[default]
-    All,
-    Formula,
-    Cask,
-    NotInstalled,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum BrewServiceFilter {
-    #[default]
-    All,
-    Running,
-    Stopped,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum BrewSort {
-    #[default]
-    Size,
-    Name,
-}
-#[derive(Clone, Debug)]
-enum BrewRowAction {
-    Upgrade {
-        name: String,
-        kind: brew::BrewKind,
-    },
-    Install {
-        name: String,
-        kind: brew::BrewKind,
-        local_app_path: Option<PathBuf>,
-    },
-    Uninstall {
-        name: String,
-        kind: brew::BrewKind,
-        used_by: Vec<String>,
-    },
-    Pin {
-        name: String,
-    },
-    Unpin {
-        name: String,
-    },
-    Service {
-        name: String,
-        action: brew::BrewServiceAction,
-    },
 }
 #[derive(Clone, Debug)]
 enum MonitorRowTarget {
@@ -1397,26 +1309,6 @@ struct Vars {
     monitor_scroll_y: Cell<f64>,
     monitor_action_targets: RefCell<Vec<MonitorRowTarget>>,
     monitor_stopping: RefCell<BTreeSet<i32>>,
-    brew_snapshot: RefCell<Option<brew::BrewSnapshot>>,
-    brew_not_installed: Cell<bool>,
-    brew_load_cancelled: Cell<bool>,
-    brew_tab: Cell<BrewTab>,
-    brew_filter: Cell<BrewFilter>,
-    brew_discover_filter: Cell<BrewDiscoverFilter>,
-    brew_service_filter: Cell<BrewServiceFilter>,
-    brew_sort: Cell<BrewSort>,
-    brew_query: RefCell<String>,
-    brew_discover_query: RefCell<String>,
-    brew_discover_results: RefCell<Vec<brew::BrewCatalogItem>>,
-    brew_discover_searched: Cell<bool>,
-    brew_pending_discover_query: RefCell<Option<String>>,
-    brew_selected_key: RefCell<Option<String>>,
-    brew_list_keys: RefCell<Vec<String>>,
-    brew_detail_homepage: RefCell<String>,
-    brew_detail_reveal_path: RefCell<Option<PathBuf>>,
-    brew_detail_copy_cmd: RefCell<String>,
-    brew_row_actions: RefCell<Vec<BrewRowAction>>,
-    brew_scroll_y: Cell<f64>,
     telemetry_gen: Cell<u64>,
     telemetry_timer: RefCell<Option<Retained<NSTimer>>>,
     telemetry_next: Cell<Option<(u64, TelemetryTickKind)>>,
@@ -1708,68 +1600,6 @@ define_class!(
      self.ivars().monitor_scroll_y.set(0.0);
      self.refresh_monitor_live_ui();
  }
- #[unsafe(method(tidoBrewTab:))]
- fn brew_tab_action(&self,sender:&AnyObject){let idx:isize=unsafe{msg_send![sender,tag]};self.brew_select_tab(idx)}
- #[unsafe(method(tidoBrewFilter:))]
- fn brew_filter_action(&self,sender:&AnyObject){let idx:isize=unsafe{msg_send![sender,tag]};self.brew_select_filter(idx)}
- #[unsafe(method(tidoBrewSort:))]
- fn brew_sort_action(&self,sender:&AnyObject){let idx:isize=unsafe{msg_send![sender,tag]};self.brew_select_sort(idx)}
- #[unsafe(method(tidoBrewSearch:))]
- fn brew_search_action(&self,sender:&NSSearchField){
-     let query = sender.stringValue().to_string();
-     let mut q = self.ivars().brew_query.borrow_mut();
-     if *q == query {
-         return;
-     }
-     *q = query;
-     drop(q);
-     self.ivars().brew_scroll_y.set(0.0);
-     self.refresh_brew_list_only();
- }
- #[unsafe(method(tidoBrewDiscoverSearch:))]
- fn brew_discover_search_action(&self,sender:&NSSearchField){
-     let query = sender.stringValue().to_string();
-     self.ivars().brew_discover_query.replace(query.clone());
-     let trigger = NSApplication::sharedApplication(self.mtm())
-         .currentEvent()
-         .is_some_and(|ev| ev.r#type() == objc2_app_kit::NSEventType::KeyDown && ev.keyCode() == 36);
-     if trigger && !query.trim().is_empty() && !self.current_busy() {
-         self.launch_brew_discover(query);
-     }
- }
- #[unsafe(method(tidoBrewDiscoverGo:))]
- fn brew_discover_go_action(&self,_sender:&AnyObject){
-     let q = self.ivars().brew_discover_query.borrow().trim().to_owned();
-     if !q.is_empty() {
-         self.launch_brew_discover(q);
-     }
- }
- #[unsafe(method(tidoBrewLoad:))]
- fn brew_load_action(&self,_sender:&AnyObject){self.launch_brew_load()}
- #[unsafe(method(tidoBrewUpdate:))]
- fn brew_update_action(&self,_sender:&AnyObject){self.launch_brew_op(brew::BrewOp::Update)}
- #[unsafe(method(tidoBrewUpgradeAll:))]
- fn brew_upgrade_all_action(&self,_sender:&AnyObject){self.brew_confirm_upgrade_all()}
- #[unsafe(method(tidoBrewCleanupMenu:))]
- fn brew_cleanup_menu_action(&self,_sender:&AnyObject){self.brew_show_cleanup_menu()}
- #[unsafe(method(tidoBrewCleanup:))]
- fn brew_cleanup_action(&self,_sender:&AnyObject){self.brew_confirm_cleanup()}
- #[unsafe(method(tidoBrewAutoremove:))]
- fn brew_autoremove_action(&self,_sender:&AnyObject){self.brew_confirm_autoremove()}
- #[unsafe(method(tidoBrewRowAction:))]
- fn brew_row_action(&self,sender:&AnyObject){let idx:isize=unsafe{msg_send![sender,tag]};if idx>=0{self.brew_trigger_row_action(idx as usize)}}
- #[unsafe(method(tidoBrewSelect:))]
- fn brew_select_action(&self,sender:&AnyObject){let idx:isize=unsafe{msg_send![sender,tag]};if idx>=0{self.brew_select_row(idx as usize)}}
- #[unsafe(method(tidoBrewOpenHomepage:))]
- fn brew_open_homepage_action(&self,_sender:&AnyObject){self.brew_open_detail_homepage()}
- #[unsafe(method(tidoBrewRevealPath:))]
- fn brew_reveal_path_action(&self,_sender:&AnyObject){self.brew_reveal_detail_path()}
- #[unsafe(method(tidoBrewCopyCmd:))]
- fn brew_copy_cmd_action(&self,_sender:&AnyObject){self.brew_copy_detail_cmd()}
- #[unsafe(method(tidoBrewQuickSearch:))]
- fn brew_quick_search_action(&self,sender:&AnyObject){let idx:isize=unsafe{msg_send![sender,tag]};if idx>=0{self.brew_trigger_quick_search(idx as usize)}}
- #[unsafe(method(tidoBrewCopyInstall:))]
- fn brew_copy_install_action(&self,_sender:&AnyObject){self.brew_copy_install_cmd()}
  #[unsafe(method(tidoScrolled:))]
  fn scrolled(&self,_:&NSNotification){self.refresh_rows()}
  #[unsafe(method(tidoSearch:))]
@@ -1904,26 +1734,6 @@ pub fn run() {
         monitor_scroll_y: Cell::new(0.0),
         monitor_action_targets: RefCell::new(Vec::new()),
         monitor_stopping: RefCell::new(BTreeSet::new()),
-        brew_snapshot: RefCell::new(None),
-        brew_not_installed: Cell::new(false),
-        brew_load_cancelled: Cell::new(false),
-        brew_tab: Cell::new(BrewTab::Installed),
-        brew_filter: Cell::new(BrewFilter::All),
-        brew_discover_filter: Cell::new(BrewDiscoverFilter::All),
-        brew_service_filter: Cell::new(BrewServiceFilter::All),
-        brew_sort: Cell::new(BrewSort::Size),
-        brew_query: RefCell::new(String::new()),
-        brew_discover_query: RefCell::new(String::new()),
-        brew_discover_results: RefCell::new(Vec::new()),
-        brew_discover_searched: Cell::new(false),
-        brew_pending_discover_query: RefCell::new(None),
-        brew_selected_key: RefCell::new(None),
-        brew_list_keys: RefCell::new(Vec::new()),
-        brew_detail_homepage: RefCell::new(String::new()),
-        brew_detail_reveal_path: RefCell::new(None),
-        brew_detail_copy_cmd: RefCell::new(String::new()),
-        brew_row_actions: RefCell::new(Vec::new()),
-        brew_scroll_y: Cell::new(0.0),
         telemetry_gen: Cell::new(0),
         telemetry_timer: RefCell::new(None),
         telemetry_next: Cell::new(None),
@@ -1969,16 +1779,7 @@ impl Controller {
                 }
             }
             if let Some(q) = opts.monitor_query {
-                if self.state().mode == Mode::Brew {
-                    let trimmed = q.trim().to_owned();
-                    if !trimmed.is_empty() {
-                        v.brew_tab.set(BrewTab::Discover);
-                        v.brew_discover_query.replace(trimmed.clone());
-                        v.brew_pending_discover_query.replace(Some(trimmed));
-                    }
-                } else {
-                    v.monitor_query.replace(q);
-                }
+                v.monitor_query.replace(q);
             }
         }
         let w = &self.ivars().window;
@@ -2030,8 +1831,6 @@ impl Controller {
                 .set(self.main_window_actively_visible());
             if let Some(root) = opts.root {
                 self.resolve_folder(root, FolderRequest::Launch(opts.auto_scan));
-            } else if self.state().mode == Mode::Brew {
-                self.maybe_lazy_load_brew();
             } else if (opts.auto_scan || self.state().mode == Mode::Changes) && !self.current_busy()
             {
                 if self.state().mode == Mode::Optimize {
@@ -2722,19 +2521,6 @@ impl Controller {
         v.monitor_snapshot.replace(None);
         v.monitor_action_targets.borrow_mut().clear();
         v.monitor_collapsed.borrow_mut().clear();
-        if !v.jobs.borrow().running(Mode::Brew) {
-            v.brew_snapshot.replace(None);
-            v.brew_load_cancelled.set(false);
-            v.brew_discover_results.borrow_mut().clear();
-            v.brew_discover_searched.set(false);
-            v.brew_pending_discover_query.replace(None);
-            v.brew_selected_key.replace(None);
-            v.brew_list_keys.borrow_mut().clear();
-            v.brew_detail_homepage.borrow_mut().clear();
-            v.brew_detail_reveal_path.replace(None);
-            v.brew_detail_copy_cmd.borrow_mut().clear();
-            v.brew_row_actions.borrow_mut().clear();
-        }
         v.protected_probes.borrow_mut().clear();
         if !popover_open {
             v.last_snapshot.replace(None);
@@ -2797,15 +2583,11 @@ impl Controller {
         let mode = self.state().mode;
         if mode == Mode::Changes && !self.current_busy() && !self.ivars().jobs.borrow().removing() {
             self.launch(vec![]);
-        } else if mode == Mode::Brew {
-            self.maybe_lazy_load_brew();
         } else if auto_scan && !self.current_busy() {
             if mode == Mode::Optimize && self.state().opt_report.is_none() {
                 self.launch_optimize_scan();
-            } else if !matches!(
-                mode,
-                Mode::Optimize | Mode::Monitor | Mode::Brew | Mode::Settings
-            ) && self.state().report.is_none()
+            } else if !matches!(mode, Mode::Optimize | Mode::Monitor | Mode::Settings)
+                && self.state().report.is_none()
             {
                 self.launch(vec![]);
             }

@@ -1,6 +1,8 @@
 mod app_commands;
+mod brew_pane;
 mod health_commands;
 mod submission_commands;
+mod uninstall_pane;
 
 mod catalog_view;
 mod detail_pane;
@@ -38,9 +40,10 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
 
 use misthub::core::catalog::{
-    AppCategory, AppStatus, DEFAULT_GITHUB_ASSET_REGEX, GITHUB_ORG_URL, InstallSource,
-    LocalAppInfo, ManagedAppSpec, REGISTRY_REPO_URL, RemoteReleaseInfo, SubmissionDraft,
-    SubmissionMode, WEBSITE_HOME_URL, evaluate_app_status, normalize_repo_identity,
+    AppCategory, AppStatus, AppTrustTier, DEFAULT_GITHUB_ASSET_REGEX, GITHUB_ORG_URL,
+    InstallSource, LocalAppInfo, ManagedAppSpec, REGISTRY_REPO_URL, RemoteReleaseInfo,
+    SubmissionDraft, SubmissionMode, WEBSITE_HOME_URL, evaluate_app_status,
+    normalize_repo_identity,
 };
 use misthub::core::updater::{MISTHUB_RELEASES_PAGE_URL, UpdateManifest};
 use misthub::core::{
@@ -107,6 +110,8 @@ pub enum NavTab {
     Developer,
     Installed,
     Updates,
+    Homebrew,
+    Uninstall,
     Submit,
     Settings,
 }
@@ -215,6 +220,8 @@ pub struct HubWindowIvars {
     feedback_gen: Cell<u64>,
     toast: RefCell<Option<ToastState>>,
     toast_gen: Cell<u64>,
+    brew: RefCell<brew_pane::BrewPaneState>,
+    uninstall: RefCell<uninstall_pane::UninstallPaneState>,
 }
 
 define_class!(
@@ -299,6 +306,8 @@ define_class!(
                 4 => NavTab::Installed,
                 5 => NavTab::Updates,
                 6 => NavTab::Submit,
+                8 => NavTab::Homebrew,
+                9 => NavTab::Uninstall,
                 _ => NavTab::Settings,
             };
             self.switch_tab(tab);
@@ -856,6 +865,178 @@ define_class!(
                 self.request_misthub_self_update(m);
             }
         }
+
+        // --- Homebrew Manager Actions ---
+        #[unsafe(method(hubBrewTab:))]
+        fn act_brew_tab(&self, sender: &NSButton) {
+            self.handle_brew_tab(sender.tag());
+        }
+
+        #[unsafe(method(hubBrewFilter:))]
+        fn act_brew_filter(&self, sender: &NSButton) {
+            self.handle_brew_filter(sender.tag());
+        }
+
+        #[unsafe(method(hubBrewSort:))]
+        fn act_brew_sort(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_sort();
+        }
+
+        #[unsafe(method(hubBrewLocalSearch:))]
+        fn act_brew_local_search(&self, sender: &NSSearchField) {
+            self.handle_brew_local_search(sender);
+        }
+
+        #[unsafe(method(hubBrewDiscoverSearch:))]
+        fn act_brew_discover_search(&self, sender: &NSSearchField) {
+            self.handle_brew_discover_search(sender);
+        }
+
+        #[unsafe(method(hubBrewDiscoverGo:))]
+        fn act_brew_discover_go(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_discover_go();
+        }
+
+        #[unsafe(method(hubBrewQuickQuery:))]
+        fn act_brew_quick_query(&self, sender: &NSButton) {
+            self.handle_brew_quick_query(sender.tag());
+        }
+
+        #[unsafe(method(hubBrewSelectRow:))]
+        fn act_brew_select_row(&self, sender: &NSButton) {
+            self.handle_brew_select_row(sender.tag());
+        }
+
+        #[unsafe(method(hubBrewReload:))]
+        fn act_brew_reload(&self, _sender: Option<&AnyObject>) {
+            self.launch_brew_load();
+        }
+
+        #[unsafe(method(hubBrewUpdateIndex:))]
+        fn act_brew_update_index(&self, _sender: Option<&AnyObject>) {
+            self.launch_brew_op(misthub::core::brew::BrewOp::Update);
+        }
+
+        #[unsafe(method(hubBrewCleanupMenu:))]
+        fn act_brew_cleanup_menu(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_cleanup_menu();
+        }
+
+        #[unsafe(method(hubBrewCleanup:))]
+        fn act_brew_cleanup(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_cleanup();
+        }
+
+        #[unsafe(method(hubBrewAutoremove:))]
+        fn act_brew_autoremove(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_autoremove();
+        }
+
+        #[unsafe(method(hubBrewUpgradeAll:))]
+        fn act_brew_upgrade_all(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_upgrade_all();
+        }
+
+        #[unsafe(method(hubBrewCancel:))]
+        fn act_brew_cancel(&self, _sender: Option<&AnyObject>) {
+            self.brew_cancel_current();
+        }
+
+        #[unsafe(method(hubBrewDetailAction:))]
+        fn act_brew_detail_action(&self, sender: &NSButton) {
+            self.handle_brew_detail_action(sender.tag());
+        }
+
+        #[unsafe(method(hubBrewRevealPath:))]
+        fn act_brew_reveal_path(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_reveal_path();
+        }
+
+        #[unsafe(method(hubBrewOpenHomepage:))]
+        fn act_brew_open_homepage(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_open_homepage();
+        }
+
+        #[unsafe(method(hubBrewCopyCmd:))]
+        fn act_brew_copy_cmd(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_copy_cmd();
+        }
+
+        #[unsafe(method(hubBrewCopyInstall:))]
+        fn act_brew_copy_install(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_copy_install_cmd();
+        }
+
+        // --- App Uninstaller & Bound-Residual Cleaner Actions ---
+        #[unsafe(method(hubUninstallRescan:))]
+        fn act_uninstall_rescan(&self, _sender: Option<&AnyObject>) {
+            self.launch_uninstall_scan();
+        }
+
+        #[unsafe(method(hubUninstallCancel:))]
+        fn act_uninstall_cancel(&self, _sender: Option<&AnyObject>) {
+            self.uninstall_cancel_scan();
+        }
+
+        #[unsafe(method(hubUninstallSort:))]
+        fn act_uninstall_sort(&self, _sender: Option<&AnyObject>) {
+            self.handle_uninstall_sort();
+        }
+
+        #[unsafe(method(hubUninstallFilter:))]
+        fn act_uninstall_filter(&self, sender: &NSButton) {
+            self.handle_uninstall_filter(sender.tag());
+        }
+
+        #[unsafe(method(hubUninstallSearch:))]
+        fn act_uninstall_search(&self, sender: &NSSearchField) {
+            self.handle_uninstall_search(sender);
+        }
+
+        #[unsafe(method(hubUninstallSelectApp:))]
+        fn act_uninstall_select_app(&self, sender: &NSButton) {
+            self.handle_uninstall_select_app(sender.tag());
+        }
+
+        #[unsafe(method(hubUninstallToggleApp:))]
+        fn act_uninstall_toggle_app(&self, sender: &NSButton) {
+            self.handle_uninstall_toggle_app(sender);
+        }
+
+        #[unsafe(method(hubUninstallToggleRes:))]
+        fn act_uninstall_toggle_res(&self, sender: &NSButton) {
+            self.handle_uninstall_toggle_residual(sender);
+        }
+
+        #[unsafe(method(hubUninstallToggleAllRes:))]
+        fn act_uninstall_toggle_all_res(&self, _sender: Option<&AnyObject>) {
+            self.handle_uninstall_toggle_all_residuals();
+        }
+
+        #[unsafe(method(hubUninstallRevealApp:))]
+        fn act_uninstall_reveal_app(&self, _sender: Option<&AnyObject>) {
+            self.handle_uninstall_reveal_app();
+        }
+
+        #[unsafe(method(hubUninstallRevealRes:))]
+        fn act_uninstall_reveal_res(&self, sender: &NSButton) {
+            self.handle_uninstall_reveal_residual(sender.tag());
+        }
+
+        #[unsafe(method(hubUninstallModeMenu:))]
+        fn act_uninstall_mode_menu(&self, _sender: Option<&AnyObject>) {
+            self.handle_uninstall_mode_menu();
+        }
+
+        #[unsafe(method(hubUninstallPickMode:))]
+        fn act_uninstall_pick_mode(&self, sender: &NSMenuItem) {
+            self.handle_uninstall_pick_mode(sender.tag());
+        }
+
+        #[unsafe(method(hubUninstallExecute:))]
+        fn act_uninstall_execute(&self, _sender: Option<&AnyObject>) {
+            self.handle_uninstall_execute();
+        }
     }
 );
 
@@ -1059,6 +1240,8 @@ impl HubWindowController {
             feedback_gen: Cell::new(0),
             toast: RefCell::new(None),
             toast_gen: Cell::new(0),
+            brew: RefCell::new(brew_pane::BrewPaneState::default()),
+            uninstall: RefCell::new(uninstall_pane::UninstallPaneState::default()),
         });
         let ctrl: Retained<Self> = unsafe { msg_send![super(this), init] };
 
@@ -1102,8 +1285,13 @@ impl HubWindowController {
     }
 
     pub fn switch_tab(&self, tab: NavTab) {
-        if self.ivars().active_tab.get() == NavTab::Submit {
+        let prev = self.ivars().active_tab.get();
+        if prev == NavTab::Submit {
             let _ = self.capture_submit_draft();
+        } else if prev == NavTab::Homebrew {
+            self.brew_save_list_scroll();
+        } else if prev == NavTab::Uninstall {
+            self.uninstall_save_scroll();
         }
         *self.ivars().lightbox_screenshot.borrow_mut() = None;
         *self.ivars().selected_detail_app_id.borrow_mut() = None;
@@ -1111,6 +1299,10 @@ impl HubWindowController {
         self.rebuild_ui();
         if tab == NavTab::Settings && self.ivars().health_reports.borrow().is_empty() {
             self.run_health_scan_async(false);
+        } else if tab == NavTab::Homebrew {
+            self.maybe_lazy_load_brew();
+        } else if tab == NavTab::Uninstall {
+            self.maybe_lazy_scan_uninstall();
         }
     }
 
@@ -1121,6 +1313,9 @@ impl HubWindowController {
         let tab = self.ivars().active_tab.get();
         if tab == NavTab::Submit {
             return format!("submit:{:?}", self.ivars().dev_subtab.get());
+        }
+        if tab == NavTab::Homebrew {
+            return format!("brew:{:?}", self.ivars().brew.borrow().tab);
         }
         format!("tab:{tab:?}")
     }

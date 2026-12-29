@@ -101,14 +101,6 @@ fn empty_headline(s: &State, l: Lang) -> (String, String) {
             )
             .into(),
         ),
-        Mode::Brew => (
-            l.t("Homebrew 包管理", "Homebrew Manager").into(),
-            l.t(
-                "管理 Formula / Cask、更新索引、搜索安装、卸载、清理旧版与孤儿依赖及服务启停",
-                "Manage Formulae & Casks, update, search & install, uninstall, clean up, and control services",
-            )
-            .into(),
-        ),
         Mode::Settings => (String::new(), String::new()),
     }
 }
@@ -653,15 +645,6 @@ impl Controller {
                     l.t("正在瘦身应用", "Slimming App").to_string(),
                     l.t("取消瘦身", "Cancel Slimming"),
                 ),
-                JobKind::BrewScan => (
-                    l.t("正在读取 Homebrew", "Loading Homebrew").to_string(),
-                    l.t("取消", "Cancel"),
-                ),
-                JobKind::BrewMutate => (
-                    l.t("正在执行 Homebrew 操作", "Running Homebrew")
-                        .to_string(),
-                    l.t("取消", "Cancel"),
-                ),
                 JobKind::Scan => {
                     let heading = if mode.folder() {
                         format!(
@@ -892,13 +875,10 @@ mod tests {
     }
 
     #[test]
-    fn topbar_disk_and_brew_corridor_fit_at_min_width() {
+    fn topbar_disk_corridor_fits_at_min_width() {
         let min_w = 960.0_f64;
-        for (lang, nav_seg_w, go_w, brew_seg_w) in [
-            (Lang::Zh, 60.0_f64, 60.0_f64, 340.0_f64),
-            (Lang::En, 66.0_f64, 68.0_f64, 356.0_f64),
-        ] {
-            let nav_w = nav_seg_w * 6.0 + 8.0;
+        for (lang, nav_seg_w) in [(Lang::Zh, 60.0_f64), (Lang::En, 66.0_f64)] {
+            let nav_w = nav_seg_w * 5.0 + 8.0;
             let nav_x = ((min_w - nav_w) * 0.5).round();
             let nav_right = nav_x + nav_w;
             let gear_x = min_w - 58.0;
@@ -912,15 +892,6 @@ mod tests {
             assert!(
                 disk_x + disk_w + 14.0 <= gear_x,
                 "{lang:?}: disk slot collides with settings gear"
-            );
-
-            let sw = (min_w - 820.0).clamp(184.0, 240.0);
-            let search_x = min_w - PAGE_PAD_X - go_w - 8.0 - sw;
-            let pill_x = PAGE_PAD_X + brew_seg_w + 10.0;
-            let avail = search_x - pill_x - 10.0;
-            assert!(
-                avail >= 170.0,
-                "{lang:?}: Brew progress corridor too tight: {avail}"
             );
         }
     }

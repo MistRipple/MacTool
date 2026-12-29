@@ -261,7 +261,7 @@ impl HubWindowController {
 
                 let headline = if for_submit {
                     lang.pick(
-                        "提交纯 Rust 应用前请先登录 GitHub",
+                        "提交 Rust 应用前请先登录 GitHub",
                         "Sign in with GitHub to Submit a Rust App",
                     )
                 } else {
@@ -684,10 +684,10 @@ impl HubWindowController {
             (
                 "cpu",
                 (0.145, 0.388, 0.922),
-                lang.pick("1. 纯 Rust 原生准入标准", "1. Pure-Rust Native Standard"),
+                lang.pick("1. Rust 核心准入标准", "1. Rust-Core Listing Standard"),
                 lang.pick(
-                    "仅收录以 Rust 为主的 macOS 13+ 原生应用，不接受 Electron 或 WebView 套壳。请提交 ZIP 或 DMG。应用可用自签名、临时签名（ad hoc）或 Developer ID 签名，须通过完整性校验。",
-                    "Submit a native macOS 13+ Rust app in a ZIP or DMG. No Electron or WebView wrappers. Self-signed, ad hoc and Developer ID signatures are accepted and must pass integrity checks.",
+                    "收录以 Rust 为核心（仓库 Rust 占比 ≥ 50%，精品项目可酌情收录）的 macOS 应用，不限前端 UI 框架；官方自研产品保持纯 Rust 原生。请提交 ZIP 或 DMG，自签名、ad hoc 或 Developer ID 签名均须通过完整性校验。",
+                    "Curates Rust-core macOS apps (50%+ Rust codebase, any UI framework; MistRipple official apps remain 100% pure Rust). Submit a ZIP or DMG with valid self-signed, ad hoc, or Developer ID integrity.",
                 ),
             ),
             (

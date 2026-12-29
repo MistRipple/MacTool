@@ -16,114 +16,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::Ordering::Relaxed;
 pub(super) use traversal::Pending;
 
+use mistkit::app_inventory::{
+    PROTECTED_SOCIAL_DATA as CHAT, RESIDUAL_LIB_SUBDIRS as LIBS, is_social_path as social_path,
+};
+
 const LIMIT: u64 = 2_000_000;
 pub(super) const MAX_ROWS: usize = 100_000;
-const LIBS: [&str; 10] = [
-    "Caches",
-    "Logs",
-    "Preferences",
-    "Application Support",
-    "Saved Application State",
-    "HTTPStorages",
-    "WebKit",
-    "Containers",
-    "Application Scripts",
-    "LaunchAgents",
-];
-const CHAT: &[(&str, &[&str])] = &[
-    (
-        "WeChat",
-        &[
-            "Containers/com.tencent.xinWeChat",
-            "Containers/com.tencent.WeChat",
-            "Application Support/com.tencent.xinWeChat",
-            "Group Containers/5A4RE8SF68.com.tencent.xinWeChat",
-        ],
-    ),
-    (
-        "WeCom",
-        &[
-            "Containers/com.tencent.WeWorkMac",
-            "Group Containers/88L2Q4487U.com.tencent.WeWorkMac",
-            "Application Support/WXWork",
-        ],
-    ),
-    (
-        "QQ",
-        &[
-            "Containers/com.tencent.qq",
-            "Application Support/QQ",
-            "Application Support/com.tencent.qq",
-            "Containers/com.tencent.mqq",
-        ],
-    ),
-    (
-        "Telegram",
-        &[
-            "Application Support/Telegram Desktop",
-            "Group Containers/6N38VWS5BX.ru.keepcoder.Telegram",
-            "Containers/ru.keepcoder.Telegram",
-            "Containers/org.telegram.desktop",
-        ],
-    ),
-    (
-        "Slack",
-        &[
-            "Application Support/Slack",
-            "Containers/com.tinyspeck.slackmacgap",
-        ],
-    ),
-    (
-        "Discord",
-        &[
-            "Application Support/discord",
-            "Application Support/discordptb",
-            "Application Support/discordcanary",
-        ],
-    ),
-    (
-        "Feishu",
-        &[
-            "Application Support/LarkShell",
-            "Application Support/Feishu",
-            "Application Support/Lark",
-            "Containers/com.bytedance.feishu",
-            "Containers/com.bytedance.lark",
-        ],
-    ),
-    (
-        "DingTalk",
-        &[
-            "Containers/com.alibaba.DingTalkMac",
-            "Application Support/DingTalkMac",
-            "Application Support/DingTalk",
-        ],
-    ),
-    (
-        "WhatsApp",
-        &[
-            "Group Containers/group.net.whatsapp.WhatsApp.shared",
-            "Containers/net.whatsapp.WhatsApp",
-            "Application Support/WhatsApp",
-        ],
-    ),
-    (
-        "LINE",
-        &[
-            "Containers/jp.naver.line.mac",
-            "Group Containers/VUTU7AKEUR.jp.naver.line.mac",
-        ],
-    ),
-    (
-        "Teams",
-        &[
-            "Group Containers/UBF8T346G9.com.microsoft.teams",
-            "Containers/com.microsoft.teams2",
-            "Application Support/Microsoft/Teams",
-        ],
-    ),
-    ("Signal", &["Application Support/Signal"]),
-];
 
 // Compare saved exclusions using the same spelling rules as Git and launchd.
 // Never use a folded name to access the filesystem. Most components are ASCII.
@@ -1440,12 +1338,6 @@ pub(super) fn installed_counts(s: &Scope, prog: &Progress) -> Option<HashMap<Str
     let inventory = scanner.installed(false);
     (!prog.stop() && !scanner.out.truncated && !inventory.incomplete).then_some(inventory.counts)
 }
-fn social_path(lib: &Path, p: &Path) -> bool {
-    p.strip_prefix(lib).is_ok_and(|rel| {
-        CHAT.iter()
-            .any(|(_, dirs)| dirs.iter().any(|d| starts_with_ci(rel, d)))
-    })
-}
 /// Best-effort lowercase app-name -> Bundle ID lookup for installed third-party `.app` bundles.
 /// Used to identify non-reverse-DNS caches in `~/Library/Caches` (e.g. `Notion`, `Cursor`, `Spotify`)
 /// and attach their real Bundle ID for running-app checks, without polluting scan skip/visit counts.
@@ -1900,7 +1792,7 @@ pub fn run(mode: Mode, s: &Scope, prog: &Progress) -> Report {
             }
         }
         Mode::Changes => return history::changes(s),
-        Mode::Optimize | Mode::Monitor | Mode::Brew | Mode::Settings => {}
+        Mode::Optimize | Mode::Monitor | Mode::Settings => {}
     }
     if x.out.rows.iter().any(|row| {
         (row.selectable() || row.can_recheck_build() || row.kind == Kind::Original)

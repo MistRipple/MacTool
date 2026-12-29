@@ -22,7 +22,7 @@
     <td align="center" width="50%">
       <img src="docs/screenshots/01-clean-liquid-glass.png" alt="Tido 液态玻璃清理主界面" width="100%" />
       <br />
-      <sub><b>全新液态玻璃界面（深色外观）</b>：极简顶部 6 标签导航 · 右上角常驻磁盘空间指示 · 零产品图标</sub>
+      <sub><b>全新液态玻璃界面（深色外观）</b>：极简顶部 5 标签导航 · 右上角常驻磁盘空间指示 · 零产品图标</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/02-space-sunburst.png" alt="Tido 空间分析三层同心旭日图" width="100%" />
@@ -32,19 +32,12 @@
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/03-brew-manager.png" alt="Tido 内置 Homebrew 管理器" width="100%" />
-      <br />
-      <sub><b>Homebrew 管理器</b>：已安装 / 可更新 / 发现安装 / 服务管理 · 主从详情与本机应用识别</sub>
-    </td>
-    <td align="center" width="50%">
       <img src="docs/screenshots/04-monitor-timeline.png" alt="Tido 实时监控时间轴与进程检索" width="100%" />
       <br />
       <sub><b>实时系统监控</b>：CPU / GPU / 内存 / 网络与端口时间轴 · 应用与端口实时搜索 · 进程停止</sub>
     </td>
-  </tr>
-  <tr>
-    <td align="center" colspan="2">
-      <img src="docs/screenshots/05-settings-menubar.png" alt="Tido 状态栏指标开关与偏好设置" width="76%" />
+    <td align="center" width="50%">
+      <img src="docs/screenshots/05-settings-menubar.png" alt="Tido 状态栏指标开关与偏好设置" width="100%" />
       <br />
       <sub><b>状态栏自由搭配与偏好设置</b>：CPU / GPU / 内存 / 流量 / 磁盘 / 电源 / 温度独立开关 · 等宽防抖动实时预览</sub>
     </td>
@@ -71,7 +64,6 @@ Tido 是 **MistRipple** 套件下的纯粹 Rust + AppKit 原生 macOS 磁盘空�
   - **系统优化**：先只读检测，再按勾选的任务执行和复核。访达预览异常时，可单独使用「刷新 QuickLook」。
   - **空间变化**：本机保存历史扫描快照，按「全部 / 增大 / 减小」对比目录体积增减，支持一键跳转原模块复查或清除快照。
   - **清理模式选择与统一弹窗**：清理按钮右侧下拉支持在「移至废纸篓」（默认）与「彻底清理」（强制二次确认）间切换；全系弹窗复用共享无图标液态玻璃确认框。
-  - **Homebrew 管理器**：按需懒加载本地 Formula、Cask 与服务状态，支持发现搜索、升级/卸载/清理维护，并自动识别 `/Applications` 中已安装的本机同名应用。
   - **状态栏常驻与实时监控**：支持自由组合 CPU、GPU、内存、流量、磁盘、电池供电与温度指标（等宽防抖动）；提供悬浮实时详情面板与窗口内时间轴，支持按程序名/进程名/端口号检索并停止进程。
   - **偏好设置**：中/英文切换、外观（跟随系统 / 浅色 / 深色）、状态栏指标搭配、逐项管理保护路径以及基于 Ed25519 签名验证的应用内自动更新。
 
@@ -138,7 +130,6 @@ Tido is a pure Rust + native AppKit macOS disk analyzer and conservative cleaner
   - **Social Media**: Native app-icon read-only capacity breakdown for messaging containers (Finder reveal only; no speculative parsing of private chat DBs).
   - **Optimize** runs read-only checks, then applies and verifies the tasks you select. Use **Refresh QuickLook** separately for Finder preview issues.
   - **Changes**: Local directory size snapshots with All / Grown / Shrunk filtering and quick jump-back inspection.
-  - **Homebrew Manager**: Lazy-loads local Formulae, Casks, and Services with search, update/uninstall/maintenance actions, and automatic detection of matching local apps in `/Applications`.
   - **Menu Bar Telemetry & Live Monitor**: Toggle individual CPU, GPU, memory, network, disk, battery/power, and temperature readouts with fixed-width alignment, live popover, timeline charts, and app/process/port search with process stop actions.
   - **Cleanup Mode & Dialogs**: Split-dropdown cleanup button defaults to Trash with explicit confirmation for permanent delete, using shared icon-free Liquid Glass modal dialogs.
   - **Settings**: Bilingual (Chinese / English), Light / Dark / System appearance, menu bar metric toggles, per-item Protected Paths card, and Ed25519-verified in-app updates.

@@ -678,11 +678,18 @@ impl HubWindowController {
         } else {
             ("—".to_string(), lang.pick("累计下载", "Installs"))
         };
+        let ver_sub = spec
+            .release_date_ymd()
+            .map(|d| match lang {
+                Lang::Zh => format!("{d} 更新"),
+                Lang::En => format!("Updated {d}"),
+            })
+            .unwrap_or_else(|| lang.pick("当前最新", "Latest").to_string());
         let cols = [
             (
                 lang.pick("版本", "VERSION"),
                 format!("v{latest_ver}"),
-                lang.pick("当前最新", "Latest"),
+                ver_sub.as_str(),
             ),
             (
                 lang.pick("系统要求", "MACOS"),
@@ -694,7 +701,11 @@ impl HubWindowController {
             (
                 lang.pick("体积", "SIZE"),
                 size_str,
-                lang.pick("纯 Rust", "Pure Rust"),
+                if matches!(spec.trust_tier, AppTrustTier::Official) {
+                    lang.pick("纯 Rust 原生", "Pure Rust")
+                } else {
+                    lang.pick("Rust 驱动", "Rust Core")
+                },
             ),
         ];
         let spec_bar_h = 54.0;
@@ -1058,6 +1069,9 @@ impl HubWindowController {
             (lang.pick("技术栈", "Tech Stack"), spec.rust_stack.as_str()),
             (lang.pick("开源协议", "License"), spec.license.as_str()),
         ];
+        let updated_str = spec
+            .release_date_detail_label(lang)
+            .unwrap_or_else(|| "—".to_string());
         let right_info_rows = [
             (lang.pick("分类", "Category"), spec.category.title(lang)),
             (
@@ -1068,6 +1082,7 @@ impl HubWindowController {
                 lang.pick("运行方式", "Residency"),
                 lang.pick(&spec.residency_zh, &spec.residency_en),
             ),
+            (lang.pick("更新时间", "Updated"), updated_str.as_str()),
         ];
 
         for (i, (k, v)) in left_info_rows.iter().enumerate() {

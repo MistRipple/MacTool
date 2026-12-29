@@ -1,4 +1,3 @@
-pub mod brew;
 pub mod cleanup;
 pub mod config_refs;
 mod duplicates;
@@ -33,10 +32,9 @@ pub enum Mode {
     Changes,
     Optimize,
     Monitor,
-    Brew,
     Settings,
 }
-pub const MODES: [Mode; 13] = [
+pub const MODES: [Mode; 12] = [
     Mode::Smart,
     Mode::Space,
     Mode::Large,
@@ -48,7 +46,6 @@ pub const MODES: [Mode; 13] = [
     Mode::Changes,
     Mode::Optimize,
     Mode::Monitor,
-    Mode::Brew,
     Mode::Settings,
 ];
 impl Mode {
@@ -65,7 +62,6 @@ impl Mode {
             Self::Changes => l.t("空间变化", "Changes"),
             Self::Optimize => l.t("系统优化", "Optimize"),
             Self::Monitor => l.t("实时监控", "Monitor"),
-            Self::Brew => l.t("Brew", "Brew"),
             Self::Settings => l.t("偏好设置", "Settings"),
         }
     }
@@ -82,7 +78,6 @@ impl Mode {
             Self::Changes => "chart.xyaxis.line",
             Self::Optimize => "wand.and.stars",
             Self::Monitor => "waveform.path.ecg",
-            Self::Brew => "shippingbox.and.arrow.backward",
             Self::Settings => "gearshape",
         }
     }

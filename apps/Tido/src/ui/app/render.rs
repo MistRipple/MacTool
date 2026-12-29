@@ -1,4 +1,3 @@
-mod brew;
 mod monitor;
 mod optimize;
 mod results;
@@ -282,12 +281,11 @@ impl Controller {
         let vars = self.ivars();
         let saved_states = vars.indicator_states.borrow();
 
-        // Centered floating Tahoe Liquid Glass navigation capsule (6 flat destinations)
+        // Centered floating Tahoe Liquid Glass navigation capsule (5 flat destinations)
         let primary_sections = [
             NavSection::Clean,
             NavSection::Space,
             NavSection::Apps,
-            NavSection::Brew,
             NavSection::Optimize,
             NavSection::Monitor,
         ];
@@ -576,9 +574,6 @@ impl Controller {
         if v.panels.borrow().current.mode == Mode::Settings {
             self.save_settings_scroll();
         }
-        if let Some(clip) = v.body.borrow().brew_clip.as_ref() {
-            v.brew_scroll_y.set(clip.bounds().origin.y.max(0.0));
-        }
         self.detach_list();
         v.body.replace(BodyViews::default());
 
@@ -633,11 +628,6 @@ impl Controller {
         if mode == Mode::Monitor {
             drop(s);
             self.render_monitor(&body, w, h, l);
-            return;
-        }
-        if mode == Mode::Brew {
-            drop(s);
-            self.render_brew(&body, w, h, l);
             return;
         }
         if mode == Mode::Optimize {

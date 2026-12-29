@@ -81,6 +81,8 @@ impl HubWindowController {
         self.ivars().feedback_subtitles.borrow_mut().clear();
         self.detach_carousel();
         *self.ivars().submit_form_refs.borrow_mut() = None;
+        self.ivars().brew.borrow_mut().body_host = None;
+        self.ivars().uninstall.borrow_mut().body_host = None;
         let host = &self.ivars().content_host;
         clear_subviews(host);
 
@@ -113,6 +115,8 @@ impl HubWindowController {
             }
             NavTab::Installed => self.build_store_pane(host, StoreFilter::Installed, mtm),
             NavTab::Updates => self.build_updates_pane(host, mtm),
+            NavTab::Homebrew => self.build_brew_pane(host, mtm),
+            NavTab::Uninstall => self.build_uninstall_pane(host, mtm),
             NavTab::Submit => self.build_submit_pane(host, mtm),
             NavTab::Settings => self.build_settings_pane(host, mtm),
         }

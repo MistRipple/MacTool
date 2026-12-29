@@ -358,6 +358,42 @@ fn test_parse_multi_arch_and_platform_support_gating() {
 }
 
 #[test]
+fn test_release_date_parsing_and_formatting() {
+    assert_eq!(iso8601_utc_to_unix_secs("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(
+        iso8601_utc_to_unix_secs("2026-12-29T00:00:00Z"),
+        Some(1_798_502_400)
+    );
+    assert_eq!(iso8601_utc_to_unix_secs("not-a-date"), None);
+
+    let sample = r##"{
+          "schemaVersion": 1,
+          "apps": [
+            {
+              "id": "dated-app",
+              "name": "DatedApp",
+              "author": "Dev",
+              "category": "developer",
+              "trustTier": "community",
+              "bundleId": "dev.example.dated",
+              "appBundleName": "DatedApp.app",
+              "latestReleasedAt": "2026-12-16T15:35:35Z",
+              "install": {
+                "mode": "verified-archive",
+                "version": "1.0.0",
+                "downloadUrl": "https://github.com/example/dated/releases/download/v1.0.0/Dated-universal.dmg",
+                "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+              }
+            }
+          ]
+        }"##;
+    let apps = parse_registry_json(sample.as_bytes()).unwrap();
+    assert_eq!(apps[0].release_date_ymd(), Some("2026-12-16"));
+    let detail = apps[0].release_date_detail_label(Lang::Zh).unwrap();
+    assert!(detail.starts_with("2026-12-16"));
+}
+
+#[test]
 fn test_submission_5way_duplicate_detection() {
     let catalog = sample_registry_catalog();
     let base = SubmissionDraft {

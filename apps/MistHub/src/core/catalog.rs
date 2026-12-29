@@ -179,6 +179,7 @@ pub struct ManagedAppSpec {
     pub screenshots: Vec<String>,
     pub github_stars: Option<u64>,
     pub github_downloads: Option<u64>,
+    pub latest_released_at: Option<String>,
     pub repo_url: String,
     pub releases_url: String,
     pub website_url: String,
@@ -385,6 +386,62 @@ impl ManagedAppSpec {
         }
     }
 
+    /// Compact release date (`YYYY-MM-DD`) extracted from `latest_released_at` (ISO-8601).
+    pub fn release_date_ymd(&self) -> Option<&str> {
+        let raw = self.latest_released_at.as_deref()?.trim();
+        let date = raw.get(..10)?;
+        let bytes = date.as_bytes();
+        if bytes.len() == 10
+            && bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[0..4].iter().all(u8::is_ascii_digit)
+            && bytes[5..7].iter().all(u8::is_ascii_digit)
+            && bytes[8..10].iter().all(u8::is_ascii_digit)
+        {
+            Some(date)
+        } else {
+            None
+        }
+    }
+
+    /// Formats `latest_released_at` with date + human-friendly age for the Detail Information table.
+    pub fn release_date_detail_label(&self, lang: Lang) -> Option<String> {
+        let ymd = self.release_date_ymd()?;
+        let age_days = self
+            .latest_released_at
+            .as_deref()
+            .and_then(iso8601_utc_to_unix_secs)
+            .and_then(|ts| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_secs() as i64;
+                Some(((now - ts).max(0)) / 86_400)
+            });
+        Some(match age_days {
+            Some(0) => match lang {
+                Lang::Zh => format!("{ymd}（今天）"),
+                Lang::En => format!("{ymd} (Today)"),
+            },
+            Some(1) => match lang {
+                Lang::Zh => format!("{ymd}（昨天）"),
+                Lang::En => format!("{ymd} (Yesterday)"),
+            },
+            Some(d) if d < 30 => match lang {
+                Lang::Zh => format!("{ymd}（{d} 天前）"),
+                Lang::En => format!("{ymd} ({d}d ago)"),
+            },
+            Some(d) if d < 365 => {
+                let months = d / 30;
+                match lang {
+                    Lang::Zh => format!("{ymd}（{months} 个月前）"),
+                    Lang::En => format!("{ymd} ({months}mo ago)"),
+                }
+            }
+            _ => ymd.to_string(),
+        })
+    }
+
     /// Returns true if `github_handle` (with or without leading `@`) owns/maintains this app.
     pub fn is_maintained_by(&self, github_handle: &str) -> bool {
         let clean = github_handle.trim().trim_start_matches('@');
@@ -476,6 +533,42 @@ pub enum AppStatus {
     Unknown,
     UpToDate,
     UpdateAvailable { latest_version: String },
+}
+
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DD`) into Unix seconds.
+pub fn iso8601_utc_to_unix_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    if s.as_bytes().get(4) != Some(&b'-') || s.as_bytes().get(7) != Some(&b'-') {
+        return None;
+    }
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hour, min, sec) = if s.len() >= 19
+        && matches!(s.as_bytes()[10], b'T' | b' ')
+        && s.as_bytes()[13] == b':'
+        && s.as_bytes()[16] == b':'
+    {
+        (
+            s.get(11..13)?.parse::<i64>().ok()?,
+            s.get(14..16)?.parse::<i64>().ok()?,
+            s.get(17..19)?.parse::<i64>().ok()?,
+        )
+    } else {
+        (0, 0, 0)
+    };
+    // Howard Hinnant civil-from-days inverse algorithm (exact for Gregorian calendar)
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
 pub fn evaluate_app_status(
@@ -693,6 +786,29 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
             .get("githubStats")
             .and_then(|g| g.get("downloads"))
             .and_then(Value::as_u64);
+        let latest_released_at = get_str("latestReleasedAt").or_else(|| {
+            let inst = obj.get("install")?.as_object()?;
+            let extract_ts = |m: &serde_json::Map<String, Value>| {
+                m.get("publishedAt")
+                    .or_else(|| m.get("syncedAt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            };
+            if let Some(by_arch) = inst.get("resolvedByArch").and_then(Value::as_object) {
+                for key in ["arm64", "x86_64", "universal"] {
+                    if let Some(m) = by_arch.get(key).and_then(Value::as_object)
+                        && let Some(ts) = extract_ts(m)
+                    {
+                        return Some(ts);
+                    }
+                }
+            }
+            inst.get("resolved")
+                .and_then(Value::as_object)
+                .and_then(extract_ts)
+        });
 
         out.push(ManagedAppSpec {
             id: id.clone(),
@@ -722,6 +838,7 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
             screenshots,
             github_stars,
             github_downloads,
+            latest_released_at,
             repo_url: get_str("repoUrl").unwrap_or_else(|| REGISTRY_REPO_URL.to_string()),
             releases_url: get_str("releasesUrl").unwrap_or_else(|| REGISTRY_REPO_URL.to_string()),
             website_url: get_str("homepageUrl").unwrap_or_else(|| WEBSITE_HOME_URL.to_string()),
