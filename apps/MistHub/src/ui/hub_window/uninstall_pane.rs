@@ -4,7 +4,7 @@
 //! MistHub's curated `residualPaths`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,10 +14,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlertStyle, NSButton, NSButtonType, NSColor, NSControlSize, NSControlStateValueOff,
-    NSControlStateValueOn, NSImageScaling, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle, NSSearchField,
-    NSTextAlignment, NSTextField,
+    NSAlertStyle, NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSImageScaling, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSScrollView,
+    NSScrollerStyle, NSSearchField, NSTextAlignment, NSTextField,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
@@ -25,6 +24,10 @@ use objc2_foundation::NSString;
 use misthub::core::updater::MISTHUB_BUNDLE_ID;
 use mistkit::app_inventory::{self, AppInventoryReport, InstalledAppEntry, RemoveMode};
 
+use super::mgmt_ui::{
+    ResidualSectionSelectors, compact_home_path, make_small_spinner, measure_btn_w,
+    render_residual_section, user_home,
+};
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,39 +63,11 @@ pub(super) struct UninstallPaneState {
     pub selected_residuals: HashSet<PathBuf>,
     pub residual_paths_in_view: Vec<PathBuf>,
     pub remove_mode: RemoveMode,
-    pub mode_menu_anchor: Option<Retained<MistCapsuleButton>>,
+    pub mode_menu_anchor: Option<Retained<MistSplitActionButton>>,
+    pub sort_btn: Option<Retained<MistCapsuleButton>>,
     pub body_host: Option<Retained<MistFlippedView>>,
     pub list_scroll_y: f64,
     pub list_scroll_view: Option<Retained<NSScrollView>>,
-}
-
-fn make_spinner(frame: CGRect, mtm: MainThreadMarker) -> Retained<NSProgressIndicator> {
-    let spin = NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), frame);
-    spin.setStyle(NSProgressIndicatorStyle::Spinning);
-    spin.setControlSize(NSControlSize::Small);
-    spin.setIndeterminate(true);
-    unsafe { spin.startAnimation(None) };
-    spin
-}
-
-fn user_home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/Users"))
-}
-
-fn compact_home_path(path: &Path, home: &Path) -> String {
-    if let Ok(rel) = path.strip_prefix(home) {
-        format!("~/{}", rel.display())
-    } else {
-        path.display().to_string()
-    }
-}
-
-fn measure_btn_w(title: &str, font_size: f64, mtm: MainThreadMarker) -> f64 {
-    let l = make_label(title, font_size, true, false, mtm);
-    l.sizeToFit();
-    (l.frame().size.width.ceil() + 26.0).max(64.0)
 }
 
 impl HubWindowController {
@@ -286,16 +261,68 @@ impl HubWindowController {
         self.rebuild_ui();
     }
 
-    pub(super) fn handle_uninstall_sort(&self) {
-        {
-            let mut st = self.ivars().uninstall.borrow_mut();
-            st.sort = match st.sort {
-                UninstallSort::Size => UninstallSort::Name,
-                UninstallSort::Name => UninstallSort::Size,
-            };
-            st.list_scroll_y = 0.0;
+    pub(super) fn handle_uninstall_sort_menu(&self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(anchor) = self.ivars().uninstall.borrow().sort_btn.clone() else {
+            return;
+        };
+        let lang = self.ivars().lang.get();
+        let cur = self.ivars().uninstall.borrow().sort;
+        let menu = NSMenu::new(mtm);
+        let target: &AnyObject = self;
+        for (tag, title, checked) in [
+            (
+                0isize,
+                lang.pick("按占用空间排序", "Sort by Size"),
+                cur == UninstallSort::Size,
+            ),
+            (
+                1isize,
+                lang.pick("按名称 A–Z 排序", "Sort by Name"),
+                cur == UninstallSort::Name,
+            ),
+        ] {
+            unsafe {
+                let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(objc2::sel!(hubUninstallSortPick:)),
+                    &NSString::from_str(""),
+                );
+                item.setTag(tag);
+                item.setTarget(Some(target));
+                item.setState(if checked {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+                menu.addItem(&item);
+            }
         }
-        self.rebuild_ui();
+        popup_menu_inside_window(&menu, &anchor, &self.ivars().window);
+    }
+
+    pub(super) fn handle_uninstall_sort_pick(&self, tag: isize) {
+        let next = if tag == 1 {
+            UninstallSort::Name
+        } else {
+            UninstallSort::Size
+        };
+        let changed = {
+            let mut st = self.ivars().uninstall.borrow_mut();
+            if st.sort == next {
+                false
+            } else {
+                st.sort = next;
+                st.list_scroll_y = 0.0;
+                true
+            }
+        };
+        if changed {
+            self.rebuild_ui();
+        }
     }
 
     pub(super) fn handle_uninstall_search(&self, sender: &NSSearchField) {
@@ -414,14 +441,16 @@ impl HubWindowController {
         };
         let lang = self.ivars().lang.get();
         let cur = self.ivars().uninstall.borrow().remove_mode;
-        let menu = NSMenu::new(mtm);
+        let menu = NSMenu::initWithTitle(
+            NSMenu::alloc(mtm),
+            &NSString::from_str(lang.pick("清理方式", "Clean Mode")),
+        );
         let target: &AnyObject = self;
 
-        for (tag, title, sym, checked) in [
+        for (tag, title, checked) in [
             (
                 0isize,
-                lang.pick("移至废纸篓（默认，可恢复）", "Move to Trash (Default)"),
-                "trash",
+                lang.pick("移至废纸篓（可恢复）", "Move to Trash (Recoverable)"),
                 cur == RemoveMode::Trash,
             ),
             (
@@ -430,7 +459,6 @@ impl HubWindowController {
                     "彻底清理（永久删除，不可恢复）",
                     "Delete Permanently (Irreversible)",
                 ),
-                "flame",
                 cur == RemoveMode::Permanent,
             ),
         ] {
@@ -448,13 +476,14 @@ impl HubWindowController {
                 } else {
                     NSControlStateValueOff
                 });
-                if let Some(img) = sf_symbol(sym, 13.0, false) {
-                    item.setImage(Some(&img));
-                }
                 menu.addItem(&item);
             }
         }
-        popup_menu_inside_window(&menu, &anchor, &self.ivars().window);
+        let _ = menu.popUpMenuPositioningItem_atLocation_inView(
+            None,
+            CGPoint::new(0.0, anchor.bounds().size.height + 4.0),
+            Some(&anchor),
+        );
     }
 
     pub(super) fn handle_uninstall_pick_mode(&self, tag: isize) {
@@ -638,6 +667,11 @@ impl HubWindowController {
                         st.live_detail = None;
                         st.remove_mode = RemoveMode::Trash;
                     }
+                    {
+                        let mut bst = ctrl.ivars().brew.borrow_mut();
+                        bst.cask_residuals.clear();
+                        bst.selected_residuals.clear();
+                    }
                     ctrl.rescan_local_state();
                     if summary.failures.is_empty() {
                         let verb = if mode == RemoveMode::Permanent {
@@ -705,18 +739,18 @@ impl HubWindowController {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
         let (pane_w, win_h, pad_x, card_w) = self.content_metrics();
-        let home = user_home();
 
         {
             let mut st = self.ivars().uninstall.borrow_mut();
             st.live_status_lbl = None;
             st.mode_menu_anchor = None;
+            st.sort_btn = None;
             st.list_scroll_view = None;
             st.list_paths.clear();
             st.residual_paths_in_view.clear();
         }
 
-        let (busy, busy_removing, report_opt, filter, sort, query, remove_mode) = {
+        let (busy, busy_removing, report_opt, filter, sort, query) = {
             let st = self.ivars().uninstall.borrow();
             (
                 st.busy,
@@ -725,11 +759,10 @@ impl HubWindowController {
                 st.filter,
                 st.sort,
                 st.query.clone(),
-                st.remove_mode,
             )
         };
 
-        // 1. Page Header
+        // 1. Unified Row 1 Header (exact parity with Homebrew: Title + Live Status Dot / In-Place Spinner + Right CTA)
         let title_lbl = make_bold_title(lang.pick("应用卸载", "App Uninstaller"), 24.0, mtm);
         title_lbl.sizeToFit();
         let tw = title_lbl.frame().size.width.ceil();
@@ -739,110 +772,156 @@ impl HubWindowController {
         ));
         host.addSubview(&title_lbl);
 
-        if let Some(ref rep) = report_opt {
-            let total_sz: u64 = rep.apps.iter().map(InstalledAppEntry::total_bytes).sum();
-            let sum_txt = match lang {
-                Lang::Zh => format!(
-                    "{} 款应用 · 共占用 {}",
-                    rep.apps.len(),
-                    format_file_size(total_sz)
-                ),
-                Lang::En => format!(
-                    "{} apps · {} total",
-                    rep.apps.len(),
-                    format_file_size(total_sz)
-                ),
-            };
-            let sl =
-                make_colored_label(&sum_txt, 12.0, false, &NSColor::secondaryLabelColor(), mtm);
-            sl.setFrame(CGRect::new(
-                CGPoint::new(pad_x + tw + 14.0, 30.0),
-                CGSize::new(260.0, 16.0),
-            ));
-            host.addSubview(&sl);
-        }
-
-        // Top-right rescan + sort
+        // Top-right action: Cancel while scanning, or Rescan when idle
         let mut rx = pane_w - pad_x;
-        let scan_title = lang.pick("重新扫描", "Rescan");
-        let scan_w = measure_btn_w(scan_title, 12.0, mtm);
-        rx -= scan_w;
-        let scan_btn = MistCapsuleButton::new(
-            scan_title,
-            CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(scan_w, 28.0)),
-            CapsuleTone::SoftNeutral,
-            12.0,
-            0,
-            target,
-            objc2::sel!(hubUninstallRescan:),
-            mtm,
-        );
-        scan_btn.set_enabled(!busy);
-        host.addSubview(&scan_btn);
-        rx -= 8.0;
-
-        let sort_lbl = match sort {
-            UninstallSort::Size => lang.pick("按占用 ↓", "By Size ↓"),
-            UninstallSort::Name => lang.pick("按名称 A-Z", "By Name"),
-        };
-        let sort_w = measure_btn_w(sort_lbl, 12.0, mtm);
-        rx -= sort_w;
-        let sort_btn = MistCapsuleButton::new(
-            sort_lbl,
-            CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(sort_w, 28.0)),
-            CapsuleTone::SoftNeutral,
-            12.0,
-            0,
-            target,
-            objc2::sel!(hubUninstallSort:),
-            mtm,
-        );
-        host.addSubview(&sort_btn);
-
-        // 2. Filter Chips + Inline Progress + Search Row (y = 64..94)
-        let row_y = 64.0;
-        let mut fx = pad_x;
-        for (tag, label, active) in [
-            (
-                0isize,
-                lang.pick("全部应用", "All Apps"),
-                filter == UninstallFilter::All,
-            ),
-            (
-                1isize,
-                lang.pick("含关联残留", "Has Leftovers"),
-                filter == UninstallFilter::WithResiduals,
-            ),
-            (
-                2isize,
-                lang.pick("运行中", "Running"),
-                filter == UninstallFilter::Running,
-            ),
-        ] {
-            let cw = measure_btn_w(label, 11.5, mtm) - 4.0;
-            let btn = MistCapsuleButton::new(
-                label,
-                CGRect::new(CGPoint::new(fx, row_y + 2.0), CGSize::new(cw, 24.0)),
-                if active {
-                    CapsuleTone::SoftAccent
-                } else {
-                    CapsuleTone::SoftNeutral
-                },
-                11.5,
-                tag,
+        if busy && !busy_removing {
+            let cancel_title = lang.pick("取消", "Cancel");
+            let cw = measure_btn_w(cancel_title, 12.0, mtm);
+            rx -= cw;
+            let cancel_btn = MistCapsuleButton::new(
+                cancel_title,
+                CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(cw, 28.0)),
+                CapsuleTone::SoftNeutral,
+                12.0,
+                0,
                 target,
-                objc2::sel!(hubUninstallFilter:),
+                objc2::sel!(hubUninstallCancel:),
                 mtm,
             );
-            host.addSubview(&btn);
-            fx += cw + 6.0;
+            host.addSubview(&cancel_btn);
+        } else {
+            let scan_title = lang.pick("重新扫描", "Rescan");
+            let scan_w = measure_btn_w(scan_title, 12.0, mtm);
+            rx -= scan_w;
+            let scan_btn = MistCapsuleButton::new(
+                scan_title,
+                CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(scan_w, 28.0)),
+                CapsuleTone::SoftNeutral,
+                12.0,
+                0,
+                target,
+                objc2::sel!(hubUninstallRescan:),
+                mtm,
+            );
+            scan_btn.set_enabled(!busy);
+            host.addSubview(&scan_btn);
         }
 
-        let sf_w = 210.0;
-        let sf_x = pane_w - pad_x - sf_w;
+        // Inline Live Status in Row 1 (swaps in-place to Spinner while scanning/removing — zero Row 2 jitter!)
+        let status_x = pad_x + tw + 14.0;
+        let status_w = (rx - status_x - 10.0).max(0.0);
+        if status_w > 70.0 {
+            if busy {
+                let spin = make_small_spinner(
+                    CGRect::new(CGPoint::new(status_x, 30.0), CGSize::new(16.0, 16.0)),
+                    mtm,
+                );
+                host.addSubview(&spin);
+                let txt = self
+                    .ivars()
+                    .uninstall
+                    .borrow()
+                    .live_detail
+                    .as_ref()
+                    .and_then(|d| d.lock().ok().map(|s| s.clone()))
+                    .unwrap_or_else(|| lang.pick("扫描中…", "Scanning…").to_string());
+                let lbl =
+                    make_colored_label(&txt, 12.0, false, &NSColor::secondaryLabelColor(), mtm);
+                lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                lbl.setFrame(CGRect::new(
+                    CGPoint::new(status_x + 22.0, 30.5),
+                    CGSize::new((status_w - 22.0).max(40.0), 16.0),
+                ));
+                host.addSubview(&lbl);
+                self.ivars().uninstall.borrow_mut().live_status_lbl = Some(lbl);
+            } else if let Some(ref rep) = report_opt {
+                let res_apps = rep.apps.iter().filter(|a| !a.residuals.is_empty()).count();
+                let total_sz: u64 = rep.apps.iter().map(InstalledAppEntry::total_bytes).sum();
+                let dot = MistCardView::new(
+                    CGRect::new(CGPoint::new(status_x, 35.0), CGSize::new(7.0, 7.0)),
+                    SurfaceStyle::StatusDot(DotTone::Green),
+                    false,
+                    mtm,
+                );
+                host.addSubview(&dot);
+
+                let sum_txt = match lang {
+                    Lang::Zh => format!(
+                        "{} 款应用 · {res_apps} 款含残留 · 共占用 {}",
+                        rep.apps.len(),
+                        format_file_size(total_sz)
+                    ),
+                    Lang::En => format!(
+                        "{} apps · {res_apps} with leftovers · {}",
+                        rep.apps.len(),
+                        format_file_size(total_sz)
+                    ),
+                };
+                let sl =
+                    make_colored_label(&sum_txt, 12.0, false, &NSColor::secondaryLabelColor(), mtm);
+                sl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                sl.setFrame(CGRect::new(
+                    CGPoint::new(status_x + 13.0, 30.5),
+                    CGSize::new((status_w - 13.0).max(40.0), 16.0),
+                ));
+                host.addSubview(&sl);
+            }
+        }
+
+        // 2. Unified Row 2 Control Bar: Sequoia Segmented Tabs + Search + Compact Sort Dropdown (y = 64..92)
+        let row_y = 64.0;
+        let seg_labels = [
+            lang.pick("全部应用", "All Apps"),
+            lang.pick("含残留", "Leftovers"),
+            lang.pick("运行中", "Running"),
+        ];
+        let seg_idx = match filter {
+            UninstallFilter::All => 0,
+            UninstallFilter::WithResiduals => 1,
+            UninstallFilter::Running => 2,
+        };
+        let seg_w = 234.0;
+        let seg = make_apple_segmented_tabs(
+            &seg_labels,
+            seg_idx,
+            CGRect::new(CGPoint::new(pad_x, row_y), CGSize::new(seg_w, 28.0)),
+            target,
+            objc2::sel!(hubUninstallFilter:),
+            mtm,
+        );
+        host.addSubview(&seg);
+
+        let (sort_label, sort_active) = match sort {
+            UninstallSort::Size => (lang.pick("按占用 ▾", "By Size ▾"), false),
+            UninstallSort::Name => (lang.pick("按名称 ▾", "By Name ▾"), true),
+        };
+        let mut srx = pane_w - pad_x;
+        let sw = (measure_btn_w(sort_label, 11.5, mtm) - 6.0).max(68.0);
+        srx -= sw;
+        let sort_btn = MistCapsuleButton::new(
+            sort_label,
+            CGRect::new(CGPoint::new(srx, row_y + 1.0), CGSize::new(sw, 26.0)),
+            if sort_active {
+                CapsuleTone::SoftAccent
+            } else {
+                CapsuleTone::SoftNeutral
+            },
+            11.5,
+            0,
+            target,
+            objc2::sel!(hubUninstallSortMenu:),
+            mtm,
+        );
+        self.ivars().uninstall.borrow_mut().sort_btn = Some(sort_btn.clone());
+        host.addSubview(&sort_btn);
+        srx -= 8.0;
+
+        let min_left = pad_x + seg_w + 14.0;
+        let sf_w = (srx - min_left).clamp(150.0, 240.0);
+        srx -= sf_w;
         let sf = NSSearchField::initWithFrame(
             NSSearchField::alloc(mtm),
-            CGRect::new(CGPoint::new(sf_x, row_y), CGSize::new(sf_w, 28.0)),
+            CGRect::new(CGPoint::new(srx, row_y), CGSize::new(sf_w, 28.0)),
         );
         sf.setStringValue(&NSString::from_str(&query));
         sf.setPlaceholderString(Some(&NSString::from_str(
@@ -856,50 +935,6 @@ impl HubWindowController {
         }
         host.addSubview(&sf);
 
-        if busy {
-            let spin = make_spinner(
-                CGRect::new(CGPoint::new(fx + 6.0, row_y + 6.0), CGSize::new(16.0, 16.0)),
-                mtm,
-            );
-            host.addSubview(&spin);
-
-            let mut end_x = sf_x - 10.0;
-            if !busy_removing {
-                let cw = 52.0;
-                end_x -= cw;
-                let cbtn = MistCapsuleButton::new(
-                    lang.pick("取消", "Cancel"),
-                    CGRect::new(CGPoint::new(end_x, row_y + 2.0), CGSize::new(cw, 24.0)),
-                    CapsuleTone::SoftNeutral,
-                    11.5,
-                    0,
-                    target,
-                    objc2::sel!(hubUninstallCancel:),
-                    mtm,
-                );
-                host.addSubview(&cbtn);
-                end_x -= 6.0;
-            }
-            let st_x = fx + 26.0;
-            let st_w = (end_x - st_x).max(60.0);
-            let txt = self
-                .ivars()
-                .uninstall
-                .borrow()
-                .live_detail
-                .as_ref()
-                .and_then(|d| d.lock().ok().map(|s| s.clone()))
-                .unwrap_or_else(|| lang.pick("扫描中…", "Scanning…").to_string());
-            let lbl = make_colored_label(&txt, 11.5, false, &NSColor::secondaryLabelColor(), mtm);
-            lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-            lbl.setFrame(CGRect::new(
-                CGPoint::new(st_x, row_y + 6.0),
-                CGSize::new(st_w, 16.0),
-            ));
-            host.addSubview(&lbl);
-            self.ivars().uninstall.borrow_mut().live_status_lbl = Some(lbl);
-        }
-
         // 3. Master-Detail Body inside dedicated body_host so search typing never drops focus
         let body_y = 104.0;
         let body_h = (win_h - body_y - 18.0).max(260.0);
@@ -909,7 +944,6 @@ impl HubWindowController {
         );
         host.addSubview(&body_host);
         self.ivars().uninstall.borrow_mut().body_host = Some(body_host.clone());
-        let _ = (&home, remove_mode);
         self.render_uninstall_body(&body_host, pad_x, card_w, body_h, mtm);
     }
 
@@ -1016,8 +1050,8 @@ impl HubWindowController {
         };
 
         let gap = 14.0;
-        let left_w = ((card_w - gap) * 0.40).clamp(245.0, 330.0).floor();
-        let right_w = (card_w - gap - left_w).max(300.0);
+        let left_w = ((card_w - gap) * 0.42).clamp(250.0, 340.0).floor();
+        let right_w = (card_w - gap - left_w).max(280.0);
         let right_x = pad_x + left_w + gap;
 
         let left_card = MistCardView::new(
@@ -1326,12 +1360,43 @@ impl HubWindowController {
 
         let hdr_w = (right_w - pad - rev_w - (pad + 60.0) - 10.0).max(120.0);
         let nl = make_bold_title(&app.name, 17.5, mtm);
+        nl.sizeToFit();
+        let nw = nl.frame().size.width.ceil().min(hdr_w);
         nl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         nl.setFrame(CGRect::new(
             CGPoint::new(pad + 60.0, dy + 2.0),
-            CGSize::new(hdr_w, 22.0),
+            CGSize::new(nw + 4.0, 22.0),
         ));
         d_doc.addSubview(&nl);
+
+        let is_brew_cask = self
+            .ivars()
+            .brew
+            .borrow()
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| {
+                snap.packages
+                    .iter()
+                    .any(|p| p.app_path.as_ref() == Some(&app.path))
+            });
+        if is_brew_cask {
+            let (bp, bpw) = make_pill(
+                "Homebrew Cask",
+                SurfaceStyle::Pill {
+                    r: 0.0,
+                    g: 0.478,
+                    b: 1.0,
+                    alpha: 0.14,
+                },
+                &NSColor::controlAccentColor(),
+                CGPoint::new(pad + 60.0 + nw + 8.0, dy + 3.5),
+                mtm,
+            );
+            if pad + 60.0 + nw + 8.0 + bpw <= right_w - pad - rev_w - 8.0 {
+                d_doc.addSubview(&bp);
+            }
+        }
 
         let meta_sub = format!("v{} · {}", app.version, app.bundle_id);
         let ml = make_colored_label(&meta_sub, 11.5, false, &NSColor::secondaryLabelColor(), mtm);
@@ -1428,188 +1493,27 @@ impl HubWindowController {
         d_doc.addSubview(&app_box);
         dy += 58.0;
 
-        // Section 2: Bound Residual Data
-        let sec2_txt = match lang {
-            Lang::Zh => format!(
-                "绑定关联数据与残留（{} 项 · {}）",
-                app.residuals.len(),
-                format_file_size(app.residual_bytes())
-            ),
-            Lang::En => format!(
-                "BOUND DATA & LEFTOVERS ({} · {})",
-                app.residuals.len(),
-                format_file_size(app.residual_bytes())
-            ),
-        };
-        let sec2 = make_colored_label(&sec2_txt, 11.0, true, &NSColor::secondaryLabelColor(), mtm);
-        sec2.setFrame(CGRect::new(
-            CGPoint::new(pad, dy + 2.0),
-            CGSize::new(inner_w - 100.0, 15.0),
-        ));
-        d_doc.addSubview(&sec2);
-
-        if !app.residuals.is_empty() {
-            let all_on = app.residuals.iter().all(|r| selected_res.contains(&r.path));
-            let tog_lbl = if all_on {
-                lang.pick("取消全选", "Deselect All")
-            } else {
-                lang.pick("全选残留", "Select All")
-            };
-            let tog_w = measure_btn_w(tog_lbl, 11.0, mtm) - 8.0;
-            let tog_btn = MistCapsuleButton::new(
-                tog_lbl,
-                CGRect::new(
-                    CGPoint::new(right_w - pad - tog_w, dy - 3.0),
-                    CGSize::new(tog_w, 22.0),
-                ),
-                CapsuleTone::SoftNeutral,
-                11.0,
-                0,
-                target,
-                objc2::sel!(hubUninstallToggleAllRes:),
-                mtm,
-            );
-            tog_btn.set_enabled(!busy);
-            d_doc.addSubview(&tog_btn);
-        }
-        dy += 24.0;
-
-        let mut res_paths_in_view = Vec::with_capacity(app.residuals.len());
-        if !app.sole_owner {
-            let warn = make_wrapped_label(
-                lang.pick(
-                    "检测到本机存在多个同 Bundle ID 的应用副本（或扫描未完整）。为防止误删共享配置，已自动锁定关联数据，仅允许卸载当前 .app 本体。",
-                    "Multiple copies share this Bundle ID (or scan was incomplete). Bound data is locked to prevent removing shared settings.",
-                ),
-                12.0,
-                true,
-                CGRect::new(CGPoint::new(pad, dy), CGSize::new(inner_w, 44.0)),
-                mtm,
-            );
-            d_doc.addSubview(&warn);
-            dy += 50.0;
-        } else if app.residuals.is_empty() {
-            let none_lbl = make_colored_label(
-                lang.pick(
-                    "未检测到绑定在 ~/Library 下的关联配置、缓存或容器残留（社交聊天目录已自动保护）。",
-                    "No bound ~/Library preferences, caches, or containers found (messaging histories protected).",
-                ),
-                12.0,
-                false,
-                &NSColor::tertiaryLabelColor(),
-                mtm,
-            );
-            none_lbl.setFrame(CGRect::new(
-                CGPoint::new(pad, dy + 4.0),
-                CGSize::new(inner_w, 18.0),
-            ));
-            d_doc.addSubview(&none_lbl);
-            dy += 30.0;
-        } else {
-            let r_row_h = 42.0;
-            let list_h = (app.residuals.len() as f64) * r_row_h + 4.0;
-            let r_box = MistCardView::new(
-                CGRect::new(CGPoint::new(pad, dy), CGSize::new(inner_w, list_h)),
-                SurfaceStyle::CardFooterInset,
-                false,
-                mtm,
-            );
-            for (i, res) in app.residuals.iter().enumerate() {
-                let ry = 2.0 + (i as f64) * r_row_h;
-                let checked = selected_res.contains(&res.path);
-                res_paths_in_view.push(res.path.clone());
-
-                let cb = NSButton::initWithFrame(
-                    NSButton::alloc(mtm),
-                    CGRect::new(CGPoint::new(12.0, ry + 11.0), CGSize::new(20.0, 20.0)),
-                );
-                cb.setButtonType(NSButtonType::Switch);
-                cb.setTitle(&NSString::from_str(""));
-                cb.setTag(i as isize);
-                cb.setState(if checked {
-                    NSControlStateValueOn
-                } else {
-                    NSControlStateValueOff
-                });
-                cb.setEnabled(!busy);
-                unsafe {
-                    cb.setTarget(Some(target));
-                    cb.setAction(Some(objc2::sel!(hubUninstallToggleRes:)));
-                }
-                r_box.addSubview(&cb);
-
-                let rev = make_symbol_button(
-                    "folder",
-                    lang.pick("在访达中查看", "Reveal in Finder"),
-                    CGRect::new(
-                        CGPoint::new(inner_w - 30.0, ry + 10.0),
-                        CGSize::new(22.0, 22.0),
-                    ),
-                    i as isize,
-                    None,
-                    target,
-                    objc2::sel!(hubUninstallRevealRes:),
-                    mtm,
-                );
-                r_box.addSubview(&rev);
-
-                let sz = make_colored_label(
-                    &format_file_size(res.bytes),
-                    11.5,
-                    true,
-                    &NSColor::secondaryLabelColor(),
-                    mtm,
-                );
-                sz.setAlignment(NSTextAlignment::Right);
-                sz.setFrame(CGRect::new(
-                    CGPoint::new(inner_w - 102.0, ry + 13.0),
-                    CGSize::new(66.0, 16.0),
-                ));
-                r_box.addSubview(&sz);
-
-                let kind_lbl = res.kind.label(lang == Lang::Zh);
-                let (kp, kw) = make_pill(
-                    kind_lbl,
-                    SurfaceStyle::Pill {
-                        r: 0.5,
-                        g: 0.5,
-                        b: 0.55,
-                        alpha: 0.14,
-                    },
-                    &NSColor::secondaryLabelColor(),
-                    CGPoint::new(36.0, ry + 11.5),
-                    mtm,
-                );
-                r_box.addSubview(&kp);
-
-                let p_short = compact_home_path(&res.path, &home);
-                let pl = make_colored_label(&p_short, 11.5, false, &NSColor::labelColor(), mtm);
-                pl.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-                pl.setFrame(CGRect::new(
-                    CGPoint::new(36.0 + kw + 8.0, ry + 13.0),
-                    CGSize::new((inner_w - 110.0 - 36.0 - kw - 8.0).max(80.0), 16.0),
-                ));
-                pl.setToolTip(Some(&NSString::from_str(&res.path.to_string_lossy())));
-                r_box.addSubview(&pl);
-
-                if i + 1 < app.residuals.len() {
-                    let sep = MistCardView::new(
-                        CGRect::new(
-                            CGPoint::new(12.0, ry + r_row_h - 1.0),
-                            CGSize::new(inner_w - 24.0, 1.0),
-                        ),
-                        SurfaceStyle::Hairline,
-                        false,
-                        mtm,
-                    );
-                    r_box.addSubview(&sep);
-                }
-            }
-            d_doc.addSubview(&r_box);
-            dy += list_h + 16.0;
-        }
-
-        self.ivars().uninstall.borrow_mut().residual_paths_in_view = res_paths_in_view;
+        // Section 2: Bound Residual Data (shared with Homebrew Cask detail view)
+        let res_out = render_residual_section(
+            &d_doc,
+            app,
+            &selected_res,
+            &home,
+            pad,
+            right_w,
+            dy,
+            busy,
+            lang,
+            target,
+            ResidualSectionSelectors {
+                toggle_all: objc2::sel!(hubUninstallToggleAllRes:),
+                toggle_one: objc2::sel!(hubUninstallToggleRes:),
+                reveal_one: objc2::sel!(hubUninstallRevealRes:),
+            },
+            mtm,
+        );
+        dy = res_out.next_y;
+        self.ivars().uninstall.borrow_mut().residual_paths_in_view = res_out.paths_in_view;
 
         let d_total_h = (dy + 8.0).max(scroll_h);
         d_doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(right_w, d_total_h)));
@@ -1640,7 +1544,7 @@ impl HubWindowController {
                 .sum::<u64>();
 
         let sum_text = if sel_count > 0 {
-            match lang {
+            let base = match lang {
                 Lang::Zh => format!(
                     "已选 {sel_count} 项 · 预计释放 {}",
                     format_file_size(sel_bytes)
@@ -1649,69 +1553,69 @@ impl HubWindowController {
                     "{sel_count} selected · {} to free",
                     format_file_size(sel_bytes)
                 ),
+            };
+            if remove_mode == RemoveMode::Permanent {
+                format!(
+                    "{base} {}",
+                    lang.pick("（彻底清理 · 不可恢复）", "(Permanent · Irreversible)")
+                )
+            } else {
+                base
             }
         } else {
             lang.pick("未勾选任何项目", "Nothing selected").to_string()
         };
-        let sum_lbl =
-            make_colored_label(&sum_text, 12.0, true, &NSColor::secondaryLabelColor(), mtm);
+        let sum_color = if sel_count > 0 && remove_mode == RemoveMode::Permanent {
+            NSColor::systemRedColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+        let (act_label, act_tip) = match remove_mode {
+            RemoveMode::Trash => (
+                lang.pick("移至废纸篓", "Move to Trash"),
+                lang.pick(
+                    "核对后移至废纸篓（可从废纸篓恢复）",
+                    "Confirm and move to Trash (recoverable)",
+                ),
+            ),
+            RemoveMode::Permanent => (
+                lang.pick("彻底清理", "Delete Permanently"),
+                lang.pick(
+                    "二次确认后永久删除（不可恢复）",
+                    "Confirm and delete permanently (irreversible)",
+                ),
+            ),
+        };
+        let menu_tip = lang.pick("选择清理方式（废纸篓 / 彻底清理）", "Choose removal mode");
+        let split_w = (measure_btn_w(act_label, 12.5, mtm) + 28.0).max(132.0);
+        let split_x = right_w - pad - split_w;
+
+        let sum_lbl = make_colored_label(&sum_text, 12.0, true, &sum_color, mtm);
+        sum_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         sum_lbl.setFrame(CGRect::new(
             CGPoint::new(pad, scroll_h + 19.0),
-            CGSize::new((right_w - 220.0).max(120.0), 18.0),
+            CGSize::new((split_x - pad - 12.0).max(100.0), 18.0),
         ));
         right_card.addSubview(&sum_lbl);
 
-        // Right-side Mode Dropdown + Primary Action Button
-        let mode_btn_w = 28.0;
-        let mode_btn_x = right_w - pad - mode_btn_w;
-        let mode_btn = MistCapsuleButton::new(
-            "▾",
-            CGRect::new(
-                CGPoint::new(mode_btn_x, scroll_h + 14.0),
-                CGSize::new(mode_btn_w, 28.0),
-            ),
-            if remove_mode == RemoveMode::Permanent {
-                CapsuleTone::DestructiveRed
-            } else {
-                CapsuleTone::SoftNeutral
-            },
-            12.0,
-            0,
-            target,
-            objc2::sel!(hubUninstallModeMenu:),
-            mtm,
-        );
-        mode_btn.set_enabled(!busy);
-        mode_btn.setToolTip(Some(&NSString::from_str(lang.pick(
-            "选择处理方式（移至废纸篓 / 彻底清理）",
-            "Choose removal mode (Trash / Delete Permanently)",
-        ))));
-        self.ivars().uninstall.borrow_mut().mode_menu_anchor = Some(mode_btn.clone());
-        right_card.addSubview(&mode_btn);
-
-        let act_label = match remove_mode {
-            RemoveMode::Trash => lang.pick("移至废纸篓", "Move to Trash"),
-            RemoveMode::Permanent => lang.pick("彻底清理", "Delete Permanently"),
-        };
-        let act_w = measure_btn_w(act_label, 12.5, mtm);
-        let act_btn = MistCapsuleButton::new(
+        // Unified Red Split Action Pill (left action + right chevron mode dropdown)
+        let split_btn = MistSplitActionButton::new(
             act_label,
+            act_tip,
+            menu_tip,
             CGRect::new(
-                CGPoint::new(mode_btn_x - 6.0 - act_w, scroll_h + 14.0),
-                CGSize::new(act_w, 28.0),
+                CGPoint::new(split_x, scroll_h + 13.0),
+                CGSize::new(split_w, 30.0),
             ),
-            if remove_mode == RemoveMode::Permanent {
-                CapsuleTone::DestructiveRed
-            } else {
-                CapsuleTone::PrimaryAccent
-            },
             12.5,
             0,
             target,
             objc2::sel!(hubUninstallExecute:),
+            objc2::sel!(hubUninstallModeMenu:),
             mtm,
         );
-        act_btn.set_enabled(!busy && sel_count > 0);
-        right_card.addSubview(&act_btn);
+        split_btn.set_enabled(!busy && sel_count > 0);
+        self.ivars().uninstall.borrow_mut().mode_menu_anchor = Some(split_btn.clone());
+        right_card.addSubview(&split_btn);
     }
 }

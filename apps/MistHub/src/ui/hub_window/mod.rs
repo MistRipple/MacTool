@@ -1,6 +1,7 @@
 mod app_commands;
 mod brew_pane;
 mod health_commands;
+mod mgmt_ui;
 mod submission_commands;
 mod uninstall_pane;
 
@@ -32,8 +33,7 @@ use objc2_app_kit::{
     NSFocusRingType, NSFont, NSFontWeightBold, NSImageScaling, NSImageView, NSLineBreakMode,
     NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSProgressIndicator,
     NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle, NSSearchField, NSSearchFieldDelegate,
-    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView, NSWindow, NSWindowDelegate,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -42,8 +42,8 @@ use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, NSU
 use misthub::core::catalog::{
     AppCategory, AppStatus, AppTrustTier, DEFAULT_GITHUB_ASSET_REGEX, GITHUB_ORG_URL,
     InstallSource, LocalAppInfo, ManagedAppSpec, REGISTRY_REPO_URL, RemoteReleaseInfo,
-    SubmissionDraft, SubmissionMode, WEBSITE_HOME_URL, evaluate_app_status,
-    normalize_repo_identity,
+    SubmissionDraft, SubmissionMode, WEBSITE_HOME_URL, curate_featured_sections,
+    evaluate_app_status, normalize_repo_identity, sort_catalog_indices, unix_now_secs,
 };
 use misthub::core::updater::{MISTHUB_RELEASES_PAGE_URL, UpdateManifest};
 use misthub::core::{
@@ -73,23 +73,27 @@ use crate::platform::{
 };
 use crate::ui::widgets::{
     CapsuleTone, DotTone, InlineFeedbackSlot, InlineFeedbackState, MistCapsuleButton, MistCardView,
-    MistFlippedView, MistHeroView, SurfaceStyle, ThreeWayChoice, ToastTone, confirm_alert,
-    make_apple_segmented_tabs, make_bold_title, make_colored_label, make_floating_toast,
-    make_inline_form_field, make_inline_picker_button, make_inline_row_button, make_label,
-    make_mono_wrapped_label, make_pill, make_symbol_button, make_transparent_hit_button,
-    make_wrapped_label, popup_menu_inside_window, sf_symbol, show_alert, three_way_alert,
+    MistFlippedView, MistSplitActionButton, SurfaceStyle, ThreeWayChoice, ToastTone, confirm_alert,
+    create_window_glass_backdrop, make_apple_segmented_tabs, make_bold_title, make_colored_label,
+    make_floating_toast, make_inline_form_field, make_inline_picker_button, make_inline_row_button,
+    make_label, make_mono_wrapped_label, make_pill, make_symbol_button,
+    make_transparent_hit_button, make_wrapped_label, popup_menu_inside_window,
+    set_glass_content_view, sf_symbol, show_alert, three_way_alert,
 };
 use crate::ui::{
     cached_github_avatar_image, clear_app_icon_cache, invalidate_github_avatar_cache,
     resolve_app_icon,
 };
 
-const DEFAULT_WIN_W: f64 = 960.0;
+const DEFAULT_WIN_W: f64 = 980.0;
 const DEFAULT_WIN_H: f64 = 680.0;
-const MIN_WIN_W: f64 = 840.0;
+const MIN_WIN_W: f64 = 860.0;
 const MIN_WIN_H: f64 = 580.0;
-const SIDEBAR_W: f64 = 224.0;
-const MAX_CARD_W: f64 = 920.0;
+const WINDOW_CORNER_R: f64 = 18.0;
+const SIDEBAR_W: f64 = 76.0; // Slim Liquid Glass icon rail (symmetrically frames macOS traffic lights)
+const SIDEBAR_NAV_TOP: f64 = 46.0;
+const SEARCH_FIELD_W: f64 = 204.0;
+const MAX_CARD_W: f64 = 960.0;
 
 static ACTIVE_TASK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -168,9 +172,9 @@ type FeedbackSubtitleEntry = (Retained<NSTextField>, String, String);
 
 pub struct HubWindowIvars {
     window: Retained<NSWindow>,
-    sidebar_effect: Retained<NSVisualEffectView>,
-    sidebar_root: Retained<MistFlippedView>,
-    sidebar_divider: Retained<MistCardView>,
+    root_view: Retained<MistFlippedView>,
+    rail_tint: Retained<MistCardView>,
+    rail_divider: Retained<MistCardView>,
     content_canvas: Retained<MistCardView>,
     search_field: Retained<NSSearchField>,
     sidebar_nav_host: Retained<MistFlippedView>,
@@ -477,6 +481,13 @@ define_class!(
         fn act_open_app_repo(&self, sender: &NSButton) {
             if let Some(spec) = self.app_by_tag(sender.tag()) {
                 let _ = open_external_url(&spec.repo_url);
+            }
+        }
+
+        #[unsafe(method(hubOpenAppAuthor:))]
+        fn act_open_app_author(&self, sender: &NSButton) {
+            if let Some(spec) = self.app_by_tag(sender.tag()) {
+                let _ = open_external_url(&spec.author_url());
             }
         }
 
@@ -872,14 +883,29 @@ define_class!(
             self.handle_brew_tab(sender.tag());
         }
 
-        #[unsafe(method(hubBrewFilter:))]
-        fn act_brew_filter(&self, sender: &NSButton) {
+        #[unsafe(method(hubBrewFilterMenu:))]
+        fn act_brew_filter_menu(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_filter_menu();
+        }
+
+        #[unsafe(method(hubBrewFilterPick:))]
+        fn act_brew_filter_pick(&self, sender: &NSMenuItem) {
             self.handle_brew_filter(sender.tag());
         }
 
-        #[unsafe(method(hubBrewSort:))]
-        fn act_brew_sort(&self, _sender: Option<&AnyObject>) {
-            self.handle_brew_sort();
+        #[unsafe(method(hubBrewSortPick:))]
+        fn act_brew_sort_pick(&self, sender: &NSMenuItem) {
+            self.handle_brew_sort_pick(sender.tag());
+        }
+
+        #[unsafe(method(hubBrewDetailMoreMenu:))]
+        fn act_brew_detail_more_menu(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_detail_more_menu();
+        }
+
+        #[unsafe(method(hubBrewDetailPinToggle:))]
+        fn act_brew_detail_pin_toggle(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_detail_pin_toggle();
         }
 
         #[unsafe(method(hubBrewLocalSearch:))]
@@ -967,6 +993,36 @@ define_class!(
             self.handle_brew_copy_install_cmd();
         }
 
+        #[unsafe(method(hubBrewToggleRes:))]
+        fn act_brew_toggle_res(&self, sender: &NSButton) {
+            self.handle_brew_toggle_residual(sender);
+        }
+
+        #[unsafe(method(hubBrewToggleAllRes:))]
+        fn act_brew_toggle_all_res(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_toggle_all_residuals();
+        }
+
+        #[unsafe(method(hubBrewRevealRes:))]
+        fn act_brew_reveal_res(&self, sender: &NSButton) {
+            self.handle_brew_reveal_residual(sender.tag());
+        }
+
+        #[unsafe(method(hubBrewRemoveModeMenu:))]
+        fn act_brew_remove_mode_menu(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_remove_mode_menu();
+        }
+
+        #[unsafe(method(hubBrewRemoveModePick:))]
+        fn act_brew_remove_mode_pick(&self, sender: &NSMenuItem) {
+            self.handle_brew_remove_mode_pick(sender.tag());
+        }
+
+        #[unsafe(method(hubBrewUninstallExecute:))]
+        fn act_brew_uninstall_execute(&self, _sender: Option<&AnyObject>) {
+            self.handle_brew_uninstall_execute();
+        }
+
         // --- App Uninstaller & Bound-Residual Cleaner Actions ---
         #[unsafe(method(hubUninstallRescan:))]
         fn act_uninstall_rescan(&self, _sender: Option<&AnyObject>) {
@@ -978,9 +1034,14 @@ define_class!(
             self.uninstall_cancel_scan();
         }
 
-        #[unsafe(method(hubUninstallSort:))]
-        fn act_uninstall_sort(&self, _sender: Option<&AnyObject>) {
-            self.handle_uninstall_sort();
+        #[unsafe(method(hubUninstallSortMenu:))]
+        fn act_uninstall_sort_menu(&self, _sender: Option<&AnyObject>) {
+            self.handle_uninstall_sort_menu();
+        }
+
+        #[unsafe(method(hubUninstallSortPick:))]
+        fn act_uninstall_sort_pick(&self, sender: &NSMenuItem) {
+            self.handle_uninstall_sort_pick(sender.tag());
         }
 
         #[unsafe(method(hubUninstallFilter:))]
@@ -1067,55 +1128,27 @@ impl HubWindowController {
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         window.setTitlebarAppearsTransparent(true);
         window.setMovableByWindowBackground(true);
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.center();
 
-        let init_content_w = DEFAULT_WIN_W - SIDEBAR_W;
-        let root = MistFlippedView::new(
-            CGRect::new(CGPoint::ZERO, CGSize::new(DEFAULT_WIN_W, DEFAULT_WIN_H)),
-            mtm,
-        );
+        let win_rect = CGRect::new(CGPoint::ZERO, CGSize::new(DEFAULT_WIN_W, DEFAULT_WIN_H));
+        let window_backdrop = create_window_glass_backdrop(win_rect, WINDOW_CORNER_R, mtm);
+        let root = MistFlippedView::new(win_rect, mtm);
+        set_glass_content_view(&window_backdrop, &root);
 
-        // Translucent macOS native Sidebar with a single flipped wrapper so coordinates are 100% top-down!
-        let sidebar_effect = NSVisualEffectView::initWithFrame(
-            NSVisualEffectView::alloc(mtm),
+        // Direction B · 2-Plane Architecture:
+        // Left 76pt = calibrated translucent native Liquid Glass icon rail;
+        // Right = crisp porcelain (Light) / true deep obsidian (Dark) edge-to-edge workspace.
+        let rail_tint = MistCardView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W, DEFAULT_WIN_H)),
-        );
-        sidebar_effect.setMaterial(NSVisualEffectMaterial::Sidebar);
-        sidebar_effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-        sidebar_effect.setState(NSVisualEffectState::FollowsWindowActiveState);
-        root.addSubview(&sidebar_effect);
-
-        let sidebar_root = MistFlippedView::new(
-            CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W, DEFAULT_WIN_H)),
+            SurfaceStyle::SlimGlassRailTint,
+            false,
             mtm,
         );
-        sidebar_effect.addSubview(&sidebar_root);
+        root.addSubview(&rail_tint);
 
-        // Sleek App Store Search Bar safely below macOS traffic lights (y = 52)
-        let search_field = NSSearchField::initWithFrame(
-            NSSearchField::alloc(mtm),
-            CGRect::new(
-                CGPoint::new(14.0, 52.0),
-                CGSize::new(SIDEBAR_W - 28.0, 28.0),
-            ),
-        );
-        search_field.setSendsSearchStringImmediately(true);
-        search_field.setSendsWholeSearchString(false);
-        search_field.setFocusRingType(NSFocusRingType::Exterior);
-        sidebar_root.addSubview(&search_field);
-
-        // Navigation + Brand Footer host below search bar
-        let sidebar_nav_host = MistFlippedView::new(
-            CGRect::new(
-                CGPoint::new(0.0, 92.0),
-                CGSize::new(SIDEBAR_W, DEFAULT_WIN_H - 92.0),
-            ),
-            mtm,
-        );
-        sidebar_root.addSubview(&sidebar_nav_host);
-
-        // Crisp 0.5pt sidebar separator
-        let sidebar_divider = MistCardView::new(
+        let rail_divider = MistCardView::new(
             CGRect::new(
                 CGPoint::new(SIDEBAR_W, 0.0),
                 CGSize::new(0.5, DEFAULT_WIN_H),
@@ -1124,9 +1157,9 @@ impl HubWindowController {
             false,
             mtm,
         );
-        root.addSubview(&sidebar_divider);
+        root.addSubview(&rail_divider);
 
-        // Right content pane with subtle Apple off-white / dark obsidian depth canvas
+        let init_content_w = DEFAULT_WIN_W - SIDEBAR_W;
         let content_canvas = MistCardView::new(
             CGRect::new(
                 CGPoint::new(SIDEBAR_W + 0.5, 0.0),
@@ -1139,25 +1172,45 @@ impl HubWindowController {
         root.addSubview(&content_canvas);
 
         let content_host = MistFlippedView::new(
-            CGRect::new(
-                CGPoint::ZERO,
-                CGSize::new(init_content_w - 0.5, DEFAULT_WIN_H),
-            ),
+            CGRect::new(CGPoint::ZERO, CGSize::new(init_content_w, DEFAULT_WIN_H)),
             mtm,
         );
         content_canvas.addSubview(&content_host);
 
+        // Top-right command search bar living outside content_host so typing/IME never loses focus
+        let search_field = NSSearchField::initWithFrame(
+            NSSearchField::alloc(mtm),
+            CGRect::new(
+                CGPoint::new(init_content_w - 24.0 - SEARCH_FIELD_W, 21.0),
+                CGSize::new(SEARCH_FIELD_W, 28.0),
+            ),
+        );
+        search_field.setSendsSearchStringImmediately(true);
+        search_field.setSendsWholeSearchString(false);
+        search_field.setFocusRingType(NSFocusRingType::Exterior);
+        content_canvas.addSubview(&search_field);
+
+        // Slim 76pt Liquid Glass vertical icon navigation + bottom utility anchors
+        let sidebar_nav_host = MistFlippedView::new(
+            CGRect::new(
+                CGPoint::new(0.0, SIDEBAR_NAV_TOP),
+                CGSize::new(SIDEBAR_W, (DEFAULT_WIN_H - SIDEBAR_NAV_TOP).max(100.0)),
+            ),
+            mtm,
+        );
+        root.addSubview(&sidebar_nav_host);
+
         let toast_host = MistFlippedView::new(
             CGRect::new(
-                CGPoint::new(SIDEBAR_W + 0.5, DEFAULT_WIN_H - 56.0),
-                CGSize::new(init_content_w - 0.5, 48.0),
+                CGPoint::new(SIDEBAR_W, DEFAULT_WIN_H - 56.0),
+                CGSize::new(init_content_w, 48.0),
             ),
             mtm,
         );
         toast_host.setHidden(true);
         root.addSubview(&toast_host);
 
-        window.setContentView(Some(&root));
+        window.setContentView(Some(&window_backdrop));
 
         let lang = load_language_pref();
         let saved_session = load_github_session();
@@ -1172,9 +1225,9 @@ impl HubWindowController {
         let has_saved_session = saved_session.is_some();
         let this = mtm.alloc::<Self>().set_ivars(HubWindowIvars {
             window,
-            sidebar_effect,
-            sidebar_root,
-            sidebar_divider,
+            root_view: root,
+            rail_tint,
+            rail_divider,
             content_canvas,
             search_field,
             sidebar_nav_host,
@@ -1278,6 +1331,21 @@ impl HubWindowController {
     }
 
     pub fn focus_search(&self) {
+        let on_store_tab = matches!(
+            self.ivars().active_tab.get(),
+            NavTab::Featured
+                | NavTab::System
+                | NavTab::Media
+                | NavTab::Developer
+                | NavTab::Installed
+        );
+        if !on_store_tab || self.ivars().selected_detail_app_id.borrow().is_some() {
+            *self.ivars().selected_detail_app_id.borrow_mut() = None;
+            if !on_store_tab {
+                self.ivars().active_tab.set(NavTab::Featured);
+            }
+            self.rebuild_ui();
+        }
         let _ = self
             .ivars()
             .window

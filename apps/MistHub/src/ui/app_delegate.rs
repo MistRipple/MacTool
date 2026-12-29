@@ -287,7 +287,7 @@ impl MistHubAppDelegate {
                 NSMenuItem::alloc(mtm),
                 &NSString::from_str("搜索 Rust 工具"),
                 Some(objc2::sel!(menuFocusSearch:)),
-                &NSString::from_str("f"),
+                &NSString::from_str("k"),
             );
             search.setTarget(Some(target));
             store_menu.addItem(&search);

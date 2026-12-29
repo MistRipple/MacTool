@@ -342,7 +342,7 @@ impl HubWindowController {
 
     pub(super) fn sync_search_placeholder(&self) {
         let lang = self.ivars().lang.get();
-        let placeholder = lang.pick("搜索", "Search");
+        let placeholder = lang.pick("搜索 Rust 应用… ⌘K", "Search Rust apps… ⌘K");
         self.ivars()
             .search_field
             .setPlaceholderString(Some(&NSString::from_str(placeholder)));

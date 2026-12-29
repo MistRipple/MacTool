@@ -420,28 +420,95 @@ impl HubWindowController {
         let text_x = pad_x + icon_sz + 20.0;
         let text_w = (card_w - icon_sz - 20.0).max(240.0);
 
-        let name_lbl = make_bold_title(&spec.name, 23.0, mtm);
+        let name_lbl = make_bold_title(&spec.name, 22.0, mtm);
+        name_lbl.sizeToFit();
+        let name_w = name_lbl.frame().size.width.ceil().min(text_w - 86.0);
         name_lbl.setFrame(CGRect::new(
-            CGPoint::new(text_x, y + 2.0),
-            CGSize::new(text_w, 28.0),
+            CGPoint::new(text_x, y),
+            CGSize::new(name_w + 4.0, 26.0),
         ));
         doc.addSubview(&name_lbl);
 
+        // Clean Official / Community origin pill right beside the app title
+        let is_official = matches!(spec.trust_tier, AppTrustTier::Official);
+        let origin_color = if is_official {
+            NSColor::controlAccentColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+        let (origin_pill, _) = make_pill(
+            spec.trust_tier.badge_label(lang),
+            if is_official {
+                SurfaceStyle::Pill {
+                    r: 0.0,
+                    g: 0.478,
+                    b: 1.0,
+                    alpha: 0.14,
+                }
+            } else {
+                SurfaceStyle::Pill {
+                    r: 0.5,
+                    g: 0.5,
+                    b: 0.55,
+                    alpha: 0.14,
+                }
+            },
+            &origin_color,
+            CGPoint::new(text_x + name_w + 10.0, y + 4.0),
+            mtm,
+        );
+        doc.addSubview(&origin_pill);
+
+        // Mac App Store clickable developer attribution directly under title
+        let author_name = if spec.author.trim().is_empty() {
+            spec.trust_tier.badge_label(lang)
+        } else {
+            spec.author.trim()
+        };
+        let author_text = format!("{author_name} ↗");
+        let author_lbl = make_colored_label(
+            &author_text,
+            12.0,
+            true,
+            &NSColor::controlAccentColor(),
+            mtm,
+        );
+        author_lbl.sizeToFit();
+        let aw = author_lbl.frame().size.width.ceil().min(text_w);
+        author_lbl.setFrame(CGRect::new(
+            CGPoint::new(text_x, y + 27.0),
+            CGSize::new(aw + 2.0, 16.0),
+        ));
+        doc.addSubview(&author_lbl);
+
+        let author_hit = make_transparent_hit_button(
+            CGRect::new(CGPoint::new(text_x, y + 26.0), CGSize::new(aw + 4.0, 18.0)),
+            tag,
+            mtm,
+        );
+        author_hit.setToolTip(Some(&NSString::from_str(&spec.author_url())));
+        unsafe {
+            author_hit.setTarget(Some(target));
+            author_hit.setAction(Some(objc2::sel!(hubOpenAppAuthor:)));
+        }
+        doc.addSubview(&author_hit);
+
         let tagline = make_colored_label(
             lang.pick(&spec.tagline_zh, &spec.tagline_en),
-            13.5,
+            13.0,
             false,
             &NSColor::secondaryLabelColor(),
             mtm,
         );
+        tagline.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         tagline.setFrame(CGRect::new(
-            CGPoint::new(text_x, y + 32.0),
-            CGSize::new(text_w, 19.0),
+            CGPoint::new(text_x, y + 45.0),
+            CGSize::new(text_w, 18.0),
         ));
         doc.addSubview(&tagline);
 
-        // Action row directly below tagline (exact Mac App Store alignment)
-        let act_y = y + 62.0;
+        // Action row flush with the 96×96 icon bottom (y + 68 + 28 = y + 96)
+        let act_y = y + 68.0;
         if let Some(ref task) = active_task {
             let cancel_w = 64.0;
             let cancel_btn = MistCapsuleButton::new(
@@ -619,13 +686,19 @@ impl HubWindowController {
 
             let trust_w = pad_x + card_w - meta_x;
             if trust_w >= 88.0 {
+                let stack_hint = if spec.rust_stack.trim().is_empty() {
+                    spec.license.clone()
+                } else {
+                    format!("{} · {}", spec.license, spec.rust_stack)
+                };
                 let trust_lbl = make_colored_label(
-                    &format!("{} · {}", spec.trust_tier.badge_label(lang), spec.license),
+                    &stack_hint,
                     11.5,
                     false,
                     &NSColor::tertiaryLabelColor(),
                     mtm,
                 );
+                trust_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
                 trust_lbl.setFrame(CGRect::new(
                     CGPoint::new(meta_x, act_y + 6.0),
                     CGSize::new(trust_w, 16.0),
@@ -1065,6 +1138,10 @@ impl HubWindowController {
         let info_row_h = 34.0;
         let left_info_rows = [
             (lang.pick("开发者", "Developer"), spec.author.as_str()),
+            (
+                lang.pick("收录来源", "Source"),
+                spec.trust_tier.badge_label(lang),
+            ),
             ("Bundle ID", spec.bundle_id.as_str()),
             (lang.pick("技术栈", "Tech Stack"), spec.rust_stack.as_str()),
             (lang.pick("开源协议", "License"), spec.license.as_str()),
@@ -1148,8 +1225,8 @@ impl HubWindowController {
             doc.addSubview(&row_line);
         }
 
-        // Row 4 on right column: clickable Release Notes link
-        let notes_ry = y + 3.0 * info_row_h;
+        // Final row on right column: clickable Release Notes link
+        let notes_ry = y + (right_info_rows.len() as f64) * info_row_h;
         let notes_k = make_colored_label(
             lang.pick("更新日志", "Release Notes"),
             12.0,
@@ -1178,7 +1255,8 @@ impl HubWindowController {
         notes_btn.setTag(tag);
         doc.addSubview(&notes_btn);
 
-        y += 4.0 * info_row_h + 22.0;
+        let total_info_rows = left_info_rows.len().max(right_info_rows.len() + 1);
+        y += (total_info_rows as f64) * info_row_h + 22.0;
 
         // -------------------------------------------------------------------
         // 6. Audited Helper Scripts (100% Registry-Driven, SHA-256 Pinned)

@@ -6,6 +6,14 @@ pub(super) fn card_height(running: bool) -> f64 {
     if running { 154.0 } else { 104.0 }
 }
 
+pub(super) fn card_height_for_width(card_w: f64, running: bool) -> f64 {
+    if card_w < 540.0 {
+        if running { 138.0 } else { 88.0 }
+    } else {
+        card_height(running)
+    }
+}
+
 // Keep catalog indices independent of filter position: AppKit button tags always address
 // the underlying catalog. Sections and variable-height progress cards share one sorted array.
 pub(super) struct CatalogView {
@@ -136,5 +144,27 @@ mod tests {
         assert_eq!(visible(0.), 0..2);
         assert_eq!(visible(85000.).end, 500);
         assert!(visible(22000.).len() <= 6);
+    }
+
+    #[test]
+    fn catalog_viewport_handles_two_column_rows_monotonically() {
+        let mut entries = Vec::new();
+        for row in 0..40 {
+            let y = 260.0 + row as f64 * 98.0;
+            entries.push((
+                row * 2,
+                CGRect::new(CGPoint::new(24.0, y), CGSize::new(380.0, 88.0)),
+            ));
+            entries.push((
+                row * 2 + 1,
+                CGRect::new(CGPoint::new(416.0, y), CGSize::new(380.0, 88.0)),
+            ));
+        }
+        let range = viewport(
+            &entries,
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(820.0, 500.0)),
+        );
+        assert_eq!(range.start, 0);
+        assert!(range.end >= 8 && range.end <= 18);
     }
 }

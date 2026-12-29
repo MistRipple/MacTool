@@ -546,6 +546,171 @@ fn collect_apps_under(
     }
 }
 
+fn build_entry_for_bundle(
+    path: PathBuf,
+    info: bundle::Info,
+    is_user_dir: bool,
+    sole_owner: bool,
+    library_dir: &Path,
+    curated_residuals: &HashMap<String, Vec<String>>,
+    cancel: &AtomicBool,
+) -> Option<InstalledAppEntry> {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&info.id)
+        .to_string();
+    let identity = Identity::read(&path).ok()?;
+    let app_bytes = disk_usage_bounded(&path, cancel);
+    let id_low = info.id.to_ascii_lowercase();
+
+    let mut residuals = Vec::new();
+    if sole_owner {
+        let mut seen = HashSet::new();
+        let mut push_candidate = |kind: ResidualKind, cand: PathBuf, from_curated: bool| {
+            let Ok(meta) = cand.symlink_metadata() else {
+                return;
+            };
+            if meta.file_type().is_symlink() || is_cloud_stub(&meta) {
+                return;
+            }
+            if is_social_path(library_dir, &cand) {
+                return;
+            }
+            let Ok(ident) = Identity::read(&cand) else {
+                return;
+            };
+            let canon = cand.canonicalize().unwrap_or_else(|_| cand.clone());
+            if !seen.insert(canon) {
+                return;
+            }
+            let bytes = disk_usage_bounded(&cand, cancel);
+            residuals.push(ResidualEntry {
+                kind,
+                path: cand,
+                bytes,
+                identity: ident,
+                from_curated,
+            });
+        };
+
+        for (kind, cand) in related_library_candidates(library_dir, &info.id) {
+            push_candidate(kind, cand, false);
+        }
+        if let Some(extras) = curated_residuals.get(&id_low) {
+            for rel in extras {
+                if let Some((kind, sub_rel)) = is_safe_relative_library_path(rel) {
+                    let cand = library_dir.join(sub_rel);
+                    push_candidate(kind, cand, true);
+                }
+            }
+        }
+        residuals.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    }
+
+    let version = if info.version.trim().is_empty() {
+        "—".to_string()
+    } else {
+        info.version
+    };
+    Some(InstalledAppEntry {
+        name,
+        bundle_id: info.id.clone(),
+        version,
+        path,
+        app_bytes,
+        identity,
+        sole_owner,
+        is_running: is_bundle_running(&info.id),
+        is_user_dir,
+        residuals,
+    })
+}
+
+/// Inspects a single `.app` bundle and its safely bound `~/Library` residuals using the
+/// exact same multi-copy ownership check and social-data protection as `scan_installed_apps`.
+pub fn inspect_single_app(
+    app_path: &Path,
+    home: &Path,
+    self_bundle_id: &str,
+    curated_residuals: &HashMap<String, Vec<String>>,
+    cancel: &AtomicBool,
+) -> Option<InstalledAppEntry> {
+    let sys_apps = PathBuf::from("/Applications");
+    let user_apps = home.join("Applications");
+    let readonly_roots = [
+        PathBuf::from("/System/Applications"),
+        home.join("Library/Input Methods"),
+        PathBuf::from("/Library/Input Methods"),
+        PathBuf::from("/Library/PreferencePanes"),
+    ];
+    inspect_single_app_in_roots(
+        app_path,
+        home,
+        &[(&sys_apps, false), (&user_apps, true)],
+        &readonly_roots,
+        self_bundle_id,
+        curated_residuals,
+        cancel,
+    )
+}
+
+pub fn inspect_single_app_in_roots(
+    app_path: &Path,
+    home: &Path,
+    target_roots: &[(&Path, bool)],
+    readonly_owner_roots: &[PathBuf],
+    self_bundle_id: &str,
+    curated_residuals: &HashMap<String, Vec<String>>,
+    cancel: &AtomicBool,
+) -> Option<InstalledAppEntry> {
+    let meta = app_path.symlink_metadata().ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || is_cloud_stub(&meta) {
+        return None;
+    }
+    let info = bundle::inspect(app_path)?;
+    if !valid_bundle_id(&info.id)
+        || is_protected_bundle_id(&info.id)
+        || info.id.eq_ignore_ascii_case(self_bundle_id)
+    {
+        return None;
+    }
+
+    let mut acc = ScanAcc {
+        self_bundle_id,
+        counts: HashMap::new(),
+        targets: Vec::new(),
+        cancel,
+        incomplete: false,
+    };
+    for (root, is_user_dir) in target_roots {
+        collect_apps_under(root, false, *is_user_dir, &mut acc);
+    }
+    for root in readonly_owner_roots {
+        collect_apps_under(root, false, false, &mut acc);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let id_low = info.id.to_ascii_lowercase();
+    let count = acc.counts.get(&id_low).copied().unwrap_or(0);
+    let sole_owner = !acc.incomplete && count == 1;
+    let user_apps = home.join("Applications");
+    let is_user_dir = app_path.starts_with(&user_apps);
+    let library_dir = home.join("Library");
+    build_entry_for_bundle(
+        app_path.to_path_buf(),
+        info,
+        is_user_dir,
+        sole_owner,
+        &library_dir,
+        curated_residuals,
+        cancel,
+    )
+}
+
 /// Scans `/Applications` and `~/Applications` for third-party macOS apps along with
 /// their safely verified, Bundle-ID-bound `~/Library` residuals.
 pub fn scan_installed_apps(
@@ -628,74 +793,19 @@ pub fn scan_installed_apps_in_roots(
             .to_string();
         on_progress(&name, idx + 1, total_apps);
 
-        let Ok(identity) = Identity::read(&path) else {
-            continue;
-        };
-        let app_bytes = disk_usage_bounded(&path, cancel);
         let id_low = info.id.to_ascii_lowercase();
         let sole_owner = !incomplete && counts.get(&id_low).copied().unwrap_or(0) == 1;
-
-        let mut residuals = Vec::new();
-        if sole_owner {
-            let mut seen = HashSet::new();
-            let mut push_candidate = |kind: ResidualKind, cand: PathBuf, from_curated: bool| {
-                let Ok(meta) = cand.symlink_metadata() else {
-                    return;
-                };
-                if meta.file_type().is_symlink() || is_cloud_stub(&meta) {
-                    return;
-                }
-                if is_social_path(&library_dir, &cand) {
-                    return;
-                }
-                let Ok(ident) = Identity::read(&cand) else {
-                    return;
-                };
-                let canon = cand.canonicalize().unwrap_or_else(|_| cand.clone());
-                if !seen.insert(canon) {
-                    return;
-                }
-                let bytes = disk_usage_bounded(&cand, cancel);
-                residuals.push(ResidualEntry {
-                    kind,
-                    path: cand,
-                    bytes,
-                    identity: ident,
-                    from_curated,
-                });
-            };
-
-            for (kind, cand) in related_library_candidates(&library_dir, &info.id) {
-                push_candidate(kind, cand, false);
-            }
-            if let Some(extras) = curated_residuals.get(&id_low) {
-                for rel in extras {
-                    if let Some((kind, sub_rel)) = is_safe_relative_library_path(rel) {
-                        let cand = library_dir.join(sub_rel);
-                        push_candidate(kind, cand, true);
-                    }
-                }
-            }
-            residuals.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
-        }
-
-        let version = if info.version.trim().is_empty() {
-            "—".to_string()
-        } else {
-            info.version
-        };
-        apps.push(InstalledAppEntry {
-            name,
-            bundle_id: info.id.clone(),
-            version,
+        if let Some(entry) = build_entry_for_bundle(
             path,
-            app_bytes,
-            identity,
-            sole_owner,
-            is_running: is_bundle_running(&info.id),
+            info,
             is_user_dir,
-            residuals,
-        });
+            sole_owner,
+            &library_dir,
+            curated_residuals,
+            cancel,
+        ) {
+            apps.push(entry);
+        }
     }
 
     apps.sort_by(|a, b| {
@@ -942,5 +1052,51 @@ mod tests {
         );
         assert!(valid_bundle_id("dev.zed.Zed"));
         assert!(!valid_bundle_id("Frame"));
+    }
+
+    #[test]
+    fn inspect_single_app_discovers_residuals_and_respects_multi_copy_lock() {
+        let stage = Stage::new(&std::env::temp_dir()).unwrap();
+        let home = stage.path().join("home");
+        let sys_apps = stage.path().join("Applications");
+        let user_apps = home.join("Applications");
+        let lib = home.join("Library");
+        fs::create_dir_all(&sys_apps).unwrap();
+        fs::create_dir_all(&user_apps).unwrap();
+        fs::create_dir_all(lib.join("Caches/dev.cask.one")).unwrap();
+        fs::write(lib.join("Caches/dev.cask.one/cache.bin"), vec![1u8; 4096]).unwrap();
+
+        let solo_app = make_fake_app(&sys_apps, "CaskOne.app", "dev.cask.one", "1.0.0");
+        let dup_a = make_fake_app(&sys_apps, "DupCask.app", "dev.cask.dup", "1.0.0");
+        let _dup_b = make_fake_app(&user_apps, "DupCaskCopy.app", "dev.cask.dup", "1.0.0");
+        fs::create_dir_all(lib.join("Caches/dev.cask.dup")).unwrap();
+        fs::write(lib.join("Caches/dev.cask.dup/data"), vec![2u8; 2048]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let entry = inspect_single_app_in_roots(
+            &solo_app,
+            &home,
+            &[(&sys_apps, false), (&user_apps, true)],
+            &[],
+            "com.mistripple.misthub",
+            &HashMap::new(),
+            &cancel,
+        )
+        .expect("single cask app inspected");
+        assert!(entry.sole_owner);
+        assert_eq!(entry.residuals.len(), 1);
+
+        let dup_entry = inspect_single_app_in_roots(
+            &dup_a,
+            &home,
+            &[(&sys_apps, false), (&user_apps, true)],
+            &[],
+            "com.mistripple.misthub",
+            &HashMap::new(),
+            &cancel,
+        )
+        .expect("duplicate cask app inspected");
+        assert!(!dup_entry.sole_owner);
+        assert!(dup_entry.residuals.is_empty());
     }
 }

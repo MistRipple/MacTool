@@ -546,3 +546,80 @@ fn test_residual_path_strict_allowlist() {
     assert!(!is_safe_residual_path("Library/Caches/../Keychains"));
     assert!(!is_safe_residual_path("/Library/Caches/demo"));
 }
+
+#[test]
+fn test_featured_curation_balances_official_community_respects_rank_and_chip_support() {
+    let other_arch = if cfg!(target_arch = "aarch64") {
+        "x86_64"
+    } else {
+        "arm64"
+    };
+    let sample = format!(
+        r#"{{
+          "schemaVersion": 1,
+          "apps": [
+            {{
+              "id": "alpha-off", "name": "Alpha", "author": "MistRipple", "category": "system",
+              "trustTier": "official", "bundleId": "dev.a.app", "appBundleName": "A.app",
+              "arch": "universal", "latestReleasedAt": "2026-12-20T00:00:00Z",
+              "githubStats": {{ "stars": 2, "downloads": 120 }},
+              "install": {{ "mode": "verified-archive", "downloadUrl": "https://example.com/a.zip", "sha256": "1111111111111111111111111111111111111111111111111111111111111111", "version": "1.0.0" }}
+            }},
+            {{
+              "id": "zeta-off", "name": "Zeta", "author": "MistRipple", "category": "system",
+              "trustTier": "official", "bundleId": "dev.z.app", "appBundleName": "Z.app",
+              "arch": "universal", "latestReleasedAt": "2026-12-29T00:00:00Z",
+              "githubStats": {{ "stars": 5, "downloads": 300 }},
+              "install": {{ "mode": "verified-archive", "downloadUrl": "https://example.com/z.zip", "sha256": "2222222222222222222222222222222222222222222222222222222222222222", "version": "1.1.0" }}
+            }},
+            {{
+              "id": "old-comm", "name": "OldComm", "author": "Old", "category": "developer",
+              "trustTier": "community", "bundleId": "org.old.app", "appBundleName": "Old.app",
+              "arch": "universal", "latestReleasedAt": "2025-01-01T00:00:00Z",
+              "githubStats": {{ "stars": 1000, "downloads": 5000 }},
+              "install": {{ "mode": "verified-archive", "downloadUrl": "https://example.com/o.zip", "sha256": "3333333333333333333333333333333333333333333333333333333333333333", "version": "1.0.0" }}
+            }},
+            {{
+              "id": "zed-hot", "name": "ZedHot", "author": "Zed", "category": "developer",
+              "trustTier": "community", "bundleId": "dev.zed.hot", "appBundleName": "Zed.app",
+              "arch": "universal", "latestReleasedAt": "2026-12-28T00:00:00Z",
+              "githubStats": {{ "stars": 90000, "downloads": 2000000 }},
+              "install": {{ "mode": "verified-archive", "downloadUrl": "https://example.com/zh.zip", "sha256": "4444444444444444444444444444444444444444444444444444444444444444", "version": "1.0.0" }}
+            }},
+            {{
+              "id": "pinned-pick", "name": "Pinned", "author": "Indie", "category": "developer",
+              "trustTier": "community", "bundleId": "org.pin.app", "appBundleName": "Pin.app",
+              "arch": "universal", "featuredRank": 1, "latestReleasedAt": "2026-12-24T00:00:00Z",
+              "githubStats": {{ "stars": 500, "downloads": 1000 }},
+              "install": {{ "mode": "verified-archive", "downloadUrl": "https://example.com/p.zip", "sha256": "5555555555555555555555555555555555555555555555555555555555555555", "version": "1.0.0" }}
+            }},
+            {{
+              "id": "wrong-arch", "name": "WrongArch", "author": "Other", "category": "developer",
+              "trustTier": "community", "bundleId": "org.wrong.app", "appBundleName": "Wrong.app",
+              "arch": "{other_arch}", "featuredRank": 1, "latestReleasedAt": "2026-12-29T00:00:00Z",
+              "githubStats": {{ "stars": 999999, "downloads": 9999999 }},
+              "install": {{ "mode": "verified-archive", "downloadUrl": "https://example.com/w.zip", "sha256": "6666666666666666666666666666666666666666666666666666666666666666", "version": "1.0.0" }}
+            }}
+          ]
+        }}"#
+    );
+    let apps = parse_registry_json(sample.as_bytes()).unwrap();
+    let now = iso8601_utc_to_unix_secs("2026-12-29T12:00:00Z").unwrap();
+    let (featured, explore) = curate_featured_sections(&apps, now);
+    let feat_ids: Vec<&str> = featured.iter().map(|&i| apps[i].id.as_str()).collect();
+    let exp_ids: Vec<&str> = explore.iter().map(|&i| apps[i].id.as_str()).collect();
+
+    // 1. Editorial `featuredRank: 1` (pinned-pick) leads Featured & Hero Top 3
+    assert_eq!(feat_ids[0], "pinned-pick");
+    // 2. Host-incompatible app is NEVER placed in Featured Picks, even with featuredRank=1 & 999k stars
+    assert!(!feat_ids.contains(&"wrong-arch"));
+    assert_eq!(exp_ids.last(), Some(&"wrong-arch"));
+    // 3. Fresher/higher-scoring Official (`zeta-off`) beats alphabetical `alpha-off`,
+    //    and hot community (`zed-hot`) beats stale `old-comm`
+    let pos_zeta = feat_ids.iter().position(|&id| id == "zeta-off").unwrap();
+    let pos_alpha = feat_ids.iter().position(|&id| id == "alpha-off").unwrap();
+    assert!(pos_zeta < pos_alpha);
+    let pos_zed = feat_ids.iter().position(|&id| id == "zed-hot").unwrap();
+    let pos_old = feat_ids.iter().position(|&id| id == "old-comm").unwrap();
+    assert!(pos_zed < pos_old);
+}

@@ -1,3 +1,187 @@
+pub const FEATURED_PICKS_LIMIT: usize = 6;
+
+pub fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Computes an objective freshness + popularity score for store curation (higher = ranked earlier).
+pub fn curation_score(
+    spec: &ManagedAppSpec,
+    now_unix_secs: i64,
+    official_parity_bonus: u64,
+) -> u64 {
+    let recency: u64 = spec
+        .latest_released_at
+        .as_deref()
+        .and_then(iso8601_utc_to_unix_secs)
+        .map_or(0, |ts| {
+            let age_days = ((now_unix_secs - ts).max(0)) / 86_400;
+            if age_days <= 7 {
+                320u64.saturating_sub((age_days as u64) * 10)
+            } else if age_days <= 30 {
+                240u64.saturating_sub(((age_days - 7) as u64) * 3)
+            } else if age_days <= 90 {
+                150u64.saturating_sub((age_days - 30) as u64)
+            } else if age_days <= 180 {
+                60
+            } else {
+                0
+            }
+        });
+    let stars = spec.github_stars.unwrap_or(0);
+    let downloads = spec.github_downloads.unwrap_or(0);
+    let pop_stars = ((stars as f64 + 1.0).log10() * 80.0).round() as u64;
+    let pop_dl = ((downloads as f64 + 1.0).log10() * 45.0).round() as u64;
+    let screenshots_bonus = if spec.screenshots.is_empty() { 0 } else { 30 };
+    let official_bonus = if matches!(spec.trust_tier, AppTrustTier::Official) {
+        official_parity_bonus
+    } else {
+        0
+    };
+    recency + pop_stars + pop_dl + screenshots_bonus + official_bonus
+}
+
+/// Splits `catalog` into `(featured_picks, explore_more)` indices for the Discover page.
+///
+/// - Only host-compatible apps can enter `featured_picks` (up to `FEATURED_PICKS_LIMIT`).
+/// - Explicit `featuredRank` entries from `misthub-registry` come first in ascending order.
+/// - Remaining slots interleave top-scored Official and Community apps so both ecosystems
+///   stay balanced without client-side hardcoding.
+/// - `explore_more` holds the rest sorted by host compatibility, freshness + popularity, then id.
+pub fn curate_featured_sections(
+    catalog: &[ManagedAppSpec],
+    now_unix_secs: i64,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut featured: Vec<usize> = Vec::with_capacity(FEATURED_PICKS_LIMIT);
+    let mut picked = vec![false; catalog.len()];
+
+    // 1. Explicit editorial picks from misthub-registry (`featuredRank`)
+    let mut ranked: Vec<(u32, usize)> = catalog
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            if s.is_supported_on_host() {
+                s.featured_rank.map(|r| (r, i))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ranked.sort_by(|&(ra, ia), &(rb, ib)| {
+        ra.cmp(&rb)
+            .then_with(|| catalog[ia].id.cmp(&catalog[ib].id))
+    });
+    for (_, idx) in ranked.into_iter().take(FEATURED_PICKS_LIMIT) {
+        featured.push(idx);
+        picked[idx] = true;
+    }
+
+    // 2. Auto-fill remaining featured slots with balanced Official + Community highlights
+    let mut official_pool: Vec<usize> = catalog
+        .iter()
+        .enumerate()
+        .filter(|&(i, s)| {
+            !picked[i] && s.is_supported_on_host() && matches!(s.trust_tier, AppTrustTier::Official)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut community_pool: Vec<usize> = catalog
+        .iter()
+        .enumerate()
+        .filter(|&(i, s)| {
+            !picked[i]
+                && s.is_supported_on_host()
+                && matches!(s.trust_tier, AppTrustTier::Community)
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let cmp_desc = |a: &usize, b: &usize| {
+        curation_score(&catalog[*b], now_unix_secs, 0)
+            .cmp(&curation_score(&catalog[*a], now_unix_secs, 0))
+            .then_with(|| catalog[*a].id.cmp(&catalog[*b].id))
+    };
+    official_pool.sort_by(cmp_desc);
+    community_pool.sort_by(cmp_desc);
+
+    let mut off_picked = featured
+        .iter()
+        .filter(|&&i| matches!(catalog[i].trust_tier, AppTrustTier::Official))
+        .count();
+    let mut comm_picked = featured.len() - off_picked;
+    let mut off_iter = official_pool.into_iter();
+    let mut comm_iter = community_pool.into_iter();
+
+    while featured.len() < FEATURED_PICKS_LIMIT {
+        let prefer_official = off_picked <= comm_picked;
+        let next = if prefer_official {
+            off_iter
+                .next()
+                .map(|i| (i, true))
+                .or_else(|| comm_iter.next().map(|i| (i, false)))
+        } else {
+            comm_iter
+                .next()
+                .map(|i| (i, false))
+                .or_else(|| off_iter.next().map(|i| (i, true)))
+        };
+        let Some((idx, is_off)) = next else {
+            break;
+        };
+        featured.push(idx);
+        picked[idx] = true;
+        if is_off {
+            off_picked += 1;
+        } else {
+            comm_picked += 1;
+        }
+    }
+
+    // 3. Remaining apps ordered by compatibility -> freshness+popularity -> id
+    let mut explore: Vec<usize> = (0..catalog.len()).filter(|&i| !picked[i]).collect();
+    explore.sort_by(|&a, &b| {
+        catalog[b]
+            .is_supported_on_host()
+            .cmp(&catalog[a].is_supported_on_host())
+            .then_with(|| {
+                curation_score(&catalog[b], now_unix_secs, 280).cmp(&curation_score(
+                    &catalog[a],
+                    now_unix_secs,
+                    280,
+                ))
+            })
+            .then_with(|| catalog[a].id.cmp(&catalog[b].id))
+    });
+
+    (featured, explore)
+}
+
+/// Orders category / search indices by host compatibility, editorial rank, and freshness+heat.
+pub fn sort_catalog_indices(indices: &mut [usize], catalog: &[ManagedAppSpec], now_unix_secs: i64) {
+    indices.sort_by(|&a, &b| {
+        catalog[b]
+            .is_supported_on_host()
+            .cmp(&catalog[a].is_supported_on_host())
+            .then_with(|| {
+                catalog[a]
+                    .featured_rank
+                    .unwrap_or(u32::MAX)
+                    .cmp(&catalog[b].featured_rank.unwrap_or(u32::MAX))
+            })
+            .then_with(|| {
+                curation_score(&catalog[b], now_unix_secs, 280).cmp(&curation_score(
+                    &catalog[a],
+                    now_unix_secs,
+                    280,
+                ))
+            })
+            .then_with(|| catalog[a].id.cmp(&catalog[b].id))
+    });
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -180,6 +364,7 @@ pub struct ManagedAppSpec {
     pub github_stars: Option<u64>,
     pub github_downloads: Option<u64>,
     pub latest_released_at: Option<String>,
+    pub featured_rank: Option<u32>,
     pub repo_url: String,
     pub releases_url: String,
     pub website_url: String,
@@ -462,6 +647,19 @@ impl ManagedAppSpec {
             return owner.eq_ignore_ascii_case(clean);
         }
         false
+    }
+
+    pub fn author_url(&self) -> String {
+        if let Some(owner_repo) = extract_github_owner_repo(&self.repo_url)
+            && let Some((owner, _)) = owner_repo.split_once('/')
+        {
+            return format!("https://github.com/{owner}");
+        }
+        if !self.website_url.is_empty() {
+            self.website_url.clone()
+        } else {
+            self.repo_url.clone()
+        }
     }
 
     pub fn github_edit_manifest_url(&self) -> String {
@@ -810,6 +1008,12 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
                 .and_then(extract_ts)
         });
 
+        let featured_rank = obj
+            .get("featuredRank")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| (1..=999).contains(&v));
+
         out.push(ManagedAppSpec {
             id: id.clone(),
             name,
@@ -839,6 +1043,7 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
             github_stars,
             github_downloads,
             latest_released_at,
+            featured_rank,
             repo_url: get_str("repoUrl").unwrap_or_else(|| REGISTRY_REPO_URL.to_string()),
             releases_url: get_str("releasesUrl").unwrap_or_else(|| REGISTRY_REPO_URL.to_string()),
             website_url: get_str("homepageUrl").unwrap_or_else(|| WEBSITE_HOME_URL.to_string()),

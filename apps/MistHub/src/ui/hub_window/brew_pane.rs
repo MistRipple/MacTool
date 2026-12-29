@@ -2,9 +2,10 @@
 //! Lazy-loaded on first visit, zero vertical layout jitter, zero `sudo`,
 //! with full Installed / Outdated / Discover / Services master-detail management.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dispatch2::{DispatchQueue, DispatchTime};
@@ -12,9 +13,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlertStyle, NSColor, NSControlSize, NSImageScaling, NSImageView, NSLineBreakMode, NSMenu,
-    NSMenuItem, NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle,
-    NSSearchField, NSTextAlignment, NSTextField,
+    NSAlertStyle, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSImageScaling,
+    NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSScrollView, NSScrollerStyle, NSSearchField,
+    NSTextAlignment, NSTextField,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
@@ -23,7 +24,12 @@ use misthub::core::brew::{
     self, BrewCatalogItem, BrewInstallState, BrewKind, BrewOp, BrewPackage, BrewProgress,
     BrewService, BrewServiceAction, BrewServiceStatus, BrewSnapshot,
 };
+use misthub::core::updater::MISTHUB_BUNDLE_ID;
+use mistkit::app_inventory::{self, InstalledAppEntry, RemoveMode};
 
+use super::mgmt_ui::{
+    ResidualSectionSelectors, make_small_spinner, measure_btn_w, render_residual_section, user_home,
+};
 use super::*;
 
 const QUICK_QUERIES: [&str; 6] = [
@@ -34,7 +40,6 @@ const QUICK_QUERIES: [&str; 6] = [
 pub(super) enum BrewSubTab {
     #[default]
     Installed,
-    Outdated,
     Discover,
     Services,
 }
@@ -43,6 +48,7 @@ pub(super) enum BrewSubTab {
 pub(super) enum BrewPkgFilter {
     #[default]
     All,
+    Outdated,
     Formula,
     Cask,
     Leaves,
@@ -84,11 +90,6 @@ pub(super) enum BrewActionItem {
         kind: BrewKind,
         local_app_path: Option<PathBuf>,
     },
-    Uninstall {
-        name: String,
-        kind: BrewKind,
-        used_by: Vec<String>,
-    },
     Pin {
         name: String,
     },
@@ -99,6 +100,22 @@ pub(super) enum BrewActionItem {
         name: String,
         action: BrewServiceAction,
     },
+}
+
+#[derive(Clone)]
+pub(super) enum CaskResidualCache {
+    Loading,
+    Ready(Option<InstalledAppEntry>),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct BrewUninstallTarget {
+    pub name: String,
+    pub display_name: String,
+    pub kind: BrewKind,
+    pub used_by: Vec<String>,
+    pub bytes: u64,
+    pub app_path: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -123,24 +140,25 @@ pub(super) struct BrewPaneState {
     pub selected_key: Option<String>,
     pub list_keys: Vec<String>,
     pub detail_actions: Vec<BrewActionItem>,
+    pub detail_more_pin_action: Option<(String, BrewActionItem)>,
+    pub detail_more_show_homepage: bool,
     pub detail_homepage: String,
     pub detail_reveal_path: Option<PathBuf>,
     pub detail_copy_cmd: String,
-    pub cleanup_btn: Option<Retained<MistCapsuleButton>>,
+    pub uninstall_target: Option<BrewUninstallTarget>,
+    pub cask_residuals: HashMap<PathBuf, CaskResidualCache>,
+    pub selected_residuals: HashMap<PathBuf, HashSet<PathBuf>>,
+    pub residual_paths_in_view: Vec<PathBuf>,
+    pub remove_mode: RemoveMode,
+    pub mode_menu_anchor: Option<Retained<MistSplitActionButton>>,
+    pub cleanup_btn: Option<Retained<NSButton>>,
+    pub filter_btn: Option<Retained<MistCapsuleButton>>,
+    pub detail_more_btn: Option<Retained<NSButton>>,
     pub discover_search_field: Option<Retained<NSSearchField>>,
     pub local_search_field: Option<Retained<NSSearchField>>,
     pub body_host: Option<Retained<MistFlippedView>>,
     pub list_scroll_y: f64,
     pub list_scroll_view: Option<Retained<NSScrollView>>,
-}
-
-fn make_spinner(frame: CGRect, mtm: MainThreadMarker) -> Retained<NSProgressIndicator> {
-    let spin = NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), frame);
-    spin.setStyle(NSProgressIndicatorStyle::Spinning);
-    spin.setControlSize(NSControlSize::Small);
-    spin.setIndeterminate(true);
-    unsafe { spin.startAnimation(None) };
-    spin
 }
 
 fn pkg_key(kind: BrewKind, name: &str) -> String {
@@ -152,12 +170,6 @@ fn pkg_key(kind: BrewKind, name: &str) -> String {
 
 fn svc_key(name: &str) -> String {
     format!("s:{name}")
-}
-
-fn user_home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/Users"))
 }
 
 fn pkg_matches(pkg: &BrewPackage, q_low: &str) -> bool {
@@ -172,12 +184,6 @@ fn svc_matches(svc: &BrewService, q_low: &str) -> bool {
     q_low.is_empty()
         || svc.name.to_ascii_lowercase().contains(q_low)
         || svc.service_name.to_ascii_lowercase().contains(q_low)
-}
-
-fn measure_btn_w(title: &str, font_size: f64, mtm: MainThreadMarker) -> f64 {
-    let l = make_label(title, font_size, true, false, mtm);
-    l.sizeToFit();
-    (l.frame().size.width.ceil() + 26.0).max(66.0)
 }
 
 enum BrewDetailTarget<'a> {
@@ -470,12 +476,16 @@ impl HubWindowController {
                             st.busy_is_mutate = false;
                             st.progress = None;
                             st.poll_gen = st.poll_gen.wrapping_add(1);
+                            st.cask_residuals.clear();
+                            st.selected_residuals.clear();
+                            st.remove_mode = RemoveMode::Trash;
                         }
                         if outcome.ok {
                             ctrl.show_toast(
                                 lang.pick(&outcome.summary_zh, &outcome.summary_en),
                                 ToastTone::Success,
                             );
+                            ctrl.ivars().uninstall.borrow_mut().report = None;
                             ctrl.rescan_local_state();
                             ctrl.launch_brew_load();
                         } else if outcome.cancelled {
@@ -559,9 +569,8 @@ impl HubWindowController {
 
     pub(super) fn handle_brew_tab(&self, idx: isize) {
         let next = match idx {
-            1 => BrewSubTab::Outdated,
-            2 => BrewSubTab::Discover,
-            3 => BrewSubTab::Services,
+            1 => BrewSubTab::Discover,
+            2 => BrewSubTab::Services,
             _ => BrewSubTab::Installed,
         };
         {
@@ -580,12 +589,13 @@ impl HubWindowController {
         {
             let mut st = self.ivars().brew.borrow_mut();
             match st.tab {
-                BrewSubTab::Installed | BrewSubTab::Outdated => {
+                BrewSubTab::Installed => {
                     st.pkg_filter = match idx {
-                        1 => BrewPkgFilter::Formula,
-                        2 => BrewPkgFilter::Cask,
-                        3 => BrewPkgFilter::Leaves,
-                        4 => BrewPkgFilter::Orphan,
+                        1 => BrewPkgFilter::Outdated,
+                        2 => BrewPkgFilter::Formula,
+                        3 => BrewPkgFilter::Cask,
+                        4 => BrewPkgFilter::Leaves,
+                        5 => BrewPkgFilter::Orphan,
                         _ => BrewPkgFilter::All,
                     };
                 }
@@ -610,16 +620,250 @@ impl HubWindowController {
         self.rebuild_ui();
     }
 
-    pub(super) fn handle_brew_sort(&self) {
+    pub(super) fn handle_brew_sort_pick(&self, idx: isize) {
         {
             let mut st = self.ivars().brew.borrow_mut();
-            st.sort = match st.sort {
-                BrewSort::Size => BrewSort::Name,
-                BrewSort::Name => BrewSort::Size,
+            st.sort = if idx == 1 {
+                BrewSort::Name
+            } else {
+                BrewSort::Size
             };
             st.list_scroll_y = 0.0;
         }
         self.rebuild_ui();
+    }
+
+    pub(super) fn handle_brew_filter_menu(&self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(anchor) = self.ivars().brew.borrow().filter_btn.clone() else {
+            return;
+        };
+        let lang = self.ivars().lang.get();
+        let (tab, pkg_filter, disc_filter, svc_filter, sort_mode, out_cnt, orphan_cnt) = {
+            let st = self.ivars().brew.borrow();
+            let (oc, orc) = st
+                .snapshot
+                .as_ref()
+                .map_or((0, 0), |s| (s.outdated_count(), s.autoremove_names.len()));
+            (
+                st.tab,
+                st.pkg_filter,
+                st.discover_filter,
+                st.service_filter,
+                st.sort,
+                oc,
+                orc,
+            )
+        };
+
+        let menu = NSMenu::new(mtm);
+        let target: &AnyObject = self;
+        let add_opt = |title: &str, tag: isize, checked: bool, sel: objc2::runtime::Sel| unsafe {
+            let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(sel),
+                &NSString::from_str(""),
+            );
+            item.setTag(tag);
+            item.setTarget(Some(target));
+            item.setState(if checked {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            menu.addItem(&item);
+        };
+
+        match tab {
+            BrewSubTab::Installed => {
+                let outdated_lbl = if out_cnt > 0 {
+                    match lang {
+                        Lang::Zh => format!("仅可更新 ({out_cnt})"),
+                        Lang::En => format!("Outdated Only ({out_cnt})"),
+                    }
+                } else {
+                    lang.pick("仅可更新", "Outdated Only").to_string()
+                };
+                let orphan_lbl = if orphan_cnt > 0 {
+                    match lang {
+                        Lang::Zh => format!("孤立依赖 ({orphan_cnt})"),
+                        Lang::En => format!("Orphans ({orphan_cnt})"),
+                    }
+                } else {
+                    lang.pick("孤立依赖", "Orphans").to_string()
+                };
+                add_opt(
+                    lang.pick("全部已安装", "All Installed"),
+                    0,
+                    pkg_filter == BrewPkgFilter::All,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+                add_opt(
+                    &outdated_lbl,
+                    1,
+                    pkg_filter == BrewPkgFilter::Outdated,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+                add_opt(
+                    "Formula",
+                    2,
+                    pkg_filter == BrewPkgFilter::Formula,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+                add_opt(
+                    "Cask",
+                    3,
+                    pkg_filter == BrewPkgFilter::Cask,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+                add_opt(
+                    lang.pick("手动安装 (Leaves)", "Installed on Request"),
+                    4,
+                    pkg_filter == BrewPkgFilter::Leaves,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+                add_opt(
+                    &orphan_lbl,
+                    5,
+                    pkg_filter == BrewPkgFilter::Orphan,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                add_opt(
+                    lang.pick("按占用空间排序", "Sort by Disk Size"),
+                    0,
+                    sort_mode == BrewSort::Size,
+                    objc2::sel!(hubBrewSortPick:),
+                );
+                add_opt(
+                    lang.pick("按名称 A-Z 排序", "Sort by Name"),
+                    1,
+                    sort_mode == BrewSort::Name,
+                    objc2::sel!(hubBrewSortPick:),
+                );
+            }
+            BrewSubTab::Discover => {
+                add_opt(
+                    lang.pick("全部结果", "All Results"),
+                    0,
+                    disc_filter == BrewDiscoverFilter::All,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+                add_opt(
+                    "Formula",
+                    1,
+                    disc_filter == BrewDiscoverFilter::Formula,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+                add_opt(
+                    "Cask",
+                    2,
+                    disc_filter == BrewDiscoverFilter::Cask,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+                add_opt(
+                    lang.pick("仅未安装", "Not Installed"),
+                    3,
+                    disc_filter == BrewDiscoverFilter::NotInstalled,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+            }
+            BrewSubTab::Services => {
+                add_opt(
+                    lang.pick("全部服务", "All Services"),
+                    0,
+                    svc_filter == BrewServiceFilter::All,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+                add_opt(
+                    lang.pick("仅运行中", "Running Only"),
+                    1,
+                    svc_filter == BrewServiceFilter::Running,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+                add_opt(
+                    lang.pick("仅已停止", "Stopped Only"),
+                    2,
+                    svc_filter == BrewServiceFilter::Stopped,
+                    objc2::sel!(hubBrewFilterPick:),
+                );
+            }
+        }
+        popup_menu_inside_window(&menu, &anchor, &self.ivars().window);
+    }
+
+    pub(super) fn handle_brew_detail_more_menu(&self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let (anchor_opt, pin_opt, show_home, has_cmd) = {
+            let st = self.ivars().brew.borrow();
+            (
+                st.detail_more_btn.clone(),
+                st.detail_more_pin_action.as_ref().map(|(l, _)| l.clone()),
+                st.detail_more_show_homepage && !st.detail_homepage.is_empty(),
+                !st.detail_copy_cmd.is_empty(),
+            )
+        };
+        let Some(anchor) = anchor_opt else {
+            return;
+        };
+        let lang = self.ivars().lang.get();
+        let menu = NSMenu::new(mtm);
+        let target: &AnyObject = self;
+
+        let add_item = |title: &str, sym: &str, sel: objc2::runtime::Sel| unsafe {
+            let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(sel),
+                &NSString::from_str(""),
+            );
+            item.setTarget(Some(target));
+            if let Some(img) = sf_symbol(sym, 13.0, false) {
+                item.setImage(Some(&img));
+            }
+            menu.addItem(&item);
+        };
+
+        if let Some(pin_label) = pin_opt {
+            add_item(&pin_label, "pin", objc2::sel!(hubBrewDetailPinToggle:));
+        }
+        if show_home {
+            add_item(
+                lang.pick("打开官网 ↗", "Open Homepage ↗"),
+                "safari",
+                objc2::sel!(hubBrewOpenHomepage:),
+            );
+        }
+        if has_cmd {
+            add_item(
+                lang.pick("复制终端命令", "Copy Terminal Command"),
+                "doc.on.doc",
+                objc2::sel!(hubBrewCopyCmd:),
+            );
+        }
+        if menu.numberOfItems() > 0 {
+            popup_menu_inside_window(&menu, &anchor, &self.ivars().window);
+        }
+    }
+
+    pub(super) fn handle_brew_detail_pin_toggle(&self) {
+        let act = self
+            .ivars()
+            .brew
+            .borrow()
+            .detail_more_pin_action
+            .as_ref()
+            .map(|(_, a)| a.clone());
+        match act {
+            Some(BrewActionItem::Pin { name }) => self.launch_brew_op(BrewOp::Pin { name }),
+            Some(BrewActionItem::Unpin { name }) => self.launch_brew_op(BrewOp::Unpin { name }),
+            _ => {}
+        }
     }
 
     pub(super) fn handle_brew_local_search(&self, sender: &NSSearchField) {
@@ -734,6 +978,10 @@ impl HubWindowController {
                 .to_string()
         };
 
+        let reload_title = lang
+            .pick("仅重新读取本地状态", "Reload Local Status")
+            .to_string();
+
         for (title, sym, sel) in [
             (&clean_title, "sparkles", objc2::sel!(hubBrewCleanup:)),
             (&auto_title, "trash", objc2::sel!(hubBrewAutoremove:)),
@@ -751,6 +999,20 @@ impl HubWindowController {
                 }
                 menu.addItem(&item);
             }
+        }
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        unsafe {
+            let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(&reload_title),
+                Some(objc2::sel!(hubBrewReload:)),
+                &NSString::from_str(""),
+            );
+            item.setTarget(Some(target));
+            if let Some(img) = sf_symbol("arrow.clockwise", 13.0, false) {
+                item.setImage(Some(&img));
+            }
+            menu.addItem(&item);
         }
         popup_menu_inside_window(&menu, &anchor, &self.ivars().window);
     }
@@ -926,49 +1188,6 @@ impl HubWindowController {
                 }
                 self.launch_brew_op(BrewOp::Install { name, kind });
             }
-            BrewActionItem::Uninstall {
-                name,
-                kind,
-                used_by,
-            } => {
-                let Some(mtm) = MainThreadMarker::new() else {
-                    return;
-                };
-                let flag = if kind == BrewKind::Cask {
-                    "cask"
-                } else {
-                    "formula"
-                };
-                let body = if !used_by.is_empty() {
-                    let list = used_by.join("、");
-                    match lang {
-                        Lang::Zh => format!(
-                            "注意：以下包仍依赖「{name}」：{list}\nHomebrew 默认会阻止卸载仍在被依赖的 Formula。将执行 `brew uninstall --{flag} {name}`。"
-                        ),
-                        Lang::En => format!(
-                            "Warning: “{name}” is still required by: {list}\nHomebrew blocks uninstalling required formulae by default."
-                        ),
-                    }
-                } else {
-                    match lang {
-                        Lang::Zh => format!("将执行 `brew uninstall --{flag} {name}`。"),
-                        Lang::En => format!("Runs `brew uninstall --{flag} {name}`."),
-                    }
-                };
-                if confirm_alert(
-                    &match lang {
-                        Lang::Zh => format!("卸载 Homebrew 包「{name}」？"),
-                        Lang::En => format!("Uninstall “{name}”?"),
-                    },
-                    &body,
-                    lang.pick("确认卸载", "Uninstall"),
-                    lang.pick("取消", "Cancel"),
-                    NSAlertStyle::Warning,
-                    mtm,
-                ) {
-                    self.launch_brew_op(BrewOp::Uninstall { name, kind });
-                }
-            }
             BrewActionItem::Pin { name } => self.launch_brew_op(BrewOp::Pin { name }),
             BrewActionItem::Unpin { name } => self.launch_brew_op(BrewOp::Unpin { name }),
             BrewActionItem::Service { name, action } => {
@@ -1015,6 +1234,569 @@ impl HubWindowController {
         );
     }
 
+    fn ensure_brew_cask_residuals(&self, app_path: &Path) {
+        if self
+            .ivars()
+            .brew
+            .borrow()
+            .cask_residuals
+            .contains_key(app_path)
+        {
+            return;
+        }
+        // Fast zero-I/O cache hit if App Uninstaller already scanned this bundle
+        if let Some(entry) = self
+            .ivars()
+            .uninstall
+            .borrow()
+            .report
+            .as_ref()
+            .and_then(|r| r.apps.iter().find(|a| a.path == app_path))
+            .cloned()
+        {
+            let mut st = self.ivars().brew.borrow_mut();
+            let all: HashSet<PathBuf> = entry.residuals.iter().map(|r| r.path.clone()).collect();
+            st.selected_residuals.insert(app_path.to_path_buf(), all);
+            st.cask_residuals.insert(
+                app_path.to_path_buf(),
+                CaskResidualCache::Ready(Some(entry)),
+            );
+            return;
+        }
+
+        let path_owned = app_path.to_path_buf();
+        let home = user_home();
+        let curated: HashMap<String, Vec<String>> = self
+            .ivars()
+            .catalog
+            .borrow()
+            .iter()
+            .filter(|s| !s.residual_paths.is_empty())
+            .map(|s| (s.bundle_id.to_ascii_lowercase(), s.residual_paths.clone()))
+            .collect();
+        self.ivars()
+            .brew
+            .borrow_mut()
+            .cask_residuals
+            .insert(path_owned.clone(), CaskResidualCache::Loading);
+
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let entry = objc2::rc::autoreleasepool(|_| {
+                app_inventory::inspect_single_app(
+                    &path_owned,
+                    &home,
+                    MISTHUB_BUNDLE_ID,
+                    &curated,
+                    &cancel,
+                )
+            });
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_CONTROLLER.with(|cell| {
+                    let Some(ref ctrl) = *cell.borrow() else {
+                        return;
+                    };
+                    {
+                        let mut st = ctrl.ivars().brew.borrow_mut();
+                        if let Some(ref e) = entry {
+                            let all: HashSet<PathBuf> =
+                                e.residuals.iter().map(|r| r.path.clone()).collect();
+                            st.selected_residuals
+                                .entry(path_owned.clone())
+                                .or_insert(all);
+                        }
+                        st.cask_residuals
+                            .insert(path_owned.clone(), CaskResidualCache::Ready(entry));
+                    }
+                    if ctrl.ivars().active_tab.get() == NavTab::Homebrew
+                        && let Some(mtm) = MainThreadMarker::new()
+                        && !ctrl.rebuild_brew_body_only(mtm)
+                    {
+                        ctrl.rebuild_ui();
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn handle_brew_toggle_residual(&self, sender: &NSButton) {
+        let idx = sender.tag();
+        let on = sender.state() == NSControlStateValueOn;
+        {
+            let mut st = self.ivars().brew.borrow_mut();
+            let Some(app_path) = st
+                .uninstall_target
+                .as_ref()
+                .and_then(|t| t.app_path.clone())
+            else {
+                return;
+            };
+            if let Ok(u) = usize::try_from(idx)
+                && let Some(p) = st.residual_paths_in_view.get(u).cloned()
+            {
+                let set = st.selected_residuals.entry(app_path).or_default();
+                if on {
+                    set.insert(p);
+                } else {
+                    set.remove(&p);
+                }
+            }
+        }
+        if let Some(mtm) = MainThreadMarker::new()
+            && self.rebuild_brew_body_only(mtm)
+        {
+            return;
+        }
+        self.rebuild_ui();
+    }
+
+    pub(super) fn handle_brew_toggle_all_residuals(&self) {
+        {
+            let mut st = self.ivars().brew.borrow_mut();
+            let Some(app_path) = st
+                .uninstall_target
+                .as_ref()
+                .and_then(|t| t.app_path.clone())
+            else {
+                return;
+            };
+            let all = st.residual_paths_in_view.clone();
+            let set = st.selected_residuals.entry(app_path).or_default();
+            let all_on = !all.is_empty() && all.iter().all(|p| set.contains(p));
+            if all_on {
+                set.clear();
+            } else {
+                *set = all.into_iter().collect();
+            }
+        }
+        if let Some(mtm) = MainThreadMarker::new()
+            && self.rebuild_brew_body_only(mtm)
+        {
+            return;
+        }
+        self.rebuild_ui();
+    }
+
+    pub(super) fn handle_brew_reveal_residual(&self, idx: isize) {
+        if let Ok(u) = usize::try_from(idx)
+            && let Some(p) = self
+                .ivars()
+                .brew
+                .borrow()
+                .residual_paths_in_view
+                .get(u)
+                .cloned()
+        {
+            let _ = reveal_in_finder(&p);
+        }
+    }
+
+    pub(super) fn handle_brew_remove_mode_menu(&self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(anchor) = self.ivars().brew.borrow().mode_menu_anchor.clone() else {
+            return;
+        };
+        let lang = self.ivars().lang.get();
+        let cur = self.ivars().brew.borrow().remove_mode;
+        let menu = NSMenu::initWithTitle(
+            NSMenu::alloc(mtm),
+            &NSString::from_str(lang.pick("残留清理方式", "Residual Clean Mode")),
+        );
+        let target: &AnyObject = self;
+
+        for (tag, title, checked) in [
+            (
+                0isize,
+                lang.pick(
+                    "移至废纸篓（残留可恢复）",
+                    "Move Leftovers to Trash (Recoverable)",
+                ),
+                cur == RemoveMode::Trash,
+            ),
+            (
+                1isize,
+                lang.pick(
+                    "彻底清理（永久删除，不可恢复）",
+                    "Delete Permanently (Irreversible)",
+                ),
+                cur == RemoveMode::Permanent,
+            ),
+        ] {
+            unsafe {
+                let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(objc2::sel!(hubBrewRemoveModePick:)),
+                    &NSString::from_str(""),
+                );
+                item.setTag(tag);
+                item.setTarget(Some(target));
+                item.setState(if checked {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+                menu.addItem(&item);
+            }
+        }
+        let _ = menu.popUpMenuPositioningItem_atLocation_inView(
+            None,
+            CGPoint::new(0.0, anchor.bounds().size.height + 4.0),
+            Some(&anchor),
+        );
+    }
+
+    pub(super) fn handle_brew_remove_mode_pick(&self, tag: isize) {
+        let mode = if tag == 1 {
+            RemoveMode::Permanent
+        } else {
+            RemoveMode::Trash
+        };
+        self.ivars().brew.borrow_mut().remove_mode = mode;
+        if let Some(mtm) = MainThreadMarker::new()
+            && self.rebuild_brew_body_only(mtm)
+        {
+            return;
+        }
+        self.rebuild_ui();
+    }
+
+    pub(super) fn handle_brew_uninstall_execute(&self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let lang = self.ivars().lang.get();
+        let (target_info, cask_entry_opt, selected_res, mode) = {
+            let st = self.ivars().brew.borrow();
+            if st.busy {
+                return;
+            }
+            let Some(t) = st.uninstall_target.clone() else {
+                return;
+            };
+            let entry = t
+                .app_path
+                .as_ref()
+                .and_then(|p| match st.cask_residuals.get(p) {
+                    Some(CaskResidualCache::Ready(Some(e))) => Some(e.clone()),
+                    _ => None,
+                });
+            let selected = match (&t.app_path, &entry) {
+                (Some(p), Some(e)) => {
+                    let chosen = st.selected_residuals.get(p);
+                    e.residuals
+                        .iter()
+                        .filter(|r| chosen.is_some_and(|s| s.contains(&r.path)))
+                        .map(|r| r.path.clone())
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            (t, entry, selected, st.remove_mode)
+        };
+
+        let res_bytes: u64 = cask_entry_opt.as_ref().map_or(0, |e| {
+            e.residuals
+                .iter()
+                .filter(|r| selected_res.contains(&r.path))
+                .map(|r| r.bytes)
+                .sum()
+        });
+        let flag = if target_info.kind == BrewKind::Cask {
+            "cask"
+        } else {
+            "formula"
+        };
+
+        // Formula or Cask with no checked residuals -> standard brew uninstall
+        if selected_res.is_empty() || cask_entry_opt.is_none() {
+            let body = if !target_info.used_by.is_empty() {
+                let list = target_info.used_by.join("、");
+                match lang {
+                    Lang::Zh => format!(
+                        "注意：以下包仍依赖「{}」：{list}\nHomebrew 默认会阻止卸载仍在被依赖的 Formula。将执行 `brew uninstall --{flag} {}`。",
+                        target_info.name, target_info.name
+                    ),
+                    Lang::En => format!(
+                        "Warning: “{}” is still required by: {list}\nHomebrew blocks uninstalling required formulae by default.",
+                        target_info.name
+                    ),
+                }
+            } else {
+                match lang {
+                    Lang::Zh => format!("将执行 `brew uninstall --{flag} {}`。", target_info.name),
+                    Lang::En => format!("Runs `brew uninstall --{flag} {}`.", target_info.name),
+                }
+            };
+            if confirm_alert(
+                &match lang {
+                    Lang::Zh => format!("卸载 Homebrew 包「{}」？", target_info.display_name),
+                    Lang::En => format!("Uninstall “{}”?", target_info.display_name),
+                },
+                &body,
+                lang.pick("确认卸载", "Uninstall"),
+                lang.pick("取消", "Cancel"),
+                NSAlertStyle::Warning,
+                mtm,
+            ) {
+                self.launch_brew_op(BrewOp::Uninstall {
+                    name: target_info.name,
+                    kind: target_info.kind,
+                });
+            }
+            return;
+        }
+
+        // Homebrew Cask + Checked Bound Residuals -> Unified confirmation & sequential clean execution
+        let entry = cask_entry_opt.expect("checked above");
+        let res_count = selected_res.len();
+        let total_freed = target_info.bytes.saturating_add(res_bytes);
+        let running = app_inventory::is_bundle_running(&entry.bundle_id);
+        let (title, body, ok_btn, style) = match mode {
+            RemoveMode::Trash => (
+                match lang {
+                    Lang::Zh => format!(
+                        "卸载「{}」并将 {res_count} 项关联残留移至废纸篓？",
+                        target_info.display_name
+                    ),
+                    Lang::En => format!(
+                        "Uninstall {} and move {res_count} leftover(s) to Trash?",
+                        target_info.display_name
+                    ),
+                },
+                match lang {
+                    Lang::Zh => format!(
+                        "1. 执行 `brew uninstall --cask {}` 移除 Homebrew Cask 本体；\n2. 将已勾选的 {res_count} 项 ~/Library 关联数据（{}）安全移入废纸篓（预计共释放 {}）。{}",
+                        target_info.name,
+                        format_file_size(res_bytes),
+                        format_file_size(total_freed),
+                        if running {
+                            "\n\n检测到该应用正在运行，确认后将先尝试安全退出。"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Lang::En => format!(
+                        "1. Runs `brew uninstall --cask {}`;\n2. Moves {res_count} selected ~/Library leftover item(s) ({}) to Trash (approx. {} freed).{}",
+                        target_info.name,
+                        format_file_size(res_bytes),
+                        format_file_size(total_freed),
+                        if running {
+                            "\n\nThe app is currently running and will be asked to quit first."
+                        } else {
+                            ""
+                        }
+                    ),
+                },
+                lang.pick("卸载并移至废纸篓", "Uninstall & Trash Leftovers"),
+                NSAlertStyle::Warning,
+            ),
+            RemoveMode::Permanent => (
+                match lang {
+                    Lang::Zh => format!(
+                        "卸载「{}」并彻底清理 {res_count} 项关联残留？",
+                        target_info.display_name
+                    ),
+                    Lang::En => format!(
+                        "Uninstall {} and permanently delete {res_count} leftover(s)?",
+                        target_info.display_name
+                    ),
+                },
+                match lang {
+                    Lang::Zh => format!(
+                        "警告：将执行 `brew uninstall --cask {}`，并直接永久删除已勾选的 {res_count} 项 ~/Library 关联数据（{}，不经过废纸篓且无法恢复）！{}",
+                        target_info.name,
+                        format_file_size(res_bytes),
+                        if running {
+                            "\n\n检测到该应用正在运行，确认后将先尝试安全退出。"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Lang::En => format!(
+                        "Warning: Runs `brew uninstall --cask {}` and permanently deletes {res_count} selected ~/Library item(s) ({}) without Trash (irreversible)!{}",
+                        target_info.name,
+                        format_file_size(res_bytes),
+                        if running {
+                            "\n\nThe app is currently running and will be asked to quit first."
+                        } else {
+                            ""
+                        }
+                    ),
+                },
+                lang.pick("确认卸载并彻底清理", "Uninstall & Delete Permanently"),
+                NSAlertStyle::Critical,
+            ),
+        };
+
+        if !confirm_alert(
+            &title,
+            &body,
+            ok_btn,
+            lang.pick("取消", "Cancel"),
+            style,
+            mtm,
+        ) {
+            return;
+        }
+
+        let home = user_home();
+        let env = {
+            let mut st = self.ivars().brew.borrow_mut();
+            let Some(env) = st
+                .snapshot
+                .as_ref()
+                .map(|s| s.env.clone())
+                .or_else(|| brew::detect(&home))
+            else {
+                return;
+            };
+            st.busy = true;
+            st.busy_is_mutate = true;
+            let prog = Arc::new(BrewProgress::new());
+            prog.set_detail(
+                format!("正在卸载 {} 并清理关联残留…", target_info.display_name),
+                format!(
+                    "Uninstalling {} & cleaning leftovers…",
+                    target_info.display_name
+                ),
+            );
+            st.progress = Some(Arc::clone(&prog));
+            ACTIVE_TASK_COUNT.fetch_add(1, Ordering::SeqCst);
+            (env, prog)
+        };
+        self.rebuild_ui();
+        self.start_brew_progress_ticker();
+
+        let (brew_env, prog) = env;
+        let display_name = target_info.display_name.clone();
+        let op = BrewOp::Uninstall {
+            name: target_info.name,
+            kind: BrewKind::Cask,
+        };
+        std::thread::spawn(move || {
+            let (outcome, res_summary) = objc2::rc::autoreleasepool(|_| {
+                if app_inventory::is_bundle_running(&entry.bundle_id) {
+                    app_inventory::terminate_bundle(&entry.bundle_id);
+                    let _ = mistkit::bundle::wait_for_exit(|| {
+                        app_inventory::is_bundle_running(&entry.bundle_id)
+                    });
+                }
+                let out = brew::execute_op(&brew_env, &op, &prog);
+                let summary = if out.ok {
+                    prog.set_detail("正在清理已勾选的关联残留…", "Removing selected leftovers…");
+                    Some(app_inventory::remove_app_and_residuals(
+                        &entry,
+                        false,
+                        &selected_res,
+                        mode,
+                        true,
+                    ))
+                } else {
+                    None
+                };
+                (out, summary)
+            });
+            DispatchQueue::main().exec_async(move || {
+                ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
+                ACTIVE_CONTROLLER.with(|cell| {
+                    let Some(ref ctrl) = *cell.borrow() else {
+                        return;
+                    };
+                    let lang = ctrl.ivars().lang.get();
+                    {
+                        let mut st = ctrl.ivars().brew.borrow_mut();
+                        st.busy = false;
+                        st.busy_is_mutate = false;
+                        st.progress = None;
+                        st.poll_gen = st.poll_gen.wrapping_add(1);
+                        st.cask_residuals.clear();
+                        st.selected_residuals.clear();
+                        st.remove_mode = RemoveMode::Trash;
+                    }
+                    if outcome.ok {
+                        ctrl.ivars().uninstall.borrow_mut().report = None;
+                        let toast = if let Some(ref s) = res_summary {
+                            if s.failures.is_empty() {
+                                match lang {
+                                    Lang::Zh => format!(
+                                        "已卸载 {display_name} 并清理 {} 项残留（释放 {}）",
+                                        s.removed_count,
+                                        format_file_size(s.freed_bytes)
+                                    ),
+                                    Lang::En => format!(
+                                        "Uninstalled {display_name} & cleaned {} leftover(s) ({})",
+                                        s.removed_count,
+                                        format_file_size(s.freed_bytes)
+                                    ),
+                                }
+                            } else {
+                                match lang {
+                                    Lang::Zh => format!(
+                                        "已卸载 {display_name}，{} 项残留已清理、{} 项保留",
+                                        s.removed_count,
+                                        s.failures.len()
+                                    ),
+                                    Lang::En => format!(
+                                        "Uninstalled {display_name}; {} cleaned, {} kept",
+                                        s.removed_count,
+                                        s.failures.len()
+                                    ),
+                                }
+                            }
+                        } else {
+                            lang.pick(&outcome.summary_zh, &outcome.summary_en)
+                                .to_string()
+                        };
+                        ctrl.show_toast(&toast, ToastTone::Success);
+                        ctrl.rescan_local_state();
+                        ctrl.launch_brew_load();
+                    } else if outcome.cancelled {
+                        ctrl.show_toast(
+                            lang.pick("已取消 Homebrew 操作", "Cancelled Homebrew operation"),
+                            ToastTone::Info,
+                        );
+                        ctrl.rebuild_ui();
+                    } else if outcome.needs_sudo {
+                        ctrl.rebuild_ui();
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            let copy_ok = confirm_alert(
+                                lang.pick(
+                                    "此操作需要管理员密码，请在终端执行",
+                                    "Administrator password required in Terminal",
+                                ),
+                                &format!(
+                                    "{}\n\n{}",
+                                    lang.pick(
+                                        "MistHub 不收集或请求 sudo 密码。请复制以下命令到「终端」中手动执行：",
+                                        "MistHub never prompts for sudo passwords. Copy and run this command in Terminal:",
+                                    ),
+                                    outcome.terminal_cmd
+                                ),
+                                lang.pick("复制命令", "Copy Command"),
+                                lang.pick("关闭", "Close"),
+                                NSAlertStyle::Warning,
+                                mtm,
+                            );
+                            if copy_ok {
+                                let _ = copy_text_to_pasteboard(&outcome.terminal_cmd);
+                            }
+                        }
+                    } else {
+                        ctrl.show_toast(
+                            lang.pick(&outcome.summary_zh, &outcome.summary_en),
+                            ToastTone::Warning,
+                        );
+                        ctrl.rebuild_ui();
+                    }
+                    ctrl.terminate_if_window_closed_and_idle();
+                });
+            });
+        });
+    }
+
     // -----------------------------------------------------------------------
     // Native MistHub Rendering
     // -----------------------------------------------------------------------
@@ -1028,6 +1810,10 @@ impl HubWindowController {
             let mut st = self.ivars().brew.borrow_mut();
             st.live_status_lbl = None;
             st.cleanup_btn = None;
+            st.filter_btn = None;
+            st.detail_more_btn = None;
+            st.detail_more_pin_action = None;
+            st.detail_more_show_homepage = false;
             st.discover_search_field = None;
             st.local_search_field = None;
             st.list_scroll_view = None;
@@ -1036,6 +1822,9 @@ impl HubWindowController {
             st.detail_homepage.clear();
             st.detail_reveal_path = None;
             st.detail_copy_cmd.clear();
+            st.uninstall_target = None;
+            st.mode_menu_anchor = None;
+            st.residual_paths_in_view.clear();
         }
 
         let (busy, not_installed, snapshot_opt, tab) = {
@@ -1043,111 +1832,231 @@ impl HubWindowController {
             (st.busy, st.not_installed, st.snapshot.clone(), st.tab)
         };
 
-        // 1. Page Header (fixed height, zero vertical jitter)
-        let title_str = snapshot_opt
-            .as_ref()
-            .map(|s| s.brew_version.clone())
-            .unwrap_or_else(|| "Homebrew".to_string());
-        let title_lbl = make_bold_title(&title_str, 24.0, mtm);
+        // 1. Page Header: Title + At-a-Glance Live Status + Minimal Primary Actions
+        let title_lbl = make_bold_title("Homebrew", 24.0, mtm);
         title_lbl.sizeToFit();
-        let tw = title_lbl.frame().size.width.ceil().min(260.0);
+        let tw = title_lbl.frame().size.width.ceil();
         title_lbl.setFrame(CGRect::new(
             CGPoint::new(pad_x, 22.0),
-            CGSize::new(tw + 6.0, 30.0),
+            CGSize::new(tw + 4.0, 30.0),
         ));
         host.addSubview(&title_lbl);
 
+        let mut status_x = pad_x + tw + 10.0;
         if let Some(ref snap) = snapshot_opt {
-            let summary = format!(
-                "{} Formula · {} Cask · {} {}",
-                snap.formula_count(),
-                snap.cask_count(),
-                lang.pick("占用", "Size"),
-                format_file_size(snap.total_bytes)
-            );
-            let sum_lbl =
-                make_colored_label(&summary, 12.0, false, &NSColor::secondaryLabelColor(), mtm);
-            sum_lbl.setFrame(CGRect::new(
-                CGPoint::new(pad_x + tw + 14.0, 30.0),
-                CGSize::new(260.0, 16.0),
+            let ver_short = snap
+                .brew_version
+                .strip_prefix("Homebrew ")
+                .unwrap_or(&snap.brew_version);
+            let vl =
+                make_colored_label(ver_short, 12.0, false, &NSColor::tertiaryLabelColor(), mtm);
+            vl.sizeToFit();
+            let vw = vl.frame().size.width.ceil();
+            vl.setFrame(CGRect::new(
+                CGPoint::new(status_x, 30.5),
+                CGSize::new(vw + 4.0, 16.0),
             ));
-            host.addSubview(&sum_lbl);
+            host.addSubview(&vl);
+            status_x += vw + 12.0;
         }
 
-        // Top-right Controls
+        // Top-right Actions (clean: Upgrade All [when outdated] + Check Updates / Cancel + `···`)
         let mut rx = pane_w - pad_x;
-        let refresh_btn = make_symbol_button(
-            "arrow.clockwise",
-            lang.pick("刷新 Homebrew 状态", "Refresh Homebrew"),
-            CGRect::new(CGPoint::new(rx - 28.0, 24.0), CGSize::new(28.0, 28.0)),
-            0,
-            None,
-            target,
-            objc2::sel!(hubBrewReload:),
-            mtm,
-        );
-        refresh_btn.setEnabled(!busy);
-        host.addSubview(&refresh_btn);
-        rx -= 36.0;
-
         if !not_installed {
-            let upd_idx_title = lang.pick("更新索引", "Update");
-            let upd_idx_w = measure_btn_w(upd_idx_title, 12.0, mtm);
-            rx -= upd_idx_w;
-            let upd_idx_btn = MistCapsuleButton::new(
-                upd_idx_title,
-                CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(upd_idx_w, 28.0)),
-                CapsuleTone::SoftNeutral,
-                12.0,
-                0,
-                target,
-                objc2::sel!(hubBrewUpdateIndex:),
-                mtm,
-            );
-            upd_idx_btn.set_enabled(!busy);
-            host.addSubview(&upd_idx_btn);
-            rx -= 8.0;
-
-            let clean_title = lang.pick("清理维护 ▾", "Maintain ▾");
-            let clean_w = measure_btn_w(clean_title, 12.0, mtm);
-            rx -= clean_w;
-            let clean_btn = MistCapsuleButton::new(
-                clean_title,
-                CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(clean_w, 28.0)),
-                CapsuleTone::SoftNeutral,
-                12.0,
-                0,
-                target,
-                objc2::sel!(hubBrewCleanupMenu:),
-                mtm,
-            );
-            clean_btn.set_enabled(!busy && snapshot_opt.is_some());
-            self.ivars().brew.borrow_mut().cleanup_btn = Some(clean_btn.clone());
-            host.addSubview(&clean_btn);
-            rx -= 8.0;
-
-            let outdated_n = snapshot_opt
-                .as_ref()
-                .map_or(0, BrewSnapshot::outdated_count);
-            if outdated_n > 0 {
-                let up_title = match lang {
-                    Lang::Zh => format!("全部升级 ({outdated_n})"),
-                    Lang::En => format!("Upgrade All ({outdated_n})"),
-                };
-                let up_w = measure_btn_w(&up_title, 12.0, mtm);
-                rx -= up_w;
-                let up_btn = MistCapsuleButton::new(
-                    &up_title,
-                    CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(up_w, 28.0)),
-                    CapsuleTone::PrimaryAccent,
+            if busy {
+                let cancel_title = lang.pick("取消", "Cancel");
+                let cw = measure_btn_w(cancel_title, 12.0, mtm);
+                rx -= cw;
+                let cancel_btn = MistCapsuleButton::new(
+                    cancel_title,
+                    CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(cw, 28.0)),
+                    CapsuleTone::SoftNeutral,
                     12.0,
                     0,
                     target,
-                    objc2::sel!(hubBrewUpgradeAll:),
+                    objc2::sel!(hubBrewCancel:),
                     mtm,
                 );
-                up_btn.set_enabled(!busy);
-                host.addSubview(&up_btn);
+                host.addSubview(&cancel_btn);
+            } else {
+                let more_w = 28.0;
+                rx -= more_w;
+                let more_btn = make_symbol_button(
+                    "ellipsis.circle",
+                    lang.pick(
+                        "清理旧版缓存、移除孤立依赖或仅刷新本地",
+                        "Cleanup cache, autoremove orphans, or reload local status",
+                    ),
+                    CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(more_w, 28.0)),
+                    0,
+                    None,
+                    target,
+                    objc2::sel!(hubBrewCleanupMenu:),
+                    mtm,
+                );
+                self.ivars().brew.borrow_mut().cleanup_btn = Some(more_btn.clone());
+                host.addSubview(&more_btn);
+                rx -= 6.0;
+
+                let chk_title = lang.pick("检查更新", "Check Updates");
+                let chk_w = measure_btn_w(chk_title, 12.0, mtm);
+                rx -= chk_w;
+                let chk_btn = MistCapsuleButton::new(
+                    chk_title,
+                    CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(chk_w, 28.0)),
+                    CapsuleTone::SoftNeutral,
+                    12.0,
+                    0,
+                    target,
+                    objc2::sel!(hubBrewUpdateIndex:),
+                    mtm,
+                );
+                host.addSubview(&chk_btn);
+                rx -= 8.0;
+
+                let outdated_n = snapshot_opt
+                    .as_ref()
+                    .map_or(0, BrewSnapshot::outdated_count);
+                if outdated_n > 0 {
+                    let up_title = match lang {
+                        Lang::Zh => format!("全部升级 ({outdated_n})"),
+                        Lang::En => format!("Upgrade All ({outdated_n})"),
+                    };
+                    let up_w = measure_btn_w(&up_title, 12.0, mtm);
+                    rx -= up_w;
+                    let up_btn = MistCapsuleButton::new(
+                        &up_title,
+                        CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(up_w, 28.0)),
+                        CapsuleTone::PrimaryAccent,
+                        12.0,
+                        0,
+                        target,
+                        objc2::sel!(hubBrewUpgradeAll:),
+                        mtm,
+                    );
+                    host.addSubview(&up_btn);
+                }
+            }
+        } else {
+            let refresh_btn = make_symbol_button(
+                "arrow.clockwise",
+                lang.pick("重新检测 Homebrew", "Detect Homebrew"),
+                CGRect::new(CGPoint::new(rx - 28.0, 24.0), CGSize::new(28.0, 28.0)),
+                0,
+                None,
+                target,
+                objc2::sel!(hubBrewReload:),
+                mtm,
+            );
+            host.addSubview(&refresh_btn);
+            rx -= 36.0;
+        }
+
+        // Inline Live Status in Row 1 (idle health summary OR active spinner + message)
+        let status_w = (rx - status_x - 10.0).max(0.0);
+        if !not_installed && status_w > 70.0 {
+            if busy {
+                let spin = make_small_spinner(
+                    CGRect::new(CGPoint::new(status_x, 30.0), CGSize::new(16.0, 16.0)),
+                    mtm,
+                );
+                host.addSubview(&spin);
+                let init_txt = self
+                    .ivars()
+                    .brew
+                    .borrow()
+                    .progress
+                    .as_ref()
+                    .map(|p| p.detail(lang))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| lang.pick("处理中…", "Working…").to_string());
+                let st_lbl = make_colored_label(
+                    &init_txt,
+                    12.0,
+                    false,
+                    &NSColor::secondaryLabelColor(),
+                    mtm,
+                );
+                st_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                st_lbl.setFrame(CGRect::new(
+                    CGPoint::new(status_x + 22.0, 30.5),
+                    CGSize::new((status_w - 22.0).max(40.0), 16.0),
+                ));
+                host.addSubview(&st_lbl);
+                self.ivars().brew.borrow_mut().live_status_lbl = Some(st_lbl);
+            } else if let Some(ref snap) = snapshot_opt {
+                let out_n = snap.outdated_count();
+                let dot = MistCardView::new(
+                    CGRect::new(CGPoint::new(status_x, 35.0), CGSize::new(7.0, 7.0)),
+                    SurfaceStyle::StatusDot(if out_n > 0 {
+                        DotTone::Amber
+                    } else {
+                        DotTone::Green
+                    }),
+                    false,
+                    mtm,
+                );
+                host.addSubview(&dot);
+
+                let pkg_total = snap.packages.len();
+                let running_svc = snap
+                    .services
+                    .iter()
+                    .filter(|s| s.status == BrewServiceStatus::Running)
+                    .count();
+                let mut summary = if out_n > 0 {
+                    match lang {
+                        Lang::Zh => format!(
+                            "{out_n} 个可更新 · {pkg_total} 个包 · {}",
+                            format_file_size(snap.total_bytes)
+                        ),
+                        Lang::En => format!(
+                            "{out_n} outdated · {pkg_total} pkgs · {}",
+                            format_file_size(snap.total_bytes)
+                        ),
+                    }
+                } else {
+                    match lang {
+                        Lang::Zh => format!(
+                            "全部最新 · {pkg_total} 个包 · {}",
+                            format_file_size(snap.total_bytes)
+                        ),
+                        Lang::En => format!(
+                            "Up to date · {pkg_total} pkgs · {}",
+                            format_file_size(snap.total_bytes)
+                        ),
+                    }
+                };
+                if snap.cleanup_reclaimable_bytes >= 10 * 1024 * 1024 {
+                    summary.push_str(&match lang {
+                        Lang::Zh => format!(
+                            " · 可清理 {}",
+                            format_file_size(snap.cleanup_reclaimable_bytes)
+                        ),
+                        Lang::En => format!(
+                            " · {} reclaimable",
+                            format_file_size(snap.cleanup_reclaimable_bytes)
+                        ),
+                    });
+                } else if running_svc > 0 {
+                    summary.push_str(&match lang {
+                        Lang::Zh => format!(" · {running_svc} 个服务运行中"),
+                        Lang::En => format!(" · {running_svc} service(s) running"),
+                    });
+                }
+                let sl = make_colored_label(
+                    &summary,
+                    12.0,
+                    out_n > 0,
+                    &NSColor::secondaryLabelColor(),
+                    mtm,
+                );
+                sl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                sl.setFrame(CGRect::new(
+                    CGPoint::new(status_x + 13.0, 30.5),
+                    CGSize::new((status_w - 13.0).max(40.0), 16.0),
+                ));
+                host.addSubview(&sl);
             }
         }
 
@@ -1218,117 +2127,38 @@ impl HubWindowController {
             return;
         }
 
-        // 2. Sub-tab Strip + Inline Progress Corridor (y = 64..94, zero layout jump!)
-        let inst_cnt = snapshot_opt.as_ref().map_or(0, |s| s.packages.len());
-        let out_cnt = snapshot_opt
-            .as_ref()
-            .map_or(0, BrewSnapshot::outdated_count);
+        // 2. Single Unified Control Bar: Sequoia Segmented Tabs + Search + Compact Filter Dropdown (y = 64..92)
+        let row_y = 64.0;
         let svc_cnt = snapshot_opt.as_ref().map_or(0, |s| s.services.len());
-        let tabs_spec = [
-            (
-                0isize,
-                BrewSubTab::Installed,
-                match lang {
-                    Lang::Zh => format!("已安装 ({inst_cnt})"),
-                    Lang::En => format!("Installed ({inst_cnt})"),
-                },
-            ),
-            (
-                1isize,
-                BrewSubTab::Outdated,
-                match lang {
-                    Lang::Zh => format!("可更新 ({out_cnt})"),
-                    Lang::En => format!("Outdated ({out_cnt})"),
-                },
-            ),
-            (
-                2isize,
-                BrewSubTab::Discover,
-                lang.pick("发现安装", "Discover").to_string(),
-            ),
-            (
-                3isize,
-                BrewSubTab::Services,
-                match lang {
-                    Lang::Zh => format!("服务 ({svc_cnt})"),
-                    Lang::En => format!("Services ({svc_cnt})"),
-                },
-            ),
+        let svc_tab_lbl = if svc_cnt > 0 {
+            match lang {
+                Lang::Zh => format!("服务 ({svc_cnt})"),
+                Lang::En => format!("Services ({svc_cnt})"),
+            }
+        } else {
+            lang.pick("服务", "Services").to_string()
+        };
+        let seg_labels = [
+            lang.pick("已安装", "Installed"),
+            lang.pick("发现安装", "Discover"),
+            svc_tab_lbl.as_str(),
         ];
+        let seg_idx = match tab {
+            BrewSubTab::Installed => 0,
+            BrewSubTab::Discover => 1,
+            BrewSubTab::Services => 2,
+        };
+        let seg_w = 234.0;
+        let seg = make_apple_segmented_tabs(
+            &seg_labels,
+            seg_idx,
+            CGRect::new(CGPoint::new(pad_x, row_y), CGSize::new(seg_w, 28.0)),
+            target,
+            objc2::sel!(hubBrewTab:),
+            mtm,
+        );
+        host.addSubview(&seg);
 
-        let mut tx = pad_x;
-        let tab_y = 64.0;
-        for (tag, which, label) in tabs_spec {
-            let active = tab == which;
-            let w = measure_btn_w(&label, 12.0, mtm);
-            let btn = MistCapsuleButton::new(
-                &label,
-                CGRect::new(CGPoint::new(tx, tab_y), CGSize::new(w, 26.0)),
-                if active {
-                    CapsuleTone::SoftAccent
-                } else {
-                    CapsuleTone::SoftNeutral
-                },
-                12.0,
-                tag,
-                target,
-                objc2::sel!(hubBrewTab:),
-                mtm,
-            );
-            host.addSubview(&btn);
-            tx += w + 6.0;
-        }
-
-        // Inline Spinner + Status + Cancel right behind the tabs (never pushes content down!)
-        if busy {
-            let spin = make_spinner(
-                CGRect::new(CGPoint::new(tx + 6.0, tab_y + 5.0), CGSize::new(16.0, 16.0)),
-                mtm,
-            );
-            host.addSubview(&spin);
-
-            let cancel_w = 54.0;
-            let cancel_x = pane_w - pad_x - cancel_w;
-            let cancel_btn = MistCapsuleButton::new(
-                lang.pick("取消", "Cancel"),
-                CGRect::new(
-                    CGPoint::new(cancel_x, tab_y + 1.0),
-                    CGSize::new(cancel_w, 24.0),
-                ),
-                CapsuleTone::SoftNeutral,
-                11.5,
-                0,
-                target,
-                objc2::sel!(hubBrewCancel:),
-                mtm,
-            );
-            host.addSubview(&cancel_btn);
-
-            let status_x = tx + 26.0;
-            let status_w = (cancel_x - status_x - 8.0).max(80.0);
-            let init_txt = self
-                .ivars()
-                .brew
-                .borrow()
-                .progress
-                .as_ref()
-                .map(|p| p.detail(lang))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| lang.pick("处理中…", "Working…").to_string());
-            let st_lbl =
-                make_colored_label(&init_txt, 11.5, false, &NSColor::secondaryLabelColor(), mtm);
-            st_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-            st_lbl.setFrame(CGRect::new(
-                CGPoint::new(status_x, tab_y + 5.0),
-                CGSize::new(status_w, 16.0),
-            ));
-            host.addSubview(&st_lbl);
-            self.ivars().brew.borrow_mut().live_status_lbl = Some(st_lbl);
-        }
-
-        // 3. Filter Chips + Search Bar Row (y = 100..130)
-        let row_y = 100.0;
-        let mut fx = pad_x;
         let (pkg_filter, disc_filter, svc_filter, sort_mode, local_q, disc_q) = {
             let st = self.ivars().brew.borrow();
             (
@@ -1340,83 +2170,56 @@ impl HubWindowController {
                 st.discover_query.clone(),
             )
         };
-        let filter_chips: Vec<(isize, &str, bool)> = match tab {
-            BrewSubTab::Installed | BrewSubTab::Outdated => vec![
-                (
-                    0,
-                    lang.pick("全部", "All"),
-                    pkg_filter == BrewPkgFilter::All,
-                ),
-                (1, "Formula", pkg_filter == BrewPkgFilter::Formula),
-                (2, "Cask", pkg_filter == BrewPkgFilter::Cask),
-                (
-                    3,
-                    lang.pick("手动安装", "Leaves"),
-                    pkg_filter == BrewPkgFilter::Leaves,
-                ),
-                (
-                    4,
-                    lang.pick("孤立依赖", "Orphans"),
-                    pkg_filter == BrewPkgFilter::Orphan,
-                ),
-            ],
-            BrewSubTab::Discover => vec![
-                (
-                    0,
-                    lang.pick("全部", "All"),
-                    disc_filter == BrewDiscoverFilter::All,
-                ),
-                (1, "Formula", disc_filter == BrewDiscoverFilter::Formula),
-                (2, "Cask", disc_filter == BrewDiscoverFilter::Cask),
-                (
-                    3,
-                    lang.pick("未安装", "Not Installed"),
-                    disc_filter == BrewDiscoverFilter::NotInstalled,
-                ),
-            ],
-            BrewSubTab::Services => vec![
-                (
-                    0,
-                    lang.pick("全部", "All"),
-                    svc_filter == BrewServiceFilter::All,
-                ),
-                (
-                    1,
-                    lang.pick("运行中", "Running"),
-                    svc_filter == BrewServiceFilter::Running,
-                ),
-                (
-                    2,
-                    lang.pick("已停止", "Stopped"),
-                    svc_filter == BrewServiceFilter::Stopped,
-                ),
-            ],
-        };
-        for (tag, label, active) in filter_chips {
-            let cw = measure_btn_w(label, 11.5, mtm) - 6.0;
-            let btn = MistCapsuleButton::new(
-                label,
-                CGRect::new(CGPoint::new(fx, row_y + 2.0), CGSize::new(cw, 24.0)),
-                if active {
-                    CapsuleTone::SoftAccent
-                } else {
-                    CapsuleTone::SoftNeutral
-                },
-                11.5,
-                tag,
-                target,
-                objc2::sel!(hubBrewFilter:),
-                mtm,
-            );
-            host.addSubview(&btn);
-            fx += cw + 5.0;
-        }
 
-        // Right-aligned search (or sort + search)
+        // Compact filter/sort dropdown pill (shows active state only when filtered/non-default)
+        let (filter_label, filter_active) = match tab {
+            BrewSubTab::Installed => match (pkg_filter, sort_mode) {
+                (BrewPkgFilter::All, BrewSort::Size) => (lang.pick("筛选 ▾", "Filter ▾"), false),
+                (BrewPkgFilter::All, BrewSort::Name) => (lang.pick("按名称 ▾", "By Name ▾"), true),
+                (BrewPkgFilter::Outdated, _) => (lang.pick("可更新 ▾", "Outdated ▾"), true),
+                (BrewPkgFilter::Formula, _) => ("Formula ▾", true),
+                (BrewPkgFilter::Cask, _) => ("Cask ▾", true),
+                (BrewPkgFilter::Leaves, _) => (lang.pick("手动安装 ▾", "Leaves ▾"), true),
+                (BrewPkgFilter::Orphan, _) => (lang.pick("孤立依赖 ▾", "Orphans ▾"), true),
+            },
+            BrewSubTab::Discover => match disc_filter {
+                BrewDiscoverFilter::All => (lang.pick("筛选 ▾", "Filter ▾"), false),
+                BrewDiscoverFilter::Formula => ("Formula ▾", true),
+                BrewDiscoverFilter::Cask => ("Cask ▾", true),
+                BrewDiscoverFilter::NotInstalled => (lang.pick("未安装 ▾", "Uninstalled ▾"), true),
+            },
+            BrewSubTab::Services => match svc_filter {
+                BrewServiceFilter::All => (lang.pick("筛选 ▾", "Filter ▾"), false),
+                BrewServiceFilter::Running => (lang.pick("运行中 ▾", "Running ▾"), true),
+                BrewServiceFilter::Stopped => (lang.pick("已停止 ▾", "Stopped ▾"), true),
+            },
+        };
+
         let mut srx = pane_w - pad_x;
+        let fw = (measure_btn_w(filter_label, 11.5, mtm) - 6.0).max(62.0);
+        srx -= fw;
+        let f_btn = MistCapsuleButton::new(
+            filter_label,
+            CGRect::new(CGPoint::new(srx, row_y + 1.0), CGSize::new(fw, 26.0)),
+            if filter_active {
+                CapsuleTone::SoftAccent
+            } else {
+                CapsuleTone::SoftNeutral
+            },
+            11.5,
+            0,
+            target,
+            objc2::sel!(hubBrewFilterMenu:),
+            mtm,
+        );
+        self.ivars().brew.borrow_mut().filter_btn = Some(f_btn.clone());
+        host.addSubview(&f_btn);
+        srx -= 8.0;
+
+        let min_left = pad_x + seg_w + 14.0;
         if tab == BrewSubTab::Discover {
             let go_title = lang.pick("搜索", "Search");
-            let go_w = measure_btn_w(go_title, 12.0, mtm);
+            let go_w = measure_btn_w(go_title, 12.0, mtm) - 4.0;
             srx -= go_w;
             let go_btn = MistCapsuleButton::new(
                 go_title,
@@ -1432,7 +2235,7 @@ impl HubWindowController {
             host.addSubview(&go_btn);
             srx -= 8.0;
 
-            let sf_w = (srx - fx - 12.0).clamp(160.0, 240.0);
+            let sf_w = (srx - min_left).clamp(150.0, 240.0);
             srx -= sf_w;
             let sf = NSSearchField::initWithFrame(
                 NSSearchField::alloc(mtm),
@@ -1452,27 +2255,7 @@ impl HubWindowController {
             host.addSubview(&sf);
             self.ivars().brew.borrow_mut().discover_search_field = Some(sf);
         } else {
-            if matches!(tab, BrewSubTab::Installed | BrewSubTab::Outdated) {
-                let sort_lbl = match sort_mode {
-                    BrewSort::Size => lang.pick("按占用 ↓", "By Size ↓"),
-                    BrewSort::Name => lang.pick("按名称 A-Z", "By Name"),
-                };
-                let sw = measure_btn_w(sort_lbl, 11.5, mtm) - 4.0;
-                srx -= sw;
-                let s_btn = MistCapsuleButton::new(
-                    sort_lbl,
-                    CGRect::new(CGPoint::new(srx, row_y + 2.0), CGSize::new(sw, 24.0)),
-                    CapsuleTone::SoftNeutral,
-                    11.5,
-                    0,
-                    target,
-                    objc2::sel!(hubBrewSort:),
-                    mtm,
-                );
-                host.addSubview(&s_btn);
-                srx -= 8.0;
-            }
-            let sf_w = (srx - fx - 12.0).clamp(140.0, 220.0);
+            let sf_w = (srx - min_left).clamp(150.0, 240.0);
             srx -= sf_w;
             let sf = NSSearchField::initWithFrame(
                 NSSearchField::alloc(mtm),
@@ -1492,8 +2275,8 @@ impl HubWindowController {
             self.ivars().brew.borrow_mut().local_search_field = Some(sf);
         }
 
-        // 4. Master-Detail Body inside dedicated body_host so local filtering never drops search focus
-        let body_y = 140.0;
+        // 3. Master-Detail Body inside dedicated body_host (reclaims +36px vertical height!)
+        let body_y = 104.0;
         let body_h = (win_h - body_y - 18.0).max(260.0);
         let body_host = MistFlippedView::new(
             CGRect::new(CGPoint::new(0.0, body_y), CGSize::new(pane_w, body_h)),
@@ -1509,7 +2292,7 @@ impl HubWindowController {
             return false;
         };
         let (_, win_h, pad_x, card_w) = self.content_metrics();
-        let body_h = (win_h - 140.0 - 18.0).max(260.0);
+        let body_h = (win_h - 104.0 - 18.0).max(260.0);
         clear_subviews(&body_host);
         self.render_brew_body(&body_host, pad_x, card_w, body_h, mtm);
         true
@@ -1640,17 +2423,15 @@ impl HubWindowController {
         let row_h = 54.0;
 
         match tab {
-            BrewSubTab::Installed | BrewSubTab::Outdated => {
+            BrewSubTab::Installed => {
                 let mut items: Vec<&BrewPackage> = snapshot_opt
                     .as_ref()
                     .map(|s| s.packages.iter().collect())
                     .unwrap_or_default();
                 items.retain(|p| {
-                    if tab == BrewSubTab::Outdated && !p.outdated {
-                        return false;
-                    }
                     let kind_ok = match pkg_filter {
                         BrewPkgFilter::All => true,
+                        BrewPkgFilter::Outdated => p.outdated,
                         BrewPkgFilter::Formula => p.kind == BrewKind::Formula,
                         BrewPkgFilter::Cask => p.kind == BrewKind::Cask,
                         BrewPkgFilter::Leaves => {
@@ -1660,18 +2441,24 @@ impl HubWindowController {
                     };
                     kind_ok && pkg_matches(p, &q_low)
                 });
+                // Always pin outdated packages to the top so available updates are visible immediately!
                 match sort_mode {
                     BrewSort::Size => items.sort_by(|a, b| {
-                        b.bytes.cmp(&a.bytes).then_with(|| {
+                        b.outdated
+                            .cmp(&a.outdated)
+                            .then_with(|| b.bytes.cmp(&a.bytes))
+                            .then_with(|| {
+                                a.name
+                                    .to_ascii_lowercase()
+                                    .cmp(&b.name.to_ascii_lowercase())
+                            })
+                    }),
+                    BrewSort::Name => items.sort_by(|a, b| {
+                        b.outdated.cmp(&a.outdated).then_with(|| {
                             a.name
                                 .to_ascii_lowercase()
                                 .cmp(&b.name.to_ascii_lowercase())
                         })
-                    }),
-                    BrewSort::Name => items.sort_by(|a, b| {
-                        a.name
-                            .to_ascii_lowercase()
-                            .cmp(&b.name.to_ascii_lowercase())
                     }),
                 }
                 if selected_key
@@ -1680,7 +2467,51 @@ impl HubWindowController {
                 {
                     selected_key = items.first().map(|p| pkg_key(p.kind, &p.name));
                 }
+                let outdated_in_view = items.iter().filter(|p| p.outdated).count();
+                let show_sections = outdated_in_view > 0 && pkg_filter != BrewPkgFilter::Outdated;
+                let mut rendered_rest_hdr = false;
+
                 for (i, pkg) in items.iter().enumerate() {
+                    if show_sections && i == 0 {
+                        let hdr_txt = match lang {
+                            Lang::Zh => format!("可更新 ({outdated_in_view})"),
+                            Lang::En => format!("UPDATES ({outdated_in_view})"),
+                        };
+                        let hdr = make_colored_label(
+                            &hdr_txt,
+                            11.0,
+                            true,
+                            &NSColor::controlAccentColor(),
+                            mtm,
+                        );
+                        hdr.setFrame(CGRect::new(
+                            CGPoint::new(16.0, row_y + 2.0),
+                            CGSize::new(left_w - 32.0, 15.0),
+                        ));
+                        list_doc.addSubview(&hdr);
+                        row_y += 22.0;
+                    } else if show_sections && !pkg.outdated && !rendered_rest_hdr {
+                        rendered_rest_hdr = true;
+                        let rest_n = items.len().saturating_sub(outdated_in_view);
+                        let hdr_txt = match lang {
+                            Lang::Zh => format!("其他已安装 ({rest_n})"),
+                            Lang::En => format!("INSTALLED ({rest_n})"),
+                        };
+                        let hdr = make_colored_label(
+                            &hdr_txt,
+                            11.0,
+                            true,
+                            &NSColor::tertiaryLabelColor(),
+                            mtm,
+                        );
+                        hdr.setFrame(CGRect::new(
+                            CGPoint::new(16.0, row_y + 6.0),
+                            CGSize::new(left_w - 32.0, 15.0),
+                        ));
+                        list_doc.addSubview(&hdr);
+                        row_y += 26.0;
+                    }
+
                     let key = pkg_key(pkg.kind, &pkg.name);
                     let is_sel = selected_key.as_deref() == Some(key.as_str());
                     list_keys.push(key);
@@ -1732,7 +2563,7 @@ impl HubWindowController {
                     row_y += row_h + 4.0;
                 }
                 if items.is_empty() {
-                    let msg = if tab == BrewSubTab::Outdated {
+                    let msg = if pkg_filter == BrewPkgFilter::Outdated {
                         lang.pick(
                             "所有 Homebrew 包均为最新版本",
                             "All Homebrew packages are up to date",
@@ -1953,7 +2784,7 @@ impl HubWindowController {
         // Right Detail Pane
         let detail_target: Option<BrewDetailTarget<'_>> =
             selected_key.as_deref().and_then(|sel| match tab {
-                BrewSubTab::Installed | BrewSubTab::Outdated => snapshot_opt
+                BrewSubTab::Installed => snapshot_opt
                     .as_ref()?
                     .packages
                     .iter()
@@ -2081,7 +2912,7 @@ impl HubWindowController {
                 }
             },
             &badge_color,
-            CGPoint::new((w - 16.0 - pw_estimate(badge) - 10.0).max(120.0), 17.5),
+            CGPoint::ZERO,
             mtm,
         );
         pill.setFrameOrigin(CGPoint::new((w - 16.0 - pw - 10.0).max(120.0), 17.5));
@@ -2128,6 +2959,14 @@ impl HubWindowController {
     ) {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
+        let home = user_home();
+
+        {
+            let mut st = self.ivars().brew.borrow_mut();
+            st.uninstall_target = None;
+            st.mode_menu_anchor = None;
+            st.residual_paths_in_view.clear();
+        }
 
         let Some(detail) = target_opt else {
             let empty = make_colored_label(
@@ -2149,21 +2988,27 @@ impl HubWindowController {
             return;
         };
 
+        let footer_h = 56.0;
+        let scroll_h = (h - footer_h).max(160.0);
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
-            CGRect::new(CGPoint::ZERO, CGSize::new(w, h)),
+            CGRect::new(CGPoint::ZERO, CGSize::new(w, scroll_h)),
         );
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
         scroll.setScrollerStyle(NSScrollerStyle::Overlay);
 
-        let doc = MistFlippedView::new(CGRect::new(CGPoint::ZERO, CGSize::new(w, h)), mtm);
+        let doc = MistFlippedView::new(CGRect::new(CGPoint::ZERO, CGSize::new(w, scroll_h)), mtm);
         let pad = 20.0;
         let inner_w = w - pad * 2.0;
-        let mut y = 20.0;
+        let mut y = 18.0;
 
-        let mut actions: Vec<(String, CapsuleTone, BrewActionItem)> = Vec::new();
+        let mut bar_actions: Vec<(String, CapsuleTone, BrewActionItem)> = Vec::new();
+        let mut uninstall_target: Option<BrewUninstallTarget> = None;
+        let mut bar_summary: String;
+        let mut bar_summary_warn = false;
+        let mut pin_overflow: Option<(String, BrewActionItem)> = None;
         let mut meta_rows: Vec<(String, String)> = Vec::new();
         let mut homepage = String::new();
         let mut reveal_path: Option<PathBuf> = None;
@@ -2195,7 +3040,7 @@ impl HubWindowController {
                     format!("brew info {flag} {}", pkg.name)
                 };
                 if pkg.outdated {
-                    actions.push((
+                    bar_actions.push((
                         lang.pick("立即升级", "Upgrade").to_string(),
                         CapsuleTone::PrimaryAccent,
                         BrewActionItem::Upgrade {
@@ -2206,32 +3051,67 @@ impl HubWindowController {
                 }
                 if pkg.kind == BrewKind::Formula {
                     if pkg.pinned {
-                        actions.push((
-                            lang.pick("取消固定", "Unpin").to_string(),
-                            CapsuleTone::SoftNeutral,
+                        pin_overflow = Some((
+                            lang.pick("取消固定版本", "Unpin Version").to_string(),
                             BrewActionItem::Unpin {
                                 name: pkg.name.clone(),
                             },
                         ));
                     } else {
-                        actions.push((
-                            lang.pick("固定版本", "Pin").to_string(),
-                            CapsuleTone::SoftNeutral,
+                        pin_overflow = Some((
+                            lang.pick("固定当前版本", "Pin Version").to_string(),
                             BrewActionItem::Pin {
                                 name: pkg.name.clone(),
                             },
                         ));
                     }
                 }
-                actions.push((
-                    lang.pick("卸载", "Uninstall").to_string(),
-                    CapsuleTone::SoftNeutral,
-                    BrewActionItem::Uninstall {
-                        name: pkg.name.clone(),
-                        kind: pkg.kind,
-                        used_by: pkg.used_by.clone(),
-                    },
-                ));
+                uninstall_target = Some(BrewUninstallTarget {
+                    name: pkg.name.clone(),
+                    display_name: pkg.display_name.clone(),
+                    kind: pkg.kind,
+                    used_by: pkg.used_by.clone(),
+                    bytes: pkg.bytes,
+                    app_path: pkg.app_path.clone(),
+                });
+
+                if !pkg.used_by.is_empty() {
+                    bar_summary_warn = true;
+                    let deps = if pkg.used_by.len() <= 2 {
+                        pkg.used_by.join("、")
+                    } else {
+                        format!(
+                            "{} 等 {} 项",
+                            pkg.used_by[..2].join("、"),
+                            pkg.used_by.len()
+                        )
+                    };
+                    bar_summary = match lang {
+                        Lang::Zh => {
+                            format!("被 {deps} 依赖 · 占用 {}", format_file_size(pkg.bytes))
+                        }
+                        Lang::En => format!("Required by {deps} · {}", format_file_size(pkg.bytes)),
+                    };
+                } else if pkg.bytes > 0 {
+                    bar_summary = match lang {
+                        Lang::Zh => {
+                            format!(
+                                "Homebrew {} · 占用 {}",
+                                pkg.kind.label(),
+                                format_file_size(pkg.bytes)
+                            )
+                        }
+                        Lang::En => {
+                            format!(
+                                "Homebrew {} · {}",
+                                pkg.kind.label(),
+                                format_file_size(pkg.bytes)
+                            )
+                        }
+                    };
+                } else {
+                    bar_summary = format!("Homebrew {}", pkg.kind.label());
+                }
 
                 meta_rows.push((
                     lang.pick("当前版本", "Installed").into(),
@@ -2319,7 +3199,7 @@ impl HubWindowController {
                             .and_then(|p| p.app_path.clone())
                             .or_else(|| item.app_path.clone());
                         if *outdated {
-                            actions.push((
+                            bar_actions.push((
                                 lang.pick("立即升级", "Upgrade").to_string(),
                                 CapsuleTone::PrimaryAccent,
                                 BrewActionItem::Upgrade {
@@ -2328,21 +3208,44 @@ impl HubWindowController {
                                 },
                             ));
                         }
-                        actions.push((
-                            lang.pick("卸载", "Uninstall").to_string(),
-                            CapsuleTone::SoftNeutral,
-                            BrewActionItem::Uninstall {
-                                name: item.name.clone(),
-                                kind: item.kind,
-                                used_by: installed_pkg
-                                    .map(|p| p.used_by.clone())
-                                    .unwrap_or_default(),
-                            },
-                        ));
+                        let bytes = installed_pkg.map_or(0, |p| p.bytes);
+                        uninstall_target = Some(BrewUninstallTarget {
+                            name: item.name.clone(),
+                            display_name: item.display_name.clone(),
+                            kind: item.kind,
+                            used_by: installed_pkg.map(|p| p.used_by.clone()).unwrap_or_default(),
+                            bytes,
+                            app_path: reveal_path.clone(),
+                        });
+                        bar_summary = if bytes > 0 {
+                            match lang {
+                                Lang::Zh => format!(
+                                    "Homebrew {} · 占用 {}",
+                                    item.kind.label(),
+                                    format_file_size(bytes)
+                                ),
+                                Lang::En => {
+                                    format!(
+                                        "Homebrew {} · {}",
+                                        item.kind.label(),
+                                        format_file_size(bytes)
+                                    )
+                                }
+                            }
+                        } else {
+                            lang.pick("已通过 Homebrew 安装", "Installed via Homebrew")
+                                .to_string()
+                        };
                     }
                     BrewInstallState::LocalApp(p) => {
                         reveal_path = Some(p.clone());
-                        actions.push((
+                        bar_summary = lang
+                            .pick(
+                                "本机已安装（非 Homebrew 管理）",
+                                "Installed locally outside Homebrew",
+                            )
+                            .to_string();
+                        bar_actions.push((
                             lang.pick("改由 Homebrew 安装", "Install via Homebrew")
                                 .to_string(),
                             CapsuleTone::SoftAccent,
@@ -2354,7 +3257,12 @@ impl HubWindowController {
                         ));
                     }
                     BrewInstallState::NotInstalled => {
-                        actions.push((
+                        bar_summary = format!(
+                            "{} · {}",
+                            lang.pick("尚未安装", "Not installed"),
+                            item.kind.label()
+                        );
+                        bar_actions.push((
                             lang.pick("安装", "Install").to_string(),
                             CapsuleTone::PrimaryAccent,
                             BrewActionItem::Install {
@@ -2453,15 +3361,14 @@ impl HubWindowController {
                     format!("brew services start {}", svc.name)
                 };
                 if svc.status == BrewServiceStatus::Running {
-                    actions.push((
-                        lang.pick("重启服务", "Restart").to_string(),
-                        CapsuleTone::PrimaryAccent,
-                        BrewActionItem::Service {
-                            name: svc.name.clone(),
-                            action: BrewServiceAction::Restart,
+                    bar_summary = match svc.pid {
+                        Some(pid) => match lang {
+                            Lang::Zh => format!("后台服务运行中 · PID {pid}"),
+                            Lang::En => format!("Service running · PID {pid}"),
                         },
-                    ));
-                    actions.push((
+                        None => lang.pick("后台服务运行中", "Service running").to_string(),
+                    };
+                    bar_actions.push((
                         lang.pick("停止服务", "Stop").to_string(),
                         CapsuleTone::SoftNeutral,
                         BrewActionItem::Service {
@@ -2469,8 +3376,22 @@ impl HubWindowController {
                             action: BrewServiceAction::Stop,
                         },
                     ));
+                    bar_actions.push((
+                        lang.pick("重启服务", "Restart").to_string(),
+                        CapsuleTone::PrimaryAccent,
+                        BrewActionItem::Service {
+                            name: svc.name.clone(),
+                            action: BrewServiceAction::Restart,
+                        },
+                    ));
                 } else {
-                    actions.push((
+                    bar_summary = if svc.status == BrewServiceStatus::Error {
+                        bar_summary_warn = true;
+                        lang.pick("服务状态异常", "Service error").to_string()
+                    } else {
+                        lang.pick("服务已停止", "Service stopped").to_string()
+                    };
+                    bar_actions.push((
                         lang.pick("启动服务", "Start").to_string(),
                         CapsuleTone::PrimaryAccent,
                         BrewActionItem::Service {
@@ -2516,33 +3437,85 @@ impl HubWindowController {
             }
         };
 
-        // Header icon + title + pills
+        // Trigger lazy background bound-residual scan for installed Cask desktop apps
+        if let Some(ref ut) = uninstall_target
+            && ut.kind == BrewKind::Cask
+            && let Some(ref app_p) = ut.app_path
+        {
+            self.ensure_brew_cask_residuals(app_p);
+        }
+
+        // Unified Detail Header (exact parity with App Uninstaller: 48×48 icon + top-right Reveal / `···`)
         let icon_iv = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(pad, y), CGSize::new(44.0, 44.0)),
+            CGRect::new(CGPoint::new(pad, y), CGSize::new(48.0, 48.0)),
         );
         icon_iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         if let Some(ref p) = icon_path
             && let Some(img) = resolve_app_icon(&format!("brew-det:{title}"), Some(p))
         {
             icon_iv.setImage(Some(&img));
-        } else if let Some(sym) = sf_symbol(icon_sym, 26.0, false) {
+        } else if let Some(sym) = sf_symbol(icon_sym, 28.0, false) {
             icon_iv.setImage(Some(&sym));
             icon_iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         }
         doc.addSubview(&icon_iv);
 
-        let title_x = pad + 56.0;
-        let title_lbl = make_bold_title(&title, 18.0, mtm);
+        // Top-right lightweight utility controls (`在访达中显示` + `···`)
+        let mut hrx = w - pad;
+        let more_show_home = !homepage.is_empty();
+        let has_more = pin_overflow.is_some() || more_show_home || !copy_cmd.is_empty();
+        let detail_more_btn = if has_more {
+            let mw = 26.0;
+            hrx -= mw;
+            let mbtn = make_symbol_button(
+                "ellipsis.circle",
+                lang.pick("更多操作（官网、复制命令、固定版本）", "More Actions"),
+                CGRect::new(CGPoint::new(hrx, y + 8.0), CGSize::new(mw, 26.0)),
+                0,
+                None,
+                target,
+                objc2::sel!(hubBrewDetailMoreMenu:),
+                mtm,
+            );
+            mbtn.setEnabled(!busy);
+            doc.addSubview(&mbtn);
+            hrx -= 6.0;
+            Some(mbtn)
+        } else {
+            None
+        };
+        if reveal_path.is_some() {
+            let rev_lbl = lang.pick("在访达中显示", "Reveal");
+            let rev_w = measure_btn_w(rev_lbl, 11.5, mtm) - 4.0;
+            hrx -= rev_w;
+            let rev_btn = MistCapsuleButton::new(
+                rev_lbl,
+                CGRect::new(CGPoint::new(hrx, y + 8.0), CGSize::new(rev_w, 26.0)),
+                CapsuleTone::SoftNeutral,
+                11.5,
+                0,
+                target,
+                objc2::sel!(hubBrewRevealPath:),
+                mtm,
+            );
+            doc.addSubview(&rev_btn);
+            hrx -= 8.0;
+        }
+
+        let title_x = pad + 60.0;
+        let hdr_avail = (hrx - title_x).max(120.0);
+        let title_lbl = make_bold_title(&title, 17.5, mtm);
         title_lbl.sizeToFit();
-        let tw = title_lbl.frame().size.width.ceil().min(inner_w - 140.0);
+        let tw = title_lbl.frame().size.width.ceil().min(hdr_avail);
+        title_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         title_lbl.setFrame(CGRect::new(
-            CGPoint::new(title_x, y + 1.0),
-            CGSize::new(tw + 4.0, 23.0),
+            CGPoint::new(title_x, y + 2.0),
+            CGSize::new(tw + 4.0, 22.0),
         ));
         doc.addSubview(&title_lbl);
 
-        let mut px = title_x + tw + 10.0;
+        let mut px = title_x + tw + 8.0;
         for (ptxt, hi) in pills {
             let badge_color = if hi {
                 NSColor::controlAccentColor()
@@ -2567,10 +3540,10 @@ impl HubWindowController {
                     }
                 },
                 &badge_color,
-                CGPoint::new(px, y + 3.0),
+                CGPoint::new(px, y + 3.5),
                 mtm,
             );
-            if px + pw <= w - pad {
+            if px + pw <= hrx {
                 doc.addSubview(&pill);
                 px += pw + 6.0;
             }
@@ -2581,16 +3554,16 @@ impl HubWindowController {
         sub_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         sub_lbl.setFrame(CGRect::new(
             CGPoint::new(title_x, y + 26.0),
-            CGSize::new((inner_w - 56.0).max(120.0), 16.0),
+            CGSize::new(hdr_avail, 16.0),
         ));
         doc.addSubview(&sub_lbl);
-        y += 56.0;
+        y += 60.0;
 
         // Description
         if !desc.is_empty() {
             let dl = make_wrapped_label(
                 &desc,
-                13.0,
+                12.5,
                 false,
                 CGRect::new(CGPoint::new(pad, y), CGSize::new(inner_w, 80.0)),
                 mtm,
@@ -2604,92 +3577,6 @@ impl HubWindowController {
             doc.addSubview(&dl);
             y += dh + 14.0;
         }
-
-        // Action Buttons Row (wraps cleanly if narrow)
-        let mut ax = pad;
-        let mut ay = y;
-        let mut stored_actions = Vec::with_capacity(actions.len());
-        for (idx, (label, tone, act)) in actions.into_iter().enumerate() {
-            let bw = measure_btn_w(&label, 12.0, mtm);
-            if ax + bw > w - pad && ax > pad {
-                ax = pad;
-                ay += 34.0;
-            }
-            let btn = MistCapsuleButton::new(
-                &label,
-                CGRect::new(CGPoint::new(ax, ay), CGSize::new(bw, 28.0)),
-                tone,
-                12.0,
-                idx as isize,
-                target,
-                objc2::sel!(hubBrewDetailAction:),
-                mtm,
-            );
-            btn.set_enabled(!busy);
-            doc.addSubview(&btn);
-            ax += bw + 8.0;
-            stored_actions.push(act);
-        }
-        if reveal_path.is_some() {
-            let label = lang.pick("在访达中显示", "Reveal in Finder");
-            let bw = measure_btn_w(label, 12.0, mtm);
-            if ax + bw > w - pad && ax > pad {
-                ax = pad;
-                ay += 34.0;
-            }
-            let btn = MistCapsuleButton::new(
-                label,
-                CGRect::new(CGPoint::new(ax, ay), CGSize::new(bw, 28.0)),
-                CapsuleTone::SoftNeutral,
-                12.0,
-                0,
-                target,
-                objc2::sel!(hubBrewRevealPath:),
-                mtm,
-            );
-            doc.addSubview(&btn);
-            ax += bw + 8.0;
-        }
-        if !homepage.is_empty() {
-            let label = lang.pick("打开官网 ↗", "Homepage ↗");
-            let bw = measure_btn_w(label, 12.0, mtm);
-            if ax + bw > w - pad && ax > pad {
-                ax = pad;
-                ay += 34.0;
-            }
-            let btn = MistCapsuleButton::new(
-                label,
-                CGRect::new(CGPoint::new(ax, ay), CGSize::new(bw, 28.0)),
-                CapsuleTone::SoftNeutral,
-                12.0,
-                0,
-                target,
-                objc2::sel!(hubBrewOpenHomepage:),
-                mtm,
-            );
-            doc.addSubview(&btn);
-            ax += bw + 8.0;
-        }
-        if !copy_cmd.is_empty() {
-            let label = lang.pick("复制命令", "Copy Command");
-            let bw = measure_btn_w(label, 12.0, mtm);
-            if ax + bw > w - pad && ax > pad {
-                ax = pad;
-                ay += 34.0;
-            }
-            let btn = MistCapsuleButton::new(
-                label,
-                CGRect::new(CGPoint::new(ax, ay), CGSize::new(bw, 28.0)),
-                CapsuleTone::SoftNeutral,
-                12.0,
-                0,
-                target,
-                objc2::sel!(hubBrewCopyCmd:),
-                mtm,
-            );
-            doc.addSubview(&btn);
-        }
-        y = ay + 42.0;
 
         // Structured Metadata Table
         if !meta_rows.is_empty() {
@@ -2734,7 +3621,92 @@ impl HubWindowController {
                 }
             }
             doc.addSubview(&tbl);
-            y += tbl_h + 14.0;
+            y += tbl_h + 16.0;
+        }
+
+        // Unified Bound Residual Data Section for Installed Homebrew Casks (identical grammar to App Uninstaller!)
+        let mut cask_res_count = 0usize;
+        let mut cask_res_bytes = 0u64;
+        let mut res_paths_in_view = Vec::new();
+        if let Some(ref ut) = uninstall_target
+            && ut.kind == BrewKind::Cask
+            && let Some(ref app_p) = ut.app_path
+        {
+            let cache_state = self
+                .ivars()
+                .brew
+                .borrow()
+                .cask_residuals
+                .get(app_p)
+                .cloned();
+            let chosen_set = self
+                .ivars()
+                .brew
+                .borrow()
+                .selected_residuals
+                .get(app_p)
+                .cloned()
+                .unwrap_or_default();
+
+            match cache_state {
+                Some(CaskResidualCache::Loading) | None => {
+                    let sec_lbl = make_colored_label(
+                        lang.pick("绑定关联数据与残留", "BOUND DATA & LEFTOVERS"),
+                        11.0,
+                        true,
+                        &NSColor::secondaryLabelColor(),
+                        mtm,
+                    );
+                    sec_lbl.setFrame(CGRect::new(
+                        CGPoint::new(pad, y),
+                        CGSize::new(inner_w, 15.0),
+                    ));
+                    doc.addSubview(&sec_lbl);
+                    y += 20.0;
+
+                    let wait_lbl = make_colored_label(
+                        lang.pick(
+                            "正在检测该 Cask 在 ~/Library 下的关联配置与缓存…",
+                            "Inspecting bound ~/Library leftovers for this Cask…",
+                        ),
+                        12.0,
+                        false,
+                        &NSColor::tertiaryLabelColor(),
+                        mtm,
+                    );
+                    wait_lbl.setFrame(CGRect::new(
+                        CGPoint::new(pad, y),
+                        CGSize::new(inner_w, 18.0),
+                    ));
+                    doc.addSubview(&wait_lbl);
+                    y += 30.0;
+                }
+                Some(CaskResidualCache::Ready(Some(ref entry))) => {
+                    let out = render_residual_section(
+                        &doc,
+                        entry,
+                        &chosen_set,
+                        &home,
+                        pad,
+                        w,
+                        y,
+                        busy,
+                        lang,
+                        target,
+                        ResidualSectionSelectors {
+                            toggle_all: objc2::sel!(hubBrewToggleAllRes:),
+                            toggle_one: objc2::sel!(hubBrewToggleRes:),
+                            reveal_one: objc2::sel!(hubBrewRevealRes:),
+                        },
+                        mtm,
+                    );
+                    y = out.next_y;
+                    cask_res_count = out.selected_count;
+                    cask_res_bytes = out.selected_bytes;
+                    res_paths_in_view = out.paths_in_view;
+                }
+                Some(CaskResidualCache::Ready(None)) => {}
+            }
         }
 
         // Caveats
@@ -2773,24 +3745,158 @@ impl HubWindowController {
             ));
             cv_box.addSubview(&cv_lbl);
             doc.addSubview(&cv_box);
-            y += ch + 34.0;
+            y += ch + 30.0;
         }
+
+        let total_h = (y + 8.0).max(scroll_h);
+        doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(w, total_h)));
+        scroll.setDocumentView(Some(&doc));
+        card.addSubview(&scroll);
+
+        // Unified 56pt Pinned Bottom Action Bar (exact visual parity with App Uninstaller!)
+        let bar_sep = MistCardView::new(
+            CGRect::new(CGPoint::new(0.0, scroll_h), CGSize::new(w, 1.0)),
+            SurfaceStyle::Hairline,
+            false,
+            mtm,
+        );
+        card.addSubview(&bar_sep);
+
+        let remove_mode = self.ivars().brew.borrow().remove_mode;
+        let mut bx = w - pad;
+        let mut mode_anchor: Option<Retained<MistSplitActionButton>> = None;
+
+        if let Some(ref ut) = uninstall_target {
+            if ut.kind == BrewKind::Cask && cask_res_count > 0 {
+                let (act_label, act_tip) = match remove_mode {
+                    RemoveMode::Trash => (
+                        lang.pick("卸载并移至废纸篓", "Uninstall & Trash"),
+                        lang.pick(
+                            "卸载 Homebrew Cask 并将勾选残留移至废纸篓（可恢复）",
+                            "Uninstall Cask & move selected leftovers to Trash",
+                        ),
+                    ),
+                    RemoveMode::Permanent => (
+                        lang.pick("卸载并彻底清理", "Uninstall & Delete"),
+                        lang.pick(
+                            "卸载 Homebrew Cask 并永久删除勾选残留（不可恢复）",
+                            "Uninstall Cask & permanently delete leftovers",
+                        ),
+                    ),
+                };
+                let menu_tip = lang.pick(
+                    "选择残留清理方式（废纸篓 / 彻底清理）",
+                    "Choose leftover cleanup mode",
+                );
+                let split_w = (measure_btn_w(act_label, 12.0, mtm) + 28.0).max(146.0);
+                bx -= split_w;
+                let split_btn = MistSplitActionButton::new(
+                    act_label,
+                    act_tip,
+                    menu_tip,
+                    CGRect::new(
+                        CGPoint::new(bx, scroll_h + 13.0),
+                        CGSize::new(split_w, 30.0),
+                    ),
+                    12.0,
+                    0,
+                    target,
+                    objc2::sel!(hubBrewUninstallExecute:),
+                    objc2::sel!(hubBrewRemoveModeMenu:),
+                    mtm,
+                );
+                split_btn.set_enabled(!busy);
+                card.addSubview(&split_btn);
+                mode_anchor = Some(split_btn);
+                bx -= 8.0;
+
+                let total_free = ut.bytes.saturating_add(cask_res_bytes);
+                bar_summary = match lang {
+                    Lang::Zh => format!(
+                        "卸载 Cask + {cask_res_count} 项残留 · 释放 {}",
+                        format_file_size(total_free)
+                    ),
+                    Lang::En => format!(
+                        "Cask + {cask_res_count} leftover(s) · {} to free",
+                        format_file_size(total_free)
+                    ),
+                };
+                if remove_mode == RemoveMode::Permanent {
+                    bar_summary.push_str(lang.pick("（彻底清理）", " (Permanent)"));
+                }
+            } else {
+                let u_lbl = lang.pick("卸载", "Uninstall");
+                let uw = measure_btn_w(u_lbl, 12.5, mtm).max(78.0);
+                bx -= uw;
+                let u_btn = MistCapsuleButton::new(
+                    u_lbl,
+                    CGRect::new(CGPoint::new(bx, scroll_h + 13.0), CGSize::new(uw, 30.0)),
+                    CapsuleTone::DestructiveRed,
+                    12.5,
+                    0,
+                    target,
+                    objc2::sel!(hubBrewUninstallExecute:),
+                    mtm,
+                );
+                u_btn.set_enabled(!busy);
+                card.addSubview(&u_btn);
+                bx -= 8.0;
+            }
+        }
+
+        // Remaining bar actions (Upgrade / Install / Start / Restart / Stop) right-aligned beside Uninstall
+        let mut stored_actions = Vec::with_capacity(bar_actions.len());
+        let action_count = bar_actions.len();
+        for (rev_i, (label, tone, act)) in bar_actions.into_iter().rev().enumerate() {
+            let idx = action_count - 1 - rev_i;
+            let bw = measure_btn_w(&label, 12.5, mtm).max(80.0);
+            bx -= bw;
+            let btn = MistCapsuleButton::new(
+                &label,
+                CGRect::new(CGPoint::new(bx, scroll_h + 13.0), CGSize::new(bw, 30.0)),
+                tone,
+                12.5,
+                idx as isize,
+                target,
+                objc2::sel!(hubBrewDetailAction:),
+                mtm,
+            );
+            btn.set_enabled(!busy);
+            card.addSubview(&btn);
+            bx -= 8.0;
+            stored_actions.push((idx, act));
+        }
+        stored_actions.sort_by_key(|(idx, _)| *idx);
+        let stored_actions: Vec<BrewActionItem> =
+            stored_actions.into_iter().map(|(_, a)| a).collect();
+
+        let sum_color = if cask_res_count > 0 && remove_mode == RemoveMode::Permanent {
+            NSColor::systemRedColor()
+        } else if bar_summary_warn {
+            NSColor::systemOrangeColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+        let sum_lbl = make_colored_label(&bar_summary, 12.0, true, &sum_color, mtm);
+        sum_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        sum_lbl.setFrame(CGRect::new(
+            CGPoint::new(pad, scroll_h + 19.0),
+            CGSize::new((bx - pad - 6.0).max(80.0), 18.0),
+        ));
+        card.addSubview(&sum_lbl);
 
         {
             let mut st = self.ivars().brew.borrow_mut();
             st.detail_actions = stored_actions;
+            st.detail_more_btn = detail_more_btn;
+            st.detail_more_pin_action = pin_overflow;
+            st.detail_more_show_homepage = more_show_home;
             st.detail_homepage = homepage;
             st.detail_reveal_path = reveal_path;
             st.detail_copy_cmd = copy_cmd;
+            st.uninstall_target = uninstall_target;
+            st.mode_menu_anchor = mode_anchor;
+            st.residual_paths_in_view = res_paths_in_view;
         }
-
-        let total_h = (y + 12.0).max(h);
-        doc.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(w, total_h)));
-        scroll.setDocumentView(Some(&doc));
-        card.addSubview(&scroll);
     }
-}
-
-fn pw_estimate(text: &str) -> f64 {
-    (text.chars().count() as f64 * 9.0 + 18.0).clamp(40.0, 120.0)
 }

@@ -7,8 +7,6 @@ pub enum CapsuleTone {
     SoftAccent,
     /// Soft neutral tinted pill + label text (Compact actions like Refresh / Restart / Copy).
     SoftNeutral,
-    /// Appearance-adaptive Liquid Glass secondary pill for Hero cards.
-    HeroGlass,
     /// Native macOS system-green confirmed pill (`✓ 已完成` / `✓ 已复制`) for inline 3-state feedback.
     ConfirmedGreen,
     /// Apple system red fill + white text for final Trash confirmation CTA.
@@ -234,29 +232,6 @@ impl MistCapsuleButton {
                     ink.colorWithAlphaComponent(fg_alpha),
                     Some(ink.colorWithAlphaComponent(border_alpha)),
                 )
-            }
-            CapsuleTone::HeroGlass => {
-                if dark {
-                    (
-                        NSColor::whiteColor().colorWithAlphaComponent(if hovered {
-                            0.22
-                        } else {
-                            0.13
-                        }),
-                        NSColor::whiteColor().colorWithAlphaComponent(0.95),
-                        Some(NSColor::whiteColor().colorWithAlphaComponent(0.24)),
-                    )
-                } else {
-                    (
-                        NSColor::whiteColor().colorWithAlphaComponent(if hovered {
-                            0.92
-                        } else {
-                            0.74
-                        }),
-                        NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.11, 0.22, 0.92),
-                        Some(NSColor::whiteColor().colorWithAlphaComponent(0.92)),
-                    )
-                }
             }
             CapsuleTone::ConfirmedGreen => {
                 if dark {

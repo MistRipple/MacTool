@@ -1,11 +1,16 @@
 //! Layer-backed native controls shared by applications with a full-size window.
 mod capsule;
 mod feedback;
-mod hero;
+mod glass;
+mod split_action;
 use super::*;
 pub use capsule::{CapsuleTone, MistCapsuleButton};
 pub use feedback::{InlineFeedbackSlot, InlineFeedbackState};
-pub use hero::MistHeroView;
+pub use glass::{
+    GlassStyle, SpecularRimView, clear_glass_tint, create_glass_effect_view,
+    create_window_glass_backdrop, is_native_glass_view, rounded_mask_image, set_glass_content_view,
+};
+pub use split_action::MistSplitActionButton;
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
@@ -17,8 +22,7 @@ use objc2_app_kit::{
     NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSObjectProtocol, NSString};
-use objc2_quartz_core::{CAGradientLayer, CALayer, kCAGradientLayerRadial};
+use objc2_foundation::{NSObjectProtocol, NSString};
 
 // ---------------------------------------------------------------------------
 // Flipped NSView for clean top-down coordinates
@@ -77,18 +81,18 @@ pub enum SurfaceStyle {
     UpdateBanner,
     /// Floating bottom toast pill with crisp shadow.
     Toast(ToastTone),
-    /// Translucent App Store sidebar row highlight.
-    NavRow { selected: bool },
+    /// Subtle appearance-calibrated translucent tint over a slim native Liquid Glass rail.
+    SlimGlassRailTint,
+    /// Luminous rounded Liquid Glass active tile inside a slim vertical icon rail.
+    GlassRailActiveTile,
+    /// Clean inline category tab pill inside the top workspace header.
+    InlineCategoryPill { selected: bool },
     /// Subtle small tag pill.
     Pill { r: f64, g: f64, b: f64, alpha: f64 },
     /// Colored status dot.
     StatusDot(DotTone),
     /// Crisp 0.5pt Retina hairline divider.
     Hairline,
-    /// Frosted editorial eyebrow badge pill inside the Hero banner.
-    HeroEyebrowPill,
-    /// Floating icon pedestal on Hero banner.
-    HeroIconPedestal,
     /// Apple macOS Sequoia soft-gray segmented control track.
     SegmentedTrack,
     /// Apple macOS Sequoia crisp elevated white active segment thumb.
@@ -99,8 +103,6 @@ pub enum SurfaceStyle {
     CarouselChevron,
     /// Soft translucent icon badge behind intro / feature SF Symbols.
     IconBadge,
-    /// Appearance-aware treemap tile with crisp hue-matched border.
-    TreemapTile { r: f64, g: f64, b: f64 },
     /// Subtle bottom action dock bar with top hairline separation.
     BottomDock,
     /// Compact sidebar storage card inset.
@@ -179,23 +181,23 @@ impl MistCardView {
                 layer.setCornerRadius(0.0);
                 layer.setBorderWidth(0.0);
                 let col = if dark {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.095, 0.098, 0.110, 1.0)
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.071, 0.078, 0.098, 1.0)
                 } else {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.961, 0.965, 0.973, 1.0)
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.980, 0.984, 0.992, 1.0)
                 };
                 layer.setBackgroundColor(Some(&col.CGColor()));
             }
             SurfaceStyle::ElevatedCard => {
-                layer.setCornerRadius(10.0);
+                layer.setCornerRadius(12.0);
                 layer.setBorderWidth(0.5);
                 if dark {
-                    let fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.138, 0.141, 0.154, 1.0);
-                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.095);
+                    let fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.102, 0.114, 0.141, 1.0);
+                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.085);
                     layer.setBackgroundColor(Some(&fill.CGColor()));
                     layer.setBorderColor(Some(&border.CGColor()));
                 } else {
                     let fill = NSColor::whiteColor();
-                    let border = NSColor::blackColor().colorWithAlphaComponent(0.085);
+                    let border = NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.09, 0.16, 0.08);
                     layer.setBackgroundColor(Some(&fill.CGColor()));
                     layer.setBorderColor(Some(&border.CGColor()));
                 }
@@ -260,19 +262,49 @@ impl MistCardView {
                 layer.setShadowRadius(14.0);
                 layer.setShadowOffset(CGSize::new(0.0, -4.0));
             }
-            SurfaceStyle::NavRow { selected } => {
+            SurfaceStyle::SlimGlassRailTint => {
+                layer.setCornerRadius(0.0);
+                layer.setBorderWidth(0.0);
+                let col = if dark {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.075, 0.092, 0.135, 0.36)
+                } else {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.24)
+                };
+                layer.setBackgroundColor(Some(&col.CGColor()));
+            }
+            SurfaceStyle::GlassRailActiveTile => {
+                layer.setCornerRadius(12.0);
+                layer.setBorderWidth(0.5);
+                if dark {
+                    let fill = NSColor::whiteColor().colorWithAlphaComponent(0.16);
+                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.22);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                    layer.setShadowOpacity(0.26);
+                } else {
+                    let fill = NSColor::whiteColor().colorWithAlphaComponent(0.88);
+                    let border =
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.12, 0.22, 0.075);
+                    layer.setBackgroundColor(Some(&fill.CGColor()));
+                    layer.setBorderColor(Some(&border.CGColor()));
+                    layer.setShadowOpacity(0.09);
+                }
+                layer.setShadowRadius(6.0);
+                layer.setShadowOffset(CGSize::new(0.0, -2.0));
+            }
+            SurfaceStyle::InlineCategoryPill { selected } => {
                 layer.setCornerRadius(8.0);
                 layer.setBorderWidth(0.0);
-                let bg = if selected {
+                let col = if selected {
                     if dark {
                         NSColor::whiteColor().colorWithAlphaComponent(0.11)
                     } else {
-                        NSColor::blackColor().colorWithAlphaComponent(0.075)
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.09, 0.16, 0.075)
                     }
                 } else {
                     NSColor::clearColor()
                 };
-                layer.setBackgroundColor(Some(&bg.CGColor()));
+                layer.setBackgroundColor(Some(&col.CGColor()));
             }
             SurfaceStyle::Pill { r, g, b, alpha } => {
                 layer.setCornerRadius((self.frame().size.height * 0.5).min(8.0));
@@ -298,47 +330,6 @@ impl MistCardView {
                     NSColor::blackColor().colorWithAlphaComponent(0.085)
                 };
                 layer.setBackgroundColor(Some(&col.CGColor()));
-            }
-            SurfaceStyle::HeroEyebrowPill => {
-                layer.setCornerRadius(self.frame().size.height * 0.5);
-                layer.setBorderWidth(0.5);
-                if dark {
-                    let fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.35, 0.65, 1.0, 0.16);
-                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.18);
-                    layer.setBackgroundColor(Some(&fill.CGColor()));
-                    layer.setBorderColor(Some(&border.CGColor()));
-                } else {
-                    let fill = NSColor::whiteColor().colorWithAlphaComponent(0.68);
-                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.85);
-                    layer.setBackgroundColor(Some(&fill.CGColor()));
-                    layer.setBorderColor(Some(&border.CGColor()));
-                }
-            }
-            SurfaceStyle::HeroIconPedestal => {
-                layer.setCornerRadius(16.0);
-                layer.setBorderWidth(0.75);
-                if dark {
-                    let fill = NSColor::whiteColor().colorWithAlphaComponent(0.10);
-                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.20);
-                    layer.setBackgroundColor(Some(&fill.CGColor()));
-                    layer.setBorderColor(Some(&border.CGColor()));
-                    let shadow_col = NSColor::blackColor();
-                    layer.setShadowColor(Some(&shadow_col.CGColor()));
-                    layer.setShadowOpacity(0.30);
-                    layer.setShadowRadius(8.0);
-                    layer.setShadowOffset(CGSize::new(0.0, -3.5));
-                } else {
-                    let fill = NSColor::whiteColor().colorWithAlphaComponent(0.38);
-                    let border = NSColor::whiteColor().colorWithAlphaComponent(0.72);
-                    layer.setBackgroundColor(Some(&fill.CGColor()));
-                    layer.setBorderColor(Some(&border.CGColor()));
-                    let shadow_col =
-                        NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.24, 0.62, 1.0);
-                    layer.setShadowColor(Some(&shadow_col.CGColor()));
-                    layer.setShadowOpacity(0.14);
-                    layer.setShadowRadius(8.0);
-                    layer.setShadowOffset(CGSize::new(0.0, -3.5));
-                }
             }
             SurfaceStyle::SegmentedTrack => {
                 layer.setCornerRadius(8.0);
@@ -405,24 +396,6 @@ impl MistCardView {
                 let accent = NSColor::controlAccentColor();
                 let fill = accent.colorWithAlphaComponent(if dark { 0.16 } else { 0.095 });
                 let border = accent.colorWithAlphaComponent(if dark { 0.24 } else { 0.14 });
-                layer.setBackgroundColor(Some(&fill.CGColor()));
-                layer.setBorderColor(Some(&border.CGColor()));
-            }
-            SurfaceStyle::TreemapTile { r, g, b } => {
-                layer.setCornerRadius(8.0);
-                layer.setBorderWidth(0.75);
-                let fill = NSColor::colorWithSRGBRed_green_blue_alpha(
-                    r,
-                    g,
-                    b,
-                    if dark { 0.26 } else { 0.18 },
-                );
-                let border = NSColor::colorWithSRGBRed_green_blue_alpha(
-                    r,
-                    g,
-                    b,
-                    if dark { 0.48 } else { 0.34 },
-                );
                 layer.setBackgroundColor(Some(&fill.CGColor()));
                 layer.setBorderColor(Some(&border.CGColor()));
             }

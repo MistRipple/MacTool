@@ -13,35 +13,80 @@ impl HubWindowController {
         let (_, updatable_count) = self.count_summary();
         let query = self.ivars().search_query.borrow().trim().to_string();
 
-        // Clean Apple Page Header
+        // Direction B Top Workspace Header: Title + Inline Category Pills on left, Refresh + Search on right
+        let is_explore_scope = matches!(filter, StoreFilter::All | StoreFilter::Category(_));
         let title_str = if !query.is_empty() {
             match lang {
                 Lang::Zh => format!("搜索 “{query}”"),
                 Lang::En => format!("Search “{query}”"),
             }
+        } else if is_explore_scope {
+            lang.pick("精选探索", "Discover").to_string()
         } else {
-            match filter {
-                StoreFilter::All => lang.pick("精选探索", "Discover").to_string(),
-                StoreFilter::Category(cat) => cat.title(lang).to_string(),
-                StoreFilter::Installed => lang.pick("已安装", "Installed").to_string(),
-            }
+            lang.pick("已安装", "Installed").to_string()
         };
-        let header_title = make_bold_title(&title_str, 24.0, mtm);
+        let header_title = make_bold_title(&title_str, 22.0, mtm);
+        header_title.sizeToFit();
+        let title_w = header_title.frame().size.width.min(260.0);
         header_title.setFrame(CGRect::new(
-            CGPoint::new(pad_x, 24.0),
-            CGSize::new(380.0, 30.0),
+            CGPoint::new(pad_x, 21.0),
+            CGSize::new(title_w + 4.0, 28.0),
         ));
         host.addSubview(&header_title);
 
-        // Top-right soft capsule controls (native 3-state inline feedback)
-        let mut rx = pane_w - pad_x;
-        let refresh_w = 92.0;
+        // Inline Category Filter Pills right next to the page title (zero extra row!)
+        if is_explore_scope && query.is_empty() {
+            let active_tab = self.ivars().active_tab.get();
+            let cats: [(isize, NavTab, &str); 4] = [
+                (0, NavTab::Featured, lang.pick("全部", "All")),
+                (1, NavTab::System, lang.pick("系统", "System")),
+                (2, NavTab::Media, lang.pick("媒体", "Media")),
+                (3, NavTab::Developer, lang.pick("开发", "Dev")),
+            ];
+            let mut cx = pad_x + title_w + 18.0;
+            for (tag, tab, label) in cats {
+                let selected = active_tab == tab;
+                let pw = if lang == Lang::Zh { 44.0 } else { 56.0 };
+                let pill = MistCardView::new(
+                    CGRect::new(CGPoint::new(cx, 22.0), CGSize::new(pw, 26.0)),
+                    SurfaceStyle::InlineCategoryPill { selected },
+                    false,
+                    mtm,
+                );
+                let color = if selected {
+                    NSColor::labelColor()
+                } else {
+                    NSColor::secondaryLabelColor()
+                };
+                let lbl = make_colored_label(label, 12.5, selected, &color, mtm);
+                lbl.setAlignment(NSTextAlignment::Center);
+                lbl.setFrame(CGRect::new(CGPoint::new(0.0, 5.0), CGSize::new(pw, 16.0)));
+                pill.addSubview(&lbl);
+
+                let hit = make_transparent_hit_button(
+                    CGRect::new(CGPoint::ZERO, CGSize::new(pw, 26.0)),
+                    tag,
+                    mtm,
+                );
+                unsafe {
+                    hit.setTarget(Some(target));
+                    hit.setAction(Some(objc2::sel!(hubSelectNav:)));
+                }
+                pill.addSubview(&hit);
+                host.addSubview(&pill);
+                cx += pw + 4.0;
+            }
+        }
+
+        // Top-right controls sit cleanly to the left of the persistent `search_field`
+        let mut rx = pane_w - pad_x - SEARCH_FIELD_W - 8.0;
+        let refresh_w = 84.0;
         rx -= refresh_w;
         self.mount_three_state_capsule(
             host,
             "refresh_all",
             lang.pick("检查更新", "Refresh"),
-            CGRect::new(CGPoint::new(rx, 26.0), CGSize::new(refresh_w, 28.0)),
+            CGRect::new(CGPoint::new(rx, 21.0), CGSize::new(refresh_w, 28.0)),
             CapsuleTone::SoftNeutral,
             12.0,
             0,
@@ -52,14 +97,14 @@ impl HubWindowController {
         );
 
         if updatable_count > 0 {
-            let upd_w = 114.0;
+            let upd_w = 104.0;
             rx -= upd_w + 8.0;
             let upd_btn = MistCapsuleButton::new(
                 &match lang {
-                    Lang::Zh => format!("全部更新 ({updatable_count})"),
-                    Lang::En => format!("Update All ({updatable_count})"),
+                    Lang::Zh => format!("更新 ({updatable_count})"),
+                    Lang::En => format!("Update ({updatable_count})"),
                 },
-                CGRect::new(CGPoint::new(rx, 26.0), CGSize::new(upd_w, 28.0)),
+                CGRect::new(CGPoint::new(rx, 21.0), CGSize::new(upd_w, 28.0)),
                 CapsuleTone::PrimaryAccent,
                 12.0,
                 0,
@@ -70,7 +115,7 @@ impl HubWindowController {
             host.addSubview(&upd_btn);
         }
 
-        let scroll_y = 66.0;
+        let scroll_y = 60.0;
         let scroll_h = win_h - scroll_y;
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
@@ -82,25 +127,35 @@ impl HubWindowController {
         let local_map = self.ivars().local_apps.borrow();
         let active_tasks = self.ivars().active_tasks.borrow();
         let self_upd = self.ivars().install_queue.borrow().manifest().cloned();
+        let now_ts = unix_now_secs();
+        let is_discover_home = matches!(filter, StoreFilter::All) && query.is_empty();
 
-        let filtered: Vec<(usize, &ManagedAppSpec)> = catalog
-            .iter()
-            .enumerate()
-            .filter(|(_, spec)| {
-                let matches_tab = match filter {
-                    StoreFilter::All => true,
-                    StoreFilter::Category(cat) => spec.category == cat,
-                    StoreFilter::Installed => local_map.contains_key(&spec.id),
-                };
-                matches_tab && spec.matches_query(&query)
-            })
-            .collect();
+        let (featured_indices, explore_indices) = if is_discover_home {
+            curate_featured_sections(&catalog, now_ts)
+        } else {
+            let mut idx_list: Vec<usize> = catalog
+                .iter()
+                .enumerate()
+                .filter(|(_, spec)| {
+                    let matches_tab = match filter {
+                        StoreFilter::All => true,
+                        StoreFilter::Category(cat) => spec.category == cat,
+                        StoreFilter::Installed => local_map.contains_key(&spec.id),
+                    };
+                    matches_tab && spec.matches_query(&query)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            sort_catalog_indices(&mut idx_list, &catalog, now_ts);
+            (idx_list, Vec::new())
+        };
+        let total_visible = featured_indices.len() + explore_indices.len();
 
         let doc = MistFlippedView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, scroll_h)),
             mtm,
         );
-        let mut cur_y = 14.0;
+        let mut cur_y = 10.0;
         let mut entries = Vec::new();
 
         if let Some(m) = self_upd {
@@ -110,44 +165,36 @@ impl HubWindowController {
                 CGSize::new(card_w, 48.0),
             ));
             doc.addSubview(&banner);
-            cur_y += 62.0;
+            cur_y += 60.0;
         }
 
-        // Apple Mac App Store Editorial Hero Banner on Featured
-        if matches!(filter, StoreFilter::All) && query.is_empty() {
-            let hero = self.build_featured_hero(card_w, mtm);
-            hero.setFrame(CGRect::new(
-                CGPoint::new(pad_x, cur_y),
-                CGSize::new(card_w, 174.0),
-            ));
-            doc.addSubview(&hero);
-            cur_y += 194.0;
-
-            let sec_lbl = make_bold_title(
-                lang.pick("精选 Rust 桌面应用", "Curated Rust Essentials"),
-                15.0,
-                mtm,
-            );
+        // Direction B Discover Spotlight: 3-Up Architectural Pedestal Cards (auto-synced with Top 3 Featured!)
+        let mut grid_indices: Vec<usize> = Vec::new();
+        if is_discover_home && !featured_indices.is_empty() {
+            let sec_lbl = make_bold_title(lang.pick("本期编辑推荐", "Editor's Picks"), 14.5, mtm);
             sec_lbl.setFrame(CGRect::new(
                 CGPoint::new(pad_x + 2.0, cur_y),
-                CGSize::new(220.0, 20.0),
+                CGSize::new(200.0, 20.0),
             ));
             doc.addSubview(&sec_lbl);
 
             let sync_idle = if self.ivars().synced_registry.get() {
                 match lang {
                     Lang::Zh => format!(
-                        "已直连 misthub-registry · 已验签 {} 项 · 支持 .zip / .dmg",
+                        "自动匹配本机芯片 · 已验签 {} 项",
                         self.ivars().verified_manifests.get()
                     ),
                     Lang::En => format!(
-                        "Connected misthub-registry · {} verified · .zip & .dmg",
+                        "Auto chip match · {} verified",
                         self.ivars().verified_manifests.get()
                     ),
                 }
             } else {
-                lang.pick("支持 .zip / .dmg 验签安装", ".zip & .dmg verified")
-                    .to_string()
+                lang.pick(
+                    "自动匹配芯片 · 支持 .zip / .dmg",
+                    "Auto chip match · .zip & .dmg",
+                )
+                .to_string()
             };
             let sync_loading = lang
                 .pick(
@@ -168,17 +215,78 @@ impl HubWindowController {
             );
             sync_note.setAlignment(NSTextAlignment::Right);
             sync_note.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-            let sync_w = (card_w - 228.0).max(280.0);
+            let sync_w = (card_w - 210.0).max(240.0);
             sync_note.setFrame(CGRect::new(
                 CGPoint::new(pad_x + card_w - sync_w - 2.0, cur_y + 2.0),
                 CGSize::new(sync_w, 16.0),
             ));
             self.register_feedback_subtitle("refresh_all", &sync_note, sync_idle, sync_loading);
             doc.addSubview(&sync_note);
-            cur_y += 30.0;
+            cur_y += 28.0;
+
+            let spot_count = featured_indices.len().min(3);
+            let spot_gap = 12.0;
+            let spot_w = ((card_w - spot_gap * (spot_count.saturating_sub(1)) as f64)
+                / spot_count as f64)
+                .floor();
+            let spot_h = 166.0;
+            for (slot_i, &idx) in featured_indices[..spot_count].iter().enumerate() {
+                let spec = &catalog[idx];
+                let spot = self.build_spotlight_card(
+                    idx as isize,
+                    spec,
+                    local_map.get(&spec.id),
+                    self.ivars().remote_apps.borrow().get(&spec.id),
+                    active_tasks.get(&spec.id),
+                    spot_w,
+                    spot_h,
+                    mtm,
+                );
+                let sx = pad_x + slot_i as f64 * (spot_w + spot_gap);
+                spot.setFrame(CGRect::new(
+                    CGPoint::new(sx, cur_y),
+                    CGSize::new(spot_w, spot_h),
+                ));
+                doc.addSubview(&spot);
+            }
+            cur_y += spot_h + 22.0;
+
+            grid_indices.extend_from_slice(&featured_indices[spot_count..]);
+            grid_indices.extend_from_slice(&explore_indices);
+
+            if !grid_indices.is_empty() {
+                let more_lbl = make_bold_title(lang.pick("探索更多", "Explore More"), 14.5, mtm);
+                more_lbl.setFrame(CGRect::new(
+                    CGPoint::new(pad_x + 2.0, cur_y),
+                    CGSize::new(180.0, 20.0),
+                ));
+                doc.addSubview(&more_lbl);
+
+                let hint_lbl = make_colored_label(
+                    lang.pick(
+                        "最近更新与芯片适配优先",
+                        "Recently updated & chip-matched first",
+                    ),
+                    11.5,
+                    false,
+                    &NSColor::tertiaryLabelColor(),
+                    mtm,
+                );
+                hint_lbl.setAlignment(NSTextAlignment::Right);
+                let hint_w = (card_w - 190.0).max(200.0);
+                hint_lbl.setFrame(CGRect::new(
+                    CGPoint::new(pad_x + card_w - hint_w - 2.0, cur_y + 2.0),
+                    CGSize::new(hint_w, 16.0),
+                ));
+                doc.addSubview(&hint_lbl);
+                cur_y += 28.0;
+            }
+        } else {
+            grid_indices.extend_from_slice(&featured_indices);
+            grid_indices.extend_from_slice(&explore_indices);
         }
 
-        if filtered.is_empty() {
+        if total_visible == 0 {
             let empty_card = MistCardView::new(
                 CGRect::new(CGPoint::new(pad_x, cur_y + 6.0), CGSize::new(card_w, 176.0)),
                 SurfaceStyle::ElevatedCard,
@@ -297,164 +405,323 @@ impl HubWindowController {
                 empty_card.addSubview(&go_btn);
             }
             doc.addSubview(&empty_card);
-            cur_y += 180.0;
-        } else {
-            for (idx, spec) in filtered {
-                let h = catalog_view::card_height(active_tasks.contains_key(&spec.id));
-                entries.push((
-                    idx,
-                    CGRect::new(CGPoint::new(pad_x, cur_y), CGSize::new(card_w, h)),
-                ));
-                cur_y += h + 16.0;
+            cur_y += 186.0;
+        } else if !grid_indices.is_empty() {
+            let use_two_cols = card_w >= 640.0;
+            if use_two_cols {
+                let col_gap = 11.0;
+                let row_gap = 10.0;
+                let col_w = ((card_w - col_gap) * 0.5).floor();
+                for pair in grid_indices.chunks(2) {
+                    let row_h = pair
+                        .iter()
+                        .map(|&idx| {
+                            catalog_view::card_height_for_width(
+                                col_w,
+                                active_tasks.contains_key(&catalog[idx].id),
+                            )
+                        })
+                        .fold(0.0_f64, f64::max);
+                    for (col_i, &idx) in pair.iter().enumerate() {
+                        let x = pad_x + col_i as f64 * (col_w + col_gap);
+                        entries.push((
+                            idx,
+                            CGRect::new(CGPoint::new(x, cur_y), CGSize::new(col_w, row_h)),
+                        ));
+                    }
+                    cur_y += row_h + row_gap;
+                }
+            } else {
+                for idx in grid_indices {
+                    let spec = &catalog[idx];
+                    let h = catalog_view::card_height_for_width(
+                        card_w,
+                        active_tasks.contains_key(&spec.id),
+                    );
+                    entries.push((
+                        idx,
+                        CGRect::new(CGPoint::new(pad_x, cur_y), CGSize::new(card_w, h)),
+                    ));
+                    cur_y += h + 14.0;
+                }
             }
         }
 
-        self.finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, cur_y + 4.0);
+        self.finalize_scroll_pane(&scroll, &doc, pane_w, scroll_h, cur_y + 12.0);
         host.addSubview(&scroll);
         self.attach_catalog_view(&scroll, doc, entries, mtm);
     }
 
-    pub(super) fn build_featured_hero(
+    #[allow(clippy::too_many_arguments)]
+    fn build_spotlight_card(
         &self,
+        tag: isize,
+        spec: &ManagedAppSpec,
+        local: Option<&LocalAppInfo>,
+        remote: Option<&RemoteReleaseInfo>,
+        active_task: Option<&ActiveTaskState>,
         card_w: f64,
+        card_h: f64,
         mtm: MainThreadMarker,
-    ) -> Retained<MistHeroView> {
+    ) -> Retained<MistCardView> {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
-        let hero = MistHeroView::new(CGRect::new(CGPoint::ZERO, CGSize::new(card_w, 174.0)), mtm);
+        let status = evaluate_app_status(local, remote);
+        let is_busy = self.ivars().busy_quick_actions.borrow().contains(&spec.id);
 
-        // Frosted Apple editorial eyebrow badge
-        let badge = MistCardView::new(
-            CGRect::new(CGPoint::new(24.0, 20.0), CGSize::new(192.0, 20.0)),
-            SurfaceStyle::HeroEyebrowPill,
+        let card = MistCardView::new(
+            CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h)),
+            SurfaceStyle::ElevatedCard,
             false,
             mtm,
         );
-        let eyebrow = make_colored_label(
-            "RUST · MACOS APP STORE",
-            10.0,
-            true,
-            &NSColor::controlAccentColor(),
-            mtm,
-        );
-        eyebrow.setAlignment(NSTextAlignment::Center);
-        eyebrow.setFrame(CGRect::new(
-            CGPoint::new(6.0, 3.0),
-            CGSize::new(180.0, 14.0),
-        ));
-        badge.addSubview(&eyebrow);
-        hero.addSubview(&badge);
 
-        let headline = make_bold_title(
-            lang.pick(
-                "Rust 驱动，精选高效 macOS 工具",
-                "Rust-Powered macOS Essentials",
-            ),
-            23.0,
+        // Top row: 50x50 real app icon left + restrained Official/Community badge right
+        let icon_view = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            CGRect::new(CGPoint::new(15.0, 14.0), CGSize::new(50.0, 50.0)),
+        );
+        icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        if let Some(img) = resolve_app_icon(&spec.id, local.map(|l| l.path.as_path())) {
+            icon_view.setImage(Some(&img));
+        } else if let Some(sym) = sf_symbol("app.fill", 28.0, false) {
+            icon_view.setImage(Some(&sym));
+        }
+        card.addSubview(&icon_view);
+
+        let is_official = matches!(spec.trust_tier, AppTrustTier::Official);
+        let (pill_style, pill_fg) = if is_official {
+            (
+                SurfaceStyle::Pill {
+                    r: 0.0,
+                    g: 0.478,
+                    b: 1.0,
+                    alpha: 0.13,
+                },
+                NSColor::controlAccentColor(),
+            )
+        } else {
+            (
+                SurfaceStyle::Pill {
+                    r: 0.06,
+                    g: 0.72,
+                    b: 0.50,
+                    alpha: 0.14,
+                },
+                NSColor::systemGreenColor(),
+            )
+        };
+        let (badge, bw) = make_pill(
+            spec.trust_tier.badge_label(lang),
+            pill_style,
+            &pill_fg,
+            CGPoint::ZERO,
             mtm,
         );
-        headline.setFrame(CGRect::new(
-            CGPoint::new(24.0, 46.0),
-            CGSize::new(430.0, 30.0),
+        badge.setFrame(CGRect::new(
+            CGPoint::new(card_w - bw - 14.0, 16.0),
+            CGSize::new(bw, 20.0),
         ));
-        hero.addSubview(&headline);
+        card.addSubview(&badge);
+
+        // Middle: crisp name + 2-line wrapped description
+        let name_lbl = make_bold_title(&spec.name, 15.0, mtm);
+        name_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        name_lbl.setFrame(CGRect::new(
+            CGPoint::new(15.0, 72.0),
+            CGSize::new(card_w - 30.0, 20.0),
+        ));
+        card.addSubview(&name_lbl);
 
         let desc = make_wrapped_label(
-            lang.pick(
-                "汇聚 Rust 核心驱动的优质 macOS 桌面应用（官方自研坚持纯 Rust 原生）— 自动匹配芯片，全程验签保护。",
-                "Curating Rust-powered macOS apps (100% pure-Rust native for official tools) with automatic chip matching and signature verification.",
-            ),
-            12.5,
+            lang.pick(&spec.tagline_zh, &spec.tagline_en),
+            11.5,
             true,
-            CGRect::new(CGPoint::new(24.0, 82.0), CGSize::new(card_w - 285.0, 38.0)),
+            CGRect::new(CGPoint::new(15.0, 95.0), CGSize::new(card_w - 30.0, 34.0)),
             mtm,
         );
-        hero.addSubview(&desc);
+        desc.setUsesSingleLineMode(false);
+        desc.setMaximumNumberOfLines(2);
+        desc.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+        if let Some(cell) = desc.cell() {
+            cell.setTruncatesLastVisibleLine(true);
+        }
+        card.addSubview(&desc);
 
-        let cta1 = MistCapsuleButton::new(
-            lang.pick("提交我的 Rust 工具", "Submit Your Rust App"),
-            CGRect::new(CGPoint::new(24.0, 128.0), CGSize::new(148.0, 30.0)),
-            CapsuleTone::PrimaryAccent,
-            12.0,
-            6,
-            target,
-            objc2::sel!(hubSelectNav:),
+        // Transparent detail-open hit zone across upper body
+        let detail_hit = make_transparent_hit_button(
+            CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h - 40.0)),
+            tag,
             mtm,
         );
-        hero.addSubview(&cta1);
+        unsafe {
+            detail_hit.setTarget(Some(target));
+            detail_hit.setAction(Some(objc2::sel!(hubOpenAppDetail:)));
+        }
+        card.addSubview(&detail_hit);
 
-        let cta2 = MistCapsuleButton::new(
-            lang.pick("访问官网 ↗", "Visit Website ↗"),
-            CGRect::new(CGPoint::new(182.0, 128.0), CGSize::new(106.0, 30.0)),
-            CapsuleTone::HeroGlass,
-            12.0,
-            0,
-            target,
-            objc2::sel!(hubOpenWebsite:),
-            mtm,
-        );
-        hero.addSubview(&cta2);
-
-        // Right-side floating Apple editorial icon triad (2 official + top-starred community when present)
-        let slots: [(f64, f64, f64); 3] = [
-            (card_w - 224.0, 26.0, 66.0),
-            (card_w - 144.0, 82.0, 68.0),
-            (card_w - 92.0, 18.0, 58.0),
-        ];
-        let featured_ids: Vec<String> = {
-            let catalog = self.ivars().catalog.borrow();
-            let mut ids: Vec<String> = catalog
-                .iter()
-                .filter(|s| matches!(s.trust_tier, AppTrustTier::Official))
-                .take(2)
-                .map(|s| s.id.clone())
-                .collect();
-            if let Some(top_comm) = catalog
-                .iter()
-                .filter(|s| matches!(s.trust_tier, AppTrustTier::Community))
-                .max_by_key(|s| s.github_stars.unwrap_or(0))
-            {
-                ids.push(top_comm.id.clone());
-            }
-            for s in catalog.iter() {
-                if ids.len() >= 3 {
-                    break;
-                }
-                if !ids.contains(&s.id) {
-                    ids.push(s.id.clone());
-                }
-            }
-            ids
-        };
-        let local_map = self.ivars().local_apps.borrow();
-        for (idx, app_id) in featured_ids.iter().enumerate() {
-            let (x, y, sz) = slots[idx];
-            let pedestal = MistCardView::new(
-                CGRect::new(CGPoint::new(x, y), CGSize::new(sz, sz)),
-                SurfaceStyle::HeroIconPedestal,
-                false,
-                mtm,
+        // Footer: author + metric on left, crisp capsule CTA (or live progress) on right
+        if let Some(task) = active_task {
+            let can_cancel = matches!(
+                task.stage,
+                InstallStage::FetchingManifest | InstallStage::Downloading { .. }
             );
-            let pad = 6.0;
-            let iv = NSImageView::initWithFrame(
-                NSImageView::alloc(mtm),
+            let bar = NSProgressIndicator::initWithFrame(
+                NSProgressIndicator::alloc(mtm),
                 CGRect::new(
-                    CGPoint::new(pad, pad),
-                    CGSize::new(sz - pad * 2.0, sz - pad * 2.0),
+                    CGPoint::new(15.0, card_h - 32.0),
+                    CGSize::new(card_w - 96.0, 10.0),
                 ),
             );
-            iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            let local_path = local_map.get(app_id).map(|l| l.path.as_path());
-            if let Some(img) = resolve_app_icon(app_id, local_path) {
-                iv.setImage(Some(&img));
-            } else if let Some(sym) = sf_symbol("app.fill", 28.0, false) {
-                iv.setImage(Some(&sym));
+            bar.setStyle(NSProgressIndicatorStyle::Bar);
+            bar.setMinValue(0.0);
+            bar.setMaxValue(100.0);
+            match &task.stage {
+                InstallStage::Downloading {
+                    received, total, ..
+                } if *total > 0 => {
+                    bar.setIndeterminate(false);
+                    bar.setDoubleValue((*received as f64 / *total as f64) * 100.0);
+                }
+                _ => {
+                    bar.setIndeterminate(true);
+                    unsafe { bar.startAnimation(None) };
+                }
             }
-            pedestal.addSubview(&iv);
-            hero.addSubview(&pedestal);
+            card.addSubview(&bar);
+
+            let prog_lbl = make_label(&stage_label(&task.stage, lang), 10.5, false, true, mtm);
+            prog_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            prog_lbl.setFrame(CGRect::new(
+                CGPoint::new(15.0, card_h - 20.0),
+                CGSize::new(card_w - 96.0, 14.0),
+            ));
+            card.addSubview(&prog_lbl);
+
+            let cancel_btn = MistCapsuleButton::new(
+                if can_cancel {
+                    lang.pick("取消", "Cancel")
+                } else {
+                    lang.pick("处理中", "Wait")
+                },
+                CGRect::new(
+                    CGPoint::new(card_w - 72.0, card_h - 36.0),
+                    CGSize::new(58.0, 24.0),
+                ),
+                CapsuleTone::SoftNeutral,
+                11.0,
+                tag,
+                target,
+                objc2::sel!(hubCancelTask:),
+                mtm,
+            );
+            cancel_btn.set_enabled(can_cancel);
+            card.addSubview(&cancel_btn);
+
+            self.ivars().live_progress_views.borrow_mut().insert(
+                spec.id.clone(),
+                LiveProgressRefs {
+                    bar,
+                    label: prog_lbl,
+                },
+            );
+        } else {
+            let size_str = remote
+                .and_then(|r| r.size_bytes)
+                .map(format_file_size)
+                .unwrap_or_else(|| spec.fallback_size_label.clone());
+            let metric = remote
+                .and_then(|r| r.downloads)
+                .or(spec.github_downloads)
+                .filter(|&d| d > 0)
+                .map(|d| format_downloads_compact(d, lang))
+                .unwrap_or(size_str);
+            let foot_text = if spec.author.trim().is_empty() {
+                metric
+            } else {
+                format!("{} · {metric}", spec.author.trim())
+            };
+            let foot_lbl =
+                make_colored_label(&foot_text, 11.0, false, &NSColor::tertiaryLabelColor(), mtm);
+            foot_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            foot_lbl.setFrame(CGRect::new(
+                CGPoint::new(15.0, card_h - 29.0),
+                CGSize::new((card_w - 104.0).max(80.0), 15.0),
+            ));
+            card.addSubview(&foot_lbl);
+
+            let host_supported = spec.is_supported_on_host();
+            let unsupported_label = local
+                .is_none()
+                .then(|| spec.unsupported_button_label(lang))
+                .flatten();
+            if let Some(ref disabled_title) = unsupported_label {
+                let bw = 88.0;
+                let btn = MistCapsuleButton::new(
+                    disabled_title,
+                    CGRect::new(
+                        CGPoint::new(card_w - bw - 14.0, card_h - 36.0),
+                        CGSize::new(bw, 25.0),
+                    ),
+                    CapsuleTone::SoftNeutral,
+                    11.0,
+                    tag,
+                    target,
+                    objc2::sel!(hubPrimaryAppAction:),
+                    mtm,
+                );
+                btn.set_enabled(false);
+                if let Some(reason) = spec.unsupported_reason(lang) {
+                    btn.setToolTip(Some(&NSString::from_str(&reason)));
+                }
+                card.addSubview(&btn);
+            } else {
+                let (primary_title, tone, bw) = match status {
+                    AppStatus::NotInstalled if !spec.supports_verified_direct_install() => {
+                        (lang.pick("官网", "Web"), CapsuleTone::PrimaryAccent, 62.0)
+                    }
+                    AppStatus::NotInstalled => {
+                        (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 62.0)
+                    }
+                    AppStatus::UpdateAvailable { .. } if host_supported => (
+                        lang.pick("更新", "Update"),
+                        CapsuleTone::PrimaryAccent,
+                        64.0,
+                    ),
+                    AppStatus::Unknown
+                    | AppStatus::UpToDate
+                    | AppStatus::UpdateAvailable { .. }
+                        if local.is_some_and(|l| l.has_quarantine) =>
+                    {
+                        (lang.pick("授权", "Auth"), CapsuleTone::PrimaryAccent, 64.0)
+                    }
+                    AppStatus::Unknown
+                    | AppStatus::UpToDate
+                    | AppStatus::UpdateAvailable { .. } => {
+                        (lang.pick("打开", "Open"), CapsuleTone::SoftAccent, 62.0)
+                    }
+                };
+                let install_key = format!("install_done:{}", spec.id);
+                self.mount_three_state_capsule(
+                    &card,
+                    &install_key,
+                    primary_title,
+                    CGRect::new(
+                        CGPoint::new(card_w - bw - 14.0, card_h - 36.0),
+                        CGSize::new(bw, 25.0),
+                    ),
+                    tone,
+                    12.0,
+                    tag,
+                    !is_busy,
+                    target,
+                    objc2::sel!(hubPrimaryAppAction:),
+                    mtm,
+                );
+            }
         }
 
-        hero
+        card
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -471,7 +738,8 @@ impl HubWindowController {
         let lang = self.ivars().lang.get();
         let target: &AnyObject = self;
         let status = evaluate_app_status(local, remote);
-        let card_h = catalog_view::card_height(active_task.is_some());
+        let compact = card_w < 540.0;
+        let card_h = catalog_view::card_height_for_width(card_w, active_task.is_some());
 
         let card = MistCardView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h)),
@@ -480,122 +748,32 @@ impl HubWindowController {
             mtm,
         );
 
-        // Clean 60×60 App Store icon
+        let icon_sz = if compact { 44.0 } else { 60.0 };
+        let icon_x = if compact { 14.0 } else { 18.0 };
+        let icon_y = if compact { 21.0 } else { 20.0 };
         let icon_view = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(18.0, 20.0), CGSize::new(60.0, 60.0)),
+            CGRect::new(CGPoint::new(icon_x, icon_y), CGSize::new(icon_sz, icon_sz)),
         );
         icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         if let Some(img) = resolve_app_icon(&spec.id, local.map(|l| l.path.as_path())) {
             icon_view.setImage(Some(&img));
-        } else if let Some(sym) = sf_symbol("app.fill", 32.0, false) {
+        } else if let Some(sym) = sf_symbol("app.fill", if compact { 24.0 } else { 32.0 }, false) {
             icon_view.setImage(Some(&sym));
         }
         card.addSubview(&icon_view);
 
-        // Clean 3-line editorial typography (no pill soup!)
-        let text_x = 94.0;
-        let name_lbl = make_bold_title(&spec.name, 16.5, mtm);
-        name_lbl.sizeToFit();
-        let name_w = name_lbl.frame().size.width;
-        name_lbl.setFrame(CGRect::new(
-            CGPoint::new(text_x, 19.0),
-            CGSize::new(name_w + 4.0, 21.0),
-        ));
-        card.addSubview(&name_lbl);
-
-        let latest_ver = remote
-            .map(|r| r.version.as_str())
-            .unwrap_or(&spec.fallback_version);
-        let badge_x = text_x + name_w + 10.0;
-        match &status {
-            AppStatus::UpdateAvailable { latest_version } => {
-                let installed_ver = local.map(|l| l.version.as_str()).unwrap_or("?");
-                let (pill, _) = make_pill(
-                    &format!("v{installed_ver} → v{latest_version}"),
-                    SurfaceStyle::Pill {
-                        r: 0.94,
-                        g: 0.48,
-                        b: 0.08,
-                        alpha: 0.16,
-                    },
-                    &NSColor::systemOrangeColor(),
-                    CGPoint::new(badge_x, 20.5),
-                    mtm,
-                );
-                card.addSubview(&pill);
-            }
-            AppStatus::Unknown | AppStatus::UpToDate => {
-                let installed_ver = local.map(|l| l.version.as_str()).unwrap_or(latest_ver);
-                if local.is_some_and(|l| l.has_quarantine) {
-                    let (pill, _) = make_pill(
-                        &match lang {
-                            Lang::Zh => format!("v{installed_ver} · 需解除隔离"),
-                            Lang::En => format!("v{installed_ver} · Quarantined"),
-                        },
-                        SurfaceStyle::Pill {
-                            r: 0.94,
-                            g: 0.48,
-                            b: 0.08,
-                            alpha: 0.16,
-                        },
-                        &NSColor::systemOrangeColor(),
-                        CGPoint::new(badge_x, 20.5),
-                        mtm,
-                    );
-                    card.addSubview(&pill);
-                } else {
-                    let ver_text = if matches!(status, AppStatus::Unknown) {
-                        format!(
-                            "v{installed_ver} · {}",
-                            lang.pick("未能检查更新", "Update status unknown")
-                        )
-                    } else if local.is_some_and(|l| l.via_homebrew) {
-                        format!("v{installed_ver} · Homebrew")
-                    } else {
-                        format!("v{installed_ver}")
-                    };
-                    let ver_lbl = make_colored_label(
-                        &ver_text,
-                        11.5,
-                        false,
-                        &NSColor::tertiaryLabelColor(),
-                        mtm,
-                    );
-                    ver_lbl.setFrame(CGRect::new(
-                        CGPoint::new(badge_x, 22.0),
-                        CGSize::new(180.0, 16.0),
-                    ));
-                    card.addSubview(&ver_lbl);
-                }
-            }
-            AppStatus::NotInstalled => {
-                let ver_text = match spec.release_date_ymd() {
-                    Some(d) => match lang {
-                        Lang::Zh => format!("v{latest_ver} · {d} 更新"),
-                        Lang::En => format!("v{latest_ver} · {d}"),
-                    },
-                    None => format!("v{latest_ver}"),
-                };
-                let ver_lbl =
-                    make_colored_label(&ver_text, 11.5, false, &NSColor::tertiaryLabelColor(), mtm);
-                ver_lbl.setFrame(CGRect::new(
-                    CGPoint::new(badge_x, 22.0),
-                    CGSize::new(220.0, 16.0),
-                ));
-                card.addSubview(&ver_lbl);
-            }
-        }
-
-        // Right-side App Store Capsule CTA + single clean `•••` menu
+        // Right-side Capsule CTA + compact `•••` menu
         let is_busy = self.ivars().busy_quick_actions.borrow().contains(&spec.id);
-        let mut rx = card_w - 18.0;
+        let mut rx = card_w - if compact { 12.0 } else { 18.0 };
+        let cta_y = if compact { 30.0 } else { 34.0 };
+        let cta_h = if compact { 26.0 } else { 28.0 };
         if let Some(task) = active_task {
             let can_cancel = matches!(
                 task.stage,
                 InstallStage::FetchingManifest | InstallStage::Downloading { .. }
             );
-            let w = 80.0;
+            let w = if compact { 66.0 } else { 80.0 };
             rx -= w;
             let btn = MistCapsuleButton::new(
                 if can_cancel {
@@ -603,9 +781,9 @@ impl HubWindowController {
                 } else {
                     lang.pick("处理中…", "Working…")
                 },
-                CGRect::new(CGPoint::new(rx, 34.0), CGSize::new(w, 28.0)),
+                CGRect::new(CGPoint::new(rx, cta_y), CGSize::new(w, cta_h)),
                 CapsuleTone::SoftNeutral,
-                12.0,
+                if compact { 11.5 } else { 12.0 },
                 tag,
                 target,
                 objc2::sel!(hubCancelTask:),
@@ -614,11 +792,15 @@ impl HubWindowController {
             btn.set_enabled(can_cancel);
             card.addSubview(&btn);
         } else {
-            rx -= 28.0;
+            let more_sz = if compact { 22.0 } else { 26.0 };
+            rx -= more_sz;
             let more_btn = make_symbol_button(
                 "ellipsis.circle",
                 lang.pick("更多操作（日志、访达定位、重装、卸载）", "More actions"),
-                CGRect::new(CGPoint::new(rx, 35.0), CGSize::new(26.0, 26.0)),
+                CGRect::new(
+                    CGPoint::new(rx, cta_y + (cta_h - more_sz) * 0.5),
+                    CGSize::new(more_sz, more_sz),
+                ),
                 tag,
                 None,
                 target,
@@ -628,22 +810,28 @@ impl HubWindowController {
             more_btn.setEnabled(!is_busy);
             card.addSubview(&more_btn);
 
-            rx -= 8.0;
+            rx -= if compact { 5.0 } else { 8.0 };
             let host_supported = spec.is_supported_on_host();
             let unsupported_label = local
                 .is_none()
                 .then(|| spec.unsupported_button_label(lang))
                 .flatten();
             if let Some(ref disabled_title) = unsupported_label {
-                let primary_w: f64 = if lang == Lang::Zh { 112.0 } else { 116.0 };
+                let primary_w: f64 = if compact {
+                    88.0
+                } else if lang == Lang::Zh {
+                    112.0
+                } else {
+                    116.0
+                };
                 rx -= primary_w;
                 let primary_frame =
-                    CGRect::new(CGPoint::new(rx, 34.0), CGSize::new(primary_w, 28.0));
+                    CGRect::new(CGPoint::new(rx, cta_y), CGSize::new(primary_w, cta_h));
                 let btn = MistCapsuleButton::new(
                     disabled_title,
                     primary_frame,
                     CapsuleTone::SoftNeutral,
-                    12.0,
+                    if compact { 11.0 } else { 12.0 },
                     tag,
                     target,
                     objc2::sel!(hubPrimaryAppAction:),
@@ -657,17 +845,19 @@ impl HubWindowController {
             } else {
                 let (primary_title, tone, primary_w) = match status {
                     AppStatus::NotInstalled if !spec.supports_verified_direct_install() => (
-                        lang.pick("官网下载", "Website"),
+                        lang.pick(if compact { "官网" } else { "官网下载" }, "Website"),
                         CapsuleTone::PrimaryAccent,
-                        88.0,
+                        if compact { 60.0 } else { 88.0 },
                     ),
-                    AppStatus::NotInstalled => {
-                        (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 74.0)
-                    }
+                    AppStatus::NotInstalled => (
+                        lang.pick("获取", "Get"),
+                        CapsuleTone::PrimaryAccent,
+                        if compact { 60.0 } else { 74.0 },
+                    ),
                     AppStatus::UpdateAvailable { .. } if host_supported => (
                         lang.pick("更新", "Update"),
                         CapsuleTone::PrimaryAccent,
-                        74.0,
+                        if compact { 62.0 } else { 74.0 },
                     ),
                     AppStatus::Unknown
                     | AppStatus::UpToDate
@@ -675,20 +865,22 @@ impl HubWindowController {
                         if local.is_some_and(|l| l.has_quarantine) =>
                     {
                         (
-                            lang.pick("授权并打开", "Authorize"),
+                            lang.pick(if compact { "授权" } else { "授权并打开" }, "Authorize"),
                             CapsuleTone::PrimaryAccent,
-                            96.0,
+                            if compact { 64.0 } else { 96.0 },
                         )
                     }
                     AppStatus::Unknown
                     | AppStatus::UpToDate
-                    | AppStatus::UpdateAvailable { .. } => {
-                        (lang.pick("打开", "Open"), CapsuleTone::SoftAccent, 74.0)
-                    }
+                    | AppStatus::UpdateAvailable { .. } => (
+                        lang.pick("打开", "Open"),
+                        CapsuleTone::SoftAccent,
+                        if compact { 60.0 } else { 74.0 },
+                    ),
                 };
                 rx -= primary_w;
                 let primary_frame =
-                    CGRect::new(CGPoint::new(rx, 34.0), CGSize::new(primary_w, 28.0));
+                    CGRect::new(CGPoint::new(rx, cta_y), CGSize::new(primary_w, cta_h));
                 let install_key = format!("install_done:{}", spec.id);
                 self.mount_three_state_capsule(
                     &card,
@@ -696,7 +888,7 @@ impl HubWindowController {
                     primary_title,
                     primary_frame,
                     tone,
-                    13.0,
+                    if compact { 12.0 } else { 13.0 },
                     tag,
                     !is_busy,
                     target,
@@ -706,21 +898,137 @@ impl HubWindowController {
             }
         }
 
+        // Clean 3-line editorial typography bounded cleanly before `rx`
+        let text_x = if compact { 68.0 } else { 94.0 };
+        let text_max_w = (rx - text_x - 10.0).max(80.0);
+        let name_y = if compact { 14.0 } else { 19.0 };
+        let name_lbl = make_bold_title(&spec.name, if compact { 14.0 } else { 16.5 }, mtm);
+        name_lbl.sizeToFit();
+        let name_w = name_lbl.frame().size.width.min(text_max_w * 0.65);
+        name_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        name_lbl.setFrame(CGRect::new(
+            CGPoint::new(text_x, name_y),
+            CGSize::new(name_w + 4.0, if compact { 18.0 } else { 21.0 }),
+        ));
+        card.addSubview(&name_lbl);
+
+        let latest_ver = remote
+            .map(|r| r.version.as_str())
+            .unwrap_or(&spec.fallback_version);
+        let badge_x = text_x + name_w + 7.0;
+        let badge_avail = (rx - badge_x - 8.0).max(0.0);
+        if badge_avail > 28.0 {
+            match &status {
+                AppStatus::UpdateAvailable { latest_version } => {
+                    let installed_ver = local.map(|l| l.version.as_str()).unwrap_or("?");
+                    let txt = if compact {
+                        format!("→ v{latest_version}")
+                    } else {
+                        format!("v{installed_ver} → v{latest_version}")
+                    };
+                    let (pill, _) = make_pill(
+                        &txt,
+                        SurfaceStyle::Pill {
+                            r: 0.94,
+                            g: 0.48,
+                            b: 0.08,
+                            alpha: 0.16,
+                        },
+                        &NSColor::systemOrangeColor(),
+                        CGPoint::new(badge_x, name_y + 1.0),
+                        mtm,
+                    );
+                    card.addSubview(&pill);
+                }
+                AppStatus::Unknown | AppStatus::UpToDate => {
+                    let installed_ver = local.map(|l| l.version.as_str()).unwrap_or(latest_ver);
+                    if local.is_some_and(|l| l.has_quarantine) {
+                        let (pill, _) = make_pill(
+                            lang.pick("需解除隔离", "Quarantined"),
+                            SurfaceStyle::Pill {
+                                r: 0.94,
+                                g: 0.48,
+                                b: 0.08,
+                                alpha: 0.16,
+                            },
+                            &NSColor::systemOrangeColor(),
+                            CGPoint::new(badge_x, name_y + 1.0),
+                            mtm,
+                        );
+                        card.addSubview(&pill);
+                    } else {
+                        let ver_text = if compact {
+                            format!("v{installed_ver}")
+                        } else if matches!(status, AppStatus::Unknown) {
+                            format!(
+                                "v{installed_ver} · {}",
+                                lang.pick("未能检查更新", "Update status unknown")
+                            )
+                        } else if local.is_some_and(|l| l.via_homebrew) {
+                            format!("v{installed_ver} · Homebrew")
+                        } else {
+                            format!("v{installed_ver}")
+                        };
+                        let ver_lbl = make_colored_label(
+                            &ver_text,
+                            if compact { 10.5 } else { 11.5 },
+                            false,
+                            &NSColor::tertiaryLabelColor(),
+                            mtm,
+                        );
+                        ver_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                        ver_lbl.setFrame(CGRect::new(
+                            CGPoint::new(badge_x, name_y + 2.5),
+                            CGSize::new(badge_avail, 15.0),
+                        ));
+                        card.addSubview(&ver_lbl);
+                    }
+                }
+                AppStatus::NotInstalled => {
+                    let ver_text = match spec.release_date_ymd() {
+                        Some(d) if compact => {
+                            let short_d = d.get(5..).unwrap_or(d);
+                            format!("v{latest_ver} · {short_d}")
+                        }
+                        Some(d) => match lang {
+                            Lang::Zh => format!("v{latest_ver} · {d} 更新"),
+                            Lang::En => format!("v{latest_ver} · {d}"),
+                        },
+                        None => format!("v{latest_ver}"),
+                    };
+                    let ver_lbl = make_colored_label(
+                        &ver_text,
+                        if compact { 10.5 } else { 11.5 },
+                        false,
+                        &NSColor::tertiaryLabelColor(),
+                        mtm,
+                    );
+                    ver_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                    ver_lbl.setFrame(CGRect::new(
+                        CGPoint::new(badge_x, name_y + 2.5),
+                        CGSize::new(badge_avail, 15.0),
+                    ));
+                    card.addSubview(&ver_lbl);
+                }
+            }
+        }
+
         // Line 2: Clean tagline
         let tagline = make_label(
             lang.pick(&spec.tagline_zh, &spec.tagline_en),
-            13.0,
+            if compact { 12.0 } else { 13.0 },
             false,
             false,
             mtm,
         );
+        tagline.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         tagline.setFrame(CGRect::new(
-            CGPoint::new(text_x, 44.0),
-            CGSize::new(rx - text_x - 16.0, 18.0),
+            CGPoint::new(text_x, if compact { 36.0 } else { 44.0 }),
+            CGSize::new(text_max_w, 17.0),
         ));
         card.addSubview(&tagline);
 
-        // Line 3: Calm compact metadata
+        // Line 3: Calm compact metadata leading with Author + Origin
         let size_str = remote
             .and_then(|r| r.size_bytes)
             .map(format_file_size)
@@ -730,32 +1038,50 @@ impl HubWindowController {
             .or(spec.github_downloads)
             .filter(|&d| d > 0)
             .map(|d| format!(" · {}", format_downloads(d, lang)))
+            .or_else(|| {
+                spec.github_stars
+                    .filter(|&s| s > 0)
+                    .map(|s| format!(" · ★ {s}"))
+            })
             .unwrap_or_default();
+        let author = spec.author.trim();
+        let origin = spec.trust_tier.badge_label(lang);
+        let author_origin = if author.is_empty() {
+            origin.to_string()
+        } else {
+            format!("{author} · {origin}")
+        };
         let meta = if let Some(reason) = spec.unsupported_reason(lang) {
-            format!(
-                "{} · {} · {reason}",
-                spec.category.title(lang),
-                spec.trust_tier.badge_label(lang),
-            )
+            format!("{author_origin} · {reason}")
+        } else if compact {
+            format!("{author_origin}{dl_part}")
         } else {
             format!(
-                "{} · {} · {} · {size_str}{dl_part}",
+                "{author_origin} · {} · {size_str}{dl_part}",
                 spec.category.title(lang),
-                spec.trust_tier.badge_label(lang),
-                spec.rust_stack,
             )
         };
-        let meta_lbl = make_colored_label(&meta, 11.5, false, &NSColor::tertiaryLabelColor(), mtm);
+        let meta_lbl = make_colored_label(
+            &meta,
+            if compact { 10.5 } else { 11.5 },
+            false,
+            &NSColor::tertiaryLabelColor(),
+            mtm,
+        );
+        meta_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         meta_lbl.setFrame(CGRect::new(
-            CGPoint::new(text_x, 65.0),
-            CGSize::new(rx - text_x - 16.0, 16.0),
+            CGPoint::new(text_x, if compact { 56.0 } else { 65.0 }),
+            CGSize::new(text_max_w, 15.0),
         ));
         card.addSubview(&meta_lbl);
 
-        // Transparent hit zone on the left info area to open the native App Store Detail View
-        let hit_w = (rx - 10.0).max(200.0);
+        // Transparent hit zone on the left info area to open App Detail View
+        let hit_w = (rx - 8.0).max(160.0);
         let detail_hit = make_transparent_hit_button(
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(hit_w, 96.0)),
+            CGRect::new(
+                CGPoint::ZERO,
+                CGSize::new(hit_w, if compact { 82.0 } else { 96.0 }),
+            ),
             tag,
             mtm,
         );
@@ -765,17 +1091,25 @@ impl HubWindowController {
         }
         card.addSubview(&detail_hit);
 
-        // Bottom Inset Strip (Download Progress OR Installed Quick Controls)
+        // Bottom Inset Strip for Download Progress
         if let Some(task) = active_task {
+            let inset_y = if compact { 82.0 } else { 94.0 };
+            let inset_pad = if compact { 12.0 } else { 16.0 };
             let inset = MistCardView::new(
-                CGRect::new(CGPoint::new(16.0, 94.0), CGSize::new(card_w - 32.0, 46.0)),
+                CGRect::new(
+                    CGPoint::new(inset_pad, inset_y),
+                    CGSize::new(card_w - inset_pad * 2.0, 44.0),
+                ),
                 SurfaceStyle::CardFooterInset,
                 false,
                 mtm,
             );
             let bar = NSProgressIndicator::initWithFrame(
                 NSProgressIndicator::alloc(mtm),
-                CGRect::new(CGPoint::new(12.0, 10.0), CGSize::new(card_w - 56.0, 12.0)),
+                CGRect::new(
+                    CGPoint::new(10.0, 9.0),
+                    CGSize::new(card_w - inset_pad * 2.0 - 20.0, 12.0),
+                ),
             );
             bar.setStyle(NSProgressIndicatorStyle::Bar);
             bar.setMinValue(0.0);
@@ -794,10 +1128,10 @@ impl HubWindowController {
             }
             inset.addSubview(&bar);
 
-            let prog_lbl = make_label(&stage_label(&task.stage, lang), 11.0, false, true, mtm);
+            let prog_lbl = make_label(&stage_label(&task.stage, lang), 10.5, false, true, mtm);
             prog_lbl.setFrame(CGRect::new(
-                CGPoint::new(12.0, 25.0),
-                CGSize::new(card_w - 56.0, 15.0),
+                CGPoint::new(10.0, 24.0),
+                CGSize::new(card_w - inset_pad * 2.0 - 20.0, 15.0),
             ));
             inset.addSubview(&prog_lbl);
             card.addSubview(&inset);

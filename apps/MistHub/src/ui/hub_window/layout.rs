@@ -11,43 +11,70 @@ impl HubWindowController {
         (sz.width.max(MIN_WIN_W), sz.height.max(MIN_WIN_H))
     }
 
-    /// Returns `(pane_w, win_h, pad_x, card_w)` — scales smoothly down to 840×580
-    /// and centers gracefully up to `MAX_CARD_W` on wide desktop monitors.
+    /// Returns `(pane_w, win_h, pad_x, card_w)` for the crisp architectural right workspace.
     pub(super) fn content_metrics(&self) -> (f64, f64, f64, f64) {
         let (win_w, win_h) = self.current_win_size();
-        let pane_w = (win_w - SIDEBAR_W - 0.5).max(MIN_WIN_W - SIDEBAR_W - 0.5);
-        let min_pad = 28.0;
+        let pane_w = (win_w - SIDEBAR_W).max(MIN_WIN_W - SIDEBAR_W);
+        let min_pad = 24.0;
         let card_w = (pane_w - min_pad * 2.0).min(MAX_CARD_W);
         let pad_x = ((pane_w - card_w) * 0.5).floor().max(min_pad);
         (pane_w, win_h, pad_x, card_w)
     }
 
+    pub(super) fn shows_store_search(&self) -> bool {
+        self.ivars().selected_detail_app_id.borrow().is_none()
+            && matches!(
+                self.ivars().active_tab.get(),
+                NavTab::Featured
+                    | NavTab::System
+                    | NavTab::Media
+                    | NavTab::Developer
+                    | NavTab::Installed
+            )
+    }
+
+    pub(super) fn sync_search_field_frame(&self) {
+        let (pane_w, _, pad_x, _) = self.content_metrics();
+        let show = self.shows_store_search();
+        let iv = self.ivars();
+        iv.search_field.setHidden(!show);
+        if show {
+            let rx = pane_w - pad_x - SEARCH_FIELD_W;
+            iv.search_field.setFrame(CGRect::new(
+                CGPoint::new(rx, 21.0),
+                CGSize::new(SEARCH_FIELD_W, 28.0),
+            ));
+        }
+    }
+
     pub(super) fn sync_layout_frames(&self) {
         let (win_w, win_h) = self.current_win_size();
-        let pane_w = (win_w - SIDEBAR_W - 0.5).max(1.0);
+        let pane_w = (win_w - SIDEBAR_W).max(1.0);
         let iv = self.ivars();
-        iv.sidebar_effect
+
+        iv.root_view
+            .setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(win_w, win_h)));
+        iv.rail_tint
             .setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W, win_h)));
-        iv.sidebar_root
-            .setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(SIDEBAR_W, win_h)));
-        iv.sidebar_nav_host.setFrame(CGRect::new(
-            CGPoint::new(0.0, 92.0),
-            CGSize::new(SIDEBAR_W, (win_h - 92.0).max(100.0)),
-        ));
-        iv.sidebar_divider.setFrame(CGRect::new(
+        iv.rail_divider.setFrame(CGRect::new(
             CGPoint::new(SIDEBAR_W, 0.0),
             CGSize::new(0.5, win_h),
         ));
         iv.content_canvas.setFrame(CGRect::new(
             CGPoint::new(SIDEBAR_W + 0.5, 0.0),
-            CGSize::new(pane_w, win_h),
+            CGSize::new((pane_w - 0.5).max(1.0), win_h),
         ));
         iv.content_host
             .setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(pane_w, win_h)));
+        iv.sidebar_nav_host.setFrame(CGRect::new(
+            CGPoint::new(0.0, SIDEBAR_NAV_TOP),
+            CGSize::new(SIDEBAR_W, (win_h - SIDEBAR_NAV_TOP).max(100.0)),
+        ));
         iv.toast_host.setFrame(CGRect::new(
-            CGPoint::new(SIDEBAR_W + 0.5, win_h - 56.0),
+            CGPoint::new(SIDEBAR_W, win_h - 56.0),
             CGSize::new(pane_w, 48.0),
         ));
+        self.sync_search_field_frame();
     }
 
     pub(super) fn rebuild_ui(&self) {
@@ -70,6 +97,7 @@ impl HubWindowController {
 
         self.build_sidebar_nav(mtm);
         self.build_content(mtm);
+        self.sync_search_field_frame();
         self.render_toast(mtm);
     }
 
