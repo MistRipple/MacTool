@@ -12,6 +12,18 @@ impl HubWindowController {
 
         match status {
             AppStatus::NotInstalled | AppStatus::UpdateAvailable { .. } => {
+                if !spec.is_supported_on_host() {
+                    if let Some(loc) = local {
+                        self.launch_local_app(&spec.name, &loc.path);
+                    } else {
+                        let msg = spec.unsupported_reason(lang).unwrap_or_else(|| {
+                            lang.pick("当前系统或芯片不支持此应用", "Unsupported on this Mac")
+                                .to_string()
+                        });
+                        self.show_toast(&msg, ToastTone::Warning);
+                    }
+                    return;
+                }
                 if spec.supports_verified_direct_install() {
                     self.start_install_or_upgrade(spec);
                 } else {
@@ -69,7 +81,7 @@ impl HubWindowController {
             menu.addItem(&item);
         };
 
-        if matches!(status, AppStatus::UpdateAvailable { .. }) {
+        if matches!(status, AppStatus::UpdateAvailable { .. }) && spec.is_supported_on_host() {
             add_item(
                 lang.pick("打开当前版本", "Open Current Version"),
                 "arrow.up.forward.app",
@@ -100,11 +112,13 @@ impl HubWindowController {
                 "stethoscope",
                 objc2::sel!(hubMenuDiagnoseApp:),
             );
-            add_item(
-                lang.pick("重新安装…", "Reinstall App…"),
-                "arrow.clockwise",
-                objc2::sel!(hubMenuReinstallApp:),
-            );
+            if spec.is_supported_on_host() {
+                add_item(
+                    lang.pick("重新安装…", "Reinstall App…"),
+                    "arrow.clockwise",
+                    objc2::sel!(hubMenuReinstallApp:),
+                );
+            }
 
             // Audited, SHA-256-pinned helper scripts (always require explicit risk confirmation + source preview)
             if !spec.audited_scripts.is_empty() {

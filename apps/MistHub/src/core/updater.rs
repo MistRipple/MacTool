@@ -14,8 +14,8 @@ pub const MISTHUB_BUNDLE_ID: &str = "dev.misthub.app";
 /// the offline release signing key (`~/.config/misthub/update_signing.key`).
 pub const MISTHUB_PUBLIC_KEY_HEX: &str = include_str!("../../assets/update-public-key.hex");
 
-/// Hard upper bound for downloaded `.zip` or `.dmg` archive bytes (120 MiB).
-pub const MAX_ARCHIVE_BYTES: usize = 120 * 1024 * 1024;
+/// Hard upper bound for downloaded `.zip` or `.dmg` archive bytes (512 MiB).
+pub const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {

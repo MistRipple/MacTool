@@ -220,6 +220,144 @@ fn test_parse_registry_json_github_releases_resolved() {
 }
 
 #[test]
+fn test_parse_multi_arch_and_platform_support_gating() {
+    let sample = r##"{
+          "schemaVersion": 1,
+          "apps": [
+            {
+              "id": "zed-demo",
+              "name": "ZedDemo",
+              "author": "Zed",
+              "category": "developer",
+              "trustTier": "community",
+              "bundleId": "dev.zed.Zed",
+              "appBundleName": "Zed.app",
+              "minMacOS": "13.0",
+              "arch": "multi",
+              "install": {
+                "mode": "github-releases",
+                "githubRepo": "zed-industries/zed",
+                "assetRegex": "(?i)^Zed-(aarch64|x86_64)\\.dmg$",
+                "resolvedByArch": {
+                  "arm64": {
+                    "version": "1.33.0",
+                    "downloadUrl": "https://github.com/zed-industries/zed/releases/download/v1.33.0/Zed-aarch64.dmg",
+                    "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                    "sizeBytes": 96000000
+                  },
+                  "x86_64": {
+                    "version": "1.33.0",
+                    "downloadUrl": "https://github.com/zed-industries/zed/releases/download/v1.33.0/Zed-x86_64.dmg",
+                    "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+                    "sizeBytes": 105000000
+                  }
+                }
+              }
+            },
+            {
+              "id": "arm-only",
+              "name": "ArmOnly",
+              "author": "Dev",
+              "category": "developer",
+              "trustTier": "community",
+              "bundleId": "dev.example.armonly",
+              "appBundleName": "ArmOnly.app",
+              "minMacOS": "14.0",
+              "arch": "multi",
+              "install": {
+                "mode": "github-releases",
+                "githubRepo": "example/arm-only",
+                "assetRegex": "(?i)aarch64\\.dmg$",
+                "resolvedByArch": {
+                  "arm64": {
+                    "version": "0.9.0",
+                    "downloadUrl": "https://github.com/example/arm-only/releases/download/v0.9.0/ArmOnly-aarch64.dmg",
+                    "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+                    "sizeBytes": 12000000
+                  }
+                }
+              }
+            },
+            {
+              "id": "intel-only",
+              "name": "IntelOnly",
+              "author": "Dev",
+              "category": "system",
+              "trustTier": "community",
+              "bundleId": "dev.example.intelonly",
+              "appBundleName": "IntelOnly.app",
+              "minMacOS": "13.0",
+              "arch": "x86_64",
+              "install": {
+                "mode": "verified-archive",
+                "version": "1.0.0",
+                "downloadUrl": "https://github.com/example/intel-only/releases/download/v1.0.0/IntelOnly-x86_64.dmg",
+                "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+              }
+            }
+          ]
+        }"##;
+    let apps = parse_registry_json(sample.as_bytes()).unwrap();
+    assert_eq!(apps.len(), 3);
+
+    // 1. Dual split-arch resolves distinct packages for arm64 and x86_64
+    let zed = &apps[0];
+    assert_eq!(zed.arch_display_label(Lang::Zh), "Apple + Intel");
+    assert_eq!(
+        zed.resolved_archive_for("arm64").unwrap().sha256,
+        "1".repeat(64)
+    );
+    assert_eq!(
+        zed.resolved_archive_for("x86_64").unwrap().sha256,
+        "2".repeat(64)
+    );
+    assert_eq!(
+        zed.check_platform_support_with_os("arm64", true),
+        PlatformSupport::Supported
+    );
+    assert_eq!(
+        zed.check_platform_support_with_os("x86_64", true),
+        PlatformSupport::Supported
+    );
+
+    // 2. arm64-only multi-arch app is supported on arm64, disabled on Intel, and blocks old macOS
+    let arm_only = &apps[1];
+    assert_eq!(arm_only.arch_display_label(Lang::Zh), "仅 Apple 芯片");
+    assert!(arm_only.resolved_archive_for("arm64").is_some());
+    assert!(arm_only.resolved_archive_for("x86_64").is_none());
+    let intel_res = arm_only.check_platform_support_with_os("x86_64", true);
+    assert!(matches!(intel_res, PlatformSupport::UnsupportedArch { .. }));
+    assert_eq!(
+        arm_only
+            .unsupported_button_label_from(&intel_res, Lang::Zh)
+            .as_deref(),
+        Some("仅支持 M 芯片")
+    );
+    let old_os = arm_only.check_platform_support_with_os("arm64", false);
+    assert!(matches!(old_os, PlatformSupport::UnsupportedOs { .. }));
+    assert_eq!(
+        arm_only
+            .unsupported_button_label_from(&old_os, Lang::Zh)
+            .as_deref(),
+        Some("需 macOS 14.0+")
+    );
+
+    // 3. Intel-only single-arch app is strictly disabled on Apple Silicon (no Rosetta fallback)
+    let intel_only = &apps[2];
+    assert_eq!(intel_only.arch_display_label(Lang::Zh), "仅 Intel 芯片");
+    let arm_res = intel_only.check_platform_support_with_os("arm64", true);
+    assert!(matches!(arm_res, PlatformSupport::UnsupportedArch { .. }));
+    assert_eq!(
+        intel_only
+            .unsupported_button_label_from(&arm_res, Lang::Zh)
+            .as_deref(),
+        Some("仅支持 Intel")
+    );
+    assert!(intel_only.resolved_archive_for("arm64").is_none());
+    assert!(intel_only.resolved_archive_for("x86_64").is_some());
+}
+
+#[test]
 fn test_submission_5way_duplicate_detection() {
     let catalog = sample_registry_catalog();
     let base = SubmissionDraft {

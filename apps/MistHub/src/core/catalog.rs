@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::core::Lang;
-use crate::core::updater::{UpdateManifest, detect_archive_format, hex_to_bytes, is_newer_version};
+use crate::core::updater::{
+    UpdateManifest, current_release_arch, detect_archive_format, hex_to_bytes, is_newer_version,
+};
 
 pub const WEBSITE_HOME_URL: &str = "https://qulangya.com";
 pub const GITHUB_ORG_URL: &str = "https://github.com/MistRipple";
@@ -103,6 +105,30 @@ impl AuditedScriptSpec {
     }
 }
 
+/// A single architecture-specific verified archive resolved from upstream GitHub Releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedArchiveAsset {
+    pub arch: String,
+    pub version: String,
+    pub download_url: String,
+    pub sha256: String,
+    pub size_bytes: Option<u64>,
+    pub notes: Option<String>,
+}
+
+/// Platform compatibility state of a listed app on the user's current Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformSupport {
+    Supported,
+    UnsupportedArch {
+        host_arch: String,
+        available_arches: Vec<String>,
+    },
+    UnsupportedOs {
+        min_macos: String,
+    },
+}
+
 /// Verified installation source for any listed pure-Rust macOS app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallSource {
@@ -121,6 +147,8 @@ pub enum InstallSource {
         size_bytes: Option<u64>,
         notes: Option<String>,
     },
+    /// Per-architecture SHA-256-pinned archives (e.g. separate `arm64` and `x86_64` GitHub Release assets).
+    MultiArchArchive { variants: Vec<VerifiedArchiveAsset> },
     /// Fallback external website download only.
     ExternalOnly,
 }
@@ -166,6 +194,195 @@ pub struct ManagedAppSpec {
 impl ManagedAppSpec {
     pub fn supports_verified_direct_install(&self) -> bool {
         !matches!(self.install_source, InstallSource::ExternalOnly)
+    }
+
+    /// Returns the distinct architectures actually available for installation.
+    pub fn available_arches(&self) -> Vec<String> {
+        match &self.install_source {
+            InstallSource::MultiArchArchive { variants } => {
+                let mut out = Vec::new();
+                for v in variants {
+                    if !out.iter().any(|a| a == &v.arch) {
+                        out.push(v.arch.clone());
+                    }
+                }
+                out
+            }
+            _ => vec![self.arch.clone()],
+        }
+    }
+
+    /// Resolves the verified archive matching `host_arch` (exact match first, then `universal`).
+    pub fn resolved_archive_for(&self, host_arch: &str) -> Option<VerifiedArchiveAsset> {
+        match &self.install_source {
+            InstallSource::MultiArchArchive { variants } => variants
+                .iter()
+                .find(|v| v.arch == host_arch)
+                .or_else(|| variants.iter().find(|v| v.arch == "universal"))
+                .cloned(),
+            InstallSource::VerifiedArchive {
+                version,
+                download_url,
+                sha256,
+                size_bytes,
+                notes,
+            } => mistkit::bundle::macho::supports(&self.arch, host_arch).then(|| {
+                VerifiedArchiveAsset {
+                    arch: self.arch.clone(),
+                    version: version.clone(),
+                    download_url: download_url.clone(),
+                    sha256: sha256.clone(),
+                    size_bytes: *size_bytes,
+                    notes: notes.clone(),
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    /// Evaluates whether this app can be installed on `host_arch` given `os_supported`.
+    pub fn check_platform_support_with_os(
+        &self,
+        host_arch: &str,
+        os_supported: bool,
+    ) -> PlatformSupport {
+        let available = self.available_arches();
+        let arch_ok = match &self.install_source {
+            InstallSource::MultiArchArchive { .. } => {
+                self.resolved_archive_for(host_arch).is_some()
+            }
+            _ => mistkit::bundle::macho::supports(&self.arch, host_arch),
+        };
+        if !arch_ok {
+            return PlatformSupport::UnsupportedArch {
+                host_arch: host_arch.to_string(),
+                available_arches: available,
+            };
+        }
+        if !os_supported {
+            return PlatformSupport::UnsupportedOs {
+                min_macos: self.min_macos.clone(),
+            };
+        }
+        PlatformSupport::Supported
+    }
+
+    /// Evaluates whether this app is compatible with `host_arch` and the running macOS version.
+    pub fn check_platform_support(&self, host_arch: &str) -> PlatformSupport {
+        let os_ok = mistkit::bundle::platform(host_arch, &self.min_macos).is_ok();
+        self.check_platform_support_with_os(host_arch, os_ok)
+    }
+
+    /// Convenience check for the current host Mac.
+    pub fn is_supported_on_host(&self) -> bool {
+        matches!(
+            self.check_platform_support(current_release_arch()),
+            PlatformSupport::Supported
+        )
+    }
+
+    /// Human-readable architecture label for the Detail Spec Bar.
+    pub fn arch_display_label(&self, lang: Lang) -> String {
+        let arches = self.available_arches();
+        let has_uni = arches.iter().any(|a| a == "universal");
+        let has_arm = arches.iter().any(|a| a == "arm64");
+        let has_x64 = arches.iter().any(|a| a == "x86_64");
+        if has_uni {
+            "Universal".to_string()
+        } else if has_arm && has_x64 {
+            "Apple + Intel".to_string()
+        } else if has_arm {
+            lang.pick("仅 Apple 芯片", "Apple Silicon").to_string()
+        } else if has_x64 {
+            lang.pick("仅 Intel 芯片", "Intel Only").to_string()
+        } else {
+            self.arch.clone()
+        }
+    }
+
+    /// Concise disabled-button label when this app cannot be installed on the current Mac.
+    pub fn unsupported_button_label(&self, lang: Lang) -> Option<String> {
+        self.unsupported_button_label_for(current_release_arch(), lang)
+    }
+
+    pub fn unsupported_button_label_for(&self, host_arch: &str, lang: Lang) -> Option<String> {
+        let os_ok = mistkit::bundle::platform(host_arch, &self.min_macos).is_ok();
+        self.unsupported_button_label_from(
+            &self.check_platform_support_with_os(host_arch, os_ok),
+            lang,
+        )
+    }
+
+    pub fn unsupported_button_label_from(
+        &self,
+        support: &PlatformSupport,
+        lang: Lang,
+    ) -> Option<String> {
+        match support {
+            PlatformSupport::Supported => None,
+            PlatformSupport::UnsupportedArch {
+                available_arches, ..
+            } => {
+                let only_arm = available_arches.len() == 1 && available_arches[0] == "arm64";
+                let only_x64 = available_arches.len() == 1 && available_arches[0] == "x86_64";
+                Some(if only_arm {
+                    lang.pick("仅支持 M 芯片", "Apple Silicon").to_string()
+                } else if only_x64 {
+                    lang.pick("仅支持 Intel", "Intel Only").to_string()
+                } else {
+                    lang.pick("不支持当前芯片", "Unsupported").to_string()
+                })
+            }
+            PlatformSupport::UnsupportedOs { min_macos } => Some(match lang {
+                Lang::Zh => format!("需 macOS {min_macos}+"),
+                Lang::En => format!("macOS {min_macos}+"),
+            }),
+        }
+    }
+
+    /// Detailed user-facing explanation shown in tooltips and detail banners when unsupported.
+    pub fn unsupported_reason(&self, lang: Lang) -> Option<String> {
+        let host = current_release_arch();
+        let support = self.check_platform_support(host);
+        self.unsupported_reason_from(&support, lang)
+    }
+
+    pub fn unsupported_reason_from(&self, support: &PlatformSupport, lang: Lang) -> Option<String> {
+        match support {
+            PlatformSupport::Supported => None,
+            PlatformSupport::UnsupportedArch {
+                host_arch,
+                available_arches,
+            } => {
+                let host_label = if host_arch == "arm64" {
+                    lang.pick("Apple 芯片", "Apple Silicon")
+                } else {
+                    lang.pick("Intel 芯片", "Intel")
+                };
+                let only_arm = available_arches.len() == 1 && available_arches[0] == "arm64";
+                let only_x64 = available_arches.len() == 1 && available_arches[0] == "x86_64";
+                Some(if only_arm {
+                    match lang {
+                        Lang::Zh => format!("仅提供 Apple 芯片版，当前为 {host_label} Mac"),
+                        Lang::En => format!("Apple Silicon only; this Mac uses {host_label}"),
+                    }
+                } else if only_x64 {
+                    match lang {
+                        Lang::Zh => format!("仅提供 Intel 版，当前为 {host_label} Mac"),
+                        Lang::En => format!("Intel only; this Mac uses {host_label}"),
+                    }
+                } else {
+                    match lang {
+                        Lang::Zh => format!("暂无适配当前 {host_label} Mac 的安装包"),
+                        Lang::En => format!("No release available for this {host_label} Mac"),
+                    }
+                })
+            }
+            PlatformSupport::UnsupportedOs { min_macos } => Some(match lang {
+                Lang::Zh => format!("需要 macOS {min_macos} 或更高版本"),
+                Lang::En => format!("Requires macOS {min_macos} or later"),
+            }),
+        }
     }
 
     /// Returns true if `github_handle` (with or without leading `@`) owns/maintains this app.
@@ -430,6 +647,10 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
         let fallback_version =
             get_str("fallbackVersion").unwrap_or_else(|| match &install_source {
                 InstallSource::VerifiedArchive { version, .. } => version.clone(),
+                InstallSource::MultiArchArchive { variants } => variants
+                    .first()
+                    .map(|v| v.version.clone())
+                    .unwrap_or_else(|| "0.1.0".to_string()),
                 _ => "0.1.0".to_string(),
             });
 
@@ -518,6 +739,56 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
         return Err("注册表未包含任何有效应用".to_string());
     }
     Ok(out)
+}
+
+fn parse_resolved_archive_entry(
+    arch: &str,
+    resolved: &serde_json::Map<String, Value>,
+) -> Option<VerifiedArchiveAsset> {
+    let version = resolved
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let download_url = resolved
+        .get("downloadUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let sha256 = resolved
+        .get("sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let size_bytes = resolved.get("sizeBytes").and_then(Value::as_u64);
+    let notes = resolved
+        .get("notes")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if !version.is_empty()
+        && download_url.starts_with("https://")
+        && detect_archive_format(&download_url).is_some()
+        && sha256.len() == 64
+        && hex_to_bytes(&sha256).is_ok()
+    {
+        Some(VerifiedArchiveAsset {
+            arch: arch.to_string(),
+            version,
+            download_url,
+            sha256,
+            size_bytes,
+            notes,
+        })
+    } else {
+        None
+    }
 }
 
 fn parse_install_source(val: Option<&Value>) -> InstallSource {
@@ -619,50 +890,31 @@ fn parse_install_source(val: Option<&Value>) -> InstallSource {
             }
         }
         "github-releases" => {
-            // Resolved periodically by misthub-registry CI into `install.resolved`
-            // so clients avoid anonymous GitHub API rate limits while still verifying SHA-256.
+            // Resolved periodically by misthub-registry CI into `install.resolvedByArch`
+            // (for split arm64/x86_64 releases) or `install.resolved` (single/universal asset).
+            if let Some(by_arch) = obj.get("resolvedByArch").and_then(Value::as_object) {
+                let mut variants = Vec::new();
+                for arch_key in ["arm64", "x86_64", "universal"] {
+                    if let Some(entry_obj) = by_arch.get(arch_key).and_then(Value::as_object)
+                        && let Some(asset) = parse_resolved_archive_entry(arch_key, entry_obj)
+                    {
+                        variants.push(asset);
+                    }
+                }
+                if !variants.is_empty() {
+                    return InstallSource::MultiArchArchive { variants };
+                }
+            }
             let Some(resolved) = obj.get("resolved").and_then(Value::as_object) else {
                 return InstallSource::ExternalOnly;
             };
-            let version = resolved
-                .get("version")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .trim_start_matches(['v', 'V'])
-                .to_string();
-            let download_url = resolved
-                .get("downloadUrl")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let sha256 = resolved
-                .get("sha256")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let size_bytes = resolved.get("sizeBytes").and_then(Value::as_u64);
-            let notes = resolved
-                .get("notes")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-
-            if !version.is_empty()
-                && download_url.starts_with("https://")
-                && detect_archive_format(&download_url).is_some()
-                && sha256.len() == 64
-                && hex_to_bytes(&sha256).is_ok()
-            {
+            if let Some(asset) = parse_resolved_archive_entry("", resolved) {
                 InstallSource::VerifiedArchive {
-                    version,
-                    download_url,
-                    sha256,
-                    size_bytes,
-                    notes,
+                    version: asset.version,
+                    download_url: asset.download_url,
+                    sha256: asset.sha256,
+                    size_bytes: asset.size_bytes,
+                    notes: asset.notes,
                 }
             } else {
                 InstallSource::ExternalOnly

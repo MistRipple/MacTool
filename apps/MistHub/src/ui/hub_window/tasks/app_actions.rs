@@ -174,6 +174,14 @@ impl HubWindowController {
             return;
         };
         let lang = self.ivars().lang.get();
+        if !spec.is_supported_on_host() {
+            let msg = spec.unsupported_reason(lang).unwrap_or_else(|| {
+                lang.pick("当前系统或芯片不支持此应用", "Unsupported on this Mac")
+                    .to_string()
+            });
+            self.show_toast(&msg, ToastTone::Warning);
+            return;
+        }
         if !spec.supports_verified_direct_install() {
             let _ = open_external_url(&spec.releases_url);
             self.show_toast(

@@ -165,6 +165,12 @@ pub fn fetch_screenshot_to_cache(app_id: &str, idx: usize, url: &str) -> Option<
 
 fn fetch_release(spec: &ManagedAppSpec, arch: &str) -> Option<RemoteReleaseInfo> {
     cache_remote_icon_if_needed(spec);
+    if !matches!(
+        spec.check_platform_support(arch),
+        misthub::core::catalog::PlatformSupport::Supported
+    ) {
+        return None;
+    }
     let mut info = RemoteReleaseInfo {
         id: spec.id.clone(),
         name: spec.name.clone(),
@@ -202,19 +208,14 @@ fn fetch_release(spec: &ManagedAppSpec, arch: &str) -> Option<RemoteReleaseInfo>
             info.notes = (!manifest.notes.trim().is_empty()).then(|| manifest.notes.clone());
             info.verified_manifest = Some(manifest);
         }
-        InstallSource::VerifiedArchive {
-            version,
-            download_url,
-            size_bytes,
-            notes,
-            ..
-        } => {
-            info.version = version.clone();
-            info.dmg_url = download_url.clone();
-            info.zip_url = download_url.clone();
-            info.size_bytes = *size_bytes;
-            info.min_macos = "13.0".into();
-            info.notes = notes.clone();
+        InstallSource::VerifiedArchive { .. } | InstallSource::MultiArchArchive { .. } => {
+            let asset = spec.resolved_archive_for(arch)?;
+            info.version = asset.version;
+            info.dmg_url = asset.download_url.clone();
+            info.zip_url = asset.download_url;
+            info.size_bytes = asset.size_bytes;
+            info.min_macos = spec.min_macos.clone();
+            info.notes = asset.notes;
         }
         InstallSource::ExternalOnly => return None,
     }
@@ -334,6 +335,7 @@ struct ResolvedDownloadPlan {
     arch: String,
     min_macos: String,
     build: Option<u32>,
+    strict_signed: bool,
 }
 
 pub fn install_or_upgrade_app<F>(
@@ -344,11 +346,15 @@ pub fn install_or_upgrade_app<F>(
 ) where
     F: FnMut(InstallStage) + Send + 'static,
 {
-    if let Err(e) = mistkit::bundle::platform(&spec.arch, &spec.min_macos) {
-        on_stage(InstallStage::Failed(e));
+    let arch = current_release_arch();
+    let support = spec.check_platform_support(arch);
+    if !matches!(support, misthub::core::catalog::PlatformSupport::Supported) {
+        let msg = spec
+            .unsupported_reason_from(&support, misthub::core::Lang::Zh)
+            .unwrap_or_else(|| "当前系统或芯片架构不支持此应用".to_string());
+        on_stage(InstallStage::Failed(msg));
         return;
     }
-    let arch = current_release_arch();
 
     let plan = match &spec.install_source {
         InstallSource::Ed25519Manifest {
@@ -420,23 +426,28 @@ pub fn install_or_upgrade_app<F>(
                 arch: manifest.arch,
                 min_macos: manifest.min_macos,
                 build: Some(manifest.build),
+                strict_signed: true,
             }
         }
-        InstallSource::VerifiedArchive {
-            version,
-            download_url,
-            sha256,
-            size_bytes,
-            ..
-        } => ResolvedDownloadPlan {
-            version: version.clone(),
-            download_url: download_url.clone(),
-            expected_sha256: sha256.clone(),
-            expected_size: *size_bytes,
-            arch: spec.arch.clone(),
-            min_macos: spec.min_macos.clone(),
-            build: None,
-        },
+        InstallSource::VerifiedArchive { .. } | InstallSource::MultiArchArchive { .. } => {
+            let Some(asset) = spec.resolved_archive_for(arch) else {
+                on_stage(InstallStage::Failed(
+                    spec.unsupported_reason(misthub::core::Lang::Zh)
+                        .unwrap_or_else(|| "当前芯片架构暂无可用安装包".to_string()),
+                ));
+                return;
+            };
+            ResolvedDownloadPlan {
+                version: asset.version,
+                download_url: asset.download_url,
+                expected_sha256: asset.sha256,
+                expected_size: asset.size_bytes,
+                arch: asset.arch,
+                min_macos: spec.min_macos.clone(),
+                build: None,
+                strict_signed: false,
+            }
+        }
         InstallSource::ExternalOnly => {
             on_stage(InstallStage::Failed(
                 "该应用未配置校验直装源，请前往官网下载。".to_string(),
@@ -671,16 +682,28 @@ fn extract_and_atomic_install(
         ArchiveFormat::Zip => bundle::unpack_zip(&stage, archive)?,
         ArchiveFormat::Dmg => unpack_dmg(&stage, archive)?,
     };
-    let verified = bundle::verify(
-        &incoming,
-        &spec.bundle_id,
-        &plan.arch,
-        &plan.version,
-        plan.build,
-        &plan.min_macos,
-    )?;
+    let verified = if plan.strict_signed {
+        bundle::verify(
+            &incoming,
+            &spec.bundle_id,
+            &plan.arch,
+            &plan.version,
+            plan.build,
+            &plan.min_macos,
+        )?
+    } else {
+        bundle::verify_community(&incoming, &spec.bundle_id, &plan.arch, &plan.min_macos)?
+    };
     if let Some(installed) = &old {
-        check_upgrade(installed, &verified)?;
+        if plan.strict_signed {
+            check_upgrade(installed, &verified)?;
+        } else if let (Some(old_v), Some(new_v)) = (
+            mistkit::updater::manifest::parse_release_version(&installed.version),
+            mistkit::updater::manifest::parse_release_version(&verified.version),
+        ) && new_v.cmp_precedence(&old_v).is_lt()
+        {
+            return Err("拒绝安装更低版本 / Refusing downgrade".into());
+        }
     }
     emit(InstallStage::Installing);
     let was_running = crate::platform::is_app_running(&spec.bundle_id);

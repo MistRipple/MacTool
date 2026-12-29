@@ -160,16 +160,48 @@ pub fn verify(
     build: Option<u32>,
     minimum: &str,
 ) -> Result<Info, String> {
-    let ceiling = minimum_version(minimum)?;
+    verify_inner(path, id, arch, minimum, Some((version, build)))
+}
+
+/// Verifies a community SHA-256-pinned archive: requires a regular bundle, exact
+/// `CFBundleIdentifier`, matching Mach-O architecture runnable on this macOS version,
+/// valid PlugIns (if any), and strict `codesign --verify --deep --strict --all-architectures`.
+/// Unlike [`verify`], tolerates upstream GitHub tag/version formatting differences and
+/// omitted or lower `LSMinimumSystemVersion` in `Info.plist`.
+pub fn verify_community(path: &Path, id: &str, arch: &str, minimum: &str) -> Result<Info, String> {
+    verify_inner(path, id, arch, minimum, None)
+}
+
+fn verify_inner(
+    path: &Path,
+    id: &str,
+    arch: &str,
+    minimum: &str,
+    strict_release: Option<(&str, Option<u32>)>,
+) -> Result<Info, String> {
+    let declared_min = minimum_version(minimum)?;
+    let ceiling = if strict_release.is_some() {
+        declared_min
+    } else {
+        os_version()
+    };
     let info = inspect_executable(path, arch, ceiling)?;
-    if !minimum.is_empty()
-        && (info.minimum.is_empty() || minimum_version(&info.minimum)? != ceiling)
-    {
-        return Err("System requirement mismatch".into());
-    }
-    if info.id != id || info.version != version || build.is_some_and(|b| info.build != Some(b)) {
+    if let Some((version, build)) = strict_release {
+        if !minimum.is_empty()
+            && (info.minimum.is_empty() || minimum_version(&info.minimum)? != declared_min)
+        {
+            return Err("System requirement mismatch".into());
+        }
+        if info.id != id || info.version != version || build.is_some_and(|b| info.build != Some(b))
+        {
+            return Err(format!(
+                "Unexpected application identity, version or build: {}",
+                path.display()
+            ));
+        }
+    } else if info.id != id {
         return Err(format!(
-            "Unexpected application identity, version or build: {}",
+            "Unexpected application identity: {}",
             path.display()
         ));
     }
@@ -178,6 +210,11 @@ pub fn verify(
         if !plugins.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             return Err("Invalid plug-ins folder".into());
         }
+        let plugin_ceiling = if info.minimum.is_empty() {
+            ceiling
+        } else {
+            minimum_version(&info.minimum)?
+        };
         for e in fs::read_dir(plugins).map_err(|e| e.to_string())? {
             let p = e.map_err(|e| e.to_string())?.path();
             if p.extension()
@@ -186,7 +223,7 @@ pub fn verify(
                 if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                     return Err("Invalid extension".into());
                 }
-                inspect_executable(&p, arch, minimum_version(&info.minimum)?)?;
+                inspect_executable(&p, arch, plugin_ceiling)?;
             }
         }
     }
@@ -201,11 +238,15 @@ pub fn verify(
     Ok(info)
 }
 
-/// Accept exactly one real bundle. Reject ambiguous or unreadable directory entries.
-pub fn single_app(dir: &Path) -> Result<PathBuf, String> {
+fn single_app_in_level(dir: &Path) -> Result<(Option<PathBuf>, Vec<PathBuf>), String> {
     let mut app = None;
+    let mut subdirs = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         if path
             .extension()
             .is_some_and(|x| x.eq_ignore_ascii_case("app"))
@@ -214,9 +255,30 @@ pub fn single_app(dir: &Path) -> Result<PathBuf, String> {
                 return Err("Expected exactly one application directory".into());
             }
             app = Some(path);
+        } else if name != "__MACOSX"
+            && !name.starts_with('.')
+            && path.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
+            subdirs.push(path);
         }
     }
-    app.ok_or_else(|| "No application in archive".into())
+    Ok((app, subdirs))
+}
+
+/// Accept exactly one real bundle at top level or inside a single regular wrapper folder.
+/// Reject symlinks, ambiguous apps, or unreadable directory entries.
+pub fn single_app(dir: &Path) -> Result<PathBuf, String> {
+    let (top_app, subdirs) = single_app_in_level(dir)?;
+    if let Some(app) = top_app {
+        return Ok(app);
+    }
+    if subdirs.len() == 1 {
+        let (nested_app, _) = single_app_in_level(&subdirs[0])?;
+        if let Some(app) = nested_app {
+            return Ok(app);
+        }
+    }
+    Err("No application in archive".into())
 }
 
 /// Keep expanded contents separate from the transaction's control files.
@@ -355,5 +417,26 @@ mod tests {
         std::os::unix::fs::symlink(&a, &b).unwrap();
         assert!(destination(&b, id).is_err());
         assert!(!check());
+    }
+
+    #[test]
+    fn single_app_supports_one_wrapper_dir_and_rejects_symlinks() {
+        let d = crate::filesystem::Stage::new(&std::env::temp_dir()).unwrap();
+        let nested_root = d.path().join("nested");
+        let wrapper = nested_root.join("WezTerm-macos-20240203");
+        let nested_app = wrapper.join("WezTerm.app");
+        fs::create_dir_all(&nested_app).unwrap();
+        fs::create_dir_all(nested_root.join("__MACOSX")).unwrap();
+        assert_eq!(single_app(&nested_root).unwrap(), nested_app);
+
+        // Two wrapper dirs at top level are rejected as ambiguous
+        fs::create_dir_all(nested_root.join("OtherDir")).unwrap();
+        assert!(single_app(&nested_root).is_err());
+
+        // Symlink wrapper dir is never followed
+        let sym_root = d.path().join("sym");
+        fs::create_dir_all(&sym_root).unwrap();
+        std::os::unix::fs::symlink(&wrapper, sym_root.join("LinkedDir")).unwrap();
+        assert!(single_app(&sym_root).is_err());
     }
 }

@@ -160,29 +160,73 @@ impl HubWindowController {
         ));
         host.addSubview(&title_lbl);
 
-        // Right: primary action capsule (Get / Update / Open)
-        let (primary_title, primary_w) = match status {
-            AppStatus::NotInstalled if !spec.supports_verified_direct_install() => {
-                (lang.pick("官网下载", "Website"), 88.0)
-            }
-            AppStatus::NotInstalled => (lang.pick("获取", "Get"), 72.0),
-            AppStatus::UpdateAvailable { .. } => (lang.pick("更新", "Update"), 72.0),
-            AppStatus::Unknown | AppStatus::UpToDate => (lang.pick("打开", "Open"), 72.0),
-        };
+        // Right: primary action capsule (Get / Update / Open / Unsupported)
+        let host_supported = spec.is_supported_on_host();
+        let unsupported_label = local
+            .is_none()
+            .then(|| spec.unsupported_button_label(lang))
+            .flatten();
+        let (primary_title, primary_tone, primary_w, primary_enabled) =
+            if let Some(ref disabled_title) = unsupported_label {
+                (
+                    disabled_title.as_str(),
+                    CapsuleTone::SoftNeutral,
+                    if lang == Lang::Zh { 112.0 } else { 116.0 },
+                    false,
+                )
+            } else {
+                match status {
+                    AppStatus::NotInstalled if !spec.supports_verified_direct_install() => (
+                        lang.pick("官网下载", "Website"),
+                        CapsuleTone::PrimaryAccent,
+                        88.0,
+                        !is_busy,
+                    ),
+                    AppStatus::NotInstalled => (
+                        lang.pick("获取", "Get"),
+                        CapsuleTone::PrimaryAccent,
+                        72.0,
+                        !is_busy,
+                    ),
+                    AppStatus::UpdateAvailable { .. } if host_supported => (
+                        lang.pick("更新", "Update"),
+                        CapsuleTone::PrimaryAccent,
+                        72.0,
+                        !is_busy,
+                    ),
+                    AppStatus::Unknown
+                    | AppStatus::UpToDate
+                    | AppStatus::UpdateAvailable { .. } => (
+                        lang.pick("打开", "Open"),
+                        CapsuleTone::PrimaryAccent,
+                        72.0,
+                        !is_busy,
+                    ),
+                }
+            };
         let primary_btn = MistCapsuleButton::new(
             primary_title,
             CGRect::new(
                 CGPoint::new(pane_w - 18.0 - primary_w, 15.0),
                 CGSize::new(primary_w, 28.0),
             ),
-            CapsuleTone::PrimaryAccent,
-            13.0,
+            primary_tone,
+            if unsupported_label.is_some() {
+                12.0
+            } else {
+                13.0
+            },
             tag,
             target,
             objc2::sel!(hubPrimaryAppAction:),
             mtm,
         );
-        primary_btn.set_enabled(!is_busy);
+        primary_btn.set_enabled(primary_enabled);
+        if unsupported_label.is_some()
+            && let Some(reason) = spec.unsupported_reason(lang)
+        {
+            primary_btn.setToolTip(Some(&NSString::from_str(&reason)));
+        }
         host.addSubview(&primary_btn);
 
         // -------------------------------------------------------------------
@@ -451,45 +495,80 @@ impl HubWindowController {
                 .insert(spec.id.clone(), LiveProgressRefs { bar, label: p_lbl });
         } else {
             let is_quarantined = local.as_ref().is_some_and(|l| l.has_quarantine);
-            let (primary_title, tone, primary_w) = match status {
-                AppStatus::NotInstalled if !spec.supports_verified_direct_install() => (
-                    lang.pick("官网下载", "Website"),
-                    CapsuleTone::PrimaryAccent,
-                    92.0,
-                ),
-                AppStatus::NotInstalled => {
-                    (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 76.0)
+            let host_supported = spec.is_supported_on_host();
+            let unsupported_reason = spec.unsupported_reason(lang);
+            let unsupported_label = local
+                .is_none()
+                .then(|| spec.unsupported_button_label(lang))
+                .flatten();
+            let primary_w = if let Some(ref disabled_title) = unsupported_label {
+                let w: f64 = if lang == Lang::Zh { 114.0 } else { 118.0 };
+                let primary_frame = CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(w, 28.0));
+                let btn = MistCapsuleButton::new(
+                    disabled_title,
+                    primary_frame,
+                    CapsuleTone::SoftNeutral,
+                    12.0,
+                    tag,
+                    target,
+                    objc2::sel!(hubPrimaryAppAction:),
+                    mtm,
+                );
+                btn.set_enabled(false);
+                if let Some(ref reason) = unsupported_reason {
+                    btn.setToolTip(Some(&NSString::from_str(reason)));
                 }
-                AppStatus::UpdateAvailable { .. } => (
-                    lang.pick("更新", "Update"),
-                    CapsuleTone::PrimaryAccent,
-                    76.0,
-                ),
-                AppStatus::Unknown | AppStatus::UpToDate if is_quarantined => (
-                    lang.pick("授权并打开", "Authorize & Open"),
-                    CapsuleTone::PrimaryAccent,
-                    if lang == Lang::Zh { 102.0 } else { 134.0 },
-                ),
-                AppStatus::Unknown | AppStatus::UpToDate => {
-                    (lang.pick("打开", "Open"), CapsuleTone::PrimaryAccent, 76.0)
-                }
+                doc.addSubview(&btn);
+                w
+            } else {
+                let (primary_title, tone, w) = match status {
+                    AppStatus::NotInstalled if !spec.supports_verified_direct_install() => (
+                        lang.pick("官网下载", "Website"),
+                        CapsuleTone::PrimaryAccent,
+                        92.0,
+                    ),
+                    AppStatus::NotInstalled => {
+                        (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 76.0)
+                    }
+                    AppStatus::UpdateAvailable { .. } if host_supported => (
+                        lang.pick("更新", "Update"),
+                        CapsuleTone::PrimaryAccent,
+                        76.0,
+                    ),
+                    AppStatus::Unknown
+                    | AppStatus::UpToDate
+                    | AppStatus::UpdateAvailable { .. }
+                        if is_quarantined =>
+                    {
+                        (
+                            lang.pick("授权并打开", "Authorize & Open"),
+                            CapsuleTone::PrimaryAccent,
+                            if lang == Lang::Zh { 102.0 } else { 134.0 },
+                        )
+                    }
+                    AppStatus::Unknown
+                    | AppStatus::UpToDate
+                    | AppStatus::UpdateAvailable { .. } => {
+                        (lang.pick("打开", "Open"), CapsuleTone::PrimaryAccent, 76.0)
+                    }
+                };
+                let primary_frame = CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(w, 28.0));
+                let install_key = format!("install_done:{}", spec.id);
+                self.mount_three_state_capsule(
+                    &doc,
+                    &install_key,
+                    primary_title,
+                    primary_frame,
+                    tone,
+                    13.0,
+                    tag,
+                    !is_busy,
+                    target,
+                    objc2::sel!(hubPrimaryAppAction:),
+                    mtm,
+                );
+                w
             };
-            let primary_frame =
-                CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(primary_w, 28.0));
-            let install_key = format!("install_done:{}", spec.id);
-            self.mount_three_state_capsule(
-                &doc,
-                &install_key,
-                primary_title,
-                primary_frame,
-                tone,
-                13.0,
-                tag,
-                !is_busy,
-                target,
-                objc2::sel!(hubPrimaryAppAction:),
-                mtm,
-            );
 
             let more_x = text_x + primary_w + 10.0;
             let more_btn = make_symbol_button(
@@ -506,7 +585,22 @@ impl HubWindowController {
             doc.addSubview(&more_btn);
 
             let mut meta_x = more_x + 34.0;
-            if is_quarantined {
+            if let Some(ref reason) = unsupported_reason {
+                let (u_pill, u_w) = make_pill(
+                    reason,
+                    SurfaceStyle::Pill {
+                        r: 0.94,
+                        g: 0.48,
+                        b: 0.08,
+                        alpha: 0.16,
+                    },
+                    &NSColor::systemOrangeColor(),
+                    CGPoint::new(meta_x, act_y + 4.0),
+                    mtm,
+                );
+                doc.addSubview(&u_pill);
+                meta_x += u_w + 10.0;
+            } else if is_quarantined {
                 let (q_pill, q_w) = make_pill(
                     lang.pick("需首次一键授权", "Needs Authorization"),
                     SurfaceStyle::Pill {
@@ -523,18 +617,21 @@ impl HubWindowController {
                 meta_x += q_w + 10.0;
             }
 
-            let trust_lbl = make_colored_label(
-                &format!("{} · {}", spec.trust_tier.badge_label(lang), spec.license),
-                11.5,
-                false,
-                &NSColor::tertiaryLabelColor(),
-                mtm,
-            );
-            trust_lbl.setFrame(CGRect::new(
-                CGPoint::new(meta_x, act_y + 6.0),
-                CGSize::new((pad_x + card_w - meta_x).max(120.0), 16.0),
-            ));
-            doc.addSubview(&trust_lbl);
+            let trust_w = pad_x + card_w - meta_x;
+            if trust_w >= 88.0 {
+                let trust_lbl = make_colored_label(
+                    &format!("{} · {}", spec.trust_tier.badge_label(lang), spec.license),
+                    11.5,
+                    false,
+                    &NSColor::tertiaryLabelColor(),
+                    mtm,
+                );
+                trust_lbl.setFrame(CGRect::new(
+                    CGPoint::new(meta_x, act_y + 6.0),
+                    CGSize::new(trust_w, 16.0),
+                ));
+                doc.addSubview(&trust_lbl);
+            }
         }
 
         y += icon_sz + 18.0;
@@ -560,10 +657,11 @@ impl HubWindowController {
             .and_then(|r| r.size_bytes)
             .map(format_file_size)
             .unwrap_or_else(|| spec.fallback_size_label.clone());
-        let arch_display = match spec.arch.as_str() {
-            "universal" => "Universal",
-            "x86_64" => "Intel",
-            _ => "arm64",
+        let arch_display = spec.arch_display_label(lang);
+        let arch_sub = if spec.is_supported_on_host() {
+            lang.pick("适配本机", "Matches Mac")
+        } else {
+            lang.pick("不适配本机", "Incompatible")
         };
         let (heat_val, heat_sub) = if let Some(d) = remote
             .as_ref()
@@ -591,11 +689,7 @@ impl HubWindowController {
                 format!("{}+", spec.min_macos),
                 "macOS",
             ),
-            (
-                lang.pick("架构", "ARCH"),
-                arch_display.to_string(),
-                lang.pick("原生编译", "Native"),
-            ),
+            (lang.pick("架构", "ARCH"), arch_display, arch_sub),
             (lang.pick("热度", "DOWNLOADS"), heat_val, heat_sub),
             (
                 lang.pick("体积", "SIZE"),

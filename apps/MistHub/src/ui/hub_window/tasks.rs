@@ -586,7 +586,9 @@ impl HubWindowController {
                 AppStatus::Unknown | AppStatus::UpToDate => installed += 1,
                 AppStatus::UpdateAvailable { .. } => {
                     installed += 1;
-                    updatable += 1;
+                    if spec.is_supported_on_host() {
+                        updatable += 1;
+                    }
                 }
             }
         }

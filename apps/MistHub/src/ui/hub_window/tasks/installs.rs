@@ -9,7 +9,8 @@ impl HubWindowController {
             specs
                 .iter()
                 .filter(|spec| {
-                    spec.supports_verified_direct_install()
+                    spec.is_supported_on_host()
+                        && spec.supports_verified_direct_install()
                         && matches!(
                             evaluate_app_status(local.get(&spec.id), remote.get(&spec.id)),
                             AppStatus::UpdateAvailable { .. }

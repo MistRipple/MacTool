@@ -611,7 +611,8 @@ impl HubWindowController {
                         "Ed25519 签名清单（发布即刻生效）",
                         "Ed25519 Signed Manifest",
                     ),
-                    InstallSource::VerifiedArchive { .. } => lang.pick(
+                    InstallSource::VerifiedArchive { .. }
+                    | InstallSource::MultiArchArchive { .. } => lang.pick(
                         "SHA-256 校验包 / 自动同步",
                         "SHA-256 Verified / Auto-Synced",
                     ),
