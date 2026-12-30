@@ -13,16 +13,16 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlertStyle, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSImageScaling,
-    NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSScrollView, NSScrollerStyle, NSSearchField,
-    NSTextAlignment, NSTextField,
+    NSAlertStyle, NSButton, NSColor, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
+    NSImageScaling, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSScrollView,
+    NSScrollerStyle, NSSearchField, NSTextAlignment, NSTextField,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 
 use misthub::core::brew::{
-    self, BrewCatalogItem, BrewInstallState, BrewKind, BrewOp, BrewPackage, BrewProgress,
-    BrewService, BrewServiceAction, BrewServiceStatus, BrewSnapshot,
+    self, BrewCatalogItem, BrewInstallState, BrewKind, BrewOp, BrewPackage, BrewPkgPhase,
+    BrewProgress, BrewService, BrewServiceAction, BrewServiceStatus, BrewSnapshot,
 };
 use misthub::core::updater::MISTHUB_BUNDLE_ID;
 use mistkit::app_inventory::{self, InstalledAppEntry, RemoveMode};
@@ -32,6 +32,18 @@ use super::mgmt_ui::{
     render_residual_section, split_card_widths, user_home,
 };
 use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BrewBadgeTone {
+    Neutral,
+    Accent,
+    OutdatedAmber,
+    UpdatingAmber,
+    QueuedAmber,
+    DoneGreen,
+    InstallingBlue,
+    RemovingRed,
+}
 
 pub(super) enum BrewVirtualRow {
     SectionHeader {
@@ -43,7 +55,7 @@ pub(super) enum BrewVirtualRow {
         title: String,
         sub: String,
         badge: String,
-        badge_hi: bool,
+        badge_tone: BrewBadgeTone,
         kind: BrewKind,
         icon_path: Option<PathBuf>,
         selected: bool,
@@ -142,9 +154,11 @@ pub(super) struct BrewPaneState {
     pub not_installed: bool,
     pub load_cancelled: bool,
     pub busy: bool,
-    pub busy_is_mutate: bool,
+    pub active_op: Option<BrewOp>,
     pub progress: Option<Arc<BrewProgress>>,
+    pub last_progress_rev: u64,
     pub live_status_lbl: Option<Retained<NSTextField>>,
+    pub live_header_progress_btn: Option<Retained<MistCapsuleButton>>,
     pub poll_gen: u64,
     pub tab: BrewSubTab,
     pub pkg_filter: BrewPkgFilter,
@@ -173,7 +187,6 @@ pub(super) struct BrewPaneState {
     pub filter_btn: Option<Retained<MistCapsuleButton>>,
     pub detail_more_btn: Option<Retained<NSButton>>,
     pub discover_search_field: Option<Retained<NSSearchField>>,
-    pub local_search_field: Option<Retained<NSSearchField>>,
     pub body_host: Option<Retained<MistFlippedView>>,
     pub list_scroll_y: f64,
     pub list_scroll_view: Option<Retained<NSScrollView>>,
@@ -263,20 +276,47 @@ impl HubWindowController {
                     return;
                 };
                 let lang = ctrl.ivars().lang.get();
-                let still_busy = {
-                    let st = ctrl.ivars().brew.borrow();
+                let (still_busy, need_body_refresh) = {
+                    let mut st = ctrl.ivars().brew.borrow_mut();
                     if st.poll_gen != tick_gen || !st.busy {
-                        false
+                        (false, false)
                     } else {
-                        if let (Some(lbl), Some(prog)) = (&st.live_status_lbl, &st.progress) {
-                            let detail = prog.detail(lang);
-                            if !detail.is_empty() {
-                                lbl.setStringValue(&NSString::from_str(&detail));
+                        let mut refresh_body = false;
+                        let detail = st.progress.as_ref().map(|p| p.detail(lang));
+                        if let (Some(lbl), Some(d)) = (&st.live_status_lbl, &detail)
+                            && !d.is_empty()
+                        {
+                            lbl.setStringValue(&NSString::from_str(d));
+                        }
+                        if let Some(ref prog) = st.progress {
+                            let cur_rev = prog.rev();
+                            let is_upgrade_all = matches!(st.active_op, Some(BrewOp::UpgradeAll));
+                            if is_upgrade_all && let Some(ref btn) = st.live_header_progress_btn {
+                                let (frac, title, tip) =
+                                    brew_upgrade_all_header_progress(Some(prog), lang);
+                                btn.set_progress(
+                                    frac,
+                                    &title,
+                                    Some(lang.pick("取消", "Cancel")),
+                                    true,
+                                );
+                                btn.setToolTip(Some(&NSString::from_str(&tip)));
+                            }
+                            if cur_rev != st.last_progress_rev {
+                                st.last_progress_rev = cur_rev;
+                                refresh_body = true;
                             }
                         }
-                        true
+                        (true, refresh_body)
                     }
                 };
+                if need_body_refresh
+                    && ctrl.ivars().active_tab.get() == NavTab::Homebrew
+                    && let Some(mtm) = MainThreadMarker::new()
+                {
+                    ctrl.brew_save_list_scroll();
+                    let _ = ctrl.rebuild_brew_body_only(mtm);
+                }
                 if still_busy {
                     ctrl.schedule_brew_progress_tick(tick_gen);
                 }
@@ -291,7 +331,6 @@ impl HubWindowController {
                 return;
             }
             st.busy = true;
-            st.busy_is_mutate = false;
             st.load_cancelled = false;
             st.not_installed = false;
             let prog = Arc::new(BrewProgress::new());
@@ -311,7 +350,6 @@ impl HubWindowController {
                         {
                             let mut st = ctrl.ivars().brew.borrow_mut();
                             st.busy = false;
-                            st.busy_is_mutate = false;
                             st.progress = None;
                             st.poll_gen = st.poll_gen.wrapping_add(1);
                             match res {
@@ -368,7 +406,7 @@ impl HubWindowController {
         self.start_brew_progress_ticker();
     }
 
-    pub(super) fn launch_brew_discover(&self, query: String) {
+    pub(super) fn launch_brew_discover(&self, query: &str) {
         let trimmed = query.trim().to_string();
         if trimmed.is_empty() {
             return;
@@ -392,7 +430,6 @@ impl HubWindowController {
                 },
             };
             st.busy = true;
-            st.busy_is_mutate = false;
             st.tab = BrewSubTab::Discover;
             st.discover_query = trimmed.clone();
             let prog = Arc::new(BrewProgress::new());
@@ -476,11 +513,31 @@ impl HubWindowController {
                 return;
             };
             st.busy = true;
-            st.busy_is_mutate = true;
+            st.active_op = Some(op.clone());
             let prog = Arc::new(BrewProgress::new());
+            match &op {
+                BrewOp::UpgradeAll => {
+                    if let Some(ref snap) = st.snapshot {
+                        prog.set_targets(
+                            snap.packages
+                                .iter()
+                                .filter(|p| p.outdated)
+                                .map(|p| p.name.as_str()),
+                        );
+                    }
+                }
+                BrewOp::Upgrade { name, .. }
+                | BrewOp::Install { name, .. }
+                | BrewOp::Uninstall { name, .. } => {
+                    prog.set_targets([name.as_str()]);
+                }
+                _ => {}
+            }
             prog.set_detail("正在执行 Homebrew 操作…", "Running Homebrew operation…");
+            st.last_progress_rev = prog.rev();
             st.progress = Some(Arc::clone(&prog));
             ACTIVE_TASK_COUNT.fetch_add(1, Ordering::SeqCst);
+            let op_for_done = op.clone();
             std::thread::spawn(move || {
                 let outcome = objc2::rc::autoreleasepool(|_| brew::execute_op(&env, &op, &prog));
                 DispatchQueue::main().exec_async(move || {
@@ -493,12 +550,40 @@ impl HubWindowController {
                         {
                             let mut st = ctrl.ivars().brew.borrow_mut();
                             st.busy = false;
-                            st.busy_is_mutate = false;
+                            st.active_op = None;
                             st.progress = None;
+                            st.last_progress_rev = 0;
+                            st.live_header_progress_btn = None;
                             st.poll_gen = st.poll_gen.wrapping_add(1);
                             st.cask_residuals.clear();
                             st.selected_residuals.clear();
                             st.remove_mode = RemoveMode::Trash;
+                            if outcome.ok
+                                && let Some(ref mut snap) = st.snapshot
+                            {
+                                match &op_for_done {
+                                    BrewOp::UpgradeAll => {
+                                        for pkg in &mut snap.packages {
+                                            pkg.outdated = false;
+                                        }
+                                    }
+                                    BrewOp::Upgrade { name, kind } => {
+                                        for pkg in &mut snap.packages {
+                                            if pkg.kind == *kind
+                                                && pkg.name.eq_ignore_ascii_case(name)
+                                            {
+                                                pkg.outdated = false;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                let pkgs_clone = snap.packages.clone();
+                                brew::sync_catalog_install_states(
+                                    &mut st.discover_results,
+                                    &pkgs_clone,
+                                );
+                            }
                         }
                         if outcome.ok {
                             ctrl.show_toast(
@@ -912,7 +997,7 @@ impl HubWindowController {
             st.busy
         };
         if !q.trim().is_empty() && !busy {
-            self.launch_brew_discover(q);
+            self.launch_brew_discover(&q);
         }
     }
 
@@ -926,7 +1011,7 @@ impl HubWindowController {
             .map(|f| f.stringValue().to_string())
             .unwrap_or_else(|| self.ivars().brew.borrow().discover_query.clone());
         if !q.trim().is_empty() {
-            self.launch_brew_discover(q);
+            self.launch_brew_discover(&q);
         }
     }
 
@@ -934,7 +1019,7 @@ impl HubWindowController {
         if let Ok(u) = usize::try_from(idx)
             && let Some(&q) = QUICK_QUERIES.get(u)
         {
-            self.launch_brew_discover(q.to_string());
+            self.launch_brew_discover(q);
         }
     }
 
@@ -1674,8 +1759,12 @@ impl HubWindowController {
                 return;
             };
             st.busy = true;
-            st.busy_is_mutate = true;
+            st.active_op = Some(BrewOp::Uninstall {
+                name: target_info.name.clone(),
+                kind: BrewKind::Cask,
+            });
             let prog = Arc::new(BrewProgress::new());
+            prog.set_targets([target_info.name.as_str()]);
             prog.set_detail(
                 format!("正在卸载 {} 并清理关联残留…", target_info.display_name),
                 format!(
@@ -1683,6 +1772,7 @@ impl HubWindowController {
                     target_info.display_name
                 ),
             );
+            st.last_progress_rev = prog.rev();
             st.progress = Some(Arc::clone(&prog));
             ACTIVE_TASK_COUNT.fetch_add(1, Ordering::SeqCst);
             (env, prog)
@@ -1729,8 +1819,10 @@ impl HubWindowController {
                     {
                         let mut st = ctrl.ivars().brew.borrow_mut();
                         st.busy = false;
-                        st.busy_is_mutate = false;
+                        st.active_op = None;
                         st.progress = None;
+                        st.last_progress_rev = 0;
+                        st.live_header_progress_btn = None;
                         st.poll_gen = st.poll_gen.wrapping_add(1);
                         st.cask_residuals.clear();
                         st.selected_residuals.clear();
@@ -1876,13 +1968,13 @@ impl HubWindowController {
         {
             let mut st = self.ivars().brew.borrow_mut();
             st.live_status_lbl = None;
+            st.live_header_progress_btn = None;
             st.cleanup_btn = None;
             st.filter_btn = None;
             st.detail_more_btn = None;
             st.detail_more_pin_action = None;
             st.detail_more_show_homepage = false;
             st.discover_search_field = None;
-            st.local_search_field = None;
             st.list_scroll_view = None;
             st.list_keys.clear();
             st.detail_actions.clear();
@@ -1894,9 +1986,16 @@ impl HubWindowController {
             st.residual_paths_in_view.clear();
         }
 
-        let (busy, not_installed, snapshot_opt, tab) = {
+        let (busy, not_installed, snapshot_opt, tab, active_op, progress_opt) = {
             let st = self.ivars().brew.borrow();
-            (st.busy, st.not_installed, st.snapshot.clone(), st.tab)
+            (
+                st.busy,
+                st.not_installed,
+                st.snapshot.clone(),
+                st.tab,
+                st.active_op.clone(),
+                st.progress.clone(),
+            )
         };
 
         // 1. Page Header: Title + At-a-Glance Live Status + Minimal Primary Actions
@@ -1931,21 +2030,44 @@ impl HubWindowController {
         let mut rx = pane_w - pad_x;
         if !not_installed {
             if busy {
-                let cancel_title = lang.pick("取消", "Cancel");
-                let cw = measure_btn_w(cancel_title, 12.0, mtm);
-                rx -= cw;
-                let cancel_btn = MistCapsuleButton::new(
-                    cancel_title,
-                    CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(cw, 28.0)),
-                    CapsuleTone::SoftNeutral,
-                    12.0,
-                    0,
-                    target,
-                    objc2::sel!(hubBrewCancel:),
-                    mtm,
-                );
-                cancel_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-                host.addSubview(&cancel_btn);
+                if matches!(active_op, Some(BrewOp::UpgradeAll)) {
+                    let (frac, up_title, tip) =
+                        brew_upgrade_all_header_progress(progress_opt.as_ref(), lang);
+                    let up_w = measure_btn_w(&up_title, 12.0, mtm).max(96.0);
+                    rx -= up_w;
+                    let prog_btn = MistCapsuleButton::new_progress(
+                        &up_title,
+                        Some(lang.pick("取消", "Cancel")),
+                        frac,
+                        CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(up_w, 28.0)),
+                        CapsuleTone::ProgressAmber,
+                        12.0,
+                        0,
+                        target,
+                        objc2::sel!(hubBrewCancel:),
+                        mtm,
+                    );
+                    prog_btn.setToolTip(Some(&NSString::from_str(&tip)));
+                    prog_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+                    host.addSubview(&prog_btn);
+                    self.ivars().brew.borrow_mut().live_header_progress_btn = Some(prog_btn);
+                } else {
+                    let cancel_title = lang.pick("取消", "Cancel");
+                    let cw = measure_btn_w(cancel_title, 12.0, mtm);
+                    rx -= cw;
+                    let cancel_btn = MistCapsuleButton::new(
+                        cancel_title,
+                        CGRect::new(CGPoint::new(rx, 24.0), CGSize::new(cw, 28.0)),
+                        CapsuleTone::SoftNeutral,
+                        12.0,
+                        0,
+                        target,
+                        objc2::sel!(hubBrewCancel:),
+                        mtm,
+                    );
+                    cancel_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+                    host.addSubview(&cancel_btn);
+                }
             } else {
                 let more_w = 28.0;
                 rx -= more_w;
@@ -2350,7 +2472,6 @@ impl HubWindowController {
             }
             sf.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             host.addSubview(&sf);
-            self.ivars().brew.borrow_mut().local_search_field = Some(sf);
         }
 
         // 3. Master-Detail Body inside dedicated body_host (reclaims +36px vertical height!)
@@ -2395,6 +2516,8 @@ impl HubWindowController {
             snapshot_opt,
             load_cancelled,
             busy,
+            active_op,
+            progress_opt,
             tab,
             pkg_filter,
             disc_filter,
@@ -2407,6 +2530,8 @@ impl HubWindowController {
                 st.snapshot.clone(),
                 st.load_cancelled,
                 st.busy,
+                st.active_op.clone(),
+                st.progress.clone(),
                 st.tab,
                 st.pkg_filter,
                 st.discover_filter,
@@ -2559,9 +2684,12 @@ impl HubWindowController {
 
                 for (i, pkg) in items.iter().enumerate() {
                     if show_sections && i == 0 {
-                        let hdr_txt = match lang {
-                            Lang::Zh => format!("可更新 ({outdated_in_view})"),
-                            Lang::En => format!("UPDATES ({outdated_in_view})"),
+                        let is_upgrading_all = matches!(active_op, Some(BrewOp::UpgradeAll));
+                        let hdr_txt = match (lang, is_upgrading_all) {
+                            (Lang::Zh, true) => format!("正在升级 ({outdated_in_view})"),
+                            (Lang::En, true) => format!("UPDATING ({outdated_in_view})"),
+                            (Lang::Zh, false) => format!("可更新 ({outdated_in_view})"),
+                            (Lang::En, false) => format!("UPDATES ({outdated_in_view})"),
                         };
                         virtual_items.push((
                             row_y,
@@ -2593,8 +2721,17 @@ impl HubWindowController {
                     let key = pkg_key(pkg.kind, &pkg.name);
                     let is_sel = selected_key.as_deref() == Some(key.as_str());
                     list_keys.push(key);
-                    let badge = if pkg.outdated {
-                        (lang.pick("可更新", "Update"), true)
+                    let (badge, badge_tone) = if let Some(live) = brew_pkg_live_badge(
+                        active_op.as_ref(),
+                        progress_opt.as_ref(),
+                        pkg.kind,
+                        &pkg.name,
+                        pkg.outdated,
+                        lang,
+                    ) {
+                        live
+                    } else if pkg.outdated {
+                        (lang.pick("可更新", "Update"), BrewBadgeTone::OutdatedAmber)
                     } else if pkg.bytes > 0 {
                         (
                             if pkg.kind == BrewKind::Cask {
@@ -2602,10 +2739,10 @@ impl HubWindowController {
                             } else {
                                 "Formula"
                             },
-                            false,
+                            BrewBadgeTone::Neutral,
                         )
                     } else {
-                        (pkg.kind.label(), false)
+                        (pkg.kind.label(), BrewBadgeTone::Neutral)
                     };
                     let sub = if pkg.outdated {
                         format!(
@@ -2630,8 +2767,8 @@ impl HubWindowController {
                             tag: i as isize,
                             title: pkg.display_name.clone(),
                             sub,
-                            badge: badge.0.to_string(),
-                            badge_hi: badge.1,
+                            badge: badge.to_string(),
+                            badge_tone,
                             kind: pkg.kind,
                             icon_path: pkg.app_path.clone(),
                             selected: is_sel,
@@ -2679,15 +2816,34 @@ impl HubWindowController {
                     let key = pkg_key(item.kind, &item.name);
                     let is_sel = selected_key.as_deref() == Some(key.as_str());
                     list_keys.push(key);
-                    let (badge, hi) = match &item.install_state {
-                        BrewInstallState::BrewInstalled { outdated: true, .. } => {
-                            (lang.pick("可更新", "Update"), true)
+                    let item_outdated = matches!(
+                        item.install_state,
+                        BrewInstallState::BrewInstalled { outdated: true, .. }
+                    );
+                    let (badge, badge_tone) = if let Some(live) = brew_pkg_live_badge(
+                        active_op.as_ref(),
+                        progress_opt.as_ref(),
+                        item.kind,
+                        &item.name,
+                        item_outdated,
+                        lang,
+                    ) {
+                        live
+                    } else {
+                        match &item.install_state {
+                            BrewInstallState::BrewInstalled { outdated: true, .. } => {
+                                (lang.pick("可更新", "Update"), BrewBadgeTone::OutdatedAmber)
+                            }
+                            BrewInstallState::BrewInstalled { .. } => {
+                                (lang.pick("已安装", "Installed"), BrewBadgeTone::Neutral)
+                            }
+                            BrewInstallState::LocalApp(_) => {
+                                (lang.pick("本机已装", "Local App"), BrewBadgeTone::Accent)
+                            }
+                            BrewInstallState::NotInstalled => {
+                                (item.kind.label(), BrewBadgeTone::Neutral)
+                            }
                         }
-                        BrewInstallState::BrewInstalled { .. } => {
-                            (lang.pick("已安装", "Installed"), false)
-                        }
-                        BrewInstallState::LocalApp(_) => (lang.pick("本机已装", "Local App"), true),
-                        BrewInstallState::NotInstalled => (item.kind.label(), false),
                     };
                     let sub = if item.version.is_empty() {
                         item.name.clone()
@@ -2706,7 +2862,7 @@ impl HubWindowController {
                             title: item.display_name.clone(),
                             sub,
                             badge: badge.to_string(),
-                            badge_hi: hi,
+                            badge_tone,
                             kind: item.kind,
                             icon_path,
                             selected: is_sel,
@@ -2792,10 +2948,14 @@ impl HubWindowController {
                     let key = svc_key(&svc.name);
                     let is_sel = selected_key.as_deref() == Some(key.as_str());
                     list_keys.push(key);
-                    let (badge, hi) = match svc.status {
-                        BrewServiceStatus::Running => (lang.pick("运行中", "Running"), true),
-                        BrewServiceStatus::Error => (lang.pick("异常", "Error"), true),
-                        _ => (lang.pick("已停止", "Stopped"), false),
+                    let (badge, badge_tone) = match svc.status {
+                        BrewServiceStatus::Running => {
+                            (lang.pick("运行中", "Running"), BrewBadgeTone::Accent)
+                        }
+                        BrewServiceStatus::Error => {
+                            (lang.pick("异常", "Error"), BrewBadgeTone::OutdatedAmber)
+                        }
+                        _ => (lang.pick("已停止", "Stopped"), BrewBadgeTone::Neutral),
                     };
                     let sub = svc
                         .pid
@@ -2809,7 +2969,7 @@ impl HubWindowController {
                             title: svc.name.clone(),
                             sub,
                             badge: badge.to_string(),
-                            badge_hi: hi,
+                            badge_tone,
                             kind: BrewKind::Formula,
                             icon_path: None,
                             selected: is_sel,
@@ -2997,11 +3157,15 @@ impl HubWindowController {
         let copy_cmd: String;
         let mut caveats = String::new();
         let mut desc = String::new();
+        let (active_op, progress_opt) = {
+            let st = self.ivars().brew.borrow();
+            (st.active_op.clone(), st.progress.clone())
+        };
 
         type DetailHeader<'a> = (
             String,
             String,
-            Vec<(&'a str, bool)>,
+            Vec<(&'a str, BrewBadgeTone)>,
             Option<PathBuf>,
             &'a str,
         );
@@ -3140,15 +3304,27 @@ impl HubWindowController {
                     ));
                 }
 
-                let mut ps = vec![(pkg.kind.label(), false)];
-                if pkg.outdated {
-                    ps.push((lang.pick("可更新", "Outdated"), true));
+                let mut ps = vec![(pkg.kind.label(), BrewBadgeTone::Neutral)];
+                if let Some(live) = brew_pkg_live_badge(
+                    active_op.as_ref(),
+                    progress_opt.as_ref(),
+                    pkg.kind,
+                    &pkg.name,
+                    pkg.outdated,
+                    lang,
+                ) {
+                    ps.push(live);
+                } else if pkg.outdated {
+                    ps.push((
+                        lang.pick("可更新", "Outdated"),
+                        BrewBadgeTone::OutdatedAmber,
+                    ));
                 }
                 if pkg.pinned {
-                    ps.push((lang.pick("已固定", "Pinned"), false));
+                    ps.push((lang.pick("已固定", "Pinned"), BrewBadgeTone::Neutral));
                 }
                 if pkg.is_orphan {
-                    ps.push((lang.pick("孤立依赖", "Orphan"), false));
+                    ps.push((lang.pick("孤立依赖", "Orphan"), BrewBadgeTone::Neutral));
                 }
                 (
                     pkg.display_name.clone(),
@@ -3311,18 +3487,36 @@ impl HubWindowController {
                     ));
                 }
 
-                let mut ps = vec![(item.kind.label(), false)];
-                match &item.install_state {
-                    BrewInstallState::BrewInstalled { outdated: true, .. } => {
-                        ps.push((lang.pick("可更新", "Outdated"), true));
+                let mut ps = vec![(item.kind.label(), BrewBadgeTone::Neutral)];
+                let item_outdated = matches!(
+                    item.install_state,
+                    BrewInstallState::BrewInstalled { outdated: true, .. }
+                );
+                if let Some(live) = brew_pkg_live_badge(
+                    active_op.as_ref(),
+                    progress_opt.as_ref(),
+                    item.kind,
+                    &item.name,
+                    item_outdated,
+                    lang,
+                ) {
+                    ps.push(live);
+                } else {
+                    match &item.install_state {
+                        BrewInstallState::BrewInstalled { outdated: true, .. } => {
+                            ps.push((
+                                lang.pick("可更新", "Outdated"),
+                                BrewBadgeTone::OutdatedAmber,
+                            ));
+                        }
+                        BrewInstallState::BrewInstalled { .. } => {
+                            ps.push((lang.pick("已安装", "Installed"), BrewBadgeTone::Accent));
+                        }
+                        BrewInstallState::LocalApp(_) => {
+                            ps.push((lang.pick("本机已装", "Local App"), BrewBadgeTone::Accent));
+                        }
+                        BrewInstallState::NotInstalled => {}
                     }
-                    BrewInstallState::BrewInstalled { .. } => {
-                        ps.push((lang.pick("已安装", "Installed"), true));
-                    }
-                    BrewInstallState::LocalApp(_) => {
-                        ps.push((lang.pick("本机已装", "Local App"), true));
-                    }
-                    BrewInstallState::NotInstalled => {}
                 }
                 (
                     item.display_name.clone(),
@@ -3407,7 +3601,11 @@ impl HubWindowController {
                         BrewServiceStatus::Error => lang.pick("异常", "Error"),
                         _ => lang.pick("已停止", "Stopped"),
                     },
-                    svc.status == BrewServiceStatus::Running,
+                    match svc.status {
+                        BrewServiceStatus::Running => BrewBadgeTone::Accent,
+                        BrewServiceStatus::Error => BrewBadgeTone::OutdatedAmber,
+                        _ => BrewBadgeTone::Neutral,
+                    },
                 )];
                 (
                     svc.name.clone(),
@@ -3500,33 +3698,8 @@ impl HubWindowController {
         doc.addSubview(&title_lbl);
 
         let mut px = title_x + tw + 8.0;
-        for (ptxt, hi) in pills {
-            let badge_color = if hi {
-                NSColor::controlAccentColor()
-            } else {
-                NSColor::secondaryLabelColor()
-            };
-            let (pill, pw) = make_pill(
-                ptxt,
-                if hi {
-                    SurfaceStyle::Pill {
-                        r: 0.0,
-                        g: 0.478,
-                        b: 1.0,
-                        alpha: 0.16,
-                    }
-                } else {
-                    SurfaceStyle::Pill {
-                        r: 0.5,
-                        g: 0.5,
-                        b: 0.55,
-                        alpha: 0.14,
-                    }
-                },
-                &badge_color,
-                CGPoint::new(px, y + 3.5),
-                mtm,
-            );
+        for (ptxt, tone) in pills {
+            let (pill, pw) = make_brew_status_pill(ptxt, tone, CGPoint::new(px, y + 3.5), mtm);
             if px + pw <= hrx {
                 doc.addSubview(&pill);
                 px += pw + 6.0;
@@ -3823,7 +3996,22 @@ impl HubWindowController {
                     bar_summary.push_str(lang.pick("（彻底清理）", " (Permanent)"));
                 }
             } else {
-                let u_lbl = lang.pick("卸载", "Uninstall");
+                let is_removing = matches!(
+                    brew_pkg_live_badge(
+                        active_op.as_ref(),
+                        progress_opt.as_ref(),
+                        ut.kind,
+                        &ut.name,
+                        false,
+                        lang,
+                    ),
+                    Some((_, BrewBadgeTone::RemovingRed))
+                );
+                let u_lbl = if is_removing {
+                    lang.pick("卸载中…", "Removing…")
+                } else {
+                    lang.pick("卸载", "Uninstall")
+                };
                 let uw = measure_btn_w(u_lbl, 12.5, mtm).max(78.0);
                 bx -= uw;
                 let u_btn = MistCapsuleButton::new(
@@ -3848,23 +4036,139 @@ impl HubWindowController {
         let action_count = bar_actions.len();
         for (rev_i, (label, tone, act)) in bar_actions.into_iter().rev().enumerate() {
             let idx = action_count - 1 - rev_i;
-            let bw = measure_btn_w(&label, 12.5, mtm).max(80.0);
-            bx -= bw;
-            let btn = MistCapsuleButton::new(
-                &label,
-                CGRect::new(CGPoint::new(bx, 13.0), CGSize::new(bw, 30.0)),
-                tone,
-                12.5,
-                idx as isize,
-                target,
-                objc2::sel!(hubBrewDetailAction:),
-                mtm,
-            );
-            btn.set_enabled(!busy);
-            btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-            footer_bar.addSubview(&btn);
-            bx -= 8.0;
-            stored_actions.push((idx, act));
+            let live_override = match &act {
+                BrewActionItem::Upgrade { name, kind } => brew_pkg_live_badge(
+                    active_op.as_ref(),
+                    progress_opt.as_ref(),
+                    *kind,
+                    name,
+                    true,
+                    lang,
+                ),
+                BrewActionItem::Install { name, kind, .. } => brew_pkg_live_badge(
+                    active_op.as_ref(),
+                    progress_opt.as_ref(),
+                    *kind,
+                    name,
+                    false,
+                    lang,
+                ),
+                _ => None,
+            };
+            if let Some((live_txt, live_tone)) = live_override {
+                let bw = measure_btn_w(live_txt, 12.5, mtm).max(86.0);
+                bx -= bw;
+                let frame = CGRect::new(CGPoint::new(bx, 13.0), CGSize::new(bw, 30.0));
+                let btn = match live_tone {
+                    BrewBadgeTone::UpdatingAmber => {
+                        let b = MistCapsuleButton::new_progress(
+                            live_txt,
+                            Some(lang.pick("取消", "Cancel")),
+                            0.35,
+                            frame,
+                            CapsuleTone::ProgressAmber,
+                            12.5,
+                            0,
+                            target,
+                            objc2::sel!(hubBrewCancel:),
+                            mtm,
+                        );
+                        b.setToolTip(Some(&NSString::from_str(lang.pick(
+                            "正在通过 Homebrew 升级此软件（点击取消）",
+                            "Upgrading via Homebrew (Click to cancel)",
+                        ))));
+                        b
+                    }
+                    BrewBadgeTone::QueuedAmber => {
+                        let b = MistCapsuleButton::new_progress(
+                            live_txt,
+                            Some(lang.pick("取消", "Cancel")),
+                            0.0,
+                            frame,
+                            CapsuleTone::ProgressAmber,
+                            12.5,
+                            0,
+                            target,
+                            objc2::sel!(hubBrewCancel:),
+                            mtm,
+                        );
+                        b.setToolTip(Some(&NSString::from_str(lang.pick(
+                            "已加入本次批量升级队列，等待升级（点击取消）",
+                            "Queued in batch upgrade (Click to cancel)",
+                        ))));
+                        b
+                    }
+                    BrewBadgeTone::DoneGreen => {
+                        let b = MistCapsuleButton::new(
+                            live_txt,
+                            frame,
+                            CapsuleTone::ConfirmedGreen,
+                            12.5,
+                            idx as isize,
+                            target,
+                            objc2::sel!(hubBrewDetailAction:),
+                            mtm,
+                        );
+                        b.set_enabled(false);
+                        b
+                    }
+                    BrewBadgeTone::InstallingBlue => {
+                        let b = MistCapsuleButton::new_progress(
+                            live_txt,
+                            Some(lang.pick("取消", "Cancel")),
+                            0.35,
+                            frame,
+                            CapsuleTone::ProgressAccent,
+                            12.5,
+                            0,
+                            target,
+                            objc2::sel!(hubBrewCancel:),
+                            mtm,
+                        );
+                        b.setToolTip(Some(&NSString::from_str(lang.pick(
+                            "正在通过 Homebrew 安装（点击取消）",
+                            "Installing via Homebrew (Click to cancel)",
+                        ))));
+                        b
+                    }
+                    _ => {
+                        let b = MistCapsuleButton::new(
+                            &label,
+                            frame,
+                            tone,
+                            12.5,
+                            idx as isize,
+                            target,
+                            objc2::sel!(hubBrewDetailAction:),
+                            mtm,
+                        );
+                        b.set_enabled(!busy);
+                        b
+                    }
+                };
+                btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+                footer_bar.addSubview(&btn);
+                bx -= 8.0;
+                stored_actions.push((idx, act));
+            } else {
+                let bw = measure_btn_w(&label, 12.5, mtm).max(80.0);
+                bx -= bw;
+                let btn = MistCapsuleButton::new(
+                    &label,
+                    CGRect::new(CGPoint::new(bx, 13.0), CGSize::new(bw, 30.0)),
+                    tone,
+                    12.5,
+                    idx as isize,
+                    target,
+                    objc2::sel!(hubBrewDetailAction:),
+                    mtm,
+                );
+                btn.set_enabled(!busy);
+                btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+                footer_bar.addSubview(&btn);
+                bx -= 8.0;
+                stored_actions.push((idx, act));
+            }
         }
         stored_actions.sort_by_key(|(idx, _)| *idx);
         let stored_actions: Vec<BrewActionItem> =
@@ -3936,7 +4240,7 @@ fn build_brew_virtual_row(
             title,
             sub,
             badge,
-            badge_hi,
+            badge_tone,
             kind,
             icon_path,
             selected,
@@ -3999,32 +4303,7 @@ fn build_brew_virtual_row(
             }
             row.addSubview(&iv);
 
-            let badge_color = if *badge_hi {
-                NSColor::controlAccentColor()
-            } else {
-                NSColor::secondaryLabelColor()
-            };
-            let (pill, pw) = make_pill(
-                badge,
-                if *badge_hi {
-                    SurfaceStyle::Pill {
-                        r: 0.0,
-                        g: 0.478,
-                        b: 1.0,
-                        alpha: 0.16,
-                    }
-                } else {
-                    SurfaceStyle::Pill {
-                        r: 0.5,
-                        g: 0.5,
-                        b: 0.55,
-                        alpha: 0.14,
-                    }
-                },
-                &badge_color,
-                CGPoint::ZERO,
-                mtm,
-            );
+            let (pill, pw) = make_brew_status_pill(badge, *badge_tone, CGPoint::ZERO, mtm);
             pill.setFrameOrigin(CGPoint::new((row_w - pw - 10.0).max(120.0), 17.5));
             pill.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             row.addSubview(&pill);
@@ -4062,4 +4341,212 @@ fn build_brew_virtual_row(
             row
         }
     }
+}
+
+fn brew_pkg_live_badge(
+    active_op: Option<&BrewOp>,
+    progress: Option<&Arc<BrewProgress>>,
+    kind: BrewKind,
+    name: &str,
+    outdated: bool,
+    lang: Lang,
+) -> Option<(&'static str, BrewBadgeTone)> {
+    match active_op? {
+        BrewOp::UpgradeAll => {
+            let phase = progress
+                .and_then(|p| p.pkg_phase(name))
+                .or_else(|| outdated.then_some(BrewPkgPhase::Active));
+            match phase? {
+                BrewPkgPhase::Active => Some((
+                    lang.pick("更新中…", "Updating…"),
+                    BrewBadgeTone::UpdatingAmber,
+                )),
+                BrewPkgPhase::Queued => {
+                    Some((lang.pick("排队中", "Queued"), BrewBadgeTone::QueuedAmber))
+                }
+                BrewPkgPhase::Done => {
+                    Some((lang.pick("✓ 已更新", "✓ Updated"), BrewBadgeTone::DoneGreen))
+                }
+            }
+        }
+        BrewOp::Upgrade {
+            name: op_name,
+            kind: op_kind,
+        } if *op_kind == kind && op_name.eq_ignore_ascii_case(name) => Some((
+            lang.pick("更新中…", "Updating…"),
+            BrewBadgeTone::UpdatingAmber,
+        )),
+        BrewOp::Install {
+            name: op_name,
+            kind: op_kind,
+        } if *op_kind == kind && op_name.eq_ignore_ascii_case(name) => Some((
+            lang.pick("安装中…", "Installing…"),
+            BrewBadgeTone::InstallingBlue,
+        )),
+        BrewOp::Uninstall {
+            name: op_name,
+            kind: op_kind,
+        } if *op_kind == kind && op_name.eq_ignore_ascii_case(name) => Some((
+            lang.pick("卸载中…", "Removing…"),
+            BrewBadgeTone::RemovingRed,
+        )),
+        _ => None,
+    }
+}
+
+fn brew_upgrade_all_header_progress(
+    progress: Option<&Arc<BrewProgress>>,
+    lang: Lang,
+) -> (f64, String, String) {
+    let (done, total, has_active) = progress.map_or((0, 0, true), |p| p.batch_counts());
+    let label = if total > 1 {
+        match lang {
+            Lang::Zh => format!("更新中 {done}/{total}"),
+            Lang::En => format!("Updating {done}/{total}"),
+        }
+    } else {
+        lang.pick("更新中…", "Updating…").to_string()
+    };
+    let frac = if total > 0 {
+        ((done as f64
+            + if has_active && done < total {
+                0.25
+            } else {
+                0.0
+            })
+            / total as f64)
+            .clamp(0.08, 1.0)
+    } else {
+        0.25
+    };
+    let detail = progress
+        .map(|p| p.detail(lang))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            lang.pick("正在执行 brew upgrade…", "Running brew upgrade…")
+                .to_string()
+        });
+    let tip = match lang {
+        Lang::Zh => format!("{detail}（点击取消）"),
+        Lang::En => format!("{detail} (Click to cancel)"),
+    };
+    (frac, label, tip)
+}
+
+fn make_brew_status_pill(
+    text: &str,
+    tone: BrewBadgeTone,
+    origin: CGPoint,
+    mtm: MainThreadMarker,
+) -> (Retained<MistCardView>, f64) {
+    let (style, fg, with_spinner) = match tone {
+        BrewBadgeTone::Neutral => (
+            SurfaceStyle::Pill {
+                r: 0.5,
+                g: 0.5,
+                b: 0.55,
+                alpha: 0.14,
+            },
+            NSColor::secondaryLabelColor(),
+            false,
+        ),
+        BrewBadgeTone::Accent => (
+            SurfaceStyle::Pill {
+                r: 0.0,
+                g: 0.478,
+                b: 1.0,
+                alpha: 0.16,
+            },
+            NSColor::controlAccentColor(),
+            false,
+        ),
+        BrewBadgeTone::OutdatedAmber => (
+            SurfaceStyle::Pill {
+                r: 0.92,
+                g: 0.50,
+                b: 0.08,
+                alpha: 0.16,
+            },
+            NSColor::systemOrangeColor(),
+            false,
+        ),
+        BrewBadgeTone::UpdatingAmber => (
+            SurfaceStyle::Pill {
+                r: 0.92,
+                g: 0.50,
+                b: 0.08,
+                alpha: 0.20,
+            },
+            NSColor::systemOrangeColor(),
+            true,
+        ),
+        BrewBadgeTone::QueuedAmber => (
+            SurfaceStyle::Pill {
+                r: 0.92,
+                g: 0.50,
+                b: 0.08,
+                alpha: 0.11,
+            },
+            NSColor::systemOrangeColor(),
+            false,
+        ),
+        BrewBadgeTone::DoneGreen => (
+            SurfaceStyle::Pill {
+                r: 0.14,
+                g: 0.68,
+                b: 0.34,
+                alpha: 0.16,
+            },
+            NSColor::systemGreenColor(),
+            false,
+        ),
+        BrewBadgeTone::InstallingBlue => (
+            SurfaceStyle::Pill {
+                r: 0.0,
+                g: 0.478,
+                b: 1.0,
+                alpha: 0.18,
+            },
+            NSColor::controlAccentColor(),
+            true,
+        ),
+        BrewBadgeTone::RemovingRed => (
+            SurfaceStyle::Pill {
+                r: 0.92,
+                g: 0.24,
+                b: 0.22,
+                alpha: 0.18,
+            },
+            NSColor::systemRedColor(),
+            true,
+        ),
+    };
+
+    if !with_spinner {
+        return make_pill(text, style, &fg, origin, mtm);
+    }
+
+    let lbl = make_colored_label(text, 10.5, true, &fg, mtm);
+    lbl.sizeToFit();
+    let tw = lbl.frame().size.width.ceil();
+    let h = 20.0;
+    let w = (6.0 + 12.0 + 4.0 + tw + 8.0).ceil();
+    let pill = MistCardView::new(CGRect::new(origin, CGSize::new(w, h)), style, false, mtm);
+
+    let spin = NSProgressIndicator::initWithFrame(
+        NSProgressIndicator::alloc(mtm),
+        CGRect::new(CGPoint::new(6.0, 4.0), CGSize::new(12.0, 12.0)),
+    );
+    spin.setStyle(NSProgressIndicatorStyle::Spinning);
+    spin.setControlSize(NSControlSize::Mini);
+    spin.setIndeterminate(true);
+    unsafe { spin.startAnimation(None) };
+    pill.addSubview(&spin);
+
+    lbl.setFrame(CGRect::new(
+        CGPoint::new(22.0, 3.0),
+        CGSize::new(tw + 2.0, 14.0),
+    ));
+    pill.addSubview(&lbl);
+    (pill, w)
 }

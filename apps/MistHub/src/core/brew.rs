@@ -12,7 +12,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -20,10 +20,45 @@ use serde_json::Value;
 
 use crate::core::Lang;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrewPkgPhase {
+    Queued,
+    Active,
+    Done,
+}
+
+#[derive(Default)]
+struct BrewProgressTracker {
+    targets: HashSet<String>,
+    active: HashSet<String>,
+    completed: HashSet<String>,
+    entered_sequential: bool,
+}
+
 #[derive(Default)]
 pub struct BrewProgress {
     cancelled: AtomicBool,
+    rev: AtomicU64,
     detail: Mutex<(String, String)>,
+    tracker: Mutex<BrewProgressTracker>,
+}
+
+fn normalize_brew_pkg_token(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, ',' | ':' | ';' | '\'' | '"' | '`' | '(' | ')'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    let short = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if short.is_empty()
+        || short.chars().all(|c| c.is_ascii_digit())
+        || short.starts_with('-')
+        || short.starts_with("http")
+    {
+        return None;
+    }
+    Some(short.to_ascii_lowercase())
 }
 
 impl BrewProgress {
@@ -37,6 +72,190 @@ impl BrewProgress {
 
     pub fn stop(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev.load(Ordering::Acquire)
+    }
+
+    pub fn set_targets<I, S>(&self, names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if let Ok(mut tr) = self.tracker.lock() {
+            tr.targets.clear();
+            tr.active.clear();
+            tr.completed.clear();
+            tr.entered_sequential = false;
+            for n in names {
+                if let Some(norm) = normalize_brew_pkg_token(n.as_ref()) {
+                    tr.targets.insert(norm);
+                }
+            }
+            self.rev.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn pkg_phase(&self, name: &str) -> Option<BrewPkgPhase> {
+        let norm = normalize_brew_pkg_token(name)?;
+        let tr = self.tracker.lock().ok()?;
+        if !tr.targets.contains(&norm) {
+            return None;
+        }
+        if tr.completed.contains(&norm) {
+            Some(BrewPkgPhase::Done)
+        } else if tr.active.contains(&norm) || !tr.entered_sequential {
+            Some(BrewPkgPhase::Active)
+        } else {
+            Some(BrewPkgPhase::Queued)
+        }
+    }
+
+    pub fn batch_counts(&self) -> (usize, usize, bool) {
+        self.tracker
+            .lock()
+            .map(|tr| {
+                (
+                    tr.completed.len(),
+                    tr.targets.len(),
+                    !tr.active.is_empty() || !tr.entered_sequential,
+                )
+            })
+            .unwrap_or((0, 0, false))
+    }
+
+    pub fn observe_stream_line(&self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Completion markers:
+        // - Formula: "🍺  /opt/homebrew/Cellar/ghidra/12.2: 1,234 files, 775MB"
+        // - Cask:    "🍺  orbstack was successfully upgraded!" / "... installed!"
+        if trimmed.starts_with('🍺') {
+            let body = trimmed.trim_start_matches('🍺').trim();
+            let completed = if let Some(idx) = body.find("/Cellar/") {
+                let after = &body[idx + "/Cellar/".len()..];
+                after.split('/').next().and_then(normalize_brew_pkg_token)
+            } else if body.contains("was successfully upgraded")
+                || body.contains("was successfully installed")
+            {
+                body.split_whitespace()
+                    .next()
+                    .and_then(normalize_brew_pkg_token)
+            } else {
+                None
+            };
+            if let Some(pkg) = completed
+                && let Ok(mut tr) = self.tracker.lock()
+                && (tr.targets.is_empty() || tr.targets.contains(&pkg))
+            {
+                let changed = tr.active.remove(&pkg) | tr.completed.insert(pkg);
+                if changed {
+                    self.rev.fetch_add(1, Ordering::Release);
+                }
+            }
+            return;
+        }
+
+        let Some(rest) = trimmed.strip_prefix("==>") else {
+            return;
+        };
+        let rest = rest.trim();
+
+        // Parallel fetch summary: "==> Fetching downloads for: foo, bar, baz"
+        if let Some(list) = rest.strip_prefix("Fetching downloads for:") {
+            if let Ok(mut tr) = self.tracker.lock() {
+                let mut changed = false;
+                for tok in list.split(',') {
+                    if let Some(pkg) = normalize_brew_pkg_token(tok)
+                        && tr.targets.contains(&pkg)
+                        && !tr.completed.contains(&pkg)
+                    {
+                        changed |= tr.active.insert(pkg);
+                    }
+                }
+                if changed {
+                    self.rev.fetch_add(1, Ordering::Release);
+                }
+            }
+            return;
+        }
+
+        // Sequential bottle pouring: "==> Pouring foo--1.2.3.arm64_sequoia.bottle.tar.gz"
+        if let Some(after) = rest.strip_prefix("Pouring ") {
+            let pkg_raw = after.split("--").next().unwrap_or(after);
+            if let Some(pkg) = normalize_brew_pkg_token(pkg_raw) {
+                self.mark_active(pkg, true);
+            }
+            return;
+        }
+
+        // Sequential upgrade/install:
+        // "==> Upgrading foo", "==> Upgrading Cask orbstack", "==> Installing foo"
+        let (verb_rest, sequential) = if let Some(after) = rest.strip_prefix("Upgrading ") {
+            (after.trim(), true)
+        } else if let Some(after) = rest.strip_prefix("Installing ") {
+            (after.trim(), true)
+        } else if let Some(after) = rest.strip_prefix("Fetching ") {
+            (after.trim(), false)
+        } else {
+            return;
+        };
+
+        let mut parts = verb_rest.split_whitespace();
+        let Some(first) = parts.next() else {
+            return;
+        };
+        // Skip headers like "Upgrading 3 outdated packages:", "Installing dependencies for ...",
+        // "Fetching downloads ..."
+        if first.chars().all(|c| c.is_ascii_digit())
+            || first.eq_ignore_ascii_case("dependencies")
+            || first.eq_ignore_ascii_case("downloads")
+        {
+            return;
+        }
+        let target_tok =
+            if first.eq_ignore_ascii_case("cask") || first.eq_ignore_ascii_case("formula") {
+                match parts.next() {
+                    Some(t) => t,
+                    None => return,
+                }
+            } else {
+                first
+            };
+        if let Some(pkg) = normalize_brew_pkg_token(target_tok) {
+            self.mark_active(pkg, sequential);
+        }
+    }
+
+    fn mark_active(&self, pkg: String, sequential: bool) {
+        if let Ok(mut tr) = self.tracker.lock() {
+            if !tr.targets.is_empty() && !tr.targets.contains(&pkg) {
+                return;
+            }
+            if tr.completed.contains(&pkg) {
+                return;
+            }
+            let mut changed = false;
+            if sequential {
+                if !tr.entered_sequential {
+                    tr.entered_sequential = true;
+                    changed = true;
+                }
+                if tr.active.len() != 1 || !tr.active.contains(&pkg) {
+                    tr.active.clear();
+                    tr.active.insert(pkg);
+                    changed = true;
+                }
+            } else {
+                changed |= tr.active.insert(pkg);
+            }
+            if changed {
+                self.rev.fetch_add(1, Ordering::Release);
+            }
+        }
     }
 
     pub fn set_detail(&self, zh: impl Into<String>, en: impl Into<String>) {
@@ -108,10 +327,6 @@ pub enum BrewInstallState {
 }
 
 impl BrewInstallState {
-    pub fn is_brew_installed(&self) -> bool {
-        matches!(self, Self::BrewInstalled { .. })
-    }
-
     pub fn is_any_installed(&self) -> bool {
         !matches!(self, Self::NotInstalled)
     }
@@ -188,26 +403,8 @@ pub struct BrewSnapshot {
 }
 
 impl BrewSnapshot {
-    pub fn formula_count(&self) -> usize {
-        self.packages
-            .iter()
-            .filter(|p| p.kind == BrewKind::Formula)
-            .count()
-    }
-
-    pub fn cask_count(&self) -> usize {
-        self.packages
-            .iter()
-            .filter(|p| p.kind == BrewKind::Cask)
-            .count()
-    }
-
     pub fn outdated_count(&self) -> usize {
         self.packages.iter().filter(|p| p.outdated).count()
-    }
-
-    pub fn orphan_count(&self) -> usize {
-        self.packages.iter().filter(|p| p.is_orphan).count()
     }
 }
 
@@ -1420,6 +1617,7 @@ pub fn execute_op(env: &BrewEnv, op: &BrewOp, prog: &BrewProgress) -> BrewOpOutc
         timeout,
         || prog.stop(),
         |line| {
+            prog.observe_stream_line(line);
             if let Some(detail) = clean_stream_detail(line) {
                 prog.set_detail(&detail, &detail);
             }
@@ -1803,5 +2001,47 @@ mod tests {
         assert!(items[0].app_path.is_none());
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn brew_progress_tracks_upgrade_all_per_package_phases() {
+        let prog = BrewProgress::new();
+        prog.set_targets(["ghidra", "OrbStack", "python@3.12"]);
+        let r0 = prog.rev();
+        assert_eq!(prog.batch_counts(), (0, 3, true));
+        // Before sequential upgrade starts, all targets display as active (fetching/preparing).
+        assert_eq!(prog.pkg_phase("ghidra"), Some(BrewPkgPhase::Active));
+        assert_eq!(prog.pkg_phase("orbstack"), Some(BrewPkgPhase::Active));
+        assert_eq!(prog.pkg_phase("unknown-dep"), None);
+
+        // Parallel fetch does not enter sequential mode.
+        prog.observe_stream_line("==> Fetching downloads for: ghidra, orbstack, python@3.12");
+        assert_eq!(prog.pkg_phase("ghidra"), Some(BrewPkgPhase::Active));
+        assert_eq!(prog.pkg_phase("orbstack"), Some(BrewPkgPhase::Active));
+
+        // Sequential upgrade of ghidra transitions remaining targets to Queued.
+        prog.observe_stream_line("==> Upgrading 3 outdated packages:");
+        prog.observe_stream_line("==> Upgrading ghidra");
+        assert!(prog.rev() > r0);
+        assert_eq!(prog.pkg_phase("ghidra"), Some(BrewPkgPhase::Active));
+        assert_eq!(prog.pkg_phase("orbstack"), Some(BrewPkgPhase::Queued));
+        assert_eq!(prog.pkg_phase("python@3.12"), Some(BrewPkgPhase::Queued));
+
+        // Transitive dependency output must not clear target progress.
+        prog.observe_stream_line("==> Upgrading openjdk@25");
+        assert_eq!(prog.pkg_phase("ghidra"), Some(BrewPkgPhase::Active));
+
+        // Formula completion via Cellar marker.
+        prog.observe_stream_line("🍺  /opt/homebrew/Cellar/ghidra/12.3: 1,400 files, 780MB");
+        assert_eq!(prog.pkg_phase("ghidra"), Some(BrewPkgPhase::Done));
+        assert_eq!(prog.batch_counts(), (1, 3, false));
+
+        // Cask upgrade & completion marker.
+        prog.observe_stream_line("==> Upgrading Cask orbstack");
+        assert_eq!(prog.pkg_phase("orbstack"), Some(BrewPkgPhase::Active));
+        assert_eq!(prog.pkg_phase("python@3.12"), Some(BrewPkgPhase::Queued));
+        prog.observe_stream_line("🍺  orbstack was successfully upgraded!");
+        assert_eq!(prog.pkg_phase("orbstack"), Some(BrewPkgPhase::Done));
+        assert_eq!(prog.batch_counts(), (2, 3, false));
     }
 }

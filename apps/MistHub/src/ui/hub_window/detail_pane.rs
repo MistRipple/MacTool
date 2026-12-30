@@ -98,6 +98,7 @@ impl HubWindowController {
         let (pane_w, win_h, _, _) = self.content_metrics();
         let local = self.ivars().local_apps.borrow().get(&spec.id).cloned();
         let remote = self.ivars().remote_apps.borrow().get(&spec.id).cloned();
+        let active_task = self.ivars().active_tasks.borrow().get(&spec.id).cloned();
         let is_busy = self.ivars().busy_quick_actions.borrow().contains(&spec.id);
         let status = evaluate_app_status(local.as_ref(), remote.as_ref());
 
@@ -160,74 +161,124 @@ impl HubWindowController {
         ));
         host.addSubview(&title_lbl);
 
-        // Right: primary action capsule (Get / Update / Open / Unsupported)
-        let host_supported = spec.is_supported_on_host();
-        let unsupported_label = local
-            .is_none()
-            .then(|| spec.unsupported_button_label(lang))
-            .flatten();
-        let (primary_title, primary_tone, primary_w, primary_enabled) =
-            if let Some(ref disabled_title) = unsupported_label {
-                (
-                    disabled_title.as_str(),
-                    CapsuleTone::SoftNeutral,
-                    if lang == Lang::Zh { 112.0 } else { 116.0 },
-                    false,
-                )
+        // Right: primary action capsule (or live in-button progress)
+        if let Some(ref task) = active_task {
+            let (frac, short_txt, can_cancel, tip) = progress_capsule_state(&task.stage, lang);
+            let tone = if task.is_fresh_install {
+                CapsuleTone::ProgressAccent
             } else {
-                match status {
-                    AppStatus::NotInstalled if !spec.supports_verified_direct_install() => (
-                        lang.pick("官网下载", "Website"),
-                        CapsuleTone::PrimaryAccent,
-                        88.0,
-                        !is_busy,
-                    ),
-                    AppStatus::NotInstalled => (
-                        lang.pick("获取", "Get"),
-                        CapsuleTone::PrimaryAccent,
-                        72.0,
-                        !is_busy,
-                    ),
-                    AppStatus::UpdateAvailable { .. } if host_supported => (
-                        lang.pick("更新", "Update"),
-                        CapsuleTone::PrimaryAccent,
-                        72.0,
-                        !is_busy,
-                    ),
-                    AppStatus::Unknown
-                    | AppStatus::UpToDate
-                    | AppStatus::UpdateAvailable { .. } => (
-                        lang.pick("打开", "Open"),
-                        CapsuleTone::PrimaryAccent,
-                        72.0,
-                        !is_busy,
-                    ),
-                }
+                CapsuleTone::ProgressAmber
             };
-        let primary_btn = MistCapsuleButton::new(
-            primary_title,
-            CGRect::new(
-                CGPoint::new(pane_w - 18.0 - primary_w, 15.0),
-                CGSize::new(primary_w, 28.0),
-            ),
-            primary_tone,
-            if unsupported_label.is_some() {
-                12.0
-            } else {
-                13.0
-            },
-            tag,
-            target,
-            objc2::sel!(hubPrimaryAppAction:),
-            mtm,
-        );
-        primary_btn.set_enabled(primary_enabled);
-        if unsupported_label.is_some()
-            && let Some(reason) = spec.unsupported_reason(lang)
-        {
-            primary_btn.setToolTip(Some(&NSString::from_str(&reason)));
+            let primary_w = 78.0;
+            let btn = MistCapsuleButton::new_progress(
+                &short_txt,
+                can_cancel.then(|| lang.pick("取消", "Cancel")),
+                frac,
+                CGRect::new(
+                    CGPoint::new(pane_w - 18.0 - primary_w, 15.0),
+                    CGSize::new(primary_w, 28.0),
+                ),
+                tone,
+                12.0,
+                tag,
+                target,
+                objc2::sel!(hubCancelTask:),
+                mtm,
+            );
+            btn.set_enabled(can_cancel);
+            btn.setToolTip(Some(&NSString::from_str(&tip)));
+            host.addSubview(&btn);
+            self.ivars().live_progress_views.borrow_mut().insert(
+                spec.id.clone(),
+                LiveProgressRefs {
+                    button: btn,
+                    detail_label: None,
+                },
+            );
+        } else if self.ivars().install_queue.borrow().contains_app(&spec.id) {
+            let primary_w = 78.0;
+            let btn = make_queued_capsule(
+                CGRect::new(
+                    CGPoint::new(pane_w - 18.0 - primary_w, 15.0),
+                    CGSize::new(primary_w, 28.0),
+                ),
+                local.is_none(),
+                12.0,
+                tag,
+                target,
+                lang,
+                mtm,
+            );
+            host.addSubview(&btn);
+        } else {
+            let host_supported = spec.is_supported_on_host();
+            let unsupported_label = local
+                .is_none()
+                .then(|| spec.unsupported_button_label(lang))
+                .flatten();
+            let (primary_title, primary_tone, primary_w, primary_enabled) =
+                if let Some(ref disabled_title) = unsupported_label {
+                    (
+                        disabled_title.as_str(),
+                        CapsuleTone::SoftNeutral,
+                        if lang == Lang::Zh { 112.0 } else { 116.0 },
+                        false,
+                    )
+                } else {
+                    match status {
+                        AppStatus::NotInstalled if !spec.supports_verified_direct_install() => (
+                            lang.pick("官网下载", "Website"),
+                            CapsuleTone::PrimaryAccent,
+                            88.0,
+                            !is_busy,
+                        ),
+                        AppStatus::NotInstalled => (
+                            lang.pick("获取", "Get"),
+                            CapsuleTone::PrimaryAccent,
+                            72.0,
+                            !is_busy,
+                        ),
+                        AppStatus::UpdateAvailable { .. } if host_supported => (
+                            lang.pick("更新", "Update"),
+                            CapsuleTone::UpdateAmber,
+                            72.0,
+                            !is_busy,
+                        ),
+                        AppStatus::Unknown
+                        | AppStatus::UpToDate
+                        | AppStatus::UpdateAvailable { .. } => (
+                            lang.pick("打开", "Open"),
+                            CapsuleTone::PrimaryAccent,
+                            72.0,
+                            !is_busy,
+                        ),
+                    }
+                };
+            let primary_btn = MistCapsuleButton::new(
+                primary_title,
+                CGRect::new(
+                    CGPoint::new(pane_w - 18.0 - primary_w, 15.0),
+                    CGSize::new(primary_w, 28.0),
+                ),
+                primary_tone,
+                if unsupported_label.is_some() {
+                    12.0
+                } else {
+                    13.0
+                },
+                tag,
+                target,
+                objc2::sel!(hubPrimaryAppAction:),
+                mtm,
+            );
+            primary_btn.set_enabled(primary_enabled);
+            if unsupported_label.is_some()
+                && let Some(reason) = spec.unsupported_reason(lang)
+            {
+                primary_btn.setToolTip(Some(&NSString::from_str(&reason)));
+            }
+            host.addSubview(&primary_btn);
         }
-        host.addSubview(&primary_btn);
 
         // -------------------------------------------------------------------
         // Full-Pane Horizontal Gallery with Prev/Next Peeking on Left & Right Edges
@@ -510,56 +561,84 @@ impl HubWindowController {
         // Action row flush with the 96×96 icon bottom (y + 68 + 28 = y + 96)
         let act_y = y + 68.0;
         if let Some(ref task) = active_task {
-            let cancel_w = 64.0;
-            let cancel_btn = MistCapsuleButton::new(
-                lang.pick("取消", "Cancel"),
-                CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(cancel_w, 28.0)),
-                CapsuleTone::SoftNeutral,
+            let (frac, short_txt, can_cancel, tip) = progress_capsule_state(&task.stage, lang);
+            let tone = if task.is_fresh_install {
+                CapsuleTone::ProgressAccent
+            } else {
+                CapsuleTone::ProgressAmber
+            };
+            let btn_w = 88.0;
+            let btn = MistCapsuleButton::new_progress(
+                &short_txt,
+                can_cancel.then(|| lang.pick("取消", "Cancel")),
+                frac,
+                CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(btn_w, 28.0)),
+                tone,
                 12.0,
                 tag,
                 target,
-                objc2::sel!(hubCancelInstall:),
+                objc2::sel!(hubCancelTask:),
                 mtm,
             );
-            let can_cancel = matches!(
-                task.stage,
-                InstallStage::FetchingManifest | InstallStage::Downloading { .. }
-            );
-            cancel_btn.set_enabled(can_cancel);
-            doc.addSubview(&cancel_btn);
+            btn.set_enabled(can_cancel);
+            btn.setToolTip(Some(&NSString::from_str(&tip)));
+            doc.addSubview(&btn);
 
-            let bar_x = text_x + cancel_w + 14.0;
-            let bar_w = (pad_x + card_w - bar_x).max(160.0);
-            let bar = NSProgressIndicator::initWithFrame(
-                NSProgressIndicator::alloc(mtm),
-                CGRect::new(CGPoint::new(bar_x, act_y + 2.0), CGSize::new(bar_w, 12.0)),
+            let lbl_x = text_x + btn_w + 12.0;
+            let lbl_w = (pad_x + card_w - lbl_x).max(160.0);
+            let p_lbl = make_colored_label(
+                &stage_label(&task.stage, lang),
+                12.0,
+                false,
+                &NSColor::secondaryLabelColor(),
+                mtm,
             );
-            bar.setStyle(NSProgressIndicatorStyle::Bar);
-            bar.setMinValue(0.0);
-            bar.setMaxValue(100.0);
-            match &task.stage {
-                InstallStage::Downloading {
-                    received, total, ..
-                } if *total > 0 => {
-                    bar.setIndeterminate(false);
-                    bar.setDoubleValue((*received as f64 / *total as f64) * 100.0);
-                }
-                _ => {
-                    bar.setIndeterminate(true);
-                    unsafe { bar.startAnimation(None) };
-                }
-            }
-            doc.addSubview(&bar);
-            let p_lbl = make_label(&stage_label(&task.stage, lang), 11.0, false, true, mtm);
+            p_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
             p_lbl.setFrame(CGRect::new(
-                CGPoint::new(bar_x, act_y + 16.0),
-                CGSize::new(bar_w, 15.0),
+                CGPoint::new(lbl_x, act_y + 6.0),
+                CGSize::new(lbl_w, 16.0),
             ));
+            p_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             doc.addSubview(&p_lbl);
-            self.ivars()
-                .live_progress_views
-                .borrow_mut()
-                .insert(spec.id.clone(), LiveProgressRefs { bar, label: p_lbl });
+            self.ivars().live_progress_views.borrow_mut().insert(
+                spec.id.clone(),
+                LiveProgressRefs {
+                    button: btn,
+                    detail_label: Some(p_lbl),
+                },
+            );
+        } else if self.ivars().install_queue.borrow().contains_app(&spec.id) {
+            let btn_w = 88.0;
+            let btn = make_queued_capsule(
+                CGRect::new(CGPoint::new(text_x, act_y), CGSize::new(btn_w, 28.0)),
+                local.is_none(),
+                12.0,
+                tag,
+                target,
+                lang,
+                mtm,
+            );
+            doc.addSubview(&btn);
+
+            let lbl_x = text_x + btn_w + 12.0;
+            let lbl_w = (pad_x + card_w - lbl_x).max(160.0);
+            let q_lbl = make_colored_label(
+                lang.pick(
+                    "已加入更新队列，等待前序任务完成…",
+                    "Queued for update, waiting for previous task…",
+                ),
+                12.0,
+                false,
+                &NSColor::secondaryLabelColor(),
+                mtm,
+            );
+            q_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            q_lbl.setFrame(CGRect::new(
+                CGPoint::new(lbl_x, act_y + 6.0),
+                CGSize::new(lbl_w, 16.0),
+            ));
+            q_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            doc.addSubview(&q_lbl);
         } else {
             let is_quarantined = local.as_ref().is_some_and(|l| l.has_quarantine);
             let host_supported = spec.is_supported_on_host();

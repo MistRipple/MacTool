@@ -2,16 +2,12 @@ use super::*;
 use objc2_foundation::NSNotificationCenter;
 use std::ops::Range;
 
-pub(super) fn card_height(running: bool) -> f64 {
-    if running { 154.0 } else { 104.0 }
+pub(super) fn card_height() -> f64 {
+    104.0
 }
 
-pub(super) fn card_height_for_width(card_w: f64, running: bool) -> f64 {
-    if card_w < 540.0 {
-        if running { 138.0 } else { 88.0 }
-    } else {
-        card_height(running)
-    }
+pub(super) fn card_height_for_width(card_w: f64) -> f64 {
+    if card_w < 540.0 { 88.0 } else { card_height() }
 }
 
 pub(super) fn grid_columns_for_width(card_w: f64) -> usize {
@@ -26,8 +22,6 @@ pub(super) fn grid_columns_for_width(card_w: f64) -> usize {
 
 pub(super) fn compute_grid_entries(
     grid_indices: &[usize],
-    catalog: &[ManagedAppSpec],
-    active_tasks: &HashMap<String, ActiveTaskState>,
     pad_x: f64,
     card_w: f64,
     start_y: f64,
@@ -42,16 +36,11 @@ pub(super) fn compute_grid_entries(
         card_w
     };
     let compact = col_w < 540.0;
+    let row_h = card_height_for_width(col_w);
     if cols > 1 {
         let col_gap = 11.0;
         let row_gap = 10.0;
         for row_slice in grid_indices.chunks(cols) {
-            let row_h = row_slice
-                .iter()
-                .map(|&idx| {
-                    card_height_for_width(col_w, active_tasks.contains_key(&catalog[idx].id))
-                })
-                .fold(0.0_f64, f64::max);
             for (col_i, &idx) in row_slice.iter().enumerate() {
                 let x = pad_x + col_i as f64 * (col_w + col_gap);
                 entries.push((
@@ -63,13 +52,11 @@ pub(super) fn compute_grid_entries(
         }
     } else {
         for &idx in grid_indices {
-            let spec = &catalog[idx];
-            let h = card_height_for_width(card_w, active_tasks.contains_key(&spec.id));
             entries.push((
                 idx,
-                CGRect::new(CGPoint::new(pad_x, cur_y), CGSize::new(card_w, h)),
+                CGRect::new(CGPoint::new(pad_x, cur_y), CGSize::new(card_w, row_h)),
             ));
-            cur_y += h + 14.0;
+            cur_y += row_h + 14.0;
         }
     }
     (entries, cur_y, cols, compact)
@@ -83,7 +70,7 @@ pub(super) struct CatalogView {
     mounted: HashMap<usize, (String, Retained<MistCardView>)>,
 }
 fn viewport(entries: &[(usize, CGRect)], bounds: CGRect) -> Range<usize> {
-    let padding = card_height(true) + 16.0;
+    let padding = card_height() + 16.0;
     let min = bounds.origin.y - padding;
     let max = bounds.origin.y + bounds.size.height + padding;
     entries.partition_point(|(_, r)| r.origin.y + r.size.height <= min)
@@ -213,14 +200,14 @@ impl HubWindowController {
 mod tests {
     use super::*;
     #[test]
-    fn catalog_respects_section_gaps_progress_height_and_last_card() {
+    fn catalog_respects_section_gaps_uniform_card_height_and_last_card() {
         let entries: Vec<_> = (0..500)
             .map(|pos| {
                 (
                     499 - pos,
                     CGRect::new(
                         CGPoint::new(10., 400. + pos as f64 * 170.),
-                        CGSize::new(320., card_height(pos % 2 == 0)),
+                        CGSize::new(320., card_height()),
                     ),
                 )
             })

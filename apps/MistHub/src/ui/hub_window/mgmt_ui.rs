@@ -205,6 +205,7 @@ pub(super) struct ResidualSectionOutcome {
     pub paths_in_view: Vec<PathBuf>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ResidualSectionSelectors {
     pub toggle_all: Sel,
     pub toggle_one: Sel,

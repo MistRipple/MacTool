@@ -26,6 +26,7 @@ impl HubWindowController {
         if ids.is_empty() || self.app_actions_paused_for_relaunch() {
             return;
         }
+        let had_active = !self.ivars().active_tasks.borrow().is_empty();
         {
             let mut queue = self.ivars().install_queue.borrow_mut();
             let active = self.ivars().active_tasks.borrow();
@@ -36,6 +37,9 @@ impl HubWindowController {
             }
         }
         self.pump_install_queue();
+        if had_active || self.ivars().install_queue.borrow().has_queued_apps() {
+            self.rebuild_ui();
+        }
     }
 
     pub(super) fn pump_install_queue(&self) {
@@ -145,42 +149,8 @@ impl HubWindowController {
     pub(in super::super) fn handle_install_stage(&self, app_id: &str, stage: InstallStage) {
         let lang = self.ivars().lang.get();
         match stage {
-            InstallStage::Downloading {
-                received,
-                total,
-                speed,
-            } => {
-                if let Some(task) = self.ivars().active_tasks.borrow_mut().get_mut(app_id) {
-                    task.stage = InstallStage::Downloading {
-                        received,
-                        total,
-                        speed,
-                    };
-                }
-                if let Some(refs) = self.ivars().live_progress_views.borrow().get(app_id) {
-                    refs.bar.setIndeterminate(total == 0);
-                    if total > 0 {
-                        let pct = ((received as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
-                        refs.bar.animator().setDoubleValue(pct);
-                    }
-                    let txt = match lang {
-                        Lang::Zh => format!(
-                            "正在下载 {} / {} · {}",
-                            format_file_size(received),
-                            format_file_size(total.max(received)),
-                            format_speed(speed)
-                        ),
-                        Lang::En => format!(
-                            "Downloading {} / {} · {}",
-                            format_file_size(received),
-                            format_file_size(total.max(received)),
-                            format_speed(speed)
-                        ),
-                    };
-                    refs.label.setStringValue(&NSString::from_str(&txt));
-                }
-            }
-            InstallStage::FetchingManifest
+            InstallStage::Downloading { .. }
+            | InstallStage::FetchingManifest
             | InstallStage::Verifying
             | InstallStage::Extracting
             | InstallStage::Installing
@@ -189,10 +159,18 @@ impl HubWindowController {
                     task.stage = stage.clone();
                 }
                 if let Some(refs) = self.ivars().live_progress_views.borrow().get(app_id) {
-                    refs.bar.setIndeterminate(true);
-                    unsafe { refs.bar.startAnimation(None) };
-                    let txt = stage_label(&stage, lang);
-                    refs.label.setStringValue(&NSString::from_str(&txt));
+                    let (frac, short_txt, can_cancel, tip) = progress_capsule_state(&stage, lang);
+                    refs.button.set_progress(
+                        frac,
+                        &short_txt,
+                        can_cancel.then(|| lang.pick("取消", "Cancel")),
+                        can_cancel,
+                    );
+                    refs.button.setToolTip(Some(&NSString::from_str(&tip)));
+                    if let Some(ref lbl) = refs.detail_label {
+                        let txt = stage_label(&stage, lang);
+                        lbl.setStringValue(&NSString::from_str(&txt));
+                    }
                 }
             }
             InstallStage::Completed { version } => {

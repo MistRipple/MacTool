@@ -108,12 +108,8 @@ impl HubWindowController {
             }
 
             let update = if !st.grid_indices.is_empty() {
-                let catalog = self.ivars().catalog.borrow();
-                let active_tasks = self.ivars().active_tasks.borrow();
                 let (entries, end_y, _cols, compact) = catalog_view::compute_grid_entries(
                     &st.grid_indices,
-                    &catalog,
-                    &active_tasks,
                     pad_x,
                     card_w,
                     st.grid_start_y,
@@ -592,14 +588,8 @@ impl HubWindowController {
             empty_card_ref = Some(empty_card);
             cur_y += 186.0;
         } else if !grid_indices.is_empty() {
-            let (computed, end_y, _cols, compact) = catalog_view::compute_grid_entries(
-                &grid_indices,
-                &catalog,
-                &active_tasks,
-                pad_x,
-                card_w,
-                cur_y,
-            );
+            let (computed, end_y, _cols, compact) =
+                catalog_view::compute_grid_entries(&grid_indices, pad_x, card_w, cur_y);
             entries = computed;
             cur_y = end_y;
             last_compact = compact;
@@ -743,100 +733,84 @@ impl HubWindowController {
         detail_hit.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         card.addSubview(&detail_hit);
 
-        // Footer: author + metric on left, crisp capsule CTA (or live progress) on right
+        // Footer: author + metric on left, crisp capsule CTA (or in-button live progress) on right
+        let size_str = remote
+            .and_then(|r| r.size_bytes)
+            .map(format_file_size)
+            .unwrap_or_else(|| spec.fallback_size_label.clone());
+        let metric = remote
+            .and_then(|r| r.downloads)
+            .or(spec.github_downloads)
+            .filter(|&d| d > 0)
+            .map(|d| format_downloads_compact(d, lang))
+            .unwrap_or(size_str);
+        let foot_text = if spec.author.trim().is_empty() {
+            metric
+        } else {
+            format!("{} · {metric}", spec.author.trim())
+        };
+        let foot_lbl =
+            make_colored_label(&foot_text, 11.0, false, &NSColor::tertiaryLabelColor(), mtm);
+        foot_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        foot_lbl.setFrame(CGRect::new(
+            CGPoint::new(15.0, card_h - 29.0),
+            CGSize::new((card_w - 106.0).max(80.0), 15.0),
+        ));
+        foot_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        card.addSubview(&foot_lbl);
+
         if let Some(task) = active_task {
-            let can_cancel = matches!(
-                task.stage,
-                InstallStage::FetchingManifest | InstallStage::Downloading { .. }
-            );
-            let bar = NSProgressIndicator::initWithFrame(
-                NSProgressIndicator::alloc(mtm),
+            let (frac, short_txt, can_cancel, tip) = progress_capsule_state(&task.stage, lang);
+            let tone = if task.is_fresh_install {
+                CapsuleTone::ProgressAccent
+            } else {
+                CapsuleTone::ProgressAmber
+            };
+            let bw = 64.0;
+            let btn = MistCapsuleButton::new_progress(
+                &short_txt,
+                can_cancel.then(|| lang.pick("取消", "Cancel")),
+                frac,
                 CGRect::new(
-                    CGPoint::new(15.0, card_h - 32.0),
-                    CGSize::new(card_w - 96.0, 10.0),
+                    CGPoint::new(card_w - bw - 14.0, card_h - 36.0),
+                    CGSize::new(bw, 25.0),
                 ),
-            );
-            bar.setStyle(NSProgressIndicatorStyle::Bar);
-            bar.setMinValue(0.0);
-            bar.setMaxValue(100.0);
-            bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-            match &task.stage {
-                InstallStage::Downloading {
-                    received, total, ..
-                } if *total > 0 => {
-                    bar.setIndeterminate(false);
-                    bar.setDoubleValue((*received as f64 / *total as f64) * 100.0);
-                }
-                _ => {
-                    bar.setIndeterminate(true);
-                    unsafe { bar.startAnimation(None) };
-                }
-            }
-            card.addSubview(&bar);
-
-            let prog_lbl = make_label(&stage_label(&task.stage, lang), 10.5, false, true, mtm);
-            prog_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-            prog_lbl.setFrame(CGRect::new(
-                CGPoint::new(15.0, card_h - 20.0),
-                CGSize::new(card_w - 96.0, 14.0),
-            ));
-            prog_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-            card.addSubview(&prog_lbl);
-
-            let cancel_btn = MistCapsuleButton::new(
-                if can_cancel {
-                    lang.pick("取消", "Cancel")
-                } else {
-                    lang.pick("处理中", "Wait")
-                },
-                CGRect::new(
-                    CGPoint::new(card_w - 72.0, card_h - 36.0),
-                    CGSize::new(58.0, 24.0),
-                ),
-                CapsuleTone::SoftNeutral,
-                11.0,
+                tone,
+                11.5,
                 tag,
                 target,
                 objc2::sel!(hubCancelTask:),
                 mtm,
             );
-            cancel_btn.set_enabled(can_cancel);
-            cancel_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-            card.addSubview(&cancel_btn);
+            btn.set_enabled(can_cancel);
+            btn.setToolTip(Some(&NSString::from_str(&tip)));
+            btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            card.addSubview(&btn);
 
             self.ivars().live_progress_views.borrow_mut().insert(
                 spec.id.clone(),
                 LiveProgressRefs {
-                    bar,
-                    label: prog_lbl,
+                    button: btn,
+                    detail_label: None,
                 },
             );
+        } else if self.ivars().install_queue.borrow().contains_app(&spec.id) {
+            let bw = 64.0;
+            let btn = make_queued_capsule(
+                CGRect::new(
+                    CGPoint::new(card_w - bw - 14.0, card_h - 36.0),
+                    CGSize::new(bw, 25.0),
+                ),
+                local.is_none(),
+                11.5,
+                tag,
+                target,
+                lang,
+                mtm,
+            );
+            btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            card.addSubview(&btn);
         } else {
-            let size_str = remote
-                .and_then(|r| r.size_bytes)
-                .map(format_file_size)
-                .unwrap_or_else(|| spec.fallback_size_label.clone());
-            let metric = remote
-                .and_then(|r| r.downloads)
-                .or(spec.github_downloads)
-                .filter(|&d| d > 0)
-                .map(|d| format_downloads_compact(d, lang))
-                .unwrap_or(size_str);
-            let foot_text = if spec.author.trim().is_empty() {
-                metric
-            } else {
-                format!("{} · {metric}", spec.author.trim())
-            };
-            let foot_lbl =
-                make_colored_label(&foot_text, 11.0, false, &NSColor::tertiaryLabelColor(), mtm);
-            foot_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-            foot_lbl.setFrame(CGRect::new(
-                CGPoint::new(15.0, card_h - 29.0),
-                CGSize::new((card_w - 104.0).max(80.0), 15.0),
-            ));
-            foot_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-            card.addSubview(&foot_lbl);
-
             let host_supported = spec.is_supported_on_host();
             let unsupported_label = local
                 .is_none()
@@ -866,10 +840,10 @@ impl HubWindowController {
             } else {
                 let (primary_title, tone, bw) = match status {
                     AppStatus::NotInstalled if !spec.supports_verified_direct_install() => {
-                        (lang.pick("官网", "Web"), CapsuleTone::PrimaryAccent, 62.0)
+                        (lang.pick("官网", "Web"), CapsuleTone::PrimaryAccent, 64.0)
                     }
                     AppStatus::NotInstalled => {
-                        (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 62.0)
+                        (lang.pick("获取", "Get"), CapsuleTone::PrimaryAccent, 64.0)
                     }
                     AppStatus::UpdateAvailable { .. } if host_supported => {
                         (lang.pick("更新", "Update"), CapsuleTone::UpdateAmber, 64.0)
@@ -884,7 +858,7 @@ impl HubWindowController {
                     AppStatus::Unknown
                     | AppStatus::UpToDate
                     | AppStatus::UpdateAvailable { .. } => {
-                        (lang.pick("打开", "Open"), CapsuleTone::SoftAccent, 62.0)
+                        (lang.pick("打开", "Open"), CapsuleTone::SoftAccent, 64.0)
                     }
                 };
                 let install_key = format!("install_done:{}", spec.id);
@@ -926,7 +900,7 @@ impl HubWindowController {
         let target: &AnyObject = self;
         let status = evaluate_app_status(local, remote);
         let compact = card_w < 540.0;
-        let card_h = catalog_view::card_height_for_width(card_w, active_task.is_some());
+        let card_h = catalog_view::card_height_for_width(card_w);
 
         let card = MistCardView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h)),
@@ -950,26 +924,48 @@ impl HubWindowController {
         }
         card.addSubview(&icon_view);
 
-        // Right-side Capsule CTA + compact `•••` menu
+        // Right-side Capsule CTA (or in-button live progress) + persistent `•••` menu
         let is_busy = self.ivars().busy_quick_actions.borrow().contains(&spec.id);
         let mut rx = card_w - if compact { 12.0 } else { 18.0 };
         let cta_y = if compact { 30.0 } else { 34.0 };
         let cta_h = if compact { 26.0 } else { 28.0 };
+        let more_sz = if compact { 22.0 } else { 26.0 };
+        rx -= more_sz;
+        let more_btn = make_symbol_button(
+            "ellipsis.circle",
+            lang.pick("更多操作（日志、访达定位、重装、卸载）", "More actions"),
+            CGRect::new(
+                CGPoint::new(rx, cta_y + (cta_h - more_sz) * 0.5),
+                CGSize::new(more_sz, more_sz),
+            ),
+            tag,
+            None,
+            target,
+            objc2::sel!(hubOpenAppMenu:),
+            mtm,
+        );
+        let is_queued =
+            active_task.is_none() && self.ivars().install_queue.borrow().contains_app(&spec.id);
+        more_btn.setEnabled(!is_busy && active_task.is_none() && !is_queued);
+        more_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+        card.addSubview(&more_btn);
+
+        rx -= if compact { 5.0 } else { 8.0 };
         if let Some(task) = active_task {
-            let can_cancel = matches!(
-                task.stage,
-                InstallStage::FetchingManifest | InstallStage::Downloading { .. }
-            );
-            let w = if compact { 66.0 } else { 80.0 };
-            rx -= w;
-            let btn = MistCapsuleButton::new(
-                if can_cancel {
-                    lang.pick("取消", "Cancel")
-                } else {
-                    lang.pick("处理中…", "Working…")
-                },
-                CGRect::new(CGPoint::new(rx, cta_y), CGSize::new(w, cta_h)),
-                CapsuleTone::SoftNeutral,
+            let (frac, short_txt, can_cancel, tip) = progress_capsule_state(&task.stage, lang);
+            let tone = if task.is_fresh_install {
+                CapsuleTone::ProgressAccent
+            } else {
+                CapsuleTone::ProgressAmber
+            };
+            let primary_w = if compact { 64.0 } else { 76.0 };
+            rx -= primary_w;
+            let btn = MistCapsuleButton::new_progress(
+                &short_txt,
+                can_cancel.then(|| lang.pick("取消", "Cancel")),
+                frac,
+                CGRect::new(CGPoint::new(rx, cta_y), CGSize::new(primary_w, cta_h)),
+                tone,
                 if compact { 11.5 } else { 12.0 },
                 tag,
                 target,
@@ -977,29 +973,32 @@ impl HubWindowController {
                 mtm,
             );
             btn.set_enabled(can_cancel);
+            btn.setToolTip(Some(&NSString::from_str(&tip)));
+            btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            card.addSubview(&btn);
+
+            self.ivars().live_progress_views.borrow_mut().insert(
+                spec.id.clone(),
+                LiveProgressRefs {
+                    button: btn,
+                    detail_label: None,
+                },
+            );
+        } else if is_queued {
+            let primary_w = if compact { 64.0 } else { 76.0 };
+            rx -= primary_w;
+            let btn = make_queued_capsule(
+                CGRect::new(CGPoint::new(rx, cta_y), CGSize::new(primary_w, cta_h)),
+                local.is_none(),
+                if compact { 11.5 } else { 12.0 },
+                tag,
+                target,
+                lang,
+                mtm,
+            );
             btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             card.addSubview(&btn);
         } else {
-            let more_sz = if compact { 22.0 } else { 26.0 };
-            rx -= more_sz;
-            let more_btn = make_symbol_button(
-                "ellipsis.circle",
-                lang.pick("更多操作（日志、访达定位、重装、卸载）", "More actions"),
-                CGRect::new(
-                    CGPoint::new(rx, cta_y + (cta_h - more_sz) * 0.5),
-                    CGSize::new(more_sz, more_sz),
-                ),
-                tag,
-                None,
-                target,
-                objc2::sel!(hubOpenAppMenu:),
-                mtm,
-            );
-            more_btn.setEnabled(!is_busy);
-            more_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-            card.addSubview(&more_btn);
-
-            rx -= if compact { 5.0 } else { 8.0 };
             let host_supported = spec.is_supported_on_host();
             let unsupported_label = local
                 .is_none()
@@ -1042,12 +1041,12 @@ impl HubWindowController {
                     AppStatus::NotInstalled => (
                         lang.pick("获取", "Get"),
                         CapsuleTone::PrimaryAccent,
-                        if compact { 60.0 } else { 74.0 },
+                        if compact { 64.0 } else { 76.0 },
                     ),
                     AppStatus::UpdateAvailable { .. } if host_supported => (
                         lang.pick("更新", "Update"),
                         CapsuleTone::UpdateAmber,
-                        if compact { 62.0 } else { 74.0 },
+                        if compact { 64.0 } else { 76.0 },
                     ),
                     AppStatus::Unknown
                     | AppStatus::UpToDate
@@ -1065,7 +1064,7 @@ impl HubWindowController {
                     | AppStatus::UpdateAvailable { .. } => (
                         lang.pick("打开", "Open"),
                         CapsuleTone::SoftAccent,
-                        if compact { 60.0 } else { 74.0 },
+                        if compact { 64.0 } else { 76.0 },
                     ),
                 };
                 rx -= primary_w;
@@ -1287,63 +1286,6 @@ impl HubWindowController {
         detail_hit.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         card.addSubview(&detail_hit);
 
-        // Bottom Inset Strip for Download Progress
-        if let Some(task) = active_task {
-            let inset_y = if compact { 82.0 } else { 94.0 };
-            let inset_pad = if compact { 12.0 } else { 16.0 };
-            let inset = MistCardView::new(
-                CGRect::new(
-                    CGPoint::new(inset_pad, inset_y),
-                    CGSize::new(card_w - inset_pad * 2.0, 44.0),
-                ),
-                SurfaceStyle::CardFooterInset,
-                false,
-                mtm,
-            );
-            inset.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-            let bar = NSProgressIndicator::initWithFrame(
-                NSProgressIndicator::alloc(mtm),
-                CGRect::new(
-                    CGPoint::new(10.0, 9.0),
-                    CGSize::new(card_w - inset_pad * 2.0 - 20.0, 12.0),
-                ),
-            );
-            bar.setStyle(NSProgressIndicatorStyle::Bar);
-            bar.setMinValue(0.0);
-            bar.setMaxValue(100.0);
-            bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-            match &task.stage {
-                InstallStage::Downloading {
-                    received, total, ..
-                } if *total > 0 => {
-                    bar.setIndeterminate(false);
-                    bar.setDoubleValue((*received as f64 / *total as f64) * 100.0);
-                }
-                _ => {
-                    bar.setIndeterminate(true);
-                    unsafe { bar.startAnimation(None) };
-                }
-            }
-            inset.addSubview(&bar);
-
-            let prog_lbl = make_label(&stage_label(&task.stage, lang), 10.5, false, true, mtm);
-            prog_lbl.setFrame(CGRect::new(
-                CGPoint::new(10.0, 24.0),
-                CGSize::new(card_w - inset_pad * 2.0 - 20.0, 15.0),
-            ));
-            prog_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-            inset.addSubview(&prog_lbl);
-            card.addSubview(&inset);
-
-            self.ivars().live_progress_views.borrow_mut().insert(
-                spec.id.clone(),
-                LiveProgressRefs {
-                    bar,
-                    label: prog_lbl,
-                },
-            );
-        }
-
         card
     }
 
@@ -1546,8 +1488,8 @@ impl HubWindowController {
             doc.addSubview(&ok_card);
             cur_y += 92.0;
         } else {
-            for (idx, spec) in updatable_apps {
-                let h = catalog_view::card_height(active_tasks.contains_key(&spec.id));
+            for (idx, _spec) in updatable_apps {
+                let h = catalog_view::card_height();
                 entries.push((
                     idx,
                     CGRect::new(CGPoint::new(pad_x, cur_y), CGSize::new(card_w, h)),
@@ -1582,8 +1524,8 @@ impl HubWindowController {
             doc.addSubview(&sec);
             cur_y += 24.0;
 
-            for (idx, spec) in recent_installed {
-                let h = catalog_view::card_height(active_tasks.contains_key(&spec.id));
+            for (idx, _spec) in recent_installed {
+                let h = catalog_view::card_height();
                 entries.push((
                     idx,
                     CGRect::new(CGPoint::new(pad_x, cur_y), CGSize::new(card_w, h)),

@@ -128,8 +128,8 @@ struct ActiveTaskState {
 }
 
 struct LiveProgressRefs {
-    bar: Retained<NSProgressIndicator>,
-    label: Retained<NSTextField>,
+    button: Retained<MistCapsuleButton>,
+    detail_label: Option<Retained<NSTextField>>,
 }
 
 #[derive(Debug, Clone)]
@@ -404,7 +404,9 @@ define_class!(
             if let Some(task) = self.ivars().active_tasks.borrow().get(&spec.id) {
                 task.cancelled.store(true, Ordering::SeqCst);
             }
-            self.ivars().install_queue.borrow_mut().remove_app(&spec.id);
+            if self.ivars().install_queue.borrow_mut().remove_app(&spec.id) {
+                self.rebuild_ui();
+            }
         }
 
         // --- App Detail Navigation & Quick Links ---
@@ -1411,6 +1413,80 @@ fn clear_subviews(view: &NSView) {
     }
 }
 
+fn make_queued_capsule(
+    frame: CGRect,
+    is_fresh_install: bool,
+    font_size: f64,
+    tag: isize,
+    target: &AnyObject,
+    lang: Lang,
+    mtm: MainThreadMarker,
+) -> Retained<MistCapsuleButton> {
+    let tone = if is_fresh_install {
+        CapsuleTone::ProgressAccent
+    } else {
+        CapsuleTone::ProgressAmber
+    };
+    let btn = MistCapsuleButton::new_progress(
+        lang.pick("排队中", "Queued"),
+        Some(lang.pick("取消", "Cancel")),
+        0.0,
+        frame,
+        tone,
+        font_size,
+        tag,
+        target,
+        objc2::sel!(hubCancelTask:),
+        mtm,
+    );
+    btn.setToolTip(Some(&NSString::from_str(lang.pick(
+        "已加入安装/更新队列，等待前序任务完成（点击取消）",
+        "Queued for install/update (Click to cancel)",
+    ))));
+    btn
+}
+
+fn progress_capsule_state(stage: &InstallStage, lang: Lang) -> (f64, String, bool, String) {
+    let tip = stage_label(stage, lang);
+    match stage {
+        InstallStage::FetchingManifest => (
+            0.0,
+            lang.pick("准备…", "Prep…").to_string(),
+            true,
+            match lang {
+                Lang::Zh => format!("{tip}（点击取消）"),
+                Lang::En => format!("{tip} (Click to cancel)"),
+            },
+        ),
+        InstallStage::Downloading {
+            received, total, ..
+        } => {
+            let (frac, text) = if *total > 0 {
+                let f = (*received as f64 / *total as f64).clamp(0.0, 1.0);
+                (f, format!("{}%", (f * 100.0).round() as u32))
+            } else {
+                (0.25, lang.pick("下载…", "DL…").to_string())
+            };
+            (
+                frac,
+                text,
+                true,
+                match lang {
+                    Lang::Zh => format!("{tip}（点击取消）"),
+                    Lang::En => format!("{tip} (Click to cancel)"),
+                },
+            )
+        }
+        InstallStage::Verifying => (1.0, lang.pick("校验…", "Verify…").to_string(), false, tip),
+        InstallStage::Extracting => (1.0, lang.pick("解压…", "Unpack…").to_string(), false, tip),
+        InstallStage::Installing | InstallStage::PostSetup => {
+            (1.0, lang.pick("安装…", "Install…").to_string(), false, tip)
+        }
+        InstallStage::Completed { .. } => (1.0, "100%".to_string(), false, tip),
+        InstallStage::Cancelled | InstallStage::Failed(_) => (0.0, String::new(), false, tip),
+    }
+}
+
 fn stage_label(stage: &InstallStage, lang: Lang) -> String {
     match stage {
         InstallStage::FetchingManifest => lang
@@ -1464,5 +1540,54 @@ fn stage_label(stage: &InstallStage, lang: Lang) -> String {
         InstallStage::Completed { version } => format!("v{version}"),
         InstallStage::Cancelled => lang.pick("已取消", "Cancelled").to_string(),
         InstallStage::Failed(e) => e.clone(),
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn progress_capsule_state_is_monotonic_and_respects_cancel_stages() {
+        let (f_prep, lbl_prep, can_prep, _) =
+            progress_capsule_state(&InstallStage::FetchingManifest, Lang::Zh);
+        assert_eq!(f_prep, 0.0);
+        assert_eq!(lbl_prep, "准备…");
+        assert!(can_prep);
+
+        let (f_dl0, lbl_dl0, can_dl0, tip_dl0) = progress_capsule_state(
+            &InstallStage::Downloading {
+                received: 0,
+                total: 1000,
+                speed: 0.0,
+            },
+            Lang::Zh,
+        );
+        assert_eq!(f_dl0, 0.0);
+        assert_eq!(lbl_dl0, "0%");
+        assert!(can_dl0);
+        assert!(tip_dl0.contains("点击取消"));
+
+        let (f_dl42, lbl_dl42, can_dl42, _) = progress_capsule_state(
+            &InstallStage::Downloading {
+                received: 420,
+                total: 1000,
+                speed: 512.0 * 1024.0,
+            },
+            Lang::En,
+        );
+        assert!((f_dl42 - 0.42).abs() < 1e-6);
+        assert_eq!(lbl_dl42, "42%");
+        assert!(can_dl42);
+
+        let (f_ver, lbl_ver, can_ver, _) =
+            progress_capsule_state(&InstallStage::Verifying, Lang::Zh);
+        let (f_ext, lbl_ext, can_ext, _) =
+            progress_capsule_state(&InstallStage::Extracting, Lang::Zh);
+        let (f_ins, lbl_ins, can_ins, _) =
+            progress_capsule_state(&InstallStage::Installing, Lang::Zh);
+        assert_eq!((f_ver, lbl_ver.as_str(), can_ver), (1.0, "校验…", false));
+        assert_eq!((f_ext, lbl_ext.as_str(), can_ext), (1.0, "解压…", false));
+        assert_eq!((f_ins, lbl_ins.as_str(), can_ins), (1.0, "安装…", false));
     }
 }

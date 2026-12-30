@@ -35,14 +35,20 @@ impl InstallQueue {
         !self.apps.is_empty()
     }
 
+    pub(super) fn contains_app(&self, app_id: &str) -> bool {
+        self.apps.iter().any(|queued| queued == app_id)
+    }
+
     pub(super) fn enqueue(&mut self, app_id: String) {
         if self.phase == SelfUpdatePhase::Idle && !self.apps.contains(&app_id) {
             self.apps.push_back(app_id);
         }
     }
 
-    pub(super) fn remove_app(&mut self, app_id: &str) {
+    pub(super) fn remove_app(&mut self, app_id: &str) -> bool {
+        let before = self.apps.len();
         self.apps.retain(|queued| queued != app_id);
+        self.apps.len() != before
     }
 
     pub(super) fn offer_self_update(&mut self, manifest: Option<UpdateManifest>) {
