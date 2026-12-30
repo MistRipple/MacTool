@@ -359,6 +359,7 @@ pub struct ManagedAppSpec {
     pub summary_en: String,
     pub residency_zh: String,
     pub residency_en: String,
+    pub accent_hex: String,
     pub icon_url: String,
     pub screenshots: Vec<String>,
     pub github_stars: Option<u64>,
@@ -675,6 +676,78 @@ impl ManagedAppSpec {
         !self.is_owned_work_of(handles) && handles.iter().any(|h| self.is_maintained_by(h))
     }
 
+    /// Resolves a crisp, visually balanced sRGB accent color for Spotlight ceramic washes.
+    /// Falls back to a category-matched tint when `accent_hex` is missing or too low-saturation
+    /// (e.g. near-black charcoal `#1F2937`).
+    pub fn accent_rgb(&self) -> (f64, f64, f64) {
+        if let Some((r, g, b)) = parse_hex_rgb(&self.accent_hex) {
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if (max - min) >= 0.14 && (0.12..=0.88).contains(&lum) {
+                return (r, g, b);
+            }
+        }
+        match self.category {
+            AppCategory::System => (0.0, 0.478, 1.0),
+            AppCategory::Media => (0.055, 0.647, 0.914),
+            AppCategory::Developer => (0.388, 0.400, 0.945),
+        }
+    }
+
+    /// Up to 2 concise capability/highlight chip labels for Direction C Spotlight cards.
+    pub fn spotlight_chips(&self, remote: Option<&RemoteReleaseInfo>, lang: Lang) -> Vec<String> {
+        let mut chips: Vec<String> = Vec::new();
+        let parts: Vec<&str> = self
+            .rust_stack
+            .split(['·', ',', '/'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if matches!(self.trust_tier, AppTrustTier::Official) {
+            chips.push("Pure Rust".to_string());
+            if let Some(tech) = parts.iter().find(|&&p| !p.eq_ignore_ascii_case("Rust")) {
+                let compact = if tech.to_ascii_lowercase().contains("finder") {
+                    lang.pick("Finder 扩展", "Finder Sync").to_string()
+                } else {
+                    (*tech).to_string()
+                };
+                chips.push(compact);
+            }
+        } else {
+            if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("Rust") {
+                let joined = format!("Rust · {}", parts[1]);
+                if joined.chars().count() <= 16 {
+                    chips.push(joined);
+                } else {
+                    chips.push(parts[1].to_string());
+                }
+            } else if let Some(&first) = parts.first() {
+                chips.push(first.to_string());
+            }
+
+            let downloads = remote
+                .and_then(|r| r.downloads)
+                .or(self.github_downloads)
+                .filter(|&d| d >= 10_000);
+            if let Some(d) = downloads {
+                let dl = crate::core::format_downloads_compact(d, lang);
+                chips.push(match lang {
+                    Lang::Zh => format!("{dl} 下载"),
+                    Lang::En => format!("{dl} DL"),
+                });
+            } else if let Some(&extra) = parts.get(2)
+                && chips.len() < 2
+            {
+                chips.push(extra.to_string());
+            }
+        }
+
+        chips.truncate(2);
+        chips
+    }
+
     pub fn author_url(&self) -> String {
         if let Some(owner_repo) = extract_github_owner_repo(&self.repo_url)
             && let Some((owner, _)) = owner_repo.split_once('/')
@@ -819,6 +892,17 @@ pub fn evaluate_app_status(
 
 pub const REGISTRY_AUDITED_SCRIPT_PREFIX: &str =
     "https://raw.githubusercontent.com/MistRipple/misthub-registry/main/app-scripts/";
+
+fn parse_hex_rgb(raw: &str) -> Option<(f64, f64, f64)> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f64 / 255.0;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f64 / 255.0;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f64 / 255.0;
+    Some((r, g, b))
+}
 
 fn parse_audited_scripts(app_id: &str, val: Option<&Value>) -> Vec<AuditedScriptSpec> {
     let Some(arr) = val.and_then(Value::as_array) else {
@@ -1064,6 +1148,7 @@ pub fn parse_registry_json(raw: &[u8]) -> Result<Vec<ManagedAppSpec>, String> {
             residency_zh: get_str("residencyZh").unwrap_or_else(|| "独立原生 .app".to_string()),
             residency_en: get_str("residencyEn")
                 .unwrap_or_else(|| "Standalone native .app".to_string()),
+            accent_hex: get_str("accentHex").unwrap_or_default(),
             icon_url: get_str("iconUrl").unwrap_or_default(),
             screenshots,
             github_stars,

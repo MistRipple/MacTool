@@ -50,7 +50,7 @@ optional = true
 [dependencies.objc2-quartz-core]
 workspace = true
 optional = true
-features = ["std","objc2-core-foundation","objc2-core-graphics","CAGradientLayer","CALayer"]
+features = ["std","objc2-core-foundation","objc2-core-graphics","CAGradientLayer","CALayer","CATransaction"]
 
 [features]
 thumbnail = [

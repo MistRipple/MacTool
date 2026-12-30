@@ -476,6 +476,37 @@ fn test_maintainers_ownership_matching_and_management_urls() {
 }
 
 #[test]
+fn test_accent_rgb_and_spotlight_chips() {
+    let mut app = sample_registry_catalog().remove(0);
+    app.accent_hex = "#0EA5E9".to_string();
+    let (r, g, b) = app.accent_rgb();
+    assert!((r - 14.0 / 255.0).abs() < 1e-3);
+    assert!((g - 165.0 / 255.0).abs() < 1e-3);
+    assert!((b - 233.0 / 255.0).abs() < 1e-3);
+
+    // Charcoal/low-saturation hex falls back to a crisp category accent.
+    app.accent_hex = "#1F2937".to_string();
+    app.category = AppCategory::Developer;
+    let (dr, _, db) = app.accent_rgb();
+    assert!(db > dr);
+
+    app.trust_tier = AppTrustTier::Official;
+    app.rust_stack = "Rust · ScreenCaptureKit · Vision".to_string();
+    assert_eq!(
+        app.spotlight_chips(None, Lang::Zh),
+        vec!["Pure Rust".to_string(), "ScreenCaptureKit".to_string()]
+    );
+
+    app.trust_tier = AppTrustTier::Community;
+    app.rust_stack = "Rust · Tauri".to_string();
+    app.github_downloads = Some(1_487_000);
+    assert_eq!(
+        app.spotlight_chips(None, Lang::Zh),
+        vec!["Rust · Tauri".to_string(), "148.7万+ 下载".to_string()]
+    );
+}
+
+#[test]
 fn test_parse_audited_scripts_security_bounds() {
     let sample = r##"{
           "schemaVersion": 1,

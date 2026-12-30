@@ -75,7 +75,7 @@ impl HubWindowController {
                 let spot_w = ((card_w - spot_gap * (spot_count.saturating_sub(1)) as f64)
                     / spot_count as f64)
                     .floor();
-                let spot_h = 166.0;
+                let spot_h = 192.0;
                 for (slot_i, spot) in st.spotlight_cards.iter().enumerate() {
                     let sx = pad_x + slot_i as f64 * (spot_w + spot_gap);
                     spot.setFrame(CGRect::new(
@@ -391,7 +391,7 @@ impl HubWindowController {
             let spot_w = ((card_w - spot_gap * (spot_count.saturating_sub(1)) as f64)
                 / spot_count as f64)
                 .floor();
-            let spot_h = 166.0;
+            let spot_h = 192.0;
             spotlight_y = cur_y;
             for (slot_i, &idx) in featured_indices[..spot_count].iter().enumerate() {
                 let spec = &catalog[idx];
@@ -637,27 +637,71 @@ impl HubWindowController {
         let target: &AnyObject = self;
         let status = evaluate_app_status(local, remote);
         let is_busy = self.ivars().busy_quick_actions.borrow().contains(&spec.id);
+        let (ar, ag, ab) = spec.accent_rgb();
 
+        // Direction C: Ambient Accent Ceramic Showcase Card (diagonal per-app wash + recessed footer)
         let card = MistCardView::new(
             CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h)),
-            SurfaceStyle::ElevatedCard,
-            false,
+            SurfaceStyle::AmbientSpotlightCard {
+                r: ar,
+                g: ag,
+                b: ab,
+            },
+            true,
             mtm,
         );
 
-        // Top row: 50x50 real app icon left + restrained Official/Community badge right
+        // 1. Compact Header Lockup: 48×48 elevated icon left + Name/Ver & Origin/Category right
         let icon_view = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            CGRect::new(CGPoint::new(15.0, 14.0), CGSize::new(50.0, 50.0)),
+            CGRect::new(CGPoint::new(15.0, 14.0), CGSize::new(48.0, 48.0)),
         );
         icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        icon_view.setWantsLayer(true);
+        if let Some(layer) = icon_view.layer() {
+            layer.setShadowOpacity(0.14);
+            layer.setShadowRadius(6.0);
+            layer.setShadowOffset(CGSize::new(0.0, -2.0));
+        }
         if let Some(img) = resolve_app_icon(&spec.id, local.map(|l| l.path.as_path())) {
             icon_view.setImage(Some(&img));
-        } else if let Some(sym) = sf_symbol("app.fill", 28.0, false) {
+        } else if let Some(sym) = sf_symbol("app.fill", 26.0, false) {
             icon_view.setImage(Some(&sym));
         }
         card.addSubview(&icon_view);
 
+        let head_x = 74.0;
+        let head_avail = (card_w - head_x - 14.0).max(110.0);
+        let ver_str = remote
+            .map(|r| r.version.as_str())
+            .unwrap_or(&spec.fallback_version);
+        let ver_text = format!("v{ver_str}");
+        let ver_lbl =
+            make_colored_label(&ver_text, 10.5, false, &NSColor::tertiaryLabelColor(), mtm);
+        ver_lbl.sizeToFit();
+        let vw = ver_lbl.frame().size.width.ceil();
+
+        let name_lbl = make_bold_title(&spec.name, 15.0, mtm);
+        name_lbl.sizeToFit();
+        let max_name_w = (head_avail - vw - 8.0).max(head_avail * 0.65);
+        let nw = name_lbl.frame().size.width.ceil().min(max_name_w);
+        name_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        name_lbl.setFrame(CGRect::new(
+            CGPoint::new(head_x, 15.0),
+            CGSize::new(nw + 3.0, 20.0),
+        ));
+        card.addSubview(&name_lbl);
+
+        let vx = head_x + nw + 6.0;
+        if vx + vw <= card_w - 12.0 {
+            ver_lbl.setFrame(CGRect::new(
+                CGPoint::new(vx, 18.5),
+                CGSize::new(vw + 2.0, 14.0),
+            ));
+            card.addSubview(&ver_lbl);
+        }
+
+        // Line 2 of Header Lockup: Origin Pill + Category MetaChip
         let is_official = matches!(spec.trust_tier, AppTrustTier::Official);
         let (pill_style, pill_fg) = if is_official {
             (
@@ -684,31 +728,28 @@ impl HubWindowController {
             spec.trust_tier.badge_label(lang),
             pill_style,
             &pill_fg,
-            CGPoint::ZERO,
+            CGPoint::new(head_x, 40.0),
             mtm,
         );
-        badge.setFrame(CGRect::new(
-            CGPoint::new(card_w - bw - 14.0, 16.0),
-            CGSize::new(bw, 20.0),
-        ));
-        badge.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         card.addSubview(&badge);
 
-        // Middle: crisp name + 2-line wrapped description
-        let name_lbl = make_bold_title(&spec.name, 15.0, mtm);
-        name_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        name_lbl.setFrame(CGRect::new(
-            CGPoint::new(15.0, 72.0),
-            CGSize::new(card_w - 30.0, 20.0),
-        ));
-        name_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        card.addSubview(&name_lbl);
+        let (cat_chip, cw) = make_pill(
+            spec.category.title(lang),
+            SurfaceStyle::MetaChip,
+            &NSColor::secondaryLabelColor(),
+            CGPoint::new(head_x + bw + 5.0, 40.0),
+            mtm,
+        );
+        if head_x + bw + 5.0 + cw <= card_w - 12.0 {
+            card.addSubview(&cat_chip);
+        }
 
+        // 2. Middle: Crisp 2-line description + compact capability/highlight chips
         let desc = make_wrapped_label(
             lang.pick(&spec.tagline_zh, &spec.tagline_en),
-            11.5,
+            11.8,
             true,
-            CGRect::new(CGPoint::new(15.0, 95.0), CGSize::new(card_w - 30.0, 34.0)),
+            CGRect::new(CGPoint::new(15.0, 73.0), CGSize::new(card_w - 30.0, 35.0)),
             mtm,
         );
         desc.setUsesSingleLineMode(false);
@@ -720,9 +761,25 @@ impl HubWindowController {
         desc.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         card.addSubview(&desc);
 
-        // Transparent detail-open hit zone across upper body
+        let mut chip_x = 15.0;
+        for chip_txt in spec.spotlight_chips(remote, lang) {
+            let (chip, chip_w) = make_pill(
+                &chip_txt,
+                SurfaceStyle::MetaChip,
+                &NSColor::secondaryLabelColor(),
+                CGPoint::new(chip_x, 117.0),
+                mtm,
+            );
+            if chip_x + chip_w <= card_w - 14.0 {
+                card.addSubview(&chip);
+                chip_x += chip_w + 6.0;
+            }
+        }
+
+        // Transparent detail-open hit zone across upper card body
+        let footer_h = 40.0;
         let detail_hit = make_transparent_hit_button(
-            CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h - 40.0)),
+            CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h - footer_h)),
             tag,
             mtm,
         );
@@ -733,32 +790,62 @@ impl HubWindowController {
         detail_hit.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         card.addSubview(&detail_hit);
 
-        // Footer: author + metric on left, crisp capsule CTA (or in-button live progress) on right
+        // 3. Recessed Footer Strip: hairline divider + Author/Metric left + Capsule CTA right
+        let footer = MistCardView::new(
+            CGRect::new(
+                CGPoint::new(0.0, card_h - footer_h),
+                CGSize::new(card_w, footer_h),
+            ),
+            SurfaceStyle::SpotlightFooterStrip,
+            false,
+            mtm,
+        );
+        footer.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+
+        let foot_sep = MistCardView::new(
+            CGRect::new(CGPoint::ZERO, CGSize::new(card_w, 0.5)),
+            SurfaceStyle::Hairline,
+            false,
+            mtm,
+        );
+        foot_sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        footer.addSubview(&foot_sep);
+
         let size_str = remote
             .and_then(|r| r.size_bytes)
             .map(format_file_size)
             .unwrap_or_else(|| spec.fallback_size_label.clone());
-        let metric = remote
-            .and_then(|r| r.downloads)
-            .or(spec.github_downloads)
-            .filter(|&d| d > 0)
-            .map(|d| format_downloads_compact(d, lang))
-            .unwrap_or(size_str);
+        let metric = if matches!(spec.trust_tier, AppTrustTier::Community) {
+            size_str
+        } else {
+            remote
+                .and_then(|r| r.downloads)
+                .or(spec.github_downloads)
+                .filter(|&d| d > 0)
+                .map(|d| format_downloads_compact(d, lang))
+                .unwrap_or(size_str)
+        };
         let foot_text = if spec.author.trim().is_empty() {
             metric
         } else {
             format!("{} · {metric}", spec.author.trim())
         };
-        let foot_lbl =
-            make_colored_label(&foot_text, 11.0, false, &NSColor::tertiaryLabelColor(), mtm);
+        let foot_lbl = make_colored_label(
+            &foot_text,
+            11.0,
+            false,
+            &NSColor::secondaryLabelColor(),
+            mtm,
+        );
         foot_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         foot_lbl.setFrame(CGRect::new(
-            CGPoint::new(15.0, card_h - 29.0),
-            CGSize::new((card_w - 106.0).max(80.0), 15.0),
+            CGPoint::new(15.0, 12.5),
+            CGSize::new((card_w - 104.0).max(76.0), 15.0),
         ));
         foot_lbl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        card.addSubview(&foot_lbl);
+        footer.addSubview(&foot_lbl);
 
+        let cta_y = (footer_h - 25.0) * 0.5;
         if let Some(task) = active_task {
             let (frac, short_txt, can_cancel, tip) = progress_capsule_state(&task.stage, lang);
             let tone = if task.is_fresh_install {
@@ -772,7 +859,7 @@ impl HubWindowController {
                 can_cancel.then(|| lang.pick("取消", "Cancel")),
                 frac,
                 CGRect::new(
-                    CGPoint::new(card_w - bw - 14.0, card_h - 36.0),
+                    CGPoint::new(card_w - bw - 14.0, cta_y),
                     CGSize::new(bw, 25.0),
                 ),
                 tone,
@@ -785,7 +872,7 @@ impl HubWindowController {
             btn.set_enabled(can_cancel);
             btn.setToolTip(Some(&NSString::from_str(&tip)));
             btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-            card.addSubview(&btn);
+            footer.addSubview(&btn);
 
             self.ivars().live_progress_views.borrow_mut().insert(
                 spec.id.clone(),
@@ -798,7 +885,7 @@ impl HubWindowController {
             let bw = 64.0;
             let btn = make_queued_capsule(
                 CGRect::new(
-                    CGPoint::new(card_w - bw - 14.0, card_h - 36.0),
+                    CGPoint::new(card_w - bw - 14.0, cta_y),
                     CGSize::new(bw, 25.0),
                 ),
                 local.is_none(),
@@ -809,7 +896,7 @@ impl HubWindowController {
                 mtm,
             );
             btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-            card.addSubview(&btn);
+            footer.addSubview(&btn);
         } else {
             let host_supported = spec.is_supported_on_host();
             let unsupported_label = local
@@ -821,7 +908,7 @@ impl HubWindowController {
                 let btn = MistCapsuleButton::new(
                     disabled_title,
                     CGRect::new(
-                        CGPoint::new(card_w - bw - 14.0, card_h - 36.0),
+                        CGPoint::new(card_w - bw - 14.0, cta_y),
                         CGSize::new(bw, 25.0),
                     ),
                     CapsuleTone::SoftNeutral,
@@ -836,7 +923,7 @@ impl HubWindowController {
                 if let Some(reason) = spec.unsupported_reason(lang) {
                     btn.setToolTip(Some(&NSString::from_str(&reason)));
                 }
-                card.addSubview(&btn);
+                footer.addSubview(&btn);
             } else {
                 let (primary_title, tone, bw) = match status {
                     AppStatus::NotInstalled if !spec.supports_verified_direct_install() => {
@@ -863,11 +950,11 @@ impl HubWindowController {
                 };
                 let install_key = format!("install_done:{}", spec.id);
                 let slot = self.mount_three_state_capsule(
-                    &card,
+                    &footer,
                     &install_key,
                     primary_title,
                     CGRect::new(
-                        CGPoint::new(card_w - bw - 14.0, card_h - 36.0),
+                        CGPoint::new(card_w - bw - 14.0, cta_y),
                         CGSize::new(bw, 25.0),
                     ),
                     tone,
@@ -881,6 +968,7 @@ impl HubWindowController {
                 slot.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             }
         }
+        card.addSubview(&footer);
 
         card
     }

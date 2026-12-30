@@ -22,7 +22,8 @@ use objc2_app_kit::{
     NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSObjectProtocol, NSString};
+use objc2_quartz_core::{CAGradientLayer, CATransaction};
 
 // ---------------------------------------------------------------------------
 // Flipped NSView for clean top-down coordinates
@@ -73,6 +74,12 @@ pub enum SurfaceStyle {
     ContentCanvas,
     /// Elevated pure-white (#FFFFFF) / dark-elevated (#232326) App Store card with crisp hairline & soft shadow.
     ElevatedCard,
+    /// Editorial spotlight showcase card with diagonal per-app accent ceramic wash & tinted hairline rim.
+    AmbientSpotlightCard { r: f64, g: f64, b: f64 },
+    /// Subtle recessed bottom strip inside an editorial spotlight card (clipped by parent corners).
+    SpotlightFooterStrip,
+    /// Compact subtle rounded metadata/capability chip (e.g. `Pure Rust`, `ScreenCaptureKit`).
+    MetaChip,
     /// Soft inset strip inside an elevated card (e.g. quick-action bar or code well).
     CardFooterInset,
     /// Monospace code container with refined subtle contrast.
@@ -112,6 +119,7 @@ pub enum SurfaceStyle {
 pub struct SurfaceIvars {
     style: Cell<SurfaceStyle>,
     clips: bool,
+    gradient: RefCell<Option<Retained<CAGradientLayer>>>,
 }
 
 define_class!(
@@ -138,6 +146,19 @@ define_class!(
             self.apply_style();
         }
 
+        #[unsafe(method(layout))]
+        fn layout_subviews(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            if let Some(ref grad) = *self.ivars().gradient.borrow()
+                && let Some(layer) = self.layer()
+            {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                grad.setFrame(layer.bounds());
+                CATransaction::commit();
+            }
+        }
+
         #[unsafe(method(viewDidMoveToWindow))]
         fn moved_to_window(&self) {
             self.apply_style();
@@ -161,6 +182,7 @@ impl MistCardView {
         let this = mtm.alloc::<Self>().set_ivars(SurfaceIvars {
             style: Cell::new(style),
             clips,
+            gradient: RefCell::new(None),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
@@ -201,6 +223,73 @@ impl MistCardView {
                     layer.setBackgroundColor(Some(&fill.CGColor()));
                     layer.setBorderColor(Some(&border.CGColor()));
                 }
+            }
+            SurfaceStyle::AmbientSpotlightCard { r, g, b } => {
+                layer.setCornerRadius(14.0);
+                layer.setMasksToBounds(true);
+                layer.setBorderWidth(0.75);
+                let (base_fill, top_a, mid_a, border_a) = if dark {
+                    (
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.102, 0.114, 0.141, 1.0),
+                        0.24,
+                        0.065,
+                        0.30,
+                    )
+                } else {
+                    (NSColor::whiteColor(), 0.14, 0.038, 0.24)
+                };
+                let c_top = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, top_a);
+                let c_mid = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, mid_a);
+                let c_end = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 0.0);
+                let border = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, border_a);
+
+                let mut slot = self.ivars().gradient.borrow_mut();
+                let grad = slot.get_or_insert_with(|| {
+                    let g = CAGradientLayer::new();
+                    g.setStartPoint(CGPoint::new(0.0, 0.0));
+                    g.setEndPoint(CGPoint::new(0.72, 0.90));
+                    layer.insertSublayer_atIndex(&g, 0);
+                    g
+                });
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                grad.setFrame(layer.bounds());
+                let colors: Retained<NSArray<AnyObject>> = unsafe {
+                    let t_cg = c_top.CGColor();
+                    let m_cg = c_mid.CGColor();
+                    let e_cg = c_end.CGColor();
+                    let ptrs: [&AnyObject; 3] = [
+                        &*(t_cg.as_ref() as *const _),
+                        &*(m_cg.as_ref() as *const _),
+                        &*(e_cg.as_ref() as *const _),
+                    ];
+                    NSArray::from_slice(&ptrs)
+                };
+                unsafe { grad.setColors(Some(&colors)) };
+                CATransaction::commit();
+
+                layer.setBackgroundColor(Some(&base_fill.CGColor()));
+                layer.setBorderColor(Some(&border.CGColor()));
+            }
+            SurfaceStyle::SpotlightFooterStrip => {
+                layer.setCornerRadius(0.0);
+                layer.setBorderWidth(0.0);
+                let fill = if dark {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.035)
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.09, 0.16, 0.030)
+                };
+                layer.setBackgroundColor(Some(&fill.CGColor()));
+            }
+            SurfaceStyle::MetaChip => {
+                layer.setCornerRadius(6.0);
+                layer.setBorderWidth(0.0);
+                let fill = if dark {
+                    NSColor::whiteColor().colorWithAlphaComponent(0.085)
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.09, 0.16, 0.055)
+                };
+                layer.setBackgroundColor(Some(&fill.CGColor()));
             }
             SurfaceStyle::CardFooterInset => {
                 layer.setCornerRadius(10.0);
