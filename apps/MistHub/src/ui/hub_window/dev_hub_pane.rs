@@ -28,7 +28,7 @@ impl HubWindowController {
                     .catalog
                     .borrow()
                     .iter()
-                    .filter(|spec| handles.iter().any(|h| spec.is_maintained_by(h)))
+                    .filter(|spec| spec.is_owned_work_of(&handles))
                     .count()
             })
             .unwrap_or(0);
@@ -342,15 +342,22 @@ impl HubWindowController {
         };
 
         let handles = session.all_handles();
-        let owned_apps: Vec<(usize, ManagedAppSpec)> = self
-            .ivars()
-            .catalog
-            .borrow()
-            .iter()
-            .enumerate()
-            .filter(|(_, spec)| handles.iter().any(|h| spec.is_maintained_by(h)))
-            .map(|(idx, spec)| (idx, spec.clone()))
-            .collect();
+        let (owned_apps, maintained_apps) = {
+            let catalog = self.ivars().catalog.borrow();
+            let owned: Vec<(usize, ManagedAppSpec)> = catalog
+                .iter()
+                .enumerate()
+                .filter(|(_, spec)| spec.is_owned_work_of(&handles))
+                .map(|(idx, spec)| (idx, spec.clone()))
+                .collect();
+            let maintained: Vec<(usize, ManagedAppSpec)> = catalog
+                .iter()
+                .enumerate()
+                .filter(|(_, spec)| spec.is_curated_by_only(&handles))
+                .map(|(idx, spec)| (idx, spec.clone()))
+                .collect();
+            (owned, maintained)
+        };
 
         let repos = self.ivars().github_repos.borrow().clone();
         let rust_repo_count = repos.iter().filter(|r| r.is_rust()).count();
@@ -396,19 +403,38 @@ impl HubWindowController {
         ));
         profile_card.addSubview(&p_title);
 
-        let p_sub_idle = match lang {
-            Lang::Zh => format!(
-                "已上架 {} 款作品 · 已同步 {} 个公开仓库（{} 个 Rust 仓库）",
-                owned_apps.len(),
-                repos.len(),
-                rust_repo_count
-            ),
-            Lang::En => format!(
-                "{} listed app(s) · {} public repo(s) synced ({} Rust)",
-                owned_apps.len(),
-                repos.len(),
-                rust_repo_count
-            ),
+        let p_sub_idle = if maintained_apps.is_empty() {
+            match lang {
+                Lang::Zh => format!(
+                    "已上架 {} 款作品 · 已同步 {} 个公开仓库（{} 个 Rust 仓库）",
+                    owned_apps.len(),
+                    repos.len(),
+                    rust_repo_count
+                ),
+                Lang::En => format!(
+                    "{} listed app(s) · {} public repo(s) synced ({} Rust)",
+                    owned_apps.len(),
+                    repos.len(),
+                    rust_repo_count
+                ),
+            }
+        } else {
+            match lang {
+                Lang::Zh => format!(
+                    "已上架 {} 款作品 · 维护 {} 款社区收录 · 已同步 {} 个公开仓库（{} 个 Rust）",
+                    owned_apps.len(),
+                    maintained_apps.len(),
+                    repos.len(),
+                    rust_repo_count
+                ),
+                Lang::En => format!(
+                    "{} owned app(s) · {} curated listing(s) · {} public repo(s) ({} Rust)",
+                    owned_apps.len(),
+                    maintained_apps.len(),
+                    repos.len(),
+                    rust_repo_count
+                ),
+            }
         };
         let p_sub_loading = lang
             .pick(
@@ -470,7 +496,7 @@ impl HubWindowController {
 
         // 2. Section Header + quick jump to Submit New App
         let sec_lbl = make_colored_label(
-            lang.pick("我上架的纯 RUST 应用", "MY LISTED PURE-RUST APPS"),
+            lang.pick("我的作品", "MY LISTED APPS"),
             11.5,
             true,
             &NSColor::secondaryLabelColor(),
@@ -498,7 +524,7 @@ impl HubWindowController {
         doc.addSubview(&new_btn);
         y += 32.0;
 
-        // 3. Spacious Individual App Cards
+        // 3. Spacious Individual App Cards (Owned Works)
         if owned_apps.is_empty() {
             let empty_h = 136.0;
             let empty_card = MistCardView::new(
@@ -557,116 +583,188 @@ impl HubWindowController {
         } else {
             let remote_map = self.ivars().remote_apps.borrow();
             for (cat_idx, spec) in owned_apps {
-                let row_h = 80.0;
-                let card = MistCardView::new(
-                    CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, row_h)),
-                    SurfaceStyle::ElevatedCard,
+                let card = self.build_dev_listed_app_card(
+                    cat_idx,
+                    &spec,
+                    remote_map.get(&spec.id),
                     false,
+                    pad_x,
+                    y,
+                    card_w,
                     mtm,
                 );
-
-                let icon_v = NSImageView::initWithFrame(
-                    NSImageView::alloc(mtm),
-                    CGRect::new(CGPoint::new(20.0, 18.0), CGSize::new(44.0, 44.0)),
-                );
-                icon_v.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-                let local_path = self
-                    .ivars()
-                    .local_apps
-                    .borrow()
-                    .get(&spec.id)
-                    .map(|l| l.path.clone());
-                if let Some(img) = resolve_app_icon(&spec.id, local_path.as_deref()) {
-                    icon_v.setImage(Some(&img));
-                } else if let Some(sym) = sf_symbol("app.fill", 24.0, false) {
-                    icon_v.setImage(Some(&sym));
-                }
-                card.addSubview(&icon_v);
-
-                let remote = remote_map.get(&spec.id);
-                let ver = remote
-                    .map(|r| r.version.as_str())
-                    .unwrap_or(&spec.fallback_version);
-                let dl_suffix = remote
-                    .and_then(|r| r.downloads)
-                    .or(spec.github_downloads)
-                    .filter(|&d| d > 0)
-                    .map(|d| format!(" · {}", format_downloads(d, lang)))
-                    .unwrap_or_default();
-
-                let title_str = format!(
-                    "{}  v{ver} · {}{dl_suffix}",
-                    spec.name,
-                    spec.trust_tier.badge_label(lang)
-                );
-                let t_lbl = make_bold_title(&title_str, 14.5, mtm);
-                t_lbl.setFrame(CGRect::new(
-                    CGPoint::new(78.0, 18.0),
-                    CGSize::new(card_w - 290.0, 19.0),
-                ));
-                card.addSubview(&t_lbl);
-
-                let mode_txt = match spec.install_source {
-                    InstallSource::Ed25519Manifest { .. } => lang.pick(
-                        "Ed25519 签名清单（发布即刻生效）",
-                        "Ed25519 Signed Manifest",
-                    ),
-                    InstallSource::VerifiedArchive { .. }
-                    | InstallSource::MultiArchArchive { .. } => lang.pick(
-                        "SHA-256 校验包 / 自动同步",
-                        "SHA-256 Verified / Auto-Synced",
-                    ),
-                    InstallSource::ExternalOnly => {
-                        lang.pick("等待首次同步", "Pending Initial Sync")
-                    }
-                };
-                let sub_lbl = make_label(
-                    &format!("{} · {mode_txt}", spec.bundle_id),
-                    12.0,
-                    false,
-                    true,
-                    mtm,
-                );
-                sub_lbl.setFrame(CGRect::new(
-                    CGPoint::new(78.0, 42.0),
-                    CGSize::new(card_w - 290.0, 17.0),
-                ));
-                card.addSubview(&sub_lbl);
-
-                let delist_w = 88.0;
-                let edit_w = 96.0;
-                let delist_x = card_w - 20.0 - delist_w;
-                let edit_x = delist_x - 8.0 - edit_w;
-
-                let edit_btn = MistCapsuleButton::new(
-                    lang.pick("编辑清单 ↗", "Edit JSON ↗"),
-                    CGRect::new(CGPoint::new(edit_x, 26.0), CGSize::new(edit_w, 28.0)),
-                    CapsuleTone::SoftAccent,
-                    11.5,
-                    cat_idx as isize,
-                    target,
-                    objc2::sel!(hubEditListedManifest:),
-                    mtm,
-                );
-                card.addSubview(&edit_btn);
-
-                let delist_btn = MistCapsuleButton::new(
-                    lang.pick("申请下架 ↗", "Delist ↗"),
-                    CGRect::new(CGPoint::new(delist_x, 26.0), CGSize::new(delist_w, 28.0)),
-                    CapsuleTone::SoftNeutral,
-                    11.5,
-                    cat_idx as isize,
-                    target,
-                    objc2::sel!(hubDelistListedApp:),
-                    mtm,
-                );
-                card.addSubview(&delist_btn);
-
                 doc.addSubview(&card);
-                y += row_h + 12.0;
+                y += 92.0;
+            }
+        }
+
+        // 4. Separate Section for Community Listings Maintained by This Account (only shown when non-empty)
+        if !maintained_apps.is_empty() {
+            y += 12.0;
+            let maint_hdr = make_colored_label(
+                &match lang {
+                    Lang::Zh => format!("我维护的社区收录 ({})", maintained_apps.len()),
+                    Lang::En => {
+                        format!("COMMUNITY LISTINGS I MAINTAIN ({})", maintained_apps.len())
+                    }
+                },
+                11.5,
+                true,
+                &NSColor::secondaryLabelColor(),
+                mtm,
+            );
+            maint_hdr.setFrame(CGRect::new(
+                CGPoint::new(pad_x + 4.0, y),
+                CGSize::new(card_w - 8.0, 16.0),
+            ));
+            doc.addSubview(&maint_hdr);
+            y += 24.0;
+
+            let remote_map = self.ivars().remote_apps.borrow();
+            for (cat_idx, spec) in maintained_apps {
+                let card = self.build_dev_listed_app_card(
+                    cat_idx,
+                    &spec,
+                    remote_map.get(&spec.id),
+                    true,
+                    pad_x,
+                    y,
+                    card_w,
+                    mtm,
+                );
+                doc.addSubview(&card);
+                y += 92.0;
             }
         }
         y
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_dev_listed_app_card(
+        &self,
+        cat_idx: usize,
+        spec: &ManagedAppSpec,
+        remote: Option<&RemoteReleaseInfo>,
+        show_author: bool,
+        pad_x: f64,
+        y: f64,
+        card_w: f64,
+        mtm: MainThreadMarker,
+    ) -> Retained<MistCardView> {
+        let lang = self.ivars().lang.get();
+        let target: &AnyObject = self;
+        let row_h = 80.0;
+        let card = MistCardView::new(
+            CGRect::new(CGPoint::new(pad_x, y), CGSize::new(card_w, row_h)),
+            SurfaceStyle::ElevatedCard,
+            false,
+            mtm,
+        );
+
+        let icon_v = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            CGRect::new(CGPoint::new(20.0, 18.0), CGSize::new(44.0, 44.0)),
+        );
+        icon_v.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        let local_path = self
+            .ivars()
+            .local_apps
+            .borrow()
+            .get(&spec.id)
+            .map(|l| l.path.clone());
+        if let Some(img) = resolve_app_icon(&spec.id, local_path.as_deref()) {
+            icon_v.setImage(Some(&img));
+        } else if let Some(sym) = sf_symbol("app.fill", 24.0, false) {
+            icon_v.setImage(Some(&sym));
+        }
+        card.addSubview(&icon_v);
+
+        let ver = remote
+            .map(|r| r.version.as_str())
+            .unwrap_or(&spec.fallback_version);
+        let dl_suffix = remote
+            .and_then(|r| r.downloads)
+            .or(spec.github_downloads)
+            .filter(|&d| d > 0)
+            .map(|d| format!(" · {}", format_downloads(d, lang)))
+            .unwrap_or_default();
+
+        let title_str = format!(
+            "{}  v{ver} · {}{dl_suffix}",
+            spec.name,
+            spec.trust_tier.badge_label(lang)
+        );
+        let t_lbl = make_bold_title(&title_str, 14.5, mtm);
+        t_lbl.setFrame(CGRect::new(
+            CGPoint::new(78.0, 18.0),
+            CGSize::new(card_w - 290.0, 19.0),
+        ));
+        card.addSubview(&t_lbl);
+
+        let mode_txt = match spec.install_source {
+            InstallSource::Ed25519Manifest { .. } => lang.pick(
+                "Ed25519 签名清单（发布即刻生效）",
+                "Ed25519 Signed Manifest",
+            ),
+            InstallSource::VerifiedArchive { .. } | InstallSource::MultiArchArchive { .. } => lang
+                .pick(
+                    "SHA-256 校验包 / 自动同步",
+                    "SHA-256 Verified / Auto-Synced",
+                ),
+            InstallSource::ExternalOnly => lang.pick("等待首次同步", "Pending Initial Sync"),
+        };
+        let sub_text = if show_author && !spec.author.trim().is_empty() {
+            match lang {
+                Lang::Zh => format!(
+                    "作者：{} · {} · {mode_txt}",
+                    spec.author.trim(),
+                    spec.bundle_id
+                ),
+                Lang::En => format!(
+                    "By {} · {} · {mode_txt}",
+                    spec.author.trim(),
+                    spec.bundle_id
+                ),
+            }
+        } else {
+            format!("{} · {mode_txt}", spec.bundle_id)
+        };
+        let sub_lbl = make_label(&sub_text, 12.0, false, true, mtm);
+        sub_lbl.setFrame(CGRect::new(
+            CGPoint::new(78.0, 42.0),
+            CGSize::new(card_w - 290.0, 17.0),
+        ));
+        card.addSubview(&sub_lbl);
+
+        let delist_w = 88.0;
+        let edit_w = 96.0;
+        let delist_x = card_w - 20.0 - delist_w;
+        let edit_x = delist_x - 8.0 - edit_w;
+
+        let edit_btn = MistCapsuleButton::new(
+            lang.pick("编辑清单 ↗", "Edit JSON ↗"),
+            CGRect::new(CGPoint::new(edit_x, 26.0), CGSize::new(edit_w, 28.0)),
+            CapsuleTone::SoftAccent,
+            11.5,
+            cat_idx as isize,
+            target,
+            objc2::sel!(hubEditListedManifest:),
+            mtm,
+        );
+        card.addSubview(&edit_btn);
+
+        let delist_btn = MistCapsuleButton::new(
+            lang.pick("申请下架 ↗", "Delist ↗"),
+            CGRect::new(CGPoint::new(delist_x, 26.0), CGSize::new(delist_w, 28.0)),
+            CapsuleTone::SoftNeutral,
+            11.5,
+            cat_idx as isize,
+            target,
+            objc2::sel!(hubDelistListedApp:),
+            mtm,
+        );
+        card.addSubview(&delist_btn);
+        card
     }
 
     pub(super) fn build_dev_guidelines_view(

@@ -627,7 +627,26 @@ impl ManagedAppSpec {
         })
     }
 
-    /// Returns true if `github_handle` (with or without leading `@`) owns/maintains this app.
+    /// Returns true if `github_handle` (with or without leading `@`) is the repository owner
+    /// (or declared author when the project is not hosted on GitHub) of this app.
+    pub fn is_authored_by(&self, github_handle: &str) -> bool {
+        let clean = github_handle.trim().trim_start_matches('@');
+        if clean.is_empty() {
+            return false;
+        }
+        if let Some(owner_repo) = extract_github_owner_repo(&self.repo_url)
+            && let Some((owner, _)) = owner_repo.split_once('/')
+        {
+            return owner.eq_ignore_ascii_case(clean);
+        }
+        self.author
+            .trim()
+            .trim_start_matches('@')
+            .eq_ignore_ascii_case(clean)
+    }
+
+    /// Returns true if `github_handle` (with or without leading `@`) is authorized to maintain
+    /// this app's registry manifest (`maintainers` list, or repo owner if list is empty).
     pub fn is_maintained_by(&self, github_handle: &str) -> bool {
         let clean = github_handle.trim().trim_start_matches('@');
         if clean.is_empty() {
@@ -640,13 +659,20 @@ impl ManagedAppSpec {
         {
             return true;
         }
-        if self.maintainers.is_empty()
-            && let Some(owner_repo) = extract_github_owner_repo(&self.repo_url)
-            && let Some((owner, _)) = owner_repo.split_once('/')
-        {
-            return owner.eq_ignore_ascii_case(clean);
+        if self.maintainers.is_empty() {
+            return self.is_authored_by(clean);
         }
         false
+    }
+
+    /// True if any of `handles` owns this app's source repository / authorship.
+    pub fn is_owned_work_of(&self, handles: &[String]) -> bool {
+        handles.iter().any(|h| self.is_authored_by(h))
+    }
+
+    /// True if the user maintains this community listing in the registry without being its author.
+    pub fn is_curated_by_only(&self, handles: &[String]) -> bool {
+        !self.is_owned_work_of(handles) && handles.iter().any(|h| self.is_maintained_by(h))
     }
 
     pub fn author_url(&self) -> String {

@@ -448,8 +448,23 @@ fn test_maintainers_ownership_matching_and_management_urls() {
     let apps = sample_registry_catalog();
     assert!(apps[0].is_maintained_by("AcmeOrg"));
     assert!(apps[0].is_maintained_by("@acmeorg"));
+    assert!(apps[0].is_authored_by("AcmeOrg"));
+    assert!(apps[0].is_owned_work_of(&["acmeorg".to_string()]));
+    assert!(!apps[0].is_curated_by_only(&["acmeorg".to_string()]));
     assert!(!apps[0].is_maintained_by("random-user"));
     assert!(!apps[0].is_maintained_by(""));
+
+    // Community app maintained by registry org must NOT be classified as the org's own work.
+    let mut curated = apps[0].clone();
+    curated.author = "l0ng-ai".to_string();
+    curated.repo_url = "https://github.com/l0ng-ai/openidea".to_string();
+    curated.maintainers = vec!["mistripple".to_string()];
+    let org_handles = vec!["MistRipple".to_string()];
+    let author_handles = vec!["l0ng-ai".to_string()];
+    assert!(!curated.is_owned_work_of(&org_handles));
+    assert!(curated.is_curated_by_only(&org_handles));
+    assert!(curated.is_owned_work_of(&author_handles));
+    assert!(!curated.is_curated_by_only(&author_handles));
 
     assert_eq!(
         apps[0].github_edit_manifest_url(),
